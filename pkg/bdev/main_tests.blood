@@ -1,0 +1,47 @@
+namespace bdev
+
+test "bdev parses known subcommands and rejects invalid args" {
+    assert parse_command(["integration"]) == .Some(.Integration)
+    assert parse_command(["linux"]) == .Some(.Linux)
+    assert parse_command(["bench"]) == .Some(.Bench)
+    assert parse_command([]) == .None
+    assert parse_command(["unknown"]) == .None
+    assert parse_command(["integration", "extra"]) == .None
+}
+
+test "bdev builds expected docker and benchmark command arguments" {
+    assert build_linux_args() == ["compose", "run", "--rm", "linux-gate"]
+    assert build_bench_args() == [
+        "test",
+        "-k",
+        "bench_report",
+        "-k",
+        "arrow_bench",
+        "--show-output",
+    ]
+}
+
+test "bdev maps process exit statuses to exit codes" {
+    assert exit_code_from_status(.Code { code: 0 }) == 0u8
+    assert exit_code_from_status(.Code { code: 2 }) == 2u8
+    assert exit_code_from_status(.Signal { number: 15 }) == 1u8
+    assert exit_code_from_status(.Unknown) == 1u8
+}
+
+test "bdev copies greeter example files into an isolated directory" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("examples/greeter")?
+        for name in example_files() {
+            let path = std.path.join("examples/greeter", name)
+            std.sys.write_text(path, "content-$name")?
+        }
+        copy_example_files("examples/greeter", "tmp/greeter")?
+        for name in example_files() {
+            let dst = std.path.join("tmp/greeter", name)
+            let text = std.sys.Fs.read_text(dst)?
+            assert text == "content-$name"
+        }
+        remove_tree("tmp/greeter")?
+        assert !(std.sys.Fs.exists("tmp/greeter")?)
+    }
+}
