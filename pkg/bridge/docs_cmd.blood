@@ -1,0 +1,148 @@
+namespace bridge
+
+// ---------------------------------------------------------------------------
+// `bridge docs`: deterministic Markdown reference documentation per target
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, std.Eq)
+priv struct DocsPageSummary {
+    path: str
+    title: str
+    bytes: u64
+}
+
+@derive(std.Json, std.Eq)
+priv struct DocsTargetSummary {
+    target: str
+    display_name: str
+    output: str
+    pages: Vec<DocsPageSummary>
+    total_bytes: u64
+}
+
+@derive(std.Json, std.Eq)
+priv struct DocsResponse {
+    version: u32 = 1
+    command: str = "docs"
+    status: u8 = 0
+    package: str
+    targets: Vec<DocsTargetSummary>
+}
+
+priv fn resolve_cli_path(base: str, raw: str) -> str {
+    if std.path.is_abs(raw) {
+        return std.path.normalize(raw)
+    }
+    std.path.normalize(std.path.join(base, raw))
+}
+
+priv fn write_atomic_file(path: str, data: [u8]) needs { std.sys.Fs } fails { bridge_core.Problem } {
+    ensure_parent_dir(path)?
+    let file = std.sys.AtomicFile.create(path, 0o644) catch {
+        std.sys.IoError { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "output_io",
+            location: path.clone(),
+            message: "Could not create temporary file for atomic write.",
+            fix: "Check permissions and available disk space for --out.",
+        })
+    }
+    file.write_all(data) catch {
+        std.sys.IoError { .. } => {
+            file.abort()
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "output_io",
+                location: path.clone(),
+                message: "Could not write file contents.",
+                fix: "Check permissions and available disk space for --out.",
+            })
+        }
+    }
+    file.commit() catch {
+        std.sys.IoError { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "output_io",
+            location: path.clone(),
+            message: "Could not commit atomic file write.",
+            fix: "Check permissions for --out and retry.",
+        })
+    }
+}
+
+priv fn resolve_docs_root(req: bridge_build.CliRequest, project: bridge_build.Project) -> str {
+    if req.out_dir is .Some(raw) {
+        return resolve_cli_path(req.project_dir, raw)
+    }
+    std.path.normalize(std.path.join(project.config_root(), "docs/bridge"))
+}
+
+priv fn docs_one_target(
+    plan: bridge_langs.TargetPlan,
+    docs_root: str,
+) -> DocsTargetSummary needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let docs = bridge_langs.generate_reference_docs(plan)?
+    let out_dir = std.path.normalize(std.path.join(docs_root, plan.info.default_subdir))
+    let pages: Vec<DocsPageSummary> = []
+    let total_bytes: u64 = 0
+
+    for page in docs.pages {
+        let bytes = std.bytes.of_str(page.markdown)
+        let dest = std.path.join(out_dir, page.path)
+        write_atomic_file(dest, bytes.view_of())?
+        total_bytes += bytes.len()
+        pages.push(DocsPageSummary {
+            path: page.path.clone(),
+            title: page.title.clone(),
+            bytes: bytes.len(),
+        })
+    }
+    pages.sort_by { a, b => std.text.cmp(a.path, b.path) }
+
+    DocsTargetSummary {
+        target: bridge_core.TargetId.as_str(plan.info.id),
+        display_name: plan.info.display_name.clone(),
+        output: out_dir,
+        pages,
+        total_bytes,
+    }
+}
+
+priv fn render_docs_human(resp: DocsResponse) -> str {
+    let lines: Vec<str> = ["Generated reference docs for package '${resp.package}':"]
+    for t in resp.targets {
+        lines.push("  [${t.target}] ${t.output} (${t.pages.len()} page(s), ${t.total_bytes} bytes)")
+        for p in t.pages {
+            lines.push("    ${p.path} (${p.bytes} bytes)")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn run_docs(req: bridge_build.CliRequest) -> DocsResponse
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let project = bridge_build.open_project(req)?
+    defer project.close()
+    let targets = resolve_targets(req, project)?
+    let plans = prepare_target_plans(targets, project)?
+    let docs_root = resolve_docs_root(req, project)
+
+    let summaries: Vec<DocsTargetSummary> = []
+    for plan in plans {
+        summaries.push(docs_one_target(plan, docs_root)?)
+    }
+    DocsResponse {
+        package: project.package_name(),
+        targets: summaries,
+    }
+}
+
+priv fn cmd_docs(req: bridge_build.CliRequest) -> i32
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let resp = run_docs(req) catch {
+        problem => return emit_problem("docs", req.json, problem)
+    }
+    if req.json {
+        write_stdout(std.json.encode(resp))
+    } else {
+        write_stdout(render_docs_human(resp))
+    }
+    0
+}

@@ -1,0 +1,1036 @@
+namespace bridge
+
+// ---------------------------------------------------------------------------
+// Actionable API diff for `bridge check --api-diff`
+// Compares the published baseline `Inventory` against the expected `Generation`
+// and groups semantic changes by likely consumer impact:
+//   - breaking: likely breaks existing consumers
+//   - review:   uncertain or ambiguous impact requiring human review
+//   - additive: new public surface or relaxed requirement
+//   - docs:     documentation-only changes
+// ---------------------------------------------------------------------------
+
+/// Normalized snapshot of one target's public API surface.
+pub struct ApiSurfaceSnapshot {
+    pub description: bridge_core.Description
+    pub signatures: Vec<bridge_core.Signature> = []
+    pub deferred: Vec<bridge_core.DeferredRule> = []
+}
+
+/// One classified API change with full structured detail for JSON output.
+@derive(std.Json, std.Eq)
+pub struct ApiDiffChange {
+    pub impact: str
+    pub category: str
+    pub origin: str
+    pub subject: str = ""
+    pub summary: str
+    pub before: Option<str> = .None
+    pub after: Option<str> = .None
+    pub review_reason: str = ""
+}
+
+/// Counts of API changes grouped by likely consumer impact.
+@derive(Copy, std.Json, std.Eq)
+pub struct ApiDiffCounts {
+    pub breaking: u64 = 0
+    pub review: u64 = 0
+    pub additive: u64 = 0
+    pub docs: u64 = 0
+    pub total: u64 = 0
+}
+
+/// Grouped API diff summary preserved in `bridge check --api-diff --json`.
+@derive(std.Json, std.Eq)
+pub struct ApiDiffSummary {
+    pub counts: ApiDiffCounts = ApiDiffCounts {}
+    pub breaking: Vec<ApiDiffChange> = []
+    pub review: Vec<ApiDiffChange> = []
+    pub additive: Vec<ApiDiffChange> = []
+    pub docs: Vec<ApiDiffChange> = []
+}
+
+priv struct DiffState {
+    changes: Vec<ApiDiffChange> = []
+    covered_semantic: Vec<str> = []
+    covered_docs: Vec<str> = []
+}
+
+priv struct OpRecord {
+    origin: str
+    op: bridge_core.Operation
+    host_name: str = ""
+    host_sig: str = ""
+    host_docs: str = ""
+}
+
+priv struct IndexedField {
+    index: u64
+    field: bridge_core.Field
+}
+
+// ---------------------------------------------------------------------------
+// Entrypoints
+// ---------------------------------------------------------------------------
+
+/// Compute a structured API diff by reading the pinned baseline inventory
+/// from `out_dir` and comparing it against `expected`.
+priv fn compute_api_diff_for_target(
+    out_dir: str,
+    expected: bridge_build.Generation,
+    raw_changes: Vec<bridge_build.Change>,
+) -> Option<ApiDiffSummary> needs { std.sys.Fs } {
+    let reader = bridge_build.pin(out_dir) catch {
+        bridge_core.Problem { .. } => return .None
+    }
+    defer reader.release()
+    let before = ApiSurfaceSnapshot {
+        description: reader.inventory.description.clone(),
+        signatures: reader.inventory.signatures.clone(),
+        deferred: reader.inventory.deferred.clone(),
+    }
+    let after = ApiSurfaceSnapshot {
+        description: expected.description.clone(),
+        signatures: expected.rendered.signatures.clone(),
+        deferred: expected.rendered.deferred.clone(),
+    }
+    .Some(diff_api_surfaces(before, after, raw_changes))
+}
+
+/// Pure semantic API diff between two public surface snapshots.
+pub fn diff_api_surfaces(
+    before: ApiSurfaceSnapshot,
+    after: ApiSurfaceSnapshot,
+    raw_changes: Vec<bridge_build.Change>,
+) -> ApiDiffSummary {
+    let st = DiffState {}
+    diff_operations(before, after, mut st)
+    diff_values(before, after, mut st)
+    diff_sources_and_deferred(before, after, mut st)
+    diff_capabilities(before, after, mut st)
+    diff_unclassified_raw(raw_changes, mut st)
+    build_api_diff_summary(st.changes)
+}
+
+/// Render a concise, grouped human-readable summary of API changes.
+pub fn render_api_diff_human(diff: ApiDiffSummary) -> Vec<str> {
+    if diff.counts.total == 0 {
+        return ["  API diff: no public API changes"]
+    }
+    let parts: Vec<str> = []
+    if diff.counts.breaking > 0 { parts.push("${diff.counts.breaking} breaking") }
+    if diff.counts.review > 0 { parts.push("${diff.counts.review} review") }
+    if diff.counts.additive > 0 { parts.push("${diff.counts.additive} additive") }
+    if diff.counts.docs > 0 { parts.push("${diff.counts.docs} docs") }
+    let lines: Vec<str> = ["  API diff: ${std.text.join(parts, ", ")}"]
+    append_human_group(mut lines, "Breaking", diff.breaking)
+    append_human_group(mut lines, "Needs review", diff.review)
+    append_human_group(mut lines, "Additive", diff.additive)
+    append_human_group(mut lines, "Non-breaking / docs", diff.docs)
+    lines
+}
+
+priv fn append_human_group(mut lines: Vec<str>, title: str, items: Vec<ApiDiffChange>) {
+    if items.is_empty() { return }
+    lines.push("  $title (${items.len()}):")
+    for item in items {
+        let loc = if item.subject.is_empty() {
+            item.origin.clone()
+        } else {
+            "${item.origin} (${item.subject})"
+        }
+        let line = "    - [${item.category}] $loc: ${item.summary}"
+        if !item.review_reason.is_empty() {
+            line.push(" [review: ${item.review_reason}]")
+        }
+        lines.push(line)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// State helpers
+// ---------------------------------------------------------------------------
+
+priv fn push_unique(mut list: Vec<str>, value: str) {
+    if !value.is_empty() && !list.contains(value) { list.push(value.clone()) }
+}
+
+priv fn record_change(mut st: DiffState, move change: ApiDiffChange) {
+    if change.impact == "docs" {
+        push_unique(mut st.covered_docs, change.origin)
+        if !change.subject.is_empty() {
+            push_unique(mut st.covered_docs, "${change.origin}.${change.subject}")
+        }
+    } else {
+        push_unique(mut st.covered_semantic, change.origin)
+        if !change.subject.is_empty() {
+            push_unique(mut st.covered_semantic, "${change.origin}.${change.subject}")
+        }
+    }
+    st.changes.push(move change)
+}
+
+priv fn build_api_diff_summary(changes: Vec<ApiDiffChange>) -> ApiDiffSummary {
+    let breaking: Vec<ApiDiffChange> = []
+    let review: Vec<ApiDiffChange> = []
+    let additive: Vec<ApiDiffChange> = []
+    let docs: Vec<ApiDiffChange> = []
+    for c in changes {
+        match c.impact {
+            "breaking" => breaking.push(c.clone())
+            "review" => review.push(c.clone())
+            "additive" => additive.push(c.clone())
+            _ => docs.push(c.clone())
+        }
+    }
+    sort_diff_changes(mut breaking)
+    sort_diff_changes(mut review)
+    sort_diff_changes(mut additive)
+    sort_diff_changes(mut docs)
+    let total = breaking.len() + review.len() + additive.len() + docs.len()
+    ApiDiffSummary {
+        counts: ApiDiffCounts {
+            breaking: breaking.len(),
+            review: review.len(),
+            additive: additive.len(),
+            docs: docs.len(),
+            total,
+        },
+        breaking,
+        review,
+        additive,
+        docs,
+    }
+}
+
+priv fn sort_diff_changes(mut items: Vec<ApiDiffChange>) {
+    items.sort_by { a, b =>
+        if a.origin != b.origin { std.text.cmp(a.origin, b.origin) }
+        else if a.category != b.category { std.text.cmp(a.category, b.category) }
+        else if a.subject != b.subject { std.text.cmp(a.subject, b.subject) }
+        else { std.text.cmp(a.summary, b.summary) }
+    }
+}
+
+priv fn opt_text(s: str) -> Option<str> {
+    if s.is_empty() { .None } else { .Some(s.clone()) }
+}
+
+// ---------------------------------------------------------------------------
+// Operation collection & diffing
+// ---------------------------------------------------------------------------
+
+priv fn collect_op_records(snap: ApiSurfaceSnapshot) -> Vec<OpRecord> {
+    let out: Vec<OpRecord> = []
+    let d = snap.description
+    for decl in d.entries {
+        for op in decl.operations {
+            push_op_record(mut out, op, snap.signatures)
+        }
+    }
+    for c in d.clients {
+        push_op_record(mut out, c.open, snap.signatures)
+        if c.close is .Some(cl) {
+            push_op_record(mut out, cl, snap.signatures)
+        }
+    }
+    for cb in d.callbacks {
+        for op in cb.operations {
+            push_op_record(mut out, op, snap.signatures)
+        }
+    }
+    out.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
+    out
+}
+
+priv fn push_op_record(mut out: Vec<OpRecord>, op: bridge_core.Operation, sigs: Vec<bridge_core.Signature>) {
+    for existing in out {
+        if existing.origin == op.origin { return }
+    }
+    let host_name = ""
+    let host_sig = ""
+    let host_docs = ""
+    for s in sigs {
+        if s.origin == op.origin {
+            host_name = s.name.clone()
+            host_sig = s.signature.clone()
+            host_docs = s.docs.clone()
+            break
+        }
+    }
+    out.push(OpRecord {
+        origin: op.origin.clone(),
+        op: op.clone(),
+        host_name,
+        host_sig,
+        host_docs,
+    })
+}
+
+priv fn format_op_signature(rec: OpRecord) -> str {
+    if !rec.host_sig.is_empty() { return rec.host_sig.clone() }
+    let parts: Vec<str> = ["${p.name}: ${p.ty}" for p in rec.op.params]
+    "fn ${rec.origin}(${std.text.join(parts, ", ")}) -> ${rec.op.result}"
+}
+
+priv fn diff_operations(before: ApiSurfaceSnapshot, after: ApiSurfaceSnapshot, mut st: DiffState) {
+    let old_ops = collect_op_records(before)
+    let new_ops = collect_op_records(after)
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < old_ops.len() || j < new_ops.len() {
+        let ord: Ordering = if i == old_ops.len() { .Greater }
+            else if j == new_ops.len() { .Less }
+            else { std.text.cmp(old_ops[i].origin, new_ops[j].origin) }
+        match ord {
+            .Less => {
+                let rec = old_ops[i]
+                record_change(mut st, ApiDiffChange {
+                    impact: "breaking",
+                    category: "export_removed",
+                    origin: rec.origin.clone(),
+                    summary: "Removed exported operation '${rec.origin}'",
+                    before: .Some(format_op_signature(rec)),
+                })
+                push_unique(mut st.covered_docs, rec.origin)
+                i += 1
+            }
+            .Greater => {
+                let rec = new_ops[j]
+                record_change(mut st, ApiDiffChange {
+                    impact: "additive",
+                    category: "operation_added",
+                    origin: rec.origin.clone(),
+                    summary: "Added exported operation '${rec.origin}'",
+                    after: .Some(format_op_signature(rec)),
+                })
+                push_unique(mut st.covered_docs, rec.origin)
+                j += 1
+            }
+            .Equal => {
+                diff_operation_pair(old_ops[i], new_ops[j], mut st)
+                i += 1
+                j += 1
+            }
+        }
+    }
+}
+
+priv fn diff_operation_pair(old: OpRecord, new: OpRecord, mut st: DiffState) {
+    let origin = old.origin
+    if !old.host_name.is_empty() && !new.host_name.is_empty() && old.host_name != new.host_name {
+        record_change(mut st, ApiDiffChange {
+            impact: "breaking",
+            category: "export_renamed",
+            origin: origin.clone(),
+            subject: "${old.host_name} -> ${new.host_name}",
+            summary: "Renamed host export '${old.host_name}' to '${new.host_name}'",
+            before: .Some(old.host_name.clone()),
+            after: .Some(new.host_name.clone()),
+        })
+    }
+    if old.op.result != new.op.result {
+        record_change(mut st, ApiDiffChange {
+            impact: "breaking",
+            category: "return_type_changed",
+            origin: origin.clone(),
+            summary: "Changed return type from '${old.op.result}' to '${new.op.result}'",
+            before: .Some(old.op.result.clone()),
+            after: .Some(new.op.result.clone()),
+        })
+    }
+    if old.op.delivery != new.op.delivery {
+        let b = format_diff_delivery(old.op.delivery)
+        let a = format_diff_delivery(new.op.delivery)
+        record_change(mut st, ApiDiffChange {
+            impact: "breaking",
+            category: "delivery_changed",
+            origin: origin.clone(),
+            summary: "Changed delivery mode from $b to $a",
+            before: .Some(b),
+            after: .Some(a),
+        })
+    }
+    diff_params(origin, old.op.params, new.op.params, mut st)
+    diff_failures(origin, old.op.failures, new.op.failures, mut st)
+    if old.op.uses_tasks != new.op.uses_tasks {
+        let b = if old.op.uses_tasks { "uses tasks" } else { "sync" }
+        let a = if new.op.uses_tasks { "uses tasks" } else { "sync" }
+        record_change(mut st, ApiDiffChange {
+            impact: "review",
+            category: "runtime_behavior_changed",
+            origin: origin.clone(),
+            summary: "Changed task execution requirement from $b to $a",
+            before: .Some(b),
+            after: .Some(a),
+            review_reason: "Task usage affects direct-call eligibility and sync/async runtime behavior.",
+        })
+    }
+    let old_doc = if !old.op.doc.is_empty() { old.op.doc.clone() } else { old.host_docs.clone() }
+    let new_doc = if !new.op.doc.is_empty() { new.op.doc.clone() } else { new.host_docs.clone() }
+    if old_doc != new_doc {
+        record_change(mut st, ApiDiffChange {
+            impact: "docs",
+            category: "docs_changed",
+            origin: origin.clone(),
+            summary: "Documentation updated on '$origin'",
+            before: opt_text(old_doc),
+            after: opt_text(new_doc),
+        })
+    }
+}
+
+priv fn format_diff_delivery(d: bridge_core.Delivery) -> str {
+    match d {
+        .Single => "single"
+        .Page { item, .. } => "page($item)"
+        .Stream { item, .. } => "stream($item)"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parameter diffing
+// ---------------------------------------------------------------------------
+
+priv fn find_field_index(fields: Vec<bridge_core.Field>, name: str) -> Option<u64> {
+    for i in 0..fields.len() {
+        if fields[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn is_required_field(f: bridge_core.Field) -> bool {
+    f.fallback is .Required
+}
+
+priv fn format_default(d: bridge_core.DefaultValue) -> str {
+    match d {
+        .Required => "required"
+        .Computed => "computed"
+        .Literal { value, .. } => value.clone()
+    }
+}
+
+priv fn diff_params(origin: str, old_params: Vec<bridge_core.Field>,
+        new_params: Vec<bridge_core.Field>, mut st: DiffState) {
+    let removed: Vec<IndexedField> = []
+    let added: Vec<IndexedField> = []
+    let surviving_new_indices: Vec<(str, u64)> = []
+
+    for i in 0..old_params.len() {
+        let old_p = old_params[i]
+        match find_field_index(new_params, old_p.name) {
+            .Some(j) => {
+                diff_matched_param(origin, old_p, new_params[j], mut st)
+                surviving_new_indices.push((old_p.name.clone(), j))
+            }
+            .None => removed.push(IndexedField { index: i, field: old_p.clone() })
+        }
+    }
+    for j in 0..new_params.len() {
+        if find_field_index(old_params, new_params[j].name).is_none() {
+            added.push(IndexedField { index: j, field: new_params[j].clone() })
+        }
+    }
+    check_param_reordering(origin, surviving_new_indices, mut st)
+    diff_unmatched_params(origin, removed, added, mut st)
+}
+
+priv fn check_param_reordering(origin: str, surviving: Vec<(str, u64)>, mut st: DiffState) {
+    for i in 1..surviving.len() {
+        if surviving[i].1 < surviving[i - 1].1 {
+            record_change(mut st, ApiDiffChange {
+                impact: "breaking",
+                category: "param_reordered",
+                origin: origin.clone(),
+                subject: surviving[i].0.clone(),
+                summary: "Reordered parameter '${surviving[i].0}' in '$origin'",
+            })
+        }
+    }
+}
+
+priv fn diff_matched_param(origin: str, old_p: bridge_core.Field, new_p: bridge_core.Field, mut st: DiffState) {
+    if old_p.ty != new_p.ty {
+        let req = if is_required_field(old_p) || is_required_field(new_p) { "required argument" } else { "argument" }
+        record_change(mut st, ApiDiffChange {
+            impact: "breaking",
+            category: "param_type_changed",
+            origin: origin.clone(),
+            subject: old_p.name.clone(),
+            summary: "Changed type of $req '${old_p.name}' from '${old_p.ty}' to '${new_p.ty}'",
+            before: .Some("${old_p.name}: ${old_p.ty}"),
+            after: .Some("${new_p.name}: ${new_p.ty}"),
+        })
+    }
+    diff_field_fallback(origin, "argument", old_p, new_p, mut st)
+    diff_field_refinement_and_doc(origin, old_p, new_p, mut st)
+}
+
+priv fn diff_unmatched_params(origin: str, removed: Vec<IndexedField>,
+        added: Vec<IndexedField>, mut st: DiffState) {
+    let matched_added: Vec<u64> = []
+    for rem in removed {
+        let pair_idx = find_rename_partner(rem, added, matched_added)
+        if pair_idx is .Some(k) {
+            matched_added.push(k)
+            let add = added[k]
+            let req = if is_required_field(rem.field) || is_required_field(add.field) {
+                "required argument"
+            } else {
+                "argument"
+            }
+            record_change(mut st, ApiDiffChange {
+                impact: "breaking",
+                category: "param_renamed",
+                origin: origin.clone(),
+                subject: "${rem.field.name} -> ${add.field.name}",
+                summary: "Renamed $req '${rem.field.name}' to '${add.field.name}'",
+                before: .Some("${rem.field.name}: ${rem.field.ty}"),
+                after: .Some("${add.field.name}: ${add.field.ty}"),
+            })
+        } else {
+            record_change(mut st, ApiDiffChange {
+                impact: "breaking",
+                category: "param_removed",
+                origin: origin.clone(),
+                subject: rem.field.name.clone(),
+                summary: "Removed argument '${rem.field.name}' from '$origin'",
+                before: .Some("${rem.field.name}: ${rem.field.ty}"),
+            })
+        }
+    }
+    for k in 0..added.len() {
+        if matched_added.contains(k) { continue }
+        let f = added[k].field
+        if is_required_field(f) {
+            record_change(mut st, ApiDiffChange {
+                impact: "breaking",
+                category: "required_param_added",
+                origin: origin.clone(),
+                subject: f.name.clone(),
+                summary: "Added required argument '${f.name}: ${f.ty}' to '$origin'",
+                after: .Some("${f.name}: ${f.ty}"),
+            })
+        } else {
+            record_change(mut st, ApiDiffChange {
+                impact: "review",
+                category: "optional_param_added",
+                origin: origin.clone(),
+                subject: f.name.clone(),
+                summary: "Added optional argument '${f.name}: ${f.ty}' to '$origin'",
+                after: .Some("${f.name}: ${f.ty}"),
+                review_reason: "Positional callers in targets without default arguments (such as Go) may need updates.",
+            })
+        }
+    }
+}
+
+priv fn find_rename_partner(rem: IndexedField, added: Vec<IndexedField>,
+        used: Vec<u64>) -> Option<u64> {
+    // 1. Exact same position and same type
+    for k in 0..added.len() {
+        if used.contains(k) { continue }
+        if added[k].index == rem.index && added[k].field.ty == rem.field.ty {
+            return .Some(k)
+        }
+    }
+    // 2. Unique unused added field with the exact same type
+    let found: Option<u64> = .None
+    for k in 0..added.len() {
+        if used.contains(k) { continue }
+        if added[k].field.ty == rem.field.ty {
+            if found.is_some() { return .None }
+            found = .Some(k)
+        }
+    }
+    found
+}
+
+priv fn diff_field_fallback(origin: str, noun: str, old_f: bridge_core.Field,
+        new_f: bridge_core.Field, mut st: DiffState) {
+    let old_req = is_required_field(old_f)
+    let new_req = is_required_field(new_f)
+    if !old_req && new_req {
+        record_change(mut st, ApiDiffChange {
+            impact: "breaking",
+            category: if noun == "argument" { "param_made_required" } else { "field_made_required" },
+            origin: origin.clone(),
+            subject: old_f.name.clone(),
+            summary: "Made $noun '${old_f.name}' required",
+            before: .Some(format_default(old_f.fallback)),
+            after: .Some("required"),
+        })
+    } else if old_req && !new_req {
+        record_change(mut st, ApiDiffChange {
+            impact: "additive",
+            category: if noun == "argument" { "param_made_optional" } else { "field_made_optional" },
+            origin: origin.clone(),
+            subject: old_f.name.clone(),
+            summary: "Made $noun '${old_f.name}' optional",
+            before: .Some("required"),
+            after: .Some(format_default(new_f.fallback)),
+        })
+    } else if !old_req && !new_req && old_f.fallback != new_f.fallback {
+        record_change(mut st, ApiDiffChange {
+            impact: "review",
+            category: if noun == "argument" { "param_default_changed" } else { "field_default_changed" },
+            origin: origin.clone(),
+            subject: old_f.name.clone(),
+            summary: "Changed default value of $noun '${old_f.name}'",
+            before: .Some(format_default(old_f.fallback)),
+            after: .Some(format_default(new_f.fallback)),
+            review_reason: "Callers omitting '${old_f.name}' will observe a different default value.",
+        })
+    }
+}
+
+priv fn diff_field_refinement_and_doc(origin: str, old_f: bridge_core.Field,
+        new_f: bridge_core.Field, mut st: DiffState) {
+    if old_f.refinement != new_f.refinement {
+        record_change(mut st, ApiDiffChange {
+            impact: "review",
+            category: "refinement_changed",
+            origin: origin.clone(),
+            subject: old_f.name.clone(),
+            summary: "Changed refinement constraint on '${old_f.name}'",
+            before: opt_text(old_f.refinement),
+            after: opt_text(new_f.refinement),
+            review_reason: "Stricter constraints break existing callers while looser constraints are compatible.",
+        })
+    }
+    if old_f.doc != new_f.doc {
+        record_change(mut st, ApiDiffChange {
+            impact: "docs",
+            category: "docs_changed",
+            origin: origin.clone(),
+            subject: old_f.name.clone(),
+            summary: "Documentation updated on '$origin.${old_f.name}'",
+            before: opt_text(old_f.doc),
+            after: opt_text(new_f.doc),
+        })
+    }
+}
+
+priv fn diff_failures(origin: str, old_failures: Vec<str>, new_failures: Vec<str>, mut st: DiffState) {
+    for f in old_failures {
+        if !new_failures.contains(f) {
+            record_change(mut st, ApiDiffChange {
+                impact: "review",
+                category: "error_removed",
+                origin: origin.clone(),
+                subject: f.clone(),
+                summary: "Removed declared error '$f' from '$origin'",
+                before: .Some(f.clone()),
+                review_reason: "Error union types or error-handling branches in consumers may change.",
+            })
+        }
+    }
+    for f in new_failures {
+        if !old_failures.contains(f) {
+            record_change(mut st, ApiDiffChange {
+                impact: "review",
+                category: "error_added",
+                origin: origin.clone(),
+                subject: f.clone(),
+                summary: "Added declared error '$f' to '$origin'",
+                after: .Some(f.clone()),
+                review_reason: "Consumers handling errors exhaustively may need to handle '$f'.",
+            })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Value (struct / enum) diffing
+// ---------------------------------------------------------------------------
+
+priv fn collect_named_values(d: bridge_core.Description) -> Vec<bridge_core.Value> {
+    let out: Vec<bridge_core.Value> = []
+    for v in d.values {
+        if (v.kind is .Record) || (v.kind is .Enum) {
+            out.push(v.clone())
+        }
+    }
+    out.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
+    out
+}
+
+priv fn diff_values(before: ApiSurfaceSnapshot, after: ApiSurfaceSnapshot, mut st: DiffState) {
+    let old_vals = collect_named_values(before.description)
+    let new_vals = collect_named_values(after.description)
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < old_vals.len() || j < new_vals.len() {
+        let ord: Ordering = if i == old_vals.len() { .Greater }
+            else if j == new_vals.len() { .Less }
+            else { std.text.cmp(old_vals[i].origin, new_vals[j].origin) }
+        match ord {
+            .Less => {
+                let v = old_vals[i]
+                record_change(mut st, ApiDiffChange {
+                    impact: "breaking",
+                    category: "type_removed",
+                    origin: v.origin.clone(),
+                    summary: "Removed public type '${v.origin}'",
+                    before: .Some(value_kind_label(v)),
+                })
+                i += 1
+            }
+            .Greater => {
+                let v = new_vals[j]
+                record_change(mut st, ApiDiffChange {
+                    impact: "additive",
+                    category: "type_added",
+                    origin: v.origin.clone(),
+                    summary: "Added public type '${v.origin}'",
+                    after: .Some(value_kind_label(v)),
+                })
+                j += 1
+            }
+            .Equal => {
+                diff_value_pair(old_vals[i], new_vals[j], mut st)
+                i += 1
+                j += 1
+            }
+        }
+    }
+}
+
+priv fn value_kind_label(v: bridge_core.Value) -> str {
+    match v.kind {
+        .Record => "record"
+        .Enum => if v.plain { "plain enum" } else { "enum" }
+        _ => "value"
+    }
+}
+
+priv fn diff_value_pair(old: bridge_core.Value, new: bridge_core.Value, mut st: DiffState) {
+    let origin = old.origin
+    if old.kind != new.kind || old.plain != new.plain {
+        record_change(mut st, ApiDiffChange {
+            impact: "breaking",
+            category: "type_kind_changed",
+            origin: origin.clone(),
+            summary: "Changed type kind of '$origin' from ${value_kind_label(old)} to ${value_kind_label(new)}",
+            before: .Some(value_kind_label(old)),
+            after: .Some(value_kind_label(new)),
+        })
+    } else if old.kind is .Record {
+        diff_record_fields(origin, old.fields, new.fields, mut st)
+    } else if old.kind is .Enum {
+        diff_enum_variants(origin, old.variants, new.variants, mut st)
+    }
+    if old.doc != new.doc {
+        record_change(mut st, ApiDiffChange {
+            impact: "docs",
+            category: "docs_changed",
+            origin: origin.clone(),
+            summary: "Documentation updated on '$origin'",
+            before: opt_text(old.doc),
+            after: opt_text(new.doc),
+        })
+    }
+}
+
+priv fn diff_record_fields(origin: str, old_fields: Vec<bridge_core.Field>,
+        new_fields: Vec<bridge_core.Field>, mut st: DiffState) {
+    let removed: Vec<IndexedField> = []
+    let added: Vec<IndexedField> = []
+    for i in 0..old_fields.len() {
+        let old_f = old_fields[i]
+        match find_field_index(new_fields, old_f.name) {
+            .Some(j) => diff_matched_record_field(origin, old_f, new_fields[j], mut st)
+            .None => removed.push(IndexedField { index: i, field: old_f.clone() })
+        }
+    }
+    for j in 0..new_fields.len() {
+        if find_field_index(old_fields, new_fields[j].name).is_none() {
+            added.push(IndexedField { index: j, field: new_fields[j].clone() })
+        }
+    }
+    diff_unmatched_record_fields(origin, removed, added, mut st)
+}
+
+priv fn diff_matched_record_field(origin: str, old_f: bridge_core.Field,
+        new_f: bridge_core.Field, mut st: DiffState) {
+    if old_f.ty != new_f.ty {
+        record_change(mut st, ApiDiffChange {
+            impact: "breaking",
+            category: "field_type_changed",
+            origin: origin.clone(),
+            subject: old_f.name.clone(),
+            summary: "Changed type of field '${old_f.name}' on '$origin' from '${old_f.ty}' to '${new_f.ty}'",
+            before: .Some("${old_f.name}: ${old_f.ty}"),
+            after: .Some("${new_f.name}: ${new_f.ty}"),
+        })
+    }
+    diff_field_fallback(origin, "field", old_f, new_f, mut st)
+    diff_field_refinement_and_doc(origin, old_f, new_f, mut st)
+}
+
+priv fn diff_unmatched_record_fields(origin: str, removed: Vec<IndexedField>,
+        added: Vec<IndexedField>, mut st: DiffState) {
+    let matched_added: Vec<u64> = []
+    for rem in removed {
+        let pair_idx = find_rename_partner(rem, added, matched_added)
+        if pair_idx is .Some(k) {
+            matched_added.push(k)
+            let add = added[k]
+            record_change(mut st, ApiDiffChange {
+                impact: "breaking",
+                category: "field_renamed",
+                origin: origin.clone(),
+                subject: "${rem.field.name} -> ${add.field.name}",
+                summary: "Renamed field '${rem.field.name}' to '${add.field.name}' on '$origin'",
+                before: .Some("${rem.field.name}: ${rem.field.ty}"),
+                after: .Some("${add.field.name}: ${add.field.ty}"),
+            })
+        } else {
+            record_change(mut st, ApiDiffChange {
+                impact: "breaking",
+                category: "field_removed",
+                origin: origin.clone(),
+                subject: rem.field.name.clone(),
+                summary: "Removed field '${rem.field.name}' from '$origin'",
+                before: .Some("${rem.field.name}: ${rem.field.ty}"),
+            })
+        }
+    }
+    for k in 0..added.len() {
+        if matched_added.contains(k) { continue }
+        let f = added[k].field
+        if is_required_field(f) {
+            record_change(mut st, ApiDiffChange {
+                impact: "breaking",
+                category: "required_field_added",
+                origin: origin.clone(),
+                subject: f.name.clone(),
+                summary: "Added required field '${f.name}: ${f.ty}' to '$origin'",
+                after: .Some("${f.name}: ${f.ty}"),
+            })
+        } else {
+            record_change(mut st, ApiDiffChange {
+                impact: "additive",
+                category: "optional_field_added",
+                origin: origin.clone(),
+                subject: f.name.clone(),
+                summary: "Added optional field '${f.name}: ${f.ty}' to '$origin'",
+                after: .Some("${f.name}: ${f.ty}"),
+            })
+        }
+    }
+}
+
+priv fn find_variant_index(variants: Vec<bridge_core.Variant>, name: str) -> Option<u64> {
+    for i in 0..variants.len() {
+        if variants[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn variant_payload_shape(v: bridge_core.Variant) -> str {
+    let parts: Vec<str> = ["${f.name}:${f.ty}" for f in v.fields]
+    "${v.positional}|${std.text.join(parts, ",")}"
+}
+
+priv fn diff_enum_variants(origin: str, old_variants: Vec<bridge_core.Variant>,
+        new_variants: Vec<bridge_core.Variant>, mut st: DiffState) {
+    for old_v in old_variants {
+        match find_variant_index(new_variants, old_v.name) {
+            .None => record_change(mut st, ApiDiffChange {
+                impact: "breaking",
+                category: "variant_removed",
+                origin: origin.clone(),
+                subject: old_v.name.clone(),
+                summary: "Removed enum variant '${old_v.name}' from '$origin'",
+                before: .Some(old_v.name.clone()),
+            })
+            .Some(j) => {
+                let new_v = new_variants[j]
+                if variant_payload_shape(old_v) != variant_payload_shape(new_v) {
+                    record_change(mut st, ApiDiffChange {
+                        impact: "breaking",
+                        category: "variant_changed",
+                        origin: origin.clone(),
+                        subject: old_v.name.clone(),
+                        summary: "Changed payload of enum variant '${old_v.name}' on '$origin'",
+                        before: .Some(variant_payload_shape(old_v)),
+                        after: .Some(variant_payload_shape(new_v)),
+                    })
+                }
+                if old_v.doc != new_v.doc {
+                    record_change(mut st, ApiDiffChange {
+                        impact: "docs",
+                        category: "docs_changed",
+                        origin: origin.clone(),
+                        subject: old_v.name.clone(),
+                        summary: "Documentation updated on '$origin.${old_v.name}'",
+                        before: opt_text(old_v.doc),
+                        after: opt_text(new_v.doc),
+                    })
+                }
+            }
+        }
+    }
+    for new_v in new_variants {
+        if find_variant_index(old_variants, new_v.name).is_none() {
+            record_change(mut st, ApiDiffChange {
+                impact: "review",
+                category: "variant_added",
+                origin: origin.clone(),
+                subject: new_v.name.clone(),
+                summary: "Added enum variant '${new_v.name}' to '$origin'",
+                after: .Some(new_v.name.clone()),
+                review_reason: "Consumers matching on '$origin' exhaustively may need to handle '${new_v.name}'.",
+            })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Validation rules, deferred rules, capabilities, and unclassified fallback
+// ---------------------------------------------------------------------------
+
+priv fn find_source(sources: Vec<bridge_core.Source>, origin: str) -> Option<bridge_core.Source> {
+    for s in sources {
+        if s.origin == origin { return .Some(s.clone()) }
+    }
+    .None
+}
+
+priv fn diff_sources_and_deferred(before: ApiSurfaceSnapshot, after: ApiSurfaceSnapshot, mut st: DiffState) {
+    let origins: Vec<str> = []
+    for s in before.description.sources { push_unique(mut origins, s.origin) }
+    for s in after.description.sources { push_unique(mut origins, s.origin) }
+    origins.sort()
+    for origin in origins {
+        let old_s = find_source(before.description.sources, origin)
+        let new_s = find_source(after.description.sources, origin)
+        let old_val = old_s.clone().map { move s => std.json.encode(s.validation) } ?? "[]"
+        let new_val = new_s.clone().map { move s => std.json.encode(s.validation) } ?? "[]"
+        if old_val != new_val {
+            record_change(mut st, ApiDiffChange {
+                impact: "review",
+                category: "validation_changed",
+                origin: origin.clone(),
+                summary: "Validation rules changed on '$origin'",
+                before: .Some(old_val),
+                after: .Some(new_val),
+                review_reason: "Stricter validation rules break existing inputs while looser rules are compatible.",
+            })
+        }
+        let old_doc = old_s.map { move s => s.doc } ?? ""
+        let new_doc = new_s.map { move s => s.doc } ?? ""
+        if old_doc != new_doc && !st.covered_docs.contains(origin) {
+            record_change(mut st, ApiDiffChange {
+                impact: "docs",
+                category: "docs_changed",
+                origin: origin.clone(),
+                summary: "Documentation updated on '$origin'",
+                before: opt_text(old_doc),
+                after: opt_text(new_doc),
+            })
+        }
+    }
+    diff_deferred_rules(before.deferred, after.deferred, mut st)
+}
+
+priv fn diff_deferred_rules(before: Vec<bridge_core.DeferredRule>,
+        after: Vec<bridge_core.DeferredRule>, mut st: DiffState) {
+    for r in before {
+        if !after.contains(r) {
+            record_change(mut st, ApiDiffChange {
+                impact: "review",
+                category: "deferred_rule_changed",
+                origin: r.origin.clone(),
+                summary: "Removed deferred validation rule on '${r.origin}': ${r.rule}",
+                before: .Some(r.rule.clone()),
+                review_reason: "Validation rule moved or removed; verify consumer input expectations.",
+            })
+        }
+    }
+    for r in after {
+        if !before.contains(r) {
+            record_change(mut st, ApiDiffChange {
+                impact: "review",
+                category: "deferred_rule_changed",
+                origin: r.origin.clone(),
+                summary: "Added deferred validation rule on '${r.origin}': ${r.rule}",
+                after: .Some(r.rule.clone()),
+                review_reason: "New Blood-side validation rule may reject previously accepted inputs.",
+            })
+        }
+    }
+}
+
+priv fn diff_capabilities(before: ApiSurfaceSnapshot, after: ApiSurfaceSnapshot, mut st: DiffState) {
+    let pkg = after.description.package
+    for cap in after.description.capabilities {
+        if !before.description.capabilities.contains(cap) {
+            record_change(mut st, ApiDiffChange {
+                impact: "review",
+                category: "capability_added",
+                origin: pkg.clone(),
+                subject: cap.clone(),
+                summary: "Package '$pkg' now requires capability '$cap'",
+                after: .Some(cap.clone()),
+                review_reason: "Additional runtime capability may require updated host permissions or sandboxing.",
+            })
+        }
+    }
+    for cap in before.description.capabilities {
+        if !after.description.capabilities.contains(cap) {
+            record_change(mut st, ApiDiffChange {
+                impact: "additive",
+                category: "capability_removed",
+                origin: pkg.clone(),
+                subject: cap.clone(),
+                summary: "Package '$pkg' no longer requires capability '$cap'",
+                before: .Some(cap.clone()),
+            })
+        }
+    }
+}
+
+priv fn base_companion_origin(origin: str) -> Option<str> {
+    if (try origin.strip_suffix("#async")) is .Ok(base) && !base.is_empty() {
+        return .Some(base)
+    }
+    .None
+}
+
+priv fn origin_or_companion_covered(covered: Vec<str>, origin: str) -> bool {
+    if covered.contains(origin) { return true }
+    if base_companion_origin(origin) is .Some(base) {
+        return covered.contains(base)
+    }
+    false
+}
+
+priv fn diff_unclassified_raw(raw_changes: Vec<bridge_build.Change>, mut st: DiffState) {
+    for raw in raw_changes {
+        if raw.kind == "documentation" {
+            if origin_or_companion_covered(st.covered_docs, raw.origin) { continue }
+            record_change(mut st, ApiDiffChange {
+                impact: "docs",
+                category: "docs_changed",
+                origin: raw.origin.clone(),
+                summary: "Documentation updated on '${raw.origin}'",
+                before: raw.before.clone(),
+                after: raw.after.clone(),
+            })
+            continue
+        }
+        if origin_or_companion_covered(st.covered_semantic, raw.origin) { continue }
+        record_change(mut st, ApiDiffChange {
+            impact: "review",
+            category: "unclassified_change",
+            origin: raw.origin.clone(),
+            summary: "Public surface change (${raw.kind}) on '${raw.origin}'",
+            before: raw.before.clone(),
+            after: raw.after.clone(),
+            review_reason: "Change could not be classified automatically; inspect before releasing.",
+        })
+    }
+}

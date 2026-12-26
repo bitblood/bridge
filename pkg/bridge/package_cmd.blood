@@ -1,0 +1,326 @@
+namespace bridge
+
+// ---------------------------------------------------------------------------
+// `bridge package`: stage verified distribution packages with SHA-256 inventory
+// `bridge dist`: rehearse multi-host distribution locally (dry-run only)
+// ---------------------------------------------------------------------------
+
+priv const CONSUMER_VERIFICATION_FILE: str = "consumer-verification.json"
+
+@derive(std.Json, std.Eq)
+priv struct PackageArtifactSummary {
+    relative_path: str
+    bytes: u64
+    checksum_algorithm: str
+    checksum: str
+}
+
+@derive(std.Json, std.Eq)
+priv struct PackageTargetSummary {
+    target: str
+    display_name: str
+    platform: str
+    stage_dir: str
+    inventory_path: str
+    artifacts: Vec<PackageArtifactSummary>
+    total_bytes: u64
+}
+
+@derive(std.Json, std.Eq)
+priv struct PackageResponse {
+    version: u32 = 1
+    command: str = "package"
+    status: u8 = 0
+    package: str
+    targets: Vec<PackageTargetSummary>
+}
+
+@derive(std.Json, std.Eq)
+priv struct DistResponse {
+    version: u32 = 1
+    command: str = "dist"
+    status: u8 = 0
+    stage_dir: str
+    report_path: str = ""
+    report: bridge_build.DistributionReport
+}
+
+// ---------------------------------------------------------------------------
+// `bridge package`
+// ---------------------------------------------------------------------------
+
+priv fn resolve_stage_root(req: bridge_build.CliRequest, project: bridge_build.Project) -> str {
+    if req.out_dir is .Some(raw) {
+        return resolve_cli_path(req.project_dir, raw)
+    }
+    std.path.normalize(std.path.join(project.config_root(), "dist/packages"))
+}
+
+priv fn resolve_package_sdk_dir(
+    req: bridge_build.CliRequest,
+    project: bridge_build.Project,
+    tc: bridge_build.TargetConfig,
+    info: bridge_langs.TargetInfo,
+) -> str {
+    if req.sdk_dir is .Some(raw) {
+        return std.path.normalize(std.path.join(resolve_cli_path(req.project_dir, raw), info.default_subdir))
+    }
+    if !tc.out_dir.is_empty() {
+        return resolve_cli_path(project.config_root(), tc.out_dir)
+    }
+    std.path.normalize(std.path.join(project.out, info.default_subdir))
+}
+
+priv fn package_one_target(
+    plan: bridge_langs.TargetPlan,
+    req: bridge_build.CliRequest,
+    project: bridge_build.Project,
+    host: bridge_build.Target,
+    stage_root: str,
+) -> PackageTargetSummary
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let sdk_dir = resolve_package_sdk_dir(req, project, plan.config, plan.info)
+    let stage_dir = std.path.normalize(std.path.join(stage_root, plan.info.default_subdir))
+    let abi = bridge_build.native_interface_for_target(project, plan.selected, plan.info.library_kind, host)?
+    let expected = bridge_langs.pack_target_plan_check(project, plan, abi)?
+
+    let staged = bridge_build.stage_package(bridge_build.PackageStageRequest {
+        sdk_dir,
+        stage_dir,
+        expected: .Some(expected),
+    })?
+    let verified = bridge_build.verify_staged_package(staged.stage_dir)?
+
+    let artifacts: Vec<PackageArtifactSummary> = []
+    let total_bytes: u64 = 0
+    for art in verified.artifacts {
+        total_bytes += art.bytes
+        artifacts.push(PackageArtifactSummary {
+            relative_path: art.relative_path.clone(),
+            bytes: art.bytes,
+            checksum_algorithm: art.checksum_algorithm.clone(),
+            checksum: art.checksum.clone(),
+        })
+    }
+    artifacts.sort_by { a, b => std.text.cmp(a.relative_path, b.relative_path) }
+
+    PackageTargetSummary {
+        target: bridge_core.TargetId.as_str(plan.info.id),
+        display_name: plan.info.display_name.clone(),
+        platform: verified.platform.clone(),
+        stage_dir: staged.stage_dir.clone(),
+        inventory_path: staged.inventory_path.clone(),
+        artifacts,
+        total_bytes,
+    }
+}
+
+priv fn render_package_human(resp: PackageResponse) -> str {
+    let lines: Vec<str> = ["Staged packages for '${resp.package}':"]
+    for t in resp.targets {
+        lines.push("  [${t.target}] ${t.stage_dir} (${t.platform}, ${t.artifacts.len()} artifact(s), ${t.total_bytes} bytes)")
+        lines.push("    inventory: ${t.inventory_path}")
+        for art in t.artifacts {
+            lines.push("    ${art.relative_path} (${art.bytes} bytes, ${art.checksum_algorithm}:${art.checksum})")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn run_package(req: bridge_build.CliRequest) -> PackageResponse
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let project = bridge_build.open_project(req)?
+    defer project.close()
+    let targets = resolve_targets(req, project)?
+    let plans = prepare_target_plans(targets, project)?
+    let host = bridge_build.host_target(project.work)?
+    let stage_root = resolve_stage_root(req, project)
+
+    let summaries: Vec<PackageTargetSummary> = []
+    for plan in plans {
+        summaries.push(package_one_target(plan, req, project, host, stage_root)?)
+    }
+    PackageResponse {
+        package: project.package_name(),
+        targets: summaries,
+    }
+}
+
+priv fn cmd_package(req: bridge_build.CliRequest) -> i32
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let resp = run_package(req) catch {
+        problem => return emit_problem("package", req.json, problem)
+    }
+    if req.json {
+        write_stdout(std.json.encode(resp))
+    } else {
+        write_stdout(render_package_human(resp))
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// `bridge dist` (multi-host distribution rehearsal; dry-run only)
+// ---------------------------------------------------------------------------
+
+priv fn resolve_dist_stage_dir(req: bridge_build.CliRequest) -> str {
+    if req.stage_dir is .Some(raw) {
+        return resolve_cli_path(req.project_dir, raw)
+    }
+    std.path.normalize(std.path.join(req.project_dir, "dist/packages"))
+}
+
+priv fn discover_staged_dirs(dir: str, depth: u64, mut out: Vec<str>)
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let inv_path = std.path.join(dir, bridge_build.PACKAGE_INVENTORY_FILE)
+    if (try std.sys.Fs.exists(inv_path)) is .Ok(true) {
+        out.push(std.path.normalize(dir))
+        return
+    }
+    if depth == 0 { return }
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "missing_stage_dir",
+            location: dir.clone(),
+            message: "Could not read staged packages directory '$dir'.",
+            fix: "Run bridge package first or pass --stage-dir <dir> pointing to staged packages.",
+        })
+    }
+    entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    for entry in entries {
+        if entry.kind is .Dir && !entry.name.starts_with(".") {
+            discover_staged_dirs(std.path.join(dir, entry.name), depth - 1, mut out)?
+        }
+    }
+}
+
+priv fn load_or_default_consumer(stage_dir: str, inv: bridge_build.PackageInventory)
+        -> bridge_build.ConsumerVerification needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let path = std.path.join(stage_dir, CONSUMER_VERIFICATION_FILE)
+    if (try std.sys.Fs.exists(path)) is .Ok(true) {
+        let text = std.sys.Fs.read_text(path) catch {
+            _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "invalid_consumer_verification",
+                location: path.clone(),
+                message: "Could not read consumer verification file '$path'.",
+                fix: "Check file permissions and UTF-8 encoding of consumer-verification.json.",
+            })
+        }
+        return std.json.decode<bridge_build.ConsumerVerification>(text) catch {
+            std.json.Bad { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "invalid_consumer_verification",
+                location: path,
+                message: "Consumer verification JSON is malformed.",
+                fix: "Regenerate consumer-verification.json with valid ConsumerVerification fields.",
+            })
+        }
+    }
+    bridge_build.ConsumerVerification {
+        target: inv.target.clone(),
+        platform: inv.platform.clone(),
+        host_os: inv.os.clone(),
+        host_arch: inv.arch.clone(),
+        runtime: "staged-inventory",
+        command: "bridge package --target ${inv.target}",
+        passed: true,
+        summary: "Verified ${inv.artifacts.len()} staged artifact(s) via SHA-256 package inventory.",
+    }
+}
+
+priv fn target_matches_filter(target: str, filter: Vec<bridge_core.TargetId>) -> bool {
+    if filter.is_empty() { return true }
+    for tid in filter {
+        if bridge_core.TargetId.as_str(tid) == target { return true }
+    }
+    false
+}
+
+priv fn persist_dist_report(req: bridge_build.CliRequest, report: bridge_build.DistributionReport)
+        -> (str, bridge_build.DistributionReport) needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let .Some(raw_out) = req.out_dir else {
+        let round_trip = bridge_build.parse_distribution_report_json(
+            bridge_build.render_distribution_report_json(report),
+        )?
+        return ("", round_trip)
+    }
+    let out_path = resolve_cli_path(req.project_dir, raw_out)
+    let written = if out_path.ends_with(".json") {
+        let fname = std.path.file_name(out_path) ?? ""
+        if fname == bridge_build.DISTRIBUTION_REPORT_FILE {
+            let parent = std.path.parent(out_path) ?? "."
+            bridge_build.write_distribution_report(parent, report)?
+        } else {
+            let json = bridge_build.render_distribution_report_json(report)
+            write_atomic_file(out_path, std.bytes.of_str(json).view_of())?
+            out_path
+        }
+    } else {
+        bridge_build.write_distribution_report(out_path, report)?
+    }
+    let text = std.sys.Fs.read_text(written) catch {
+        _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "output_io",
+            location: written.clone(),
+            message: "Could not read back written distribution report '$written'.",
+            fix: "Check file permissions for --out and retry.",
+        })
+    }
+    let verified = bridge_build.parse_distribution_report_json(text)?
+    (written, verified)
+}
+
+priv fn run_dist(req: bridge_build.CliRequest) -> DistResponse
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let stage_root = resolve_dist_stage_dir(req)
+    if !((try std.sys.Fs.exists(stage_root)) is .Ok(true)) {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "missing_stage_dir",
+            location: stage_root,
+            message: "Staged packages directory does not exist.",
+            fix: "Run bridge package first or pass --stage-dir <dir>.",
+        })
+    }
+
+    let dirs: Vec<str> = []
+    discover_staged_dirs(stage_root, 3, mut dirs)?
+    let submissions: Vec<bridge_build.HostSubmission> = []
+    for dir in dirs {
+        let inv = bridge_build.verify_staged_package(dir)?
+        if !target_matches_filter(inv.target, req.targets) { continue }
+        let consumer = load_or_default_consumer(dir, inv)?
+        submissions.push(bridge_build.HostSubmission { stage_dir: dir.clone(), consumer })
+    }
+
+    let report = bridge_build.rehearse_distribution(bridge_build.RehearsalRequest {
+        strict_platforms: req.strict_platforms,
+        submissions,
+    })?
+    let (report_path, verified_report) = persist_dist_report(req, report)?
+
+    DistResponse {
+        stage_dir: stage_root,
+        report_path,
+        report: verified_report,
+    }
+}
+
+priv fn render_dist_human(resp: DistResponse) -> str {
+    let text = bridge_build.render_distribution_report_human(resp.report).trim()
+    if resp.report_path.is_empty() {
+        return text
+    }
+    "$text\nReport written: ${resp.report_path}"
+}
+
+priv fn cmd_dist(req: bridge_build.CliRequest) -> i32
+        needs { std.sys.Fs, std.sys.Stdio } {
+    let resp = run_dist(req) catch {
+        problem => return emit_problem("dist", req.json, problem)
+    }
+    if req.json {
+        write_stdout(std.json.encode(resp))
+    } else {
+        write_stdout(render_dist_human(resp))
+    }
+    0
+}

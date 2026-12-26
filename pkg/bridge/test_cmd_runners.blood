@@ -1,0 +1,820 @@
+namespace bridge
+
+// ---------------------------------------------------------------------------
+// Embedded host-runtime consumer test runners for `bridge test`:
+// Python, Node.js, and Go.
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Python consumer runner
+// ---------------------------------------------------------------------------
+
+priv const PYTHON_CASE_RUNNER: str = r#"
+import dataclasses
+import json
+import sys
+
+def is_int_type(ty):
+    return ty in ("i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64")
+
+def convert_value(val, ty, mod, records, containers):
+    if ty in containers:
+        c = containers[ty]
+        if c["kind"] == "option":
+            if val is None:
+                return None
+            return convert_value(val, c["args"][0], mod, records, containers)
+        if c["kind"] == "list":
+            inner = c["args"][0]
+            return [convert_value(x, inner, mod, records, containers) for x in val]
+        if c["kind"] == "map":
+            k_ty, v_ty = c["args"][0], c["args"][1]
+            return {convert_value(k, k_ty, mod, records, containers): convert_value(v, v_ty, mod, records, containers) for k, v in val.items()}
+    if ty in records:
+        rec = records[ty]
+        cls = getattr(mod, rec["host_name"])
+        kwargs = {}
+        for f in rec["fields"]:
+            if f["name"] in val:
+                kwargs[f["name"]] = convert_value(val[f["name"]], f["ty"], mod, records, containers)
+        return cls(**kwargs)
+    if is_int_type(ty):
+        if isinstance(val, bool):
+            raise TypeError(f"bool not allowed for {ty}")
+        return int(val)
+    if ty in ("f32", "f64"):
+        return float(val)
+    if ty == "bool":
+        return bool(val)
+    if ty == "str":
+        return str(val)
+    return val
+
+def normalize_actual(val):
+    if dataclasses.is_dataclass(val):
+        return {f.name: normalize_actual(getattr(val, f.name)) for f in dataclasses.fields(val)}
+    if isinstance(val, list):
+        return [normalize_actual(x) for x in val]
+    if isinstance(val, dict):
+        return {str(k): normalize_actual(v) for k, v in val.items()}
+    return val
+
+def to_int_exact(v):
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        return v
+    if isinstance(v, str):
+        try:
+            return int(v, 10)
+        except ValueError:
+            return None
+    return None
+
+def values_equal(expected, actual):
+    if isinstance(actual, bool) or isinstance(expected, bool):
+        return isinstance(actual, bool) and isinstance(expected, bool) and actual == expected
+    if isinstance(actual, int) and not isinstance(actual, bool):
+        exp_i = to_int_exact(expected)
+        return exp_i is not None and actual == exp_i
+    if isinstance(expected, list) and isinstance(actual, list):
+        return len(expected) == len(actual) and all(values_equal(e, a) for e, a in zip(expected, actual))
+    if isinstance(expected, dict) and isinstance(actual, dict):
+        if set(expected.keys()) != set(actual.keys()):
+            return False
+        return all(values_equal(expected[k], actual[k]) for k in expected)
+    return expected == actual
+
+def fmt_val(v):
+    return json.dumps(v, sort_keys=True, ensure_ascii=False)
+
+def extract_error_fields(exc):
+    if dataclasses.is_dataclass(exc):
+        return {f.name: normalize_actual(getattr(exc, f.name)) for f in dataclasses.fields(exc)}
+    return {k: normalize_actual(v) for k, v in getattr(exc, "__dict__", {}).items() if not k.startswith("_")}
+
+def resolve_variant(cls_name, variant_map):
+    if cls_name in variant_map:
+        return variant_map[cls_name]
+    return cls_name
+
+def main():
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        spec = json.load(fh)
+    mod = __import__(spec["module"])
+    records = spec["records"]
+    containers = spec["containers"]
+    variant_map = spec["error_variants"]
+    results = []
+    for case in spec["cases"]:
+        fn = getattr(mod, case["fn_name"])
+        call_args = []
+        for pname, pty in zip(case["param_names"], case["param_types"]):
+            call_args.append(convert_value(case["args"][pname], pty, mod, records, containers))
+        exp = case["expect"]
+        if exp["kind"] == "ok":
+            exp_str = f"ok({fmt_val(exp['value'])})"
+        else:
+            ef = exp["fields"]
+            exp_str = f"error({exp['variant']})" if not ef else f"error({exp['variant']} {fmt_val(ef)})"
+        try:
+            raw_res = fn(*call_args)
+            norm = normalize_actual(raw_res)
+            act_str = f"ok({fmt_val(norm)})"
+            if exp["kind"] == "ok" and values_equal(exp["value"], norm):
+                results.append({"id": case["id"], "operation": case["origin"], "passed": True, "expected": exp_str, "actual": act_str, "detail": ""})
+            else:
+                detail = "Return value did not match expected." if exp["kind"] == "ok" else "Expected declared error, but operation succeeded."
+                results.append({"id": case["id"], "operation": case["origin"], "passed": False, "expected": exp_str, "actual": act_str, "detail": detail})
+        except Exception as exc:
+            cls_name = type(exc).__name__
+            variant = resolve_variant(cls_name, variant_map)
+            fields = extract_error_fields(exc)
+            act_str = f"error({variant})" if not fields else f"error({variant} {fmt_val(fields)})"
+            if exp["kind"] == "error":
+                want_var = exp["variant"]
+                var_ok = (variant == want_var) or (cls_name == want_var)
+                fields_ok = all(k in fields and values_equal(v, fields[k]) for k, v in exp["fields"].items())
+                passed = var_ok and fields_ok
+                detail = "" if passed else ("Error variant mismatch." if not var_ok else "Error field value mismatch.")
+                results.append({"id": case["id"], "operation": case["origin"], "passed": passed, "expected": exp_str, "actual": act_str, "detail": detail})
+            else:
+                results.append({"id": case["id"], "operation": case["origin"], "passed": False, "expected": exp_str, "actual": act_str, "detail": f"Unexpected exception {cls_name}: {exc}"})
+    print("BRIDGE_TEST_RESULTS:" + json.dumps(results, ensure_ascii=False))
+
+main()
+"#
+
+priv fn find_test_wheel_file(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return .None }
+    for entry in entries {
+        if entry.name.ends_with(".whl") {
+            return .Some(std.path.join(dir, entry.name))
+        }
+    }
+    .None
+}
+
+priv fn run_python_cases(
+    paths: RunnerPaths,
+    desc: bridge_core.Description,
+    settings: bridge_langs.PySettings,
+    sigs: Vec<bridge_core.Signature>,
+    cases: Vec<ResolvedCase>,
+) -> Vec<TestCaseResult>
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let .Some(whl_path) = find_test_wheel_file(paths.sdk_dir) else {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "missing_wheel", location: paths.sdk_dir.clone(),
+            message: "No .whl file found in generated Python SDK.",
+            fix: "Check Python packaging output and retry.",
+        })
+    }
+    let site_dir = std.path.join(paths.work_dir, "test-py-site")
+    if (try std.sys.Fs.exists(site_dir)) is .Ok(true) {
+        std.sys.Fs.remove_tree(site_dir) catch {
+            std.sys.IoError { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "test_io", location: site_dir.clone(),
+                message: "Could not clean Python site directory.",
+                fix: "Check temp directory permissions.",
+            })
+        }
+    }
+    std.sys.Fs.make_dir_all(site_dir) catch {
+        _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "test_io", location: site_dir.clone(),
+            message: "Could not create Python site directory.",
+            fix: "Check temp directory permissions.",
+        })
+    }
+    let env = consumer_env_for_runner(
+        paths.path_env,
+        ["PYTHONPATH=$site_dir", "PYTHONDONTWRITEBYTECODE=1"],
+    )
+    let unpack = run_consumer_process(paths.bin, ["-m", "zipfile", "-e", whl_path, site_dir], paths.work_dir, env)?
+    if !(unpack.status is .Code { code } && code == 0) {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "wheel_unpack", location: paths.sdk_dir.clone(),
+            message: "Could not unpack Python wheel for testing.",
+            fix: "Check python3 zipfile support.",
+        })
+    }
+
+    let spec_json = "{\"module\":${std.json.encode(settings.module_name)},\"records\":${build_records_metadata_json(desc, sigs)},\"containers\":${build_containers_metadata_json(desc)},\"error_variants\":${build_error_variant_map_json(desc)},\"cases\":${encode_resolved_cases_json(cases, sigs)}}"
+    let spec_path = std.path.join(paths.work_dir, "test-py-cases.json")
+    let script_path = std.path.join(paths.work_dir, "test-py-runner.py")
+    std.sys.write_text(spec_path, spec_json) catch {
+        _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "test_io", location: spec_path.clone(),
+            message: "Could not write Python cases spec.", fix: "Check disk space.",
+        })
+    }
+    std.sys.write_text(script_path, PYTHON_CASE_RUNNER) catch {
+        _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "test_io", location: script_path.clone(),
+            message: "Could not write Python test runner.", fix: "Check disk space.",
+        })
+    }
+    let exec = run_consumer_process(paths.bin, [script_path, spec_path], paths.work_dir, env)?
+    parse_runner_results("python", exec)?
+}
+
+// ---------------------------------------------------------------------------
+// Node.js consumer runner
+// ---------------------------------------------------------------------------
+
+priv const NODE_CASE_RUNNER: str = r#"
+import fs from "node:fs";
+import { pathToFileURL } from "node:url";
+
+function isBigIntType(ty) {
+  return ty === "i64" || ty === "u64";
+}
+
+function isNumType(ty) {
+  return ["i8","i16","i32","u8","u16","u32","f32","f64"].includes(ty);
+}
+
+function toCamel(name) {
+  return name.replace(/_([a-z0-9])/g, (_, c) => c.toUpperCase());
+}
+
+function convertValue(val, ty, records, containers) {
+  if (ty in containers) {
+    const c = containers[ty];
+    if (c.kind === "option") {
+      if (val === null || val === undefined) return undefined;
+      return convertValue(val, c.args[0], records, containers);
+    }
+    if (c.kind === "list") {
+      return val.map((x) => convertValue(x, c.args[0], records, containers));
+    }
+    if (c.kind === "map") {
+      const out = {};
+      for (const [k, v] of Object.entries(val)) {
+        out[k] = convertValue(v, c.args[1], records, containers);
+      }
+      return out;
+    }
+  }
+  if (ty in records) {
+    const rec = records[ty];
+    const obj = {};
+    for (const f of rec.fields) {
+      const key = f.name in val ? f.name : toCamel(f.name);
+      if (key in val) {
+        obj[toCamel(f.name)] = convertValue(val[key], f.ty, records, containers);
+      }
+    }
+    return obj;
+  }
+  if (isBigIntType(ty)) {
+    if (typeof val === "boolean") throw new TypeError(`bool not allowed for ${ty}`);
+    return BigInt(val);
+  }
+  if (isNumType(ty)) return Number(val);
+  if (ty === "bool") return Boolean(val);
+  if (ty === "str") return String(val);
+  return val;
+}
+
+function normalizeActual(val) {
+  if (typeof val === "bigint") return val.toString();
+  if (val === undefined) return null;
+  if (Array.isArray(val)) return val.map(normalizeActual);
+  if (val !== null && typeof val === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(val)) {
+      out[k] = normalizeActual(v);
+    }
+    return out;
+  }
+  return val;
+}
+
+function toBigIntExact(v) {
+  if (typeof v === "bigint") return v;
+  if (typeof v === "number" && Number.isInteger(v)) return BigInt(v);
+  if (typeof v === "string" && /^-?[0-9]+$/.test(v)) return BigInt(v);
+  return null;
+}
+
+function valuesEqual(expected, actual) {
+  if (expected === null || expected === undefined) return actual === null || actual === undefined;
+  if (typeof expected === "boolean" || typeof actual === "boolean") {
+    return typeof expected === "boolean" && typeof actual === "boolean" && expected === actual;
+  }
+  if (typeof actual === "bigint") {
+    const eb = toBigIntExact(expected);
+    return eb !== null && actual === eb;
+  }
+  if (typeof actual === "number" && Number.isInteger(actual)) {
+    const eb = toBigIntExact(expected);
+    if (eb !== null) return BigInt(actual) === eb;
+  }
+  if (Array.isArray(expected) && Array.isArray(actual)) {
+    return expected.length === actual.length && expected.every((e, i) => valuesEqual(e, actual[i]));
+  }
+  if (typeof expected === "object" && typeof actual === "object" && expected !== null && actual !== null) {
+    const eKeys = Object.keys(expected);
+    const aKeys = Object.keys(actual);
+    if (eKeys.length !== aKeys.length) return false;
+    return eKeys.every((k) => {
+      const ak = k in actual ? k : toCamel(k);
+      return ak in actual && valuesEqual(expected[k], actual[ak]);
+    });
+  }
+  return expected === actual;
+}
+
+function fmtVal(v) {
+  return JSON.stringify(normalizeActual(v));
+}
+
+function extractErrorFields(err) {
+  const out = {};
+  if (err && typeof err === "object") {
+    for (const [k, v] of Object.entries(err)) {
+      if (k === "name" || k === "message" || k === "stack" || k === "cause") continue;
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+async function main() {
+  const spec = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+  const mod = await import(pathToFileURL(spec.sdk_entry).href);
+  const { records, containers, error_variants: variantMap, errors_style: errorsStyle } = spec;
+  const results = [];
+
+  for (const c of spec.cases) {
+    const fn = mod[c.fn_name];
+    const callArgs = c.param_names.map((pname, i) =>
+      convertValue(c.args[pname], c.param_types[i], records, containers),
+    );
+    const exp = c.expect;
+    const expStr = exp.kind === "ok"
+      ? `ok(${fmtVal(exp.value)})`
+      : (Object.keys(exp.fields).length === 0
+        ? `error(${exp.variant})`
+        : `error(${exp.variant} ${fmtVal(exp.fields)})`);
+
+    let gotOk = false;
+    let okVal = undefined;
+    let errObj = undefined;
+    try {
+      const res = await fn(...callArgs);
+      if (errorsStyle === "result" && res && typeof res === "object" && "ok" in res) {
+        if (res.ok) { gotOk = true; okVal = res.value; }
+        else { errObj = res.error; }
+      } else {
+        gotOk = true;
+        okVal = res;
+      }
+    } catch (e) {
+      errObj = e;
+    }
+
+    if (gotOk) {
+      const actStr = `ok(${fmtVal(okVal)})`;
+      const passed = exp.kind === "ok" && valuesEqual(exp.value, okVal);
+      const detail = passed ? "" : (exp.kind === "ok" ? "Return value did not match expected." : "Expected declared error, but operation succeeded.");
+      results.push({ id: c.id, operation: c.origin, passed, expected: expStr, actual: actStr, detail });
+    } else {
+      const clsName = (errObj && errObj.constructor && errObj.constructor.name) || (errObj && errObj.name) || "Error";
+      const variant = variantMap[clsName] || clsName;
+      const fields = extractErrorFields(errObj);
+      const actStr = Object.keys(fields).length === 0
+        ? `error(${variant})`
+        : `error(${variant} ${fmtVal(fields)})`;
+      if (exp.kind === "error") {
+        const varOk = variant === exp.variant || clsName === exp.variant;
+        const fieldsOk = Object.entries(exp.fields).every(([k, v]) => {
+          const fk = k in fields ? k : toCamel(k);
+          return fk in fields && valuesEqual(v, fields[fk]);
+        });
+        const passed = varOk && fieldsOk;
+        const detail = passed ? "" : (!varOk ? "Error variant mismatch." : "Error field value mismatch.");
+        results.push({ id: c.id, operation: c.origin, passed, expected: expStr, actual: actStr, detail });
+      } else {
+        results.push({ id: c.id, operation: c.origin, passed: false, expected: expStr, actual: actStr, detail: `Unexpected error ${clsName}: ${errObj && errObj.message}` });
+      }
+    }
+  }
+  console.log("BRIDGE_TEST_RESULTS:" + JSON.stringify(results));
+}
+
+main();
+"#
+
+priv fn run_node_cases(
+    paths: RunnerPaths,
+    desc: bridge_core.Description,
+    settings: bridge_langs.NodeSettings,
+    sigs: Vec<bridge_core.Signature>,
+    cases: Vec<ResolvedCase>,
+) -> Vec<TestCaseResult>
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let sdk_entry = std.path.join(std.path.join(paths.sdk_dir, "dist"), "index.js")
+    if !((try std.sys.Fs.exists(sdk_entry)) is .Ok(true)) {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "missing_node_sdk", location: sdk_entry,
+            message: "Generated Node SDK entry dist/index.js not found.",
+            fix: "Check Node packaging output and retry.",
+        })
+    }
+    let spec_json = "{\"sdk_entry\":${std.json.encode(sdk_entry)},\"errors_style\":${std.json.encode(settings.errors)},\"records\":${build_records_metadata_json(desc, sigs)},\"containers\":${build_containers_metadata_json(desc)},\"error_variants\":${build_error_variant_map_json(desc)},\"cases\":${encode_resolved_cases_json(cases, sigs)}}"
+    let spec_path = std.path.join(paths.work_dir, "test-node-cases.json")
+    let script_path = std.path.join(paths.work_dir, "test-node-runner.mjs")
+    std.sys.write_text(spec_path, spec_json) catch {
+        _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "test_io", location: spec_path.clone(),
+            message: "Could not write Node cases spec.", fix: "Check disk space.",
+        })
+    }
+    std.sys.write_text(script_path, NODE_CASE_RUNNER) catch {
+        _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "test_io", location: script_path.clone(),
+            message: "Could not write Node test runner.", fix: "Check disk space.",
+        })
+    }
+    let env = consumer_env_for_runner(paths.path_env, [])
+    let exec = run_consumer_process(paths.bin, [script_path, spec_path], paths.work_dir, env)?
+    parse_runner_results("node", exec)?
+}
+
+// ---------------------------------------------------------------------------
+// Go consumer runner (generates a minimal main.go calling ONLY listed cases)
+// ---------------------------------------------------------------------------
+
+priv fn go_alias_for_dir(dir: str) -> str {
+    if dir.is_empty() { return "sdk" }
+    let out = "sdk_"
+    for ch in dir.chars() {
+        let code: u32 = ch
+        let is_ok = bridge_core.is_ascii_lower(code)
+            || bridge_core.is_ascii_upper(code)
+            || bridge_core.is_ascii_digit(code)
+            || code == 95
+        if is_ok {
+            if std.text.Char.check(code) is .Some(c) {
+                std.text.push_char(mut out, c)
+            }
+        } else {
+            out.push("_")
+        }
+    }
+    out
+}
+
+priv fn go_register_import_dir(dir: str, mut used_dirs: Vec<str>) -> str {
+    if !used_dirs.contains(dir) {
+        used_dirs.push(dir.clone())
+    }
+    go_alias_for_dir(dir)
+}
+
+priv fn go_literal_for_value(
+    val: view std.json.Value,
+    ty: str,
+    desc: bridge_core.Description,
+    settings: bridge_langs.GoSettings,
+    go_plan: bridge_langs.GoNaming,
+    mut used_dirs: Vec<str>,
+) -> str {
+    if bridge_core.find_value(desc, ty) is .Some(v) {
+        if v.kind is .List && !v.args.is_empty() {
+            let elem_ty = v.args[0]
+            let items: Vec<str> = []
+            for i in 0..val.len() {
+                if val.at_view(i) is .Some(el) {
+                    items.push(go_literal_for_value(el, elem_ty, desc, settings, go_plan, mut used_dirs))
+                }
+            }
+            let elem_name = go_elem_type_name(elem_ty, go_plan, mut used_dirs)
+            return "[]$elem_name{${std.text.join(items, ", ")}}"
+        }
+        if v.kind is .Record {
+            let tdir = bridge_langs.go_pkg_dir(go_plan, v.origin)
+            let talias = go_register_import_dir(tdir, mut used_dirs)
+            let tname = bridge_langs.go_host_name(go_plan, v.origin)
+            let fields: Vec<str> = []
+            for f in v.fields {
+                if val.get_view(f.name) is .Some(fv) {
+                    let field_origin = "${v.origin}.${f.name}"
+                    let go_field = go_plan.names.lookup(field_origin)
+                        ?? bridge_langs.to_go_exported(f.name, settings.initialisms)
+                    let lit = go_literal_for_value(fv, f.ty, desc, settings, go_plan, mut used_dirs)
+                    fields.push("$go_field: $lit")
+                }
+            }
+            return "$talias.$tname{${std.text.join(fields, ", ")}}"
+        }
+    }
+    match ty {
+        "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" => {
+            let num_str = if val.as_str() is .Some(s) { s } else { val.encode() }
+            "${go_prim_type(ty)}($num_str)"
+        }
+        "f32" | "f64" => "${go_prim_type(ty)}(${val.encode()})"
+        "bool" => val.encode()
+        "str" => val.encode()
+        _ => val.encode()
+    }
+}
+
+priv fn go_prim_type(ty: str) -> str {
+    match ty {
+        "i8" => "int8"
+        "i16" => "int16"
+        "i32" => "int32"
+        "i64" => "int64"
+        "u8" => "uint8"
+        "u16" => "uint16"
+        "u32" => "uint32"
+        "u64" => "uint64"
+        "f32" => "float32"
+        "f64" => "float64"
+        "bool" => "bool"
+        "str" => "string"
+        _ => ty.clone()
+    }
+}
+
+priv fn go_elem_type_name(
+    ty: str,
+    go_plan: bridge_langs.GoNaming,
+    mut used_dirs: Vec<str>,
+) -> str {
+    match ty {
+        "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64" | "bool" | "str" =>
+            go_prim_type(ty)
+        _ => {
+            let tdir = bridge_langs.go_pkg_dir(go_plan, ty)
+            let talias = go_register_import_dir(tdir, mut used_dirs)
+            let tname = bridge_langs.go_host_name(go_plan, ty)
+            "$talias.$tname"
+        }
+    }
+}
+
+priv fn render_go_runner_source(
+    desc: bridge_core.Description,
+    settings: bridge_langs.GoSettings,
+    cases: Vec<ResolvedCase>,
+) -> str fails { bridge_core.Problem } {
+    let go_plan = bridge_langs.go_plan_names(desc, settings)?
+    let uses_ctx = for rc in cases {
+        if rc.op.uses_tasks { break true }
+    } else { false }
+    let used_dirs: Vec<str> = []
+    let body = "func main() {\n\tresults := make([]caseResult, 0, ${cases.len()})\n"
+    for idx in 0..cases.len() {
+        let rc = cases[idx]
+        let fn_dir = bridge_langs.go_pkg_dir(go_plan, rc.op.origin)
+        let fn_alias = go_register_import_dir(fn_dir, mut used_dirs)
+        let fn_name = bridge_langs.go_host_name(go_plan, rc.op.origin)
+        let args_val = std.json.Value.parse(rc.authored.args_json) catch {
+            err => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "invalid_cases", location: rc.authored.id.clone(),
+                message: "Could not re-parse case args JSON: ${err.format()}",
+                fix: "Ensure case args are valid JSON.",
+            })
+        }
+        let call_args: Vec<str> = []
+        if rc.op.uses_tasks { call_args.push("context.Background()") }
+        for p in rc.op.params {
+            if args_val.get_view(p.name) is .Some(av) {
+                call_args.push(go_literal_for_value(av, p.ty, desc, settings, go_plan, mut used_dirs))
+            }
+        }
+        let call_expr = "$fn_alias.$fn_name(${std.text.join(call_args, ", ")})"
+        let exp_kind = match rc.authored.expect { .Ok { .. } => "ok", .Error { .. } => "error" }
+        let exp_val = match rc.authored.expect { .Ok { value_json } => value_json.clone(), .Error { .. } => "null" }
+        let exp_var = match rc.authored.expect { .Ok { .. } => "", .Error { err } => err.variant.clone() }
+        let exp_fields = match rc.authored.expect { .Ok { .. } => "{}", .Error { err } => err.fields_json.clone() }
+        body.push("\t{\n")
+        if rc.op.result == "()" {
+            body.push("\t\terr := $call_expr\n\t\tvar val any = nil\n")
+        } else {
+            body.push("\t\tval, err := $call_expr\n")
+        }
+        body.push("\t\tresults = append(results, evalCase(${std.json.encode(rc.authored.id)}, ${std.json.encode(rc.op.origin)}, ${std.json.encode(exp_kind)}, ${std.json.encode(exp_val)}, ${std.json.encode(exp_var)}, ${std.json.encode(exp_fields)}, val, err))\n")
+        body.push("\t}\n")
+    }
+    body.push("\tpayload, _ := json.Marshal(results)\n\tfmt.Println(\"BRIDGE_TEST_RESULTS:\" + string(payload))\n}\n")
+
+    used_dirs.sort()
+    let out = "package main\n\nimport (\n"
+    if uses_ctx { out.push("\t\"context\"\n") }
+    out.push("\t\"encoding/json\"\n\t\"fmt\"\n\t\"reflect\"\n\t\"strconv\"\n\t\"strings\"\n\n")
+    for dir in used_dirs {
+        let alias = go_alias_for_dir(dir)
+        if dir.is_empty() {
+            out.push("\t$alias ${std.json.encode(settings.module_path)}\n")
+        } else {
+            out.push("\t$alias ${std.json.encode("${settings.module_path}/$dir")}\n")
+        }
+    }
+    out.push(")\n\n")
+    out.push(GO_RUNNER_HELPERS)
+    out.push(body)
+    out
+}
+
+priv const GO_RUNNER_HELPERS: str = r#"
+type caseResult struct {
+	ID        string `json:"id"`
+	Operation string `json:"operation"`
+	Passed    bool   `json:"passed"`
+	Expected  string `json:"expected"`
+	Actual    string `json:"actual"`
+	Detail    string `json:"detail"`
+}
+
+func normalizeGo(v any) any {
+	if v == nil {
+		return nil
+	}
+	rv := reflect.ValueOf(v)
+	for rv.Kind() == reflect.Ptr {
+		if rv.IsNil() {
+			return nil
+		}
+		rv = rv.Elem()
+	}
+	switch rv.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return strconv.FormatInt(rv.Int(), 10)
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return strconv.FormatUint(rv.Uint(), 10)
+	case reflect.Slice:
+		out := make([]any, rv.Len())
+		for i := 0; i < rv.Len(); i++ {
+			out[i] = normalizeGo(rv.Index(i).Interface())
+		}
+		return out
+	case reflect.Struct:
+		rt := rv.Type()
+		out := map[string]any{}
+		for i := 0; i < rt.NumField(); i++ {
+			f := rt.Field(i)
+			if !f.IsExported() {
+				continue
+			}
+			key := strings.ToLower(f.Name)
+			if tag := f.Tag.Get("json"); tag != "" {
+				parts := strings.Split(tag, ",")
+				if parts[0] != "" && parts[0] != "-" {
+					key = parts[0]
+				}
+			}
+			out[key] = normalizeGo(rv.Field(i).Interface())
+		}
+		return out
+	default:
+		return rv.Interface()
+	}
+}
+
+func equalJSON(exp any, act any) bool {
+	if exp == nil {
+		return act == nil
+	}
+	switch e := exp.(type) {
+	case json.Number:
+		return fmt.Sprint(act) == e.String()
+	case string:
+		return fmt.Sprint(act) == e
+	case bool:
+		ab, ok := act.(bool)
+		return ok && ab == e
+	case []any:
+		as, ok := act.([]any)
+		if !ok || len(e) != len(as) {
+			return false
+		}
+		for i := range e {
+			if !equalJSON(e[i], as[i]) {
+				return false
+			}
+		}
+		return true
+	case map[string]any:
+		am, ok := act.(map[string]any)
+		if !ok || len(e) != len(am) {
+			return false
+		}
+		for k, v := range e {
+			av, found := am[k]
+			if !found {
+				av, found = am[strings.ToLower(k)]
+			}
+			if !found || !equalJSON(v, av) {
+				return false
+			}
+		}
+		return true
+	default:
+		return fmt.Sprint(exp) == fmt.Sprint(act)
+	}
+}
+
+func decodeLossless(raw string) any {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	_ = dec.Decode(&v)
+	return v
+}
+
+func evalCase(id, op, expKind, expValJSON, expVar, expFieldsJSON string, val any, err error) caseResult {
+	expStr := "ok(" + expValJSON + ")"
+	if expKind == "error" {
+		if expFieldsJSON == "{}" {
+			expStr = "error(" + expVar + ")"
+		} else {
+			expStr = "error(" + expVar + " " + expFieldsJSON + ")"
+		}
+	}
+	if err == nil {
+		norm := normalizeGo(val)
+		b, _ := json.Marshal(norm)
+		actStr := "ok(" + string(b) + ")"
+		if expKind == "ok" && equalJSON(decodeLossless(expValJSON), norm) {
+			return caseResult{ID: id, Operation: op, Passed: true, Expected: expStr, Actual: actStr}
+		}
+		detail := "Return value did not match expected."
+		if expKind != "ok" {
+			detail = "Expected declared error, but operation succeeded."
+		}
+		return caseResult{ID: id, Operation: op, Passed: false, Expected: expStr, Actual: actStr, Detail: detail}
+	}
+	errMsg := err.Error()
+	variant := errMsg
+	if idx := strings.LastIndex(errMsg, "."); idx >= 0 {
+		variant = errMsg[idx+1:]
+	}
+	fields, _ := normalizeGo(err).(map[string]any)
+	fb, _ := json.Marshal(fields)
+	actStr := "error(" + variant + ")"
+	if len(fields) > 0 {
+		actStr = "error(" + variant + " " + string(fb) + ")"
+	}
+	if expKind != "error" {
+		return caseResult{ID: id, Operation: op, Passed: false, Expected: expStr, Actual: actStr, Detail: "Unexpected error: " + errMsg}
+	}
+	varOk := variant == expVar || errMsg == expVar
+	expFields, _ := decodeLossless(expFieldsJSON).(map[string]any)
+	fieldsOk := true
+	for k, v := range expFields {
+		av, found := fields[k]
+		if !found {
+			av, found = fields[strings.ToLower(k)]
+		}
+		if !found || !equalJSON(v, av) {
+			fieldsOk = false
+			break
+		}
+	}
+	passed := varOk && fieldsOk
+	detail := ""
+	if !passed {
+		if !varOk {
+			detail = "Error variant mismatch."
+		} else {
+			detail = "Error field value mismatch."
+		}
+	}
+	return caseResult{ID: id, Operation: op, Passed: passed, Expected: expStr, Actual: actStr, Detail: detail}
+}
+"#
+
+priv fn run_go_cases(
+    paths: RunnerPaths,
+    desc: bridge_core.Description,
+    settings: bridge_langs.GoSettings,
+    cases: Vec<ResolvedCase>,
+) -> Vec<TestCaseResult>
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let runner_dir = std.path.join(paths.sdk_dir, "_bridge_test_runner")
+    std.sys.Fs.make_dir_all(runner_dir) catch {
+        _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "test_io", location: runner_dir.clone(),
+            message: "Could not create Go test runner directory.",
+            fix: "Check temp directory permissions.",
+        })
+    }
+    let main_path = std.path.join(runner_dir, "main.go")
+    let source = render_go_runner_source(desc, settings, cases)?
+    std.sys.write_text(main_path, source) catch {
+        _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "test_io", location: main_path.clone(),
+            message: "Could not write Go test runner.", fix: "Check disk space.",
+        })
+    }
+    let env = consumer_env_for_runner(paths.path_env, ["CGO_ENABLED=1"])
+    let exec = run_consumer_process(paths.bin, ["run", "./_bridge_test_runner"], paths.sdk_dir, env)?
+    parse_runner_results("go", exec)?
+}

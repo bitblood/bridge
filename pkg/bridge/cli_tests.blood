@@ -1,0 +1,704 @@
+namespace bridge
+
+// ---------------------------------------------------------------------------
+// Comprehensive CLI tests for `bridge` (help, version, targets, init,
+// preview, generate, check, stale detection, JSON output, error handling)
+// ---------------------------------------------------------------------------
+
+priv fn create_plain_cli_project(prefix: str, bridge_toml: str) -> str
+        needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let base = std.sys.temp_dir()
+    let (pid, nonce) = std.sys.Fs.temp_seed(prefix)
+    let root = std.path.join(base, "$prefix-$pid-$nonce")
+    std.sys.Fs.make_dir_all(root)?
+    let pkg = "Package { name: \"cli_calc\" }\n"
+    let src = """
+namespace cli_calc
+
+pub struct Profile {
+    pub name: str
+    pub age: u8
+}
+
+pub fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+pub fn make_profile(name: str, age: u8) -> Profile {
+    Profile { name: name.clone(), age }
+}
+"""
+    std.sys.write_text(std.path.join(root, "package.blood"), pkg)?
+    std.sys.write_text(std.path.join(root, "calc.blood"), src)?
+    if !bridge_toml.is_empty() {
+        std.sys.write_text(std.path.join(root, "bridge.toml"), bridge_toml)?
+    }
+    root
+}
+
+priv fn remove_dir_quiet(path: str) needs { std.sys.Fs } {
+    for _ in 0..2 {
+        let result = try std.sys.Fs.remove_tree(path)
+        if result is .Ok(_) { return }
+        if result is .Err(err) && !(err.kind is .NotEmpty) { return }
+    }
+}
+
+test "cli --help and --version emit clean human and json output" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let code = run_cli_in(["--help"], ".")
+            assert code == 0
+            let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+            assert out.contains("Usage: bridge")
+            assert out.contains("generate")
+            assert out.contains("preview")
+            assert out.contains("check")
+            assert out.contains("test")
+            assert out.contains("docs")
+            assert out.contains("package")
+            assert out.contains("dist")
+            assert out.contains("targets")
+            assert out.contains("init")
+            assert out.contains("doctor")
+            assert out.contains("--sdk-dir")
+            assert out.contains("--stage-dir")
+            assert out.contains("--strict-platforms")
+            assert out.contains("--cases")
+            assert out.contains("--explain")
+            assert out.contains("--api-diff")
+            assert out.contains("consumer impact")
+        }
+        provide { std.sys.Stdio.Capture } {
+            let code = run_cli_in(["--version", "--json"], ".")
+            assert code == 0
+            let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+            let parsed = std.json.decode<VersionResponse>(out) catch { _ => { assert false; return } }
+            assert parsed.status == 0
+            assert parsed.command == "version"
+            assert parsed.bridge == bridge_core.VERSION
+            assert parsed.blood == bridge_core.BLOOD_VERSION
+        }
+    }
+}
+
+test "cli targets lists python, node, and go in human and json modes" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let code = run_cli_in(["targets"], ".")
+            assert code == 0
+            let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+            assert out.contains("python")
+            assert out.contains("node")
+            assert out.contains("go")
+            assert out.contains("pydantic")
+            assert out.contains("zod")
+            assert out.contains("validate")
+        }
+        provide { std.sys.Stdio.Capture } {
+            let code = run_cli_in(["targets", "--json"], ".")
+            assert code == 0
+            let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+            let parsed = std.json.decode<TargetsResponse>(out) catch { _ => { assert false; return } }
+            assert parsed.status == 0
+            assert parsed.targets.len() == 3
+            assert parsed.targets[0].id == "python"
+            assert parsed.targets[0].library_kind == "shared"
+            assert parsed.targets[1].id == "node"
+            assert parsed.targets[1].library_kind == "static"
+            assert parsed.targets[2].id == "go"
+            assert parsed.targets[2].library_kind == "static"
+        }
+    }
+}
+
+test "cli init creates valid parseable bridge.toml and refuses overwrite" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bridge-cli-init-") catch { _ => { assert false; return } }
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+
+        provide { std.sys.Stdio.Capture } {
+            let code = run_cli_in(["init"], dir)
+            assert code == 0
+            let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+            assert out.contains("bridge.toml")
+        }
+
+        let toml_path = std.path.join(dir, "bridge.toml")
+        let content = std.sys.Fs.read_text(toml_path) catch { _ => { assert false; return } }
+        let parsed_cfg = bridge_build.parse_config(content) catch { _ => { assert false; return } }
+        assert !parsed_cfg.exports.is_empty()
+        assert parsed_cfg.configured_targets() == [.Python, .Node, .Go]
+
+        // Refuses to overwrite existing bridge.toml
+        provide { std.sys.Stdio.Capture } {
+            let code2 = run_cli_in(["init"], dir)
+            assert code2 == 2
+            let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+            assert err.contains("file_exists")
+        }
+
+        // Supports --out custom file and --json
+        provide { std.sys.Stdio.Capture } {
+            let code3 = run_cli_in(["init", "--out", "custom.toml", "--json"], dir)
+            assert code3 == 0
+            let out3 = std.sys.Stdio.Capture.stdout_text() ?? ""
+            let resp = std.json.decode<InitResponse>(out3) catch { _ => { assert false; return } }
+            assert resp.status == 0
+            assert resp.mode == "generic"
+            assert resp.path.ends_with("custom.toml")
+            assert resp.exports == ["my_pkg.hello"]
+            assert resp.targets == ["python", "node", "go"]
+        }
+    }
+}
+
+test "cli init in README greeter package enables immediate preview and refuses overwrite" {
+    provide { std.sys.Host } {
+        run_cli_init_greeter_test()
+    }
+}
+
+priv fn create_greeter_project(prefix: str) -> str
+        needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let base = std.sys.temp_dir()
+    let (pid, nonce) = std.sys.Fs.temp_seed(prefix)
+    let root = std.path.join(base, "$prefix-$pid-$nonce")
+    std.sys.Fs.make_dir_all(root)?
+    let pkg = "Package {\n    name: \"greeter\"\n}\n"
+    let src = """
+namespace greeter
+
+pub struct User {
+    pub id: u64
+    pub name: str
+    pub roles: Vec<str>
+}
+
+pub enum GreetError {
+    EmptyName
+}
+
+pub fn greet(user: User) -> str fails { GreetError } {
+    if user.name.trim().is_empty() {
+        fail .EmptyName
+    }
+    "Hello, $${user.name} (#$${user.id})!"
+}
+"""
+    std.sys.write_text(std.path.join(root, "package.blood"), pkg)?
+    std.sys.write_text(std.path.join(root, "greeter.blood"), src)?
+    root
+}
+
+priv fn run_cli_init_greeter_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let root = create_greeter_project("bridge-cli-init-greeter") catch { _ => { assert false; return } }
+    defer remove_dir_quiet(root)
+
+    // 1. Run `bridge init` with no existing bridge.toml
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["init"], root)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out.contains("greeter")
+        assert out.contains("greeter.greet")
+    }
+
+    let toml_path = std.path.join(root, "bridge.toml")
+    let original_toml = std.sys.Fs.read_text(toml_path) catch { _ => { assert false; return } }
+    let cfg = bridge_build.parse_config(original_toml) catch { _ => { assert false; return } }
+    assert cfg.exports == ["greeter.greet"]
+    assert cfg.configured_targets() == [.Python, .Node, .Go]
+
+    // 2. Immediately run `bridge preview` with no extra flags -> must succeed!
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["preview"], root)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out.contains("Package: greeter")
+        assert out.contains("Target: python")
+        assert out.contains("Target: node")
+        assert out.contains("Target: go")
+        assert out.contains("greeter.greet")
+    }
+
+    // 3. Second `bridge init` must fail cleanly and leave bridge.toml untouched
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["init"], root)
+        assert code == 2
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err.contains("file_exists")
+    }
+    let after_toml = std.sys.Fs.read_text(toml_path) catch { _ => { assert false; return } }
+    assert after_toml == original_toml
+
+    // 4. `--target python --out custom.toml --json` scopes generated config and emits structured JSON
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["init", "--target", "python", "--out", "custom.toml", "--json"], root)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let resp = std.json.decode<InitResponse>(out) catch { _ => { assert false; return } }
+        assert resp.status == 0
+        assert resp.mode == "package"
+        assert resp.package == "greeter"
+        assert resp.exports == ["greeter.greet"]
+        assert resp.targets == ["python"]
+        assert resp.skipped.is_empty()
+    }
+    let custom_toml = std.sys.Fs.read_text(std.path.join(root, "custom.toml")) catch { _ => { assert false; return } }
+    let custom_cfg = bridge_build.parse_config(custom_toml) catch { _ => { assert false; return } }
+    assert custom_cfg.configured_targets() == [.Python]
+}
+
+test "cli init reports unsupported exports and choices clearly" {
+    provide { std.sys.Host } {
+        run_cli_init_unsupported_test()
+    }
+}
+
+priv fn run_cli_init_unsupported_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let base = std.sys.temp_dir()
+    let (pid, nonce) = std.sys.Fs.temp_seed("bridge-cli-init-mixed")
+    let mixed_root = std.path.join(base, "bridge-cli-init-mixed-$pid-$nonce")
+    std.sys.Fs.make_dir_all(mixed_root) catch { _ => { assert false; return } }
+    defer remove_dir_quiet(mixed_root)
+
+    let mixed_src = """
+namespace mixed_pkg
+
+pub fn ok_add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+pub fn generic_id<T>(move x: T) -> T {
+    x
+}
+
+pub fn mutate_val(mut x: i64) {
+    let _ = x
+}
+"""
+    std.sys.write_text(std.path.join(mixed_root, "package.blood"), "Package { name: \"mixed_pkg\" }\n") catch {
+        _ => { assert false; return }
+    }
+    std.sys.write_text(std.path.join(mixed_root, "lib.blood"), mixed_src) catch {
+        _ => { assert false; return }
+    }
+
+    // Unsupported target fails cleanly without writing bridge.toml
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["init", "--target", "rust"], mixed_root)
+        assert code == 2
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err.contains("unknown_target")
+    }
+    assert !((try std.sys.Fs.exists(std.path.join(mixed_root, "bridge.toml"))) is .Ok(true))
+
+    // Mixed package selects only supported exports, reports skipped ones, and previews cleanly
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["init", "--json"], mixed_root)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let resp = std.json.decode<InitResponse>(out) catch { _ => { assert false; return } }
+        assert resp.mode == "package"
+        assert resp.package == "mixed_pkg"
+        assert resp.exports == ["mixed_pkg.ok_add"]
+        assert resp.skipped.len() == 2
+    }
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["preview"], mixed_root)
+        assert code == 0
+    }
+
+    // Package with zero supported exports fails cleanly and writes no bridge.toml
+    let (pid2, nonce2) = std.sys.Fs.temp_seed("bridge-cli-init-none")
+    let none_root = std.path.join(base, "bridge-cli-init-none-$pid2-$nonce2")
+    std.sys.Fs.make_dir_all(none_root) catch { _ => { assert false; return } }
+    defer remove_dir_quiet(none_root)
+
+    let none_src = """
+namespace empty_api
+
+priv fn hidden() -> i64 { 1 }
+
+pub fn mutate_only(mut x: i64) {
+    let _ = x
+}
+"""
+    std.sys.write_text(std.path.join(none_root, "package.blood"), "Package { name: \"empty_api\" }\n") catch {
+        _ => { assert false; return }
+    }
+    std.sys.write_text(std.path.join(none_root, "lib.blood"), none_src) catch {
+        _ => { assert false; return }
+    }
+
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["init"], none_root)
+        assert code == 2
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err.contains("no_supported_exports")
+        assert err.contains("empty_api.mutate_only")
+    }
+    assert !((try std.sys.Fs.exists(std.path.join(none_root, "bridge.toml"))) is .Ok(true))
+}
+
+test "cli init recognizes @derive(bridge_core.Api) and QuickApi markers" {
+    let marked: Vec<str> = []
+    collect_marked_api(InitMapSymbol {
+        name: "svc_pkg.Greeter",
+        file: "svc.blood",
+        kind: "impl",
+        visibility: "pub",
+        sig: "impl bridge_core.Api for Greeter",
+    }, mut marked)
+    collect_marked_api(InitMapSymbol {
+        name: "svc_pkg.ping",
+        file: "svc.blood",
+        kind: "impl",
+        visibility: "pub",
+        sig: "impl bridge_core.QuickApi for svc_pkg.ping",
+    }, mut marked)
+    assert marked == ["svc_pkg.Greeter", "svc_pkg.ping"]
+
+    let toml = render_package_bridge_toml("svc_pkg", InitDiscovery { marked_apis: marked }, [.Python, .Node])
+    let cfg = bridge_build.parse_config(toml) catch { _ => { assert false; return } }
+    assert cfg.exports.is_empty()
+    assert cfg.configured_targets() == [.Python, .Node]
+    assert toml.contains("@derive(bridge_core.Api)")
+    assert toml.contains("svc_pkg.Greeter")
+}
+
+test "cli preview works on plain zero-dep Blood project in human and json modes" {
+    provide { std.sys.Host } {
+        run_cli_preview_test()
+    }
+}
+
+priv fn run_cli_preview_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let toml = """
+exports = ["cli_calc.add", "cli_calc.make_profile"]
+
+[targets.python]
+package = "cli_calc"
+models = "native"
+formatter = "none"
+
+[targets.go]
+module = "example.com/cli-calc"
+models = "validated"
+formatter = "none"
+"""
+    let root = create_plain_cli_project("bridge-cli-preview", toml) catch { _ => { assert false; return } }
+    defer remove_dir_quiet(root)
+
+    // Uses configured targets from bridge.toml when --target is omitted
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["preview"], root)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out.contains("Package: cli_calc")
+        assert out.contains("Target: python")
+        assert out.contains("Target: go")
+        assert out.contains("cli_calc.add")
+        assert out.contains("cli_calc.make_profile")
+    }
+
+    // Explicit --target all with --json renders all 3 targets cleanly without compiling native code
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["preview", "--target", "all", "--json"], root)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let parsed = std.json.decode<PreviewResponse>(out) catch { _ => { assert false; return } }
+        assert parsed.status == 0
+        assert parsed.package == "cli_calc"
+        assert parsed.targets.len() == 3
+        assert parsed.targets[0].target == "python"
+        assert parsed.targets[1].target == "node"
+        assert parsed.targets[2].target == "go"
+        assert !parsed.targets[0].files.is_empty()
+        assert !parsed.targets[0].signatures.is_empty()
+    }
+}
+
+test "cli fails cleanly when no targets are configured or passed" {
+    provide { std.sys.Host } {
+        run_cli_no_targets_test()
+    }
+}
+
+priv fn run_cli_no_targets_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let toml = "exports = [\"cli_calc.add\"]\n"
+    let root = create_plain_cli_project("bridge-cli-notarget", toml) catch { _ => { assert false; return } }
+    defer remove_dir_quiet(root)
+
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["preview"], root)
+        assert code == 2
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err.contains("no_targets")
+    }
+}
+
+test "cli generate publishes SDK and check passes then detects tampering" {
+    provide { std.sys.Host } {
+        run_cli_generate_and_check_test()
+    }
+}
+
+priv fn run_cli_generate_and_check_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let toml = """
+exports = ["cli_calc.add", "cli_calc.make_profile"]
+
+[targets.python]
+package = "cli_calc"
+models = "native"
+formatter = "none"
+
+[targets.go]
+module = "example.com/cli-calc"
+models = "native"
+formatter = "none"
+"""
+    let root = create_plain_cli_project("bridge-cli-gen", toml) catch { _ => { assert false; return } }
+    defer remove_dir_quiet(root)
+
+    let out_dir = std.path.join(root, "sdk-out")
+
+    // Check before generate exits 1 (missing/stale)
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["check", "--target", "python", "--out", out_dir.clone()], root)
+        assert code == 1
+    }
+
+    // Generate python + go in a single command (tests both .Shared and .Static publishing)
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["generate", "--target", "python,go", "--out", out_dir.clone(), "--json"], root)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let parsed = std.json.decode<GenerateResponse>(out) catch { _ => { assert false; return } }
+        assert parsed.status == 0
+        assert parsed.package == "cli_calc"
+        assert parsed.targets.len() == 2
+        assert parsed.targets[0].target == "python"
+        assert parsed.targets[0].artifacts >= 1
+        assert parsed.targets[1].target == "go"
+        assert parsed.targets[1].artifacts >= 1
+    }
+
+    // Fresh check exits 0
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["check", "--target", "python,go", "--out", out_dir.clone(), "--json"], root)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let parsed = std.json.decode<CheckResponse>(out) catch { _ => { assert false; return } }
+        assert parsed.status == 0
+        assert parsed.targets.len() == 2
+        assert !parsed.targets[0].stale
+        assert !parsed.targets[1].stale
+    }
+
+    // Tamper with a published file inside python output -> check MUST exit 1!
+    let readme_path = std.path.join(std.path.join(out_dir, "python"), "README.md")
+    std.sys.write_text(readme_path, "# Tampered\n") catch { _ => { assert false; return } }
+
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["check", "--target", "python", "--out", out_dir.clone()], root)
+        assert code == 1
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err.contains("STALE") || err.contains("edited_file")
+    }
+
+    // Go target remains clean (exit 0)
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["check", "--target", "go", "--out", out_dir.clone()], root)
+        assert code == 0
+    }
+}
+
+test "cli preview, generate, and check share one target plan for renamed export and excluded operation" {
+    provide { std.sys.Host } {
+        run_cli_unified_plan_test()
+    }
+}
+
+priv fn run_cli_unified_plan_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let toml = """
+exports = ["cli_calc.add", "cli_calc.make_profile"]
+
+[targets.python]
+package = "cli_calc"
+models = "native"
+formatter = "none"
+exclude = ["cli_calc.make_profile"]
+
+[targets.python.renames]
+"cli_calc.add" = "sum_numbers"
+
+[targets.go]
+module = "example.com/cli-calc"
+models = "native"
+formatter = "none"
+exclude = ["cli_calc.make_profile"]
+
+[targets.go.renames]
+"cli_calc.add" = "SumNumbers"
+"""
+    let root = create_plain_cli_project("bridge-cli-plan", toml) catch { _ => { assert false; return } }
+    defer remove_dir_quiet(root)
+    let out_dir = std.path.join(root, "sdk-out")
+
+    // 1. Preview via unified target plan
+    let preview_req = bridge_build.parse_cli(["preview", "--target", "python,go", "--json"], root) catch {
+        _ => { assert false; return }
+    }
+    let preview_resp = run_preview(preview_req) catch { _ => { assert false; return } }
+    assert preview_resp.targets.len() == 2
+
+    // 2. Generate via unified target plan
+    let gen_req = bridge_build.parse_cli(
+        ["generate", "--target", "python,go", "--out", out_dir.clone(), "--json"], root,
+    ) catch { _ => { assert false; return } }
+    let gen_resp = run_generate(gen_req) catch { _ => { assert false; return } }
+    assert gen_resp.targets.len() == 2
+
+    // 3. Fresh generation checks cleanly via unified target plan
+    let check_req = bridge_build.parse_cli(
+        ["check", "--target", "python,go", "--out", out_dir.clone(), "--json"], root,
+    ) catch { _ => { assert false; return } }
+    let check_resp = run_check(check_req) catch { _ => { assert false; return } }
+    assert check_resp.status == 0
+    assert check_resp.targets.len() == 2
+    assert !check_resp.targets[0].stale
+    assert !check_resp.targets[1].stale
+
+    // 4. Compare selected origins, dispatch IDs, and public signatures across
+    //    TargetPlan (shared by preview/generate/check), preview output,
+    //    published generate inventory, and check's expected Generation.
+    let project = bridge_build.open_project(check_req) catch { _ => { assert false; return } }
+    defer project.close()
+    let host = bridge_build.host_target(project.work) catch { _ => { assert false; return } }
+    let plans = prepare_target_plans([.Python, .Go], project) catch { _ => { assert false; return } }
+
+    let expected_names: Vec<str> = ["sum_numbers", "SumNumbers"]
+    for i in 0..plans.len() {
+        let plan = plans[i]
+        let expected_name = expected_names[i]
+        assert plan.selected_origins == ["cli_calc.add"]
+        assert !plan.selected_origins.contains("cli_calc.make_profile")
+        assert plan.dispatch_ids == [bridge_core.DispatchEntry { origin: "cli_calc.add", dispatch: 1 }]
+
+        // Check expected Generation matches plan
+        let abi = bridge_build.native_interface_for_target(project, plan.selected, plan.info.library_kind, host) catch {
+            _ => { assert false; return }
+        }
+        let check_gen = bridge_langs.pack_target_plan_check(project, plan, abi) catch {
+            _ => { assert false; return }
+        }
+        assert bridge_core.collect_selected_origins(check_gen.description) == plan.selected_origins
+        assert bridge_core.collect_dispatch_entries(check_gen.description) == plan.dispatch_ids
+
+        // Published generate Inventory matches plan and check
+        let reader = bridge_build.pin(gen_resp.targets[i].output) catch { _ => { assert false; return } }
+        let gen_origins = bridge_core.collect_selected_origins(reader.inventory.description)
+        let gen_dispatches = bridge_core.collect_dispatch_entries(reader.inventory.description)
+        let gen_sigs = reader.inventory.signatures.clone()
+        gen_sigs.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
+        let gen_surface = reader.inventory.surface.clone()
+        reader.release()
+
+        let check_sigs = check_gen.rendered.signatures.clone()
+        check_sigs.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
+        let prev_sigs = preview_resp.targets[i].signatures.clone()
+
+        assert gen_origins == plan.selected_origins
+        assert gen_dispatches == plan.dispatch_ids
+        assert gen_surface == plan.surface
+        assert check_gen.surface == plan.surface
+        assert prev_sigs == gen_sigs
+        assert gen_sigs == check_sigs
+
+        let has_renamed = for s in prev_sigs {
+            if s.origin == "cli_calc.add" && s.name == expected_name { break true }
+        } else { false }
+        let has_excluded = for s in prev_sigs {
+            if s.origin == "cli_calc.make_profile" { break true }
+        } else { false }
+        assert has_renamed
+        assert !has_excluded
+    }
+}
+
+test "cli invalid selection stops before native compilation for unknown exclusion and conflicting rename" {
+    provide { std.sys.Host } {
+        run_cli_invalid_selection_test()
+    }
+}
+
+priv fn run_cli_invalid_selection_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    // 1. Unknown exclusion on second target (go) must stop BEFORE compiling first target (python)
+    let bad_exclude_toml = """
+exports = ["cli_calc.add", "cli_calc.make_profile"]
+
+[targets.python]
+package = "cli_calc"
+formatter = "none"
+
+[targets.go]
+module = "example.com/cli-calc"
+formatter = "none"
+exclude = ["cli_calc.does_not_exist"]
+"""
+    let root1 = create_plain_cli_project("bridge-cli-bad-excl", bad_exclude_toml) catch {
+        _ => { assert false; return }
+    }
+    defer remove_dir_quiet(root1)
+    let out1 = std.path.join(root1, "sdk-out")
+
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["generate", "--target", "python,go", "--out", out1.clone()], root1)
+        assert code == 2
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err.contains("invalid_exclusion")
+    }
+    // Neither python nor go output directory should exist (stopped before compilation)
+    assert !((try std.sys.Fs.exists(out1)) is .Ok(true))
+
+    // 2. Conflicting renames must fail preview, generate (before compile), and check
+    let bad_rename_toml = """
+exports = ["cli_calc.add", "cli_calc.make_profile"]
+
+[targets.python]
+package = "cli_calc"
+formatter = "none"
+
+[targets.python.renames]
+"cli_calc.add" = "same_name"
+"cli_calc.make_profile" = "same_name"
+"""
+    let root2 = create_plain_cli_project("bridge-cli-bad-rename", bad_rename_toml) catch {
+        _ => { assert false; return }
+    }
+    defer remove_dir_quiet(root2)
+    let out2 = std.path.join(root2, "sdk-out")
+
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["preview", "--target", "python"], root2)
+        assert code == 2
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err.contains("name_collision")
+    }
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["generate", "--target", "python", "--out", out2.clone()], root2)
+        assert code == 2
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err.contains("name_collision")
+    }
+    assert !((try std.sys.Fs.exists(out2)) is .Ok(true))
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["check", "--target", "python", "--out", out2.clone()], root2)
+        assert code == 2
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err.contains("name_collision")
+    }
+}

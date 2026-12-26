@@ -1,0 +1,474 @@
+namespace bridge
+
+// ---------------------------------------------------------------------------
+// Tests for `bridge preview --explain <origin>` (alias: `--op <origin>`):
+// - DirectPrimitive scalar operation (`calc.add`)
+// - Task-using operation (`uses_tasks: true` -> `Indirect` / `uses_tasks`)
+// - DirectSyncOnly operation with deferred validation rules
+// - Unknown origin -> clear `unknown_operation` error (exit 2)
+// - Excluded origin -> clearly reports exclusion by target config
+// - CLI option validation (`--explain` / `--op` only allowed with `preview`)
+// - End-to-end `run_cli_in` against a real Blood project with zero native build
+// ---------------------------------------------------------------------------
+
+priv fn explain_fixture_description() -> bridge_core.Description {
+    let profile = bridge_core.Value {
+        origin: "calc.Profile",
+        kind: .Record,
+        fields: [
+            bridge_core.Field { name: "name", ty: "str" },
+            bridge_core.Field { name: "age", ty: "u8" },
+        ],
+    }
+    let calc_err = bridge_core.Value {
+        origin: "calc.CalcError",
+        kind: .Enum,
+        variants: [
+            bridge_core.Variant { name: "Overflow", fields: [], positional: false, doc: "" },
+        ],
+    }
+    let add_op = bridge_core.Operation {
+        origin: "calc.add",
+        params: [
+            bridge_core.Field { name: "a", ty: "i64" },
+            bridge_core.Field { name: "b", ty: "i64" },
+        ],
+        result: "i64",
+        dispatch: 1,
+    }
+    let task_op = bridge_core.Operation {
+        origin: "calc.compute_task",
+        params: [bridge_core.Field { name: "x", ty: "i64" }],
+        result: "i64",
+        failures: ["calc.CalcError"],
+        services: ["std.tasks.Tasks"],
+        uses_tasks: true,
+        dispatch: 2,
+    }
+    let profile_op = bridge_core.Operation {
+        origin: "calc.make_profile",
+        params: [
+            bridge_core.Field { name: "name", ty: "str" },
+            bridge_core.Field { name: "age", ty: "u8" },
+        ],
+        result: "calc.Profile",
+        dispatch: 3,
+    }
+    bridge_core.Description {
+        versions: bridge_core.versions(),
+        package: "calc",
+        version: "0.1.0",
+        entries: [
+            bridge_core.Declaration { origin: "calc.add", kind: .Function, operations: [add_op] },
+            bridge_core.Declaration { origin: "calc.compute_task", kind: .Function, operations: [task_op] },
+            bridge_core.Declaration { origin: "calc.make_profile", kind: .Function, operations: [profile_op] },
+        ],
+        values: [profile, calc_err],
+        sources: [
+            bridge_core.Source {
+                origin: "calc.Profile",
+                shape: true,
+                validation: [
+                    bridge_core.Validation {
+                        field: "name",
+                        rule: "custom_slug",
+                        deferred: true,
+                    },
+                ],
+            },
+        ],
+    }
+}
+
+priv fn explain_fixture_abi(d: bridge_core.Description) -> bridge_core.Interface {
+    let id = bridge_core.LibraryIdentity {
+        target: "host",
+        api: "api-fixture",
+        implementation: "impl-fixture",
+        build: "build-fixture",
+    }
+    bridge_build.describe_native(id, bridge_core.uses_arrow(d))
+}
+
+priv fn explain_fixture_plans(
+    d: bridge_core.Description,
+    cfg: bridge_build.Config,
+    targets: Vec<bridge_core.TargetId>,
+) -> (Vec<bridge_langs.TargetPlan>, Vec<bridge_core.Rendered>) {
+    let plans: Vec<bridge_langs.TargetPlan> = []
+    let rendered: Vec<bridge_core.Rendered> = []
+    for tid in targets {
+        let tc = cfg.target_config(tid)
+        let plan = bridge_langs.prepare_target_plan(tid, d, tc) catch { _ => { assert false; return ([], []) } }
+        let abi = explain_fixture_abi(plan.selected)
+        let ren = bridge_langs.render_target_plan(plan, abi) catch { _ => { assert false; return ([], []) } }
+        plans.push(plan)
+        rendered.push(ren)
+    }
+    (plans, rendered)
+}
+
+test "explain calc.add shows DirectPrimitive eligibility, wire conversion, and RuntimeNeeds" {
+    let d = explain_fixture_description()
+    let cfg = bridge_build.parse_config("""
+[targets.python]
+package = "calc"
+models = "validated"
+formatter = "none"
+
+[targets.node]
+package = "calc"
+models = "native"
+formatter = "none"
+
+[targets.go]
+module = "example.com/calc"
+models = "native"
+formatter = "none"
+""") catch { _ => { assert false; return } }
+
+    let (plans, rendered) = explain_fixture_plans(d, cfg, [.Python, .Node, .Go])
+    let resp = explain_operation_from_plans(d, plans, rendered, "calc.add") catch {
+        _ => { assert false; return }
+    }
+    assert resp.status == 0
+    assert resp.command == "preview"
+    assert resp.mode == "explain"
+    assert resp.package == "calc"
+    assert resp.origin == "calc.add"
+    assert resp.declaration_kind == "function"
+    assert resp.targets.len() == 3
+
+    for t in resp.targets {
+        assert !t.excluded
+        assert t.dispatch == 1
+        assert !t.host_name.is_empty()
+        assert !t.signature.is_empty()
+        assert t.params.len() == 2
+        assert t.params[0].name == "a"
+        assert t.params[0].blood_type == "i64"
+        assert t.params[0].wire.contains("primitive i64")
+        assert t.return_type == "i64"
+        assert t.errors.is_empty()
+        let .Some(dc) = t.direct_call else { assert false; return }
+        assert dc.tier == "DirectPrimitive"
+        assert dc.reason_code == "eligible"
+        let .Some(conv) = t.conversion else { assert false; return }
+        assert conv.mode == "direct-primitive"
+        assert conv.return_wire.contains("primitive i64")
+        let .Some(op_needs) = t.operation_needs else { assert false; return }
+        assert !op_needs.has_async_or_tasks
+        assert !op_needs.has_failures
+        assert t.runtime_needs.has_async_or_tasks
+        assert t.deferred.is_empty()
+    }
+
+    // JSON round-trip and human view checks
+    let encoded = std.json.encode(resp)
+    let decoded = std.json.decode<ExplainResponse>(encoded) catch { _ => { assert false; return } }
+    assert decoded == resp
+
+    let human = render_explain_human(resp)
+    assert human.contains("Operation: calc.add (function)")
+    assert human.contains("Direct call: DirectPrimitive (eligible)")
+    assert human.contains("Conversion: direct-primitive")
+    assert human.contains("Deferred validation: none")
+}
+
+test "explain task-using operation reports Indirect uses_tasks and async RuntimeNeeds" {
+    let d = explain_fixture_description()
+    let cfg = bridge_build.parse_config("""
+[targets.python]
+package = "calc"
+formatter = "none"
+
+[targets.go]
+module = "example.com/calc"
+formatter = "none"
+""") catch { _ => { assert false; return } }
+
+    let (plans, rendered) = explain_fixture_plans(d, cfg, [.Python, .Go])
+    let resp = explain_operation_from_plans(d, plans, rendered, "calc.compute_task") catch {
+        _ => { assert false; return }
+    }
+    assert resp.origin == "calc.compute_task"
+    assert resp.targets.len() == 2
+
+    for t in resp.targets {
+        assert !t.excluded
+        assert t.dispatch == 2
+        assert t.errors == ["calc.CalcError"]
+        let .Some(dc) = t.direct_call else { assert false; return }
+        assert dc.tier == "Indirect"
+        assert dc.reason_code == "uses_tasks"
+        assert dc.reason.contains("std.tasks.Tasks")
+        let .Some(conv) = t.conversion else { assert false; return }
+        assert conv.mode == "indirect-wire"
+        let .Some(op_needs) = t.operation_needs else { assert false; return }
+        assert op_needs.has_async_or_tasks
+        assert op_needs.has_failures
+        assert t.operation_features.contains("async_or_tasks")
+        assert t.operation_features.contains("failures")
+        assert t.runtime_needs.has_async_or_tasks
+    }
+
+    let human = render_explain_human(resp)
+    assert human.contains("Direct call: Indirect (uses_tasks)")
+    assert human.contains("std.tasks.Tasks")
+    assert human.contains("async_or_tasks")
+    assert human.contains("calc.CalcError")
+}
+
+test "explain record operation reports DirectSyncOnly and scoped deferred validation rules" {
+    let d = explain_fixture_description()
+    let cfg = bridge_build.parse_config("""
+[targets.python]
+package = "calc"
+models = "validated"
+formatter = "none"
+""") catch { _ => { assert false; return } }
+
+    let (plans, rendered) = explain_fixture_plans(d, cfg, [.Python])
+    let resp = explain_operation_from_plans(d, plans, rendered, "calc.make_profile") catch {
+        _ => { assert false; return }
+    }
+    assert resp.targets.len() == 1
+    let t = resp.targets[0]
+    let .Some(dc) = t.direct_call else { assert false; return }
+    assert dc.tier == "DirectSyncOnly"
+    assert dc.reason_code == "non_primitive_result"
+    assert dc.reason.contains("calc.Profile")
+    let .Some(conv) = t.conversion else { assert false; return }
+    assert conv.mode == "direct-sync-wire"
+    assert conv.models_style == "validated"
+    assert conv.return_wire.contains("wire record")
+    assert t.deferred.len() == 1
+    assert t.deferred[0].origin == "calc.Profile.name"
+    assert t.deferred[0].rule == "custom_slug"
+
+    let human = render_explain_human(resp)
+    assert human.contains("Direct call: DirectSyncOnly (non_primitive_result)")
+    assert human.contains("calc.Profile.name: custom_slug")
+}
+
+test "explain unknown origin fails cleanly with unknown_operation diagnostic" {
+    let d = explain_fixture_description()
+    let cfg = bridge_build.parse_config("[targets.python]\npackage = \"calc\"\n") catch {
+        _ => { assert false; return }
+    }
+    let (plans, rendered) = explain_fixture_plans(d, cfg, [.Python])
+    match (try explain_operation_from_plans(d, plans, rendered, "calc.missing_op")) {
+        .Err(problem) => {
+            assert !problem.diagnostics.is_empty()
+            let diag = problem.diagnostics[0]
+            assert diag.code == "unknown_operation"
+            assert diag.location == "calc.missing_op"
+            assert diag.message.contains("calc.missing_op")
+            assert diag.fix.contains("calc.add")
+        }
+        .Ok(_) => assert false
+    }
+}
+
+test "explain excluded origin reports config exclusion per target without failing included targets" {
+    let d = explain_fixture_description()
+    let cfg = bridge_build.parse_config("""
+[targets.python]
+package = "calc"
+formatter = "none"
+exclude = ["calc.make_profile"]
+
+[targets.go]
+module = "example.com/calc"
+formatter = "none"
+""") catch { _ => { assert false; return } }
+
+    let (plans, rendered) = explain_fixture_plans(d, cfg, [.Python, .Go])
+    let resp = explain_operation_from_plans(d, plans, rendered, "calc.make_profile") catch {
+        _ => { assert false; return }
+    }
+    assert resp.targets.len() == 2
+
+    // Python target reports exclusion by config
+    let py = resp.targets[0]
+    assert py.target == "python"
+    assert py.excluded
+    assert py.excluded_by == "calc.make_profile"
+    assert py.exclusion_reason.contains("exclude")
+    assert py.exclusion_reason.contains("calc.make_profile")
+    assert py.direct_call.is_none()
+
+    // Go target still explains the included operation
+    let go = resp.targets[1]
+    assert go.target == "go"
+    assert !go.excluded
+    assert go.direct_call.is_some()
+
+    let human = render_explain_human(resp)
+    assert human.contains("Status: EXCLUDED")
+    assert human.contains("Excluded by target 'python' configuration")
+    assert human.contains("=== Target: go")
+}
+
+test "explain CLI flag parsing supports --explain and --op only on preview" {
+    let .Ok(req1) = try bridge_build.parse_cli(["preview", "--explain", "calc.add", "--target", "python"], "/ws") else {
+        assert false
+        return
+    }
+    assert req1.action is .Preview
+    assert req1.explain == .Some("calc.add")
+
+    let .Ok(req2) = try bridge_build.parse_cli(["preview", "--op", "calc.add", "--json"], "/ws") else {
+        assert false
+        return
+    }
+    assert req2.action is .Preview
+    assert req2.explain == .Some("calc.add")
+    assert req2.json
+
+    // Rejected on non-preview commands
+    match (try bridge_build.parse_cli(["generate", "--explain", "calc.add"], "/ws")) {
+        .Err(p) => assert p.diagnostics[0].code == "explain_command"
+        .Ok(_) => assert false
+    }
+    match (try bridge_build.parse_cli(["check", "--op", "calc.add"], "/ws")) {
+        .Err(p) => assert p.diagnostics[0].code == "explain_command"
+        .Ok(_) => assert false
+    }
+}
+
+priv fn create_explain_cli_project(prefix: str) -> str
+        needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let base = std.sys.temp_dir()
+    let (pid, nonce) = std.sys.Fs.temp_seed(prefix)
+    let root = std.path.join(base, "$prefix-$pid-$nonce")
+    std.sys.Fs.make_dir_all(root)?
+    let pkg = "Package { name: \"calc\" }\n"
+    let src = """
+namespace calc
+
+pub struct Profile {
+    pub name: str
+    pub age: u8
+}
+
+pub fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+pub fn run_task(x: i64) -> i64 needs { std.tasks.Tasks } {
+    x + 1
+}
+
+pub fn make_profile(name: str, age: u8) -> Profile {
+    Profile { name: name.clone(), age }
+}
+"""
+    let toml = """
+exports = ["calc.add", "calc.run_task", "calc.make_profile"]
+
+[targets.python]
+package = "calc"
+models = "native"
+formatter = "none"
+exclude = ["calc.make_profile"]
+
+[targets.python.renames]
+"calc.add" = "sum_ints"
+
+[targets.go]
+module = "example.com/calc"
+models = "native"
+formatter = "none"
+"""
+    std.sys.write_text(std.path.join(root, "package.blood"), pkg)?
+    std.sys.write_text(std.path.join(root, "calc.blood"), src)?
+    std.sys.write_text(std.path.join(root, "bridge.toml"), toml)?
+    root
+}
+
+test "explain preview CLI end-to-end inspects calc.add, task op, excluded op, and unknown op without compiling" {
+    provide { std.sys.Host } {
+        run_explain_cli_e2e_test()
+    }
+}
+
+priv fn run_explain_cli_e2e_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let root = create_explain_cli_project("bridge-cli-explain") catch { _ => { assert false; return } }
+    defer remove_dir_quiet(root)
+
+    // 1. DirectPrimitive op (`calc.add`) in JSON mode (reflects Python rename)
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["preview", "--explain", "calc.add", "--json"], root)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let resp = std.json.decode<ExplainResponse>(out) catch { _ => { assert false; return } }
+        assert resp.origin == "calc.add"
+        assert resp.targets.len() == 2
+        assert resp.targets[0].target == "python"
+        assert resp.targets[0].host_name == "sum_ints"
+        let .Some(dc0) = resp.targets[0].direct_call else { assert false; return }
+        assert dc0.tier == "DirectPrimitive"
+        assert dc0.reason_code == "eligible"
+        assert resp.targets[1].target == "go"
+        let .Some(dc1) = resp.targets[1].direct_call else { assert false; return }
+        assert dc1.tier == "DirectPrimitive"
+    }
+
+    // 2. Task-using op (`calc.run_task`) via `--op` alias in human mode
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["preview", "--op", "calc.run_task", "--target", "python"], root)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out.contains("Operation: calc.run_task")
+        assert out.contains("Direct call: Indirect (uses_tasks)")
+        assert out.contains("async_or_tasks")
+    }
+
+    // 3. Excluded op (`calc.make_profile`) clearly reports exclusion on Python and details on Go
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["preview", "--explain", "calc.make_profile", "--json"], root)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let resp = std.json.decode<ExplainResponse>(out) catch { _ => { assert false; return } }
+        assert resp.targets[0].target == "python"
+        assert resp.targets[0].excluded
+        assert resp.targets[0].excluded_by == "calc.make_profile"
+        assert resp.targets[1].target == "go"
+        assert !resp.targets[1].excluded
+        let .Some(dc) = resp.targets[1].direct_call else { assert false; return }
+        assert dc.tier == "DirectSyncOnly"
+    }
+
+    // 4. Unknown op fails with exit 2 and clear diagnostic
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["preview", "--explain", "calc.nope", "--target", "python"], root)
+        assert code == 2
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err.contains("unknown_operation")
+        assert err.contains("calc.nope")
+    }
+
+    // 5. No SDK output directory was created (zero compilation)
+    assert !((try std.sys.Fs.exists(std.path.join(root, "bridge-out"))) is .Ok(true))
+}
+
+test "explain wire descriptions accurately document Timestamp, Duration, and Patch encodings" {
+    let d = bridge_core.Description {
+        versions: bridge_core.versions(),
+        package: "wire_demo",
+        version: "0.1.0",
+        entries: [],
+        values: [
+            bridge_core.Value { origin: "std.time.Timestamp", kind: .Timestamp },
+            bridge_core.Value { origin: "std.time.Duration", kind: .Duration },
+            bridge_core.Value { origin: "wire_demo.UserPatch", kind: .Patch },
+        ],
+    }
+    assert describe_wire_type(d, "std.time.Timestamp") == "wire timestamp (i64 nanoseconds, 8 bytes little-endian)"
+    assert describe_wire_type(d, "std.time.Duration") == "wire duration (i64 nanoseconds, 8 bytes little-endian)"
+    let patch_desc = describe_wire_type(d, "wire_demo.UserPatch")
+    assert patch_desc.contains("0=unchanged")
+    assert patch_desc.contains("1+0=clear")
+    assert patch_desc.contains("1+1+value=set")
+}

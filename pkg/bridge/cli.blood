@@ -1,0 +1,674 @@
+namespace bridge
+
+// ---------------------------------------------------------------------------
+// Unified `bridge` CLI: generate, preview, check, targets, init, help, version
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct VersionResponse {
+    version: u32 = 1
+    command: str = "version"
+    status: u8 = 0
+    bridge: str
+    blood: str
+}
+
+@derive(std.Json)
+priv struct HelpResponse {
+    version: u32 = 1
+    command: str = "help"
+    status: u8 = 0
+    usage: str
+}
+
+@derive(std.Json)
+priv struct TargetDescriptor {
+    id: str
+    display_name: str
+    default_subdir: str
+    library_kind: str
+    default_models: str
+    validated_models: str
+    formatter: str
+    install_hint: str
+}
+
+@derive(std.Json)
+priv struct TargetsResponse {
+    version: u32 = 1
+    command: str = "targets"
+    status: u8 = 0
+    targets: Vec<TargetDescriptor>
+}
+
+@derive(std.Json)
+priv struct FileSummary {
+    path: str
+    bytes: u64
+}
+
+@derive(std.Json)
+priv struct PreviewTargetSummary {
+    target: str
+    display_name: str
+    library_kind: str
+    signatures: Vec<bridge_core.Signature>
+    files: Vec<FileSummary>
+    deferred: Vec<bridge_core.DeferredRule>
+    examples: Vec<bridge_core.Example>
+    preview: str
+}
+
+@derive(std.Json)
+priv struct PreviewResponse {
+    version: u32 = 1
+    command: str = "preview"
+    status: u8 = 0
+    package: str
+    capabilities: Vec<str>
+    targets: Vec<PreviewTargetSummary>
+}
+
+@derive(std.Json)
+priv struct GenerateTargetSummary {
+    target: str
+    display_name: str
+    library_kind: str
+    output: str
+    generation_key: str
+    source_files: u64
+    artifacts: u64
+    total_files: u64
+    install_hint: str
+}
+
+@derive(std.Json)
+priv struct GenerateResponse {
+    version: u32 = 1
+    command: str = "generate"
+    status: u8 = 0
+    package: str
+    targets: Vec<GenerateTargetSummary>
+}
+
+@derive(std.Json)
+priv struct CheckTargetSummary {
+    target: str
+    output: str
+    status: u8
+    stale: bool
+    diagnostics: Vec<bridge_core.Diagnostic> = []
+    changes: Vec<bridge_build.Change> = []
+    api_diff: Option<ApiDiffSummary> = .None
+}
+
+@derive(std.Json)
+priv struct CheckResponse {
+    version: u32 = 1
+    command: str = "check"
+    status: u8 = 0
+    package: str
+    targets: Vec<CheckTargetSummary>
+}
+
+priv struct CachedLibrary {
+    kind: bridge_build.Library
+    api_hash: str
+    selected: bridge_core.Description
+    built: bridge_build.BuiltLibrary
+}
+
+// ---------------------------------------------------------------------------
+// Entry dispatch
+// ---------------------------------------------------------------------------
+
+/// Execute the CLI using the current working directory.
+priv fn run_cli(args: Vec<str>) -> i32
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let cwd = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => "." }
+    run_cli_in(args, cwd)
+}
+
+/// Execute the CLI against an explicit `project_dir` (ideal for tests).
+priv fn run_cli_in(args: Vec<str>, project_dir: str) -> i32
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let want_json = args.contains("--json")
+    let req = bridge_build.parse_cli(args, project_dir) catch {
+        problem => return emit_problem("", want_json, problem)
+    }
+    match req.action {
+        .Help => cmd_help(req)
+        .Version => cmd_version(req)
+        .Targets => cmd_targets(req)
+        .Init => cmd_init(req)
+        .Doctor => cmd_doctor(req)
+        .Preview => cmd_preview(req)
+        .Generate => cmd_generate(req)
+        .Check => cmd_check(req)
+        .Test => cmd_test(req)
+        .Docs => cmd_docs(req)
+        .Package => cmd_package(req)
+        .Dist => cmd_dist(req)
+    }
+}
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$text\n") catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("bridge: failed to write to stdout")
+    }
+}
+
+priv fn write_stderr(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+priv fn emit_problem(command: str, json: bool, problem: bridge_core.Problem) -> i32
+        needs { std.sys.Stdio } {
+    let rep = bridge_build.Report.failure(command, "", "", problem)
+    if json {
+        write_stdout(bridge_build.render_report_json(rep))
+    } else {
+        write_stderr(bridge_build.render_report_human(rep))
+    }
+    rep.status.to_i32()
+}
+
+priv fn library_kind_str(kind: bridge_build.Library) -> str {
+    match kind {
+        .Shared => "shared"
+        .Static => "static"
+    }
+}
+
+priv fn help_text() -> str {
+    """
+Usage: bridge <command> [options]
+
+Commands:
+  generate   Compile native libraries and publish typed host SDKs
+  preview    Inspect generated signatures, files, and deferred rules (no compile)
+  check      Verify published SDKs match current sources (0=ok, 1=stale, 2=error)
+  test       Run opt-in authored JSON consumer test cases against generated SDKs
+  docs       Generate deterministic Markdown reference docs per target
+  package    Stage verified distribution packages with SHA-256 inventories
+  dist       Rehearse multi-host distribution from staged inventories (dry-run)
+  targets    List all supported host language targets
+  init       Inspect the current package and create a starter bridge.toml
+  doctor     Diagnose required build/test tools and optional formatters (no output)
+
+Options:
+  -t, --target <list>    Target(s): python, node, go, or all (repeatable or comma-separated)
+  -p, --package <name>   Select a Blood workspace member package
+  -o, --out <path>       Output root directory (or file path for init/dist)
+      --sdk-dir <dir>    Generated SDK root directory for package staging
+      --stage-dir <dir>  Staged packages root directory for dist rehearsal
+      --strict-platforms Fail dist rehearsal if any required platform is unverified
+      --cases <file>     JSON file of authored consumer test cases for test
+      --explain <origin> Explain one operation in preview (alias: --op)
+      --api-diff         Classify API changes by consumer impact during check
+      --json             Emit deterministic JSON output
+  -v, --verbose          Include extra compiler diagnostic context
+  -h, --help             Show this help message
+  -V, --version          Show Bridge and Blood version information
+
+Examples:
+  bridge init
+  bridge doctor --target all
+  bridge targets
+  bridge preview --target python,node
+  bridge preview --explain calc.add --target python
+  bridge generate --target all --out ./bridge-out
+  bridge check --target python --api-diff
+  bridge test --target all --cases ./bridge.cases.json
+  bridge docs --target all --out ./docs/bridge
+  bridge package --target go --sdk-dir ./bridge-out --out ./dist/packages
+  bridge dist --stage-dir ./dist/packages --out ./dist/distribution-dry-run.json
+""".trim()
+}
+
+// ---------------------------------------------------------------------------
+// Simple commands: help, version, targets
+// ---------------------------------------------------------------------------
+
+priv fn cmd_help(req: bridge_build.CliRequest) -> i32 needs { std.sys.Stdio } {
+    let usage = help_text()
+    if req.json {
+        write_stdout(std.json.encode(HelpResponse { usage }))
+    } else {
+        write_stdout(usage)
+    }
+    0
+}
+
+priv fn cmd_version(req: bridge_build.CliRequest) -> i32 needs { std.sys.Stdio } {
+    if req.json {
+        write_stdout(std.json.encode(VersionResponse {
+            bridge: bridge_core.VERSION,
+            blood: bridge_core.BLOOD_VERSION,
+        }))
+    } else {
+        write_stdout("bridge ${bridge_core.VERSION} (Blood ${bridge_core.BLOOD_VERSION})")
+    }
+    0
+}
+
+priv fn cmd_targets(req: bridge_build.CliRequest) -> i32 needs { std.sys.Stdio } {
+    let infos = bridge_langs.available_targets()
+    if req.json {
+        let items: Vec<TargetDescriptor> = []
+        for info in infos {
+            items.push(TargetDescriptor {
+                id: bridge_core.TargetId.as_str(info.id),
+                display_name: info.display_name.clone(),
+                default_subdir: info.default_subdir.clone(),
+                library_kind: library_kind_str(info.library_kind),
+                default_models: info.default_models.clone(),
+                validated_models: info.validated_models.clone(),
+                formatter: info.formatter_tool.clone(),
+                install_hint: info.install_hint.clone(),
+            })
+        }
+        write_stdout(std.json.encode(TargetsResponse { targets: items }))
+        return 0
+    }
+    let lines: Vec<str> = ["Supported Bridge targets:"]
+    for info in infos {
+        let id = bridge_core.TargetId.as_str(info.id)
+        let lib = library_kind_str(info.library_kind)
+        lines.push("  $id (${info.display_name})")
+        lines.push("    models: ${info.default_models} (default), ${info.validated_models} (validated)")
+        lines.push("    library: $lib | formatter: ${info.formatter_tool} | subdir: ${info.default_subdir}")
+    }
+    write_stdout(std.text.join(lines, "\n"))
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Target resolution & output path helpers
+// ---------------------------------------------------------------------------
+
+priv fn resolve_targets(req: bridge_build.CliRequest, project: bridge_build.Project)
+        -> Vec<bridge_core.TargetId> fails { bridge_core.Problem } {
+    if !req.targets.is_empty() {
+        return req.targets.clone()
+    }
+    let configured = project.configured_targets()
+    if !configured.is_empty() {
+        return configured
+    }
+    fail bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: "no_targets",
+        location: "bridge.toml",
+        message: "No host language targets were specified or configured.",
+        fix: "Pass --target python|node|go|all or configure [targets.python|node|go] in bridge.toml (run 'bridge init' for a starter config).",
+    })
+}
+
+priv fn resolve_target_out(
+    req: bridge_build.CliRequest,
+    project: bridge_build.Project,
+    tc: bridge_build.TargetConfig,
+    info: bridge_langs.TargetInfo,
+) -> str {
+    if req.out_dir.is_some() {
+        return std.path.normalize(std.path.join(project.out, info.default_subdir))
+    }
+    if !tc.out_dir.is_empty() {
+        if std.path.is_abs(tc.out_dir) {
+            return std.path.normalize(tc.out_dir)
+        }
+        return std.path.normalize(std.path.join(project.config_root(), tc.out_dir))
+    }
+    std.path.normalize(std.path.join(project.out, info.default_subdir))
+}
+
+priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let parent = std.path.parent(path) ?? ""
+    if parent.is_empty() { return }
+    std.sys.Fs.make_dir_all(parent) catch {
+        _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "output_io",
+            location: parent.clone(),
+            message: "Could not create parent output directory.",
+            fix: "Check permissions for --out and retry.",
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unified target-plan preparation (shared by preview, generate, and check)
+// ---------------------------------------------------------------------------
+
+priv fn prepare_target_plans(
+    targets: Vec<bridge_core.TargetId>,
+    project: bridge_build.Project,
+) -> Vec<bridge_langs.TargetPlan> fails { bridge_core.Problem } {
+    let full = project.description()
+    let plans: Vec<bridge_langs.TargetPlan> = []
+    for tid in targets {
+        let config = project.config().target_config(tid)
+        plans.push(bridge_langs.prepare_target_plan(tid, full, config)?)
+    }
+    plans
+}
+
+// ---------------------------------------------------------------------------
+// `bridge preview`
+// ---------------------------------------------------------------------------
+
+priv fn preview_one_target(
+    plan: bridge_langs.TargetPlan,
+    project: bridge_build.Project,
+    host: bridge_build.Target,
+) -> PreviewTargetSummary fails { bridge_core.Problem } {
+    let abi = bridge_build.native_interface_for_target(project, plan.selected, plan.info.library_kind, host)?
+    let rendered = bridge_langs.render_target_plan(plan, abi)?
+
+    let files: Vec<FileSummary> = [
+        FileSummary { path: f.path.clone(), bytes: f.bytes.len() }
+        for f in rendered.files
+    ]
+    files.sort_by { a, b => std.text.cmp(a.path, b.path) }
+
+    let sigs = rendered.signatures.clone()
+    sigs.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
+
+    PreviewTargetSummary {
+        target: bridge_core.TargetId.as_str(plan.info.id),
+        display_name: plan.info.display_name.clone(),
+        library_kind: library_kind_str(plan.info.library_kind),
+        signatures: sigs,
+        files,
+        deferred: rendered.deferred.clone(),
+        examples: rendered.examples.clone(),
+        preview: rendered.preview.clone(),
+    }
+}
+
+priv fn render_preview_human(resp: PreviewResponse) -> str {
+    let lines: Vec<str> = ["Package: ${resp.package}"]
+    let caps = if resp.capabilities.is_empty() { "none" } else { std.text.join(resp.capabilities, ", ") }
+    lines.push("Capabilities: $caps")
+    for t in resp.targets {
+        lines.push("")
+        lines.push("=== Target: ${t.target} (${t.display_name}, ${t.library_kind}) ===")
+        lines.push("Signatures (${t.signatures.len()}):")
+        for sig in t.signatures {
+            lines.push("  ${sig.origin} -> ${sig.name}: ${sig.signature}")
+        }
+        lines.push("Files (${t.files.len()}):")
+        for f in t.files {
+            lines.push("  ${f.path} (${f.bytes} bytes)")
+        }
+        if !t.deferred.is_empty() {
+            lines.push("Deferred validation rules (${t.deferred.len()}):")
+            for r in t.deferred {
+                lines.push("  ${r.origin}: ${r.rule} (validated in Blood)")
+            }
+        }
+        if !t.examples.is_empty() {
+            lines.push("Examples (${t.examples.len()}):")
+            for ex in t.examples {
+                lines.push("  ${ex.origin}: ${ex.code}")
+            }
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn cmd_preview(req: bridge_build.CliRequest) -> i32
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    if req.explain is .Some(origin) {
+        return cmd_preview_explain(req, origin)
+    }
+    let resp = run_preview(req) catch {
+        problem => return emit_problem("preview", req.json, problem)
+    }
+    if req.json {
+        write_stdout(std.json.encode(resp))
+    } else {
+        write_stdout(render_preview_human(resp))
+    }
+    0
+}
+
+priv fn run_preview(req: bridge_build.CliRequest) -> PreviewResponse
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let project = bridge_build.open_project(req)?
+    defer project.close()
+    let targets = resolve_targets(req, project)?
+    let plans = prepare_target_plans(targets, project)?
+    let host = bridge_build.host_target(project.work)?
+    let summaries: Vec<PreviewTargetSummary> = []
+    for plan in plans {
+        summaries.push(preview_one_target(plan, project, host)?)
+    }
+    let caps = project.description().capabilities.clone()
+    caps.sort()
+    PreviewResponse {
+        package: project.package_name(),
+        capabilities: caps,
+        targets: summaries,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `bridge generate`
+// ---------------------------------------------------------------------------
+
+priv fn get_or_build_library(
+    project: bridge_build.Project,
+    selected: bridge_core.Description,
+    kind: bridge_build.Library,
+    mut cache: Vec<CachedLibrary>,
+) -> bridge_build.BuiltLibrary
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let api_hash = bridge_build.native_api_hash(selected)
+    for item in cache {
+        if item.kind == kind && item.api_hash == api_hash && item.selected == selected {
+            return item.built.clone()
+        }
+    }
+    let built = bridge_build.build_library(project, selected, kind)?
+    cache.push(CachedLibrary {
+        kind,
+        api_hash,
+        selected: selected.clone(),
+        built: built.clone(),
+    })
+    built
+}
+
+priv fn generate_one_target(
+    plan: bridge_langs.TargetPlan,
+    req: bridge_build.CliRequest,
+    project: bridge_build.Project,
+    mut cache: Vec<CachedLibrary>,
+) -> GenerateTargetSummary
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let built = get_or_build_library(project, plan.selected, plan.info.library_kind, mut cache)?
+    let gen = bridge_langs.pack_target_plan(project, plan, built)?
+    let out_dir = resolve_target_out(req, project, plan.config, plan.info)
+    ensure_parent_dir(out_dir)?
+    let published = bridge_build.publish_output(out_dir, move gen)?
+
+    let source_count: u64 = 0
+    let artifact_count: u64 = 0
+    for f in published.inventory.files {
+        if f.target.is_empty() { source_count += 1 } else { artifact_count += 1 }
+    }
+    GenerateTargetSummary {
+        target: bridge_core.TargetId.as_str(plan.info.id),
+        display_name: plan.info.display_name.clone(),
+        library_kind: library_kind_str(plan.info.library_kind),
+        output: published.root.clone(),
+        generation_key: published.generation_key.clone(),
+        source_files: source_count,
+        artifacts: artifact_count,
+        total_files: published.inventory.files.len(),
+        install_hint: plan.info.install_hint.clone(),
+    }
+}
+
+priv fn render_generate_human(resp: GenerateResponse) -> str {
+    let lines: Vec<str> = ["Generated SDKs for package '${resp.package}':"]
+    for t in resp.targets {
+        lines.push("  [${t.target}] ${t.output}")
+        lines.push("    files: ${t.source_files} source, ${t.artifacts} native (${t.total_files} total, ${t.library_kind})")
+        lines.push("    install: ${t.install_hint}")
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn cmd_generate(req: bridge_build.CliRequest) -> i32
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let resp = run_generate(req) catch {
+        problem => return emit_problem("generate", req.json, problem)
+    }
+    if req.json {
+        write_stdout(std.json.encode(resp))
+    } else {
+        write_stdout(render_generate_human(resp))
+    }
+    0
+}
+
+priv fn run_generate(req: bridge_build.CliRequest) -> GenerateResponse
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let project = bridge_build.open_project(req)?
+    defer project.close()
+    let targets = resolve_targets(req, project)?
+    // Prepare and validate every requested target before compiling any native library.
+    let plans = prepare_target_plans(targets, project)?
+    let cache: Vec<CachedLibrary> = []
+    let summaries: Vec<GenerateTargetSummary> = []
+    for plan in plans {
+        summaries.push(generate_one_target(plan, req, project, mut cache)?)
+    }
+    GenerateResponse {
+        package: project.package_name(),
+        targets: summaries,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `bridge check`
+// ---------------------------------------------------------------------------
+
+priv fn missing_output_summary(tid: bridge_core.TargetId, out_dir: str, api_diff: bool) -> CheckTargetSummary {
+    let code = if api_diff { "missing_baseline" } else { "missing_output" }
+    let msg = if api_diff {
+        "No SDK baseline is available for comparison."
+    } else {
+        "No SDK has been generated at this destination."
+    }
+    CheckTargetSummary {
+        target: bridge_core.TargetId.as_str(tid),
+        output: out_dir.clone(),
+        status: 1,
+        stale: true,
+        diagnostics: [bridge_core.Diagnostic {
+            code,
+            location: "--out",
+            message: msg,
+            fix: "Run bridge generate --target ${bridge_core.TargetId.as_str(tid)} and repeat check.",
+        }],
+    }
+}
+
+priv fn check_one_target(
+    plan: bridge_langs.TargetPlan,
+    req: bridge_build.CliRequest,
+    project: bridge_build.Project,
+    host: bridge_build.Target,
+) -> CheckTargetSummary
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let abi = bridge_build.native_interface_for_target(project, plan.selected, plan.info.library_kind, host)?
+    let expected = bridge_langs.pack_target_plan_check(project, plan, abi)?
+    let out_dir = resolve_target_out(req, project, plan.config, plan.info)
+
+    let parent = std.path.parent(out_dir) ?? ""
+    if !parent.is_empty() && !((try std.sys.Fs.exists(parent)) is .Ok(true)) {
+        return missing_output_summary(plan.info.id, out_dir, req.api_diff)
+    }
+
+    let checked = bridge_build.check_output(out_dir, expected, req.api_diff)?
+    let api_diff: Option<ApiDiffSummary> = if req.api_diff {
+        compute_api_diff_for_target(out_dir, expected, checked.report.changes)
+    } else {
+        .None
+    }
+    CheckTargetSummary {
+        target: bridge_core.TargetId.as_str(plan.info.id),
+        output: out_dir,
+        status: checked.status,
+        stale: checked.stale,
+        diagnostics: checked.report.diagnostics.clone(),
+        changes: checked.report.changes.clone(),
+        api_diff,
+    }
+}
+
+priv fn worst_status(a: u8, b: u8) -> u8 {
+    if a == 2 || b == 2 { 2 } else if a == 1 || b == 1 { 1 } else { 0 }
+}
+
+priv fn render_check_human(resp: CheckResponse) -> str {
+    let lines: Vec<str> = []
+    for t in resp.targets {
+        let label = if t.status == 0 { "OK" } else if t.status == 1 { "STALE" } else { "ERROR" }
+        lines.push("[${t.target}] $label  ${t.output}")
+        for d in t.diagnostics {
+            lines.push("  ${d.location} [${d.code}] ${d.message} ${d.fix}")
+        }
+        if t.api_diff is .Some(diff) {
+            for line in render_api_diff_human(diff) {
+                lines.push(line.clone())
+            }
+        } else {
+            for c in t.changes {
+                let before = c.before.clone() ?? "(absent)"
+                let after = c.after.clone() ?? "(absent)"
+                lines.push("  ${c.origin} (${c.kind}) $before -> $after")
+            }
+        }
+    }
+    if lines.is_empty() { lines.push("OK") }
+    std.text.join(lines, "\n")
+}
+
+priv fn cmd_check(req: bridge_build.CliRequest) -> i32
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let resp = run_check(req) catch {
+        problem => return emit_problem("check", req.json, problem)
+    }
+    if req.json {
+        write_stdout(std.json.encode(resp))
+    } else if resp.status == 0 {
+        write_stdout(render_check_human(resp))
+    } else {
+        write_stderr(render_check_human(resp))
+    }
+    resp.status.to_i32()
+}
+
+priv fn run_check(req: bridge_build.CliRequest) -> CheckResponse
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let project = bridge_build.open_project(req)?
+    defer project.close()
+    let targets = resolve_targets(req, project)?
+    let plans = prepare_target_plans(targets, project)?
+    let host = bridge_build.host_target(project.work)?
+    let summaries: Vec<CheckTargetSummary> = []
+    let overall: u8 = 0
+    for plan in plans {
+        let summary = check_one_target(plan, req, project, host)?
+        overall = worst_status(overall, summary.status)
+        summaries.push(summary)
+    }
+    CheckResponse {
+        status: overall,
+        package: project.package_name(),
+        targets: summaries,
+    }
+}

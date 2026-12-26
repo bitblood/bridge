@@ -1,0 +1,561 @@
+namespace bridge
+
+// ---------------------------------------------------------------------------
+// Unit and end-to-end tests for `bridge check --api-diff`
+// ---------------------------------------------------------------------------
+
+priv fn sample_api_snapshot() -> ApiSurfaceSnapshot {
+    let add_op = bridge_core.Operation {
+        origin: "demo.add",
+        params: [
+            bridge_core.Field { name: "a", ty: "i64" },
+            bridge_core.Field { name: "b", ty: "i64" },
+        ],
+        result: "i64",
+        doc: "Add two numbers.",
+    }
+    let profile_op = bridge_core.Operation {
+        origin: "demo.describe",
+        params: [bridge_core.Field { name: "user", ty: "demo.User" }],
+        result: "str",
+        failures: ["demo.DemoError"],
+        doc: "Describe a user.",
+    }
+    let user_val = bridge_core.Value {
+        origin: "demo.User",
+        kind: .Record,
+        fields: [
+            bridge_core.Field { name: "name", ty: "str", doc: "Display name." },
+            bridge_core.Field { name: "age", ty: "u8" },
+        ],
+        doc: "A user record.",
+    }
+    let status_val = bridge_core.Value {
+        origin: "demo.Status",
+        kind: .Enum,
+        plain: true,
+        variants: [
+            bridge_core.Variant { name: "Active", fields: [], positional: false, doc: "" },
+            bridge_core.Variant { name: "Inactive", fields: [], positional: false, doc: "" },
+        ],
+    }
+    let desc = bridge_core.Description {
+        versions: bridge_core.versions(),
+        package: "demo",
+        version: "0.1.0",
+        entries: [
+            bridge_core.Declaration {
+                origin: "demo.add",
+                kind: .Function,
+                operations: [add_op],
+            },
+            bridge_core.Declaration {
+                origin: "demo.describe",
+                kind: .Function,
+                operations: [profile_op],
+            },
+        ],
+        values: [user_val, status_val],
+        sources: [
+            bridge_core.Source { origin: "demo.add", doc: "Add two numbers." },
+            bridge_core.Source { origin: "demo.User", doc: "A user record." },
+            bridge_core.Source { origin: "demo.User.name", doc: "Display name." },
+        ],
+    }
+    ApiSurfaceSnapshot {
+        description: desc,
+        signatures: [
+            bridge_core.Signature {
+                origin: "demo.add",
+                name: "add",
+                signature: "def add(a: int, b: int) -> int",
+                docs: "Add two numbers.",
+            },
+            bridge_core.Signature {
+                origin: "demo.describe",
+                name: "describe",
+                signature: "def describe(user: User) -> str",
+                docs: "Describe a user.",
+            },
+        ],
+    }
+}
+
+priv fn has_diff_change(items: Vec<ApiDiffChange>, category: str, origin: str) -> bool {
+    for item in items {
+        if item.category == category && item.origin == origin { return true }
+    }
+    false
+}
+
+test "api_diff clean snapshot reports zero changes" {
+    let base = sample_api_snapshot()
+    let diff = diff_api_surfaces(base, base, [])
+    assert diff.counts.total == 0
+    assert diff.breaking.is_empty()
+    assert diff.review.is_empty()
+    assert diff.additive.is_empty()
+    assert diff.docs.is_empty()
+    let lines = render_api_diff_human(diff)
+    assert std.text.join(lines, "\n").contains("no public API changes")
+}
+
+test "api_diff classifies breaking changes: export removed, field renamed, required argument changed" {
+    let before = sample_api_snapshot()
+    let after = sample_api_snapshot()
+
+    // 1. Remove export `demo.describe`
+    after.description.entries = [after.description.entries[0].clone()]
+    after.signatures = [after.signatures[0].clone()]
+
+    // 2. Rename field `name` -> `full_name` on `demo.User`
+    after.description.values[0].fields[0].name = "full_name"
+
+    // 3. Change required argument `a` on `demo.add` from i64 to str
+    after.description.entries[0].operations[0].params[0].ty = "str"
+
+    let diff = diff_api_surfaces(before, after, [])
+    assert diff.counts.breaking == 3
+    assert diff.counts.review == 0
+    assert diff.counts.additive == 0
+    assert has_diff_change(diff.breaking, "export_removed", "demo.describe")
+    assert has_diff_change(diff.breaking, "field_renamed", "demo.User")
+    assert has_diff_change(diff.breaking, "param_type_changed", "demo.add")
+
+    let renamed = for c in diff.breaking {
+        if c.category == "field_renamed" { break c.subject.clone() }
+    } else { "" }
+    assert renamed == "name -> full_name"
+
+    let human = std.text.join(render_api_diff_human(diff), "\n")
+    assert human.contains("Breaking (3):")
+    assert human.contains("export_removed")
+    assert human.contains("field_renamed")
+    assert human.contains("param_type_changed")
+}
+
+test "api_diff classifies additive operation and doc-only edits separately" {
+    // 1. Adding an operation is additive
+    let before = sample_api_snapshot()
+    let after_add = sample_api_snapshot()
+    after_add.description.entries.push(bridge_core.Declaration {
+        origin: "demo.multiply",
+        kind: .Function,
+        operations: [bridge_core.Operation {
+            origin: "demo.multiply",
+            params: [
+                bridge_core.Field { name: "a", ty: "i64" },
+                bridge_core.Field { name: "b", ty: "i64" },
+            ],
+            result: "i64",
+        }],
+    })
+    let add_diff = diff_api_surfaces(before, after_add, [])
+    assert add_diff.counts.breaking == 0
+    assert add_diff.counts.review == 0
+    assert add_diff.counts.additive == 1
+    assert add_diff.counts.docs == 0
+    assert has_diff_change(add_diff.additive, "operation_added", "demo.multiply")
+
+    // 2. Editing only documentation (even when duplicated in op.doc + source.doc + sig.docs)
+    let after_doc = sample_api_snapshot()
+    after_doc.description.entries[0].operations[0].doc = "Sum two 64-bit integers."
+    after_doc.description.sources[0].doc = "Sum two 64-bit integers."
+    after_doc.signatures[0].docs = "Sum two 64-bit integers."
+    let raw_doc: Vec<bridge_build.Change> = [bridge_build.Change {
+        origin: "demo.add",
+        kind: "documentation",
+        before: .Some("Add two numbers."),
+        after: .Some("Sum two 64-bit integers."),
+    }]
+    let doc_diff = diff_api_surfaces(before, after_doc, raw_doc)
+    assert doc_diff.counts.breaking == 0
+    assert doc_diff.counts.review == 0
+    assert doc_diff.counts.additive == 0
+    assert doc_diff.counts.docs == 1
+    assert has_diff_change(doc_diff.docs, "docs_changed", "demo.add")
+    let human = std.text.join(render_api_diff_human(doc_diff), "\n")
+    assert human.contains("Non-breaking / docs (1):")
+    assert !human.contains("Breaking")
+}
+
+test "api_diff marks uncertain and ambiguous changes for review with reasons" {
+    let before = sample_api_snapshot()
+    let after = sample_api_snapshot()
+
+    // 1. Enum variant added (uncertain: breaks exhaustive matchers, safe for open matchers)
+    after.description.values[1].variants.push(bridge_core.Variant {
+        name: "Suspended",
+        fields: [],
+        positional: false,
+        doc: "",
+    })
+    // 2. Validation / deferred rule changed (uncertain: stricter breaks, looser is compatible)
+    after.deferred.push(bridge_core.DeferredRule {
+        origin: "demo.User.age",
+        rule: "min(18)",
+    })
+    // 3. Unclassified raw change fallback (ambiguous surface drift)
+    let raw: Vec<bridge_build.Change> = [bridge_build.Change {
+        origin: "demo.opaque_wire",
+        kind: "changed",
+        before: .Some("v1"),
+        after: .Some("v2"),
+    }]
+
+    let diff = diff_api_surfaces(before, after, raw)
+    assert diff.counts.breaking == 0
+    assert diff.counts.review == 3
+    assert has_diff_change(diff.review, "variant_added", "demo.Status")
+    assert has_diff_change(diff.review, "deferred_rule_changed", "demo.User.age")
+    assert has_diff_change(diff.review, "unclassified_change", "demo.opaque_wire")
+    for item in diff.review {
+        assert !item.review_reason.is_empty()
+    }
+    let human = std.text.join(render_api_diff_human(diff), "\n")
+    assert human.contains("Needs review (3):")
+    assert human.contains("[review:")
+}
+
+test "api_diff end-to-end bridge check --api-diff across all impact groups and exit codes" {
+    provide { std.sys.Host } {
+        run_api_diff_e2e_test()
+    }
+}
+
+priv fn create_api_diff_project(prefix: str, src: str, toml: str) -> str
+        needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let base = std.sys.temp_dir()
+    let (pid, nonce) = std.sys.Fs.temp_seed(prefix)
+    let root = std.path.join(base, "$prefix-$pid-$nonce")
+    std.sys.Fs.make_dir_all(root)?
+    std.sys.write_text(std.path.join(root, "package.blood"), "Package { name: \"api_calc\" }\n")?
+    std.sys.write_text(std.path.join(root, "calc.blood"), src)?
+    std.sys.write_text(std.path.join(root, "bridge.toml"), toml)?
+    root
+}
+
+priv fn run_api_diff_e2e_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let base_src = """
+namespace api_calc
+
+/// User profile record.
+pub struct Profile {
+    pub name: str
+    pub age: u8
+}
+
+pub enum Status {
+    Active
+    Inactive
+}
+
+/// Add two integers.
+pub fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+pub fn describe_profile(p: Profile) -> str {
+    p.name.clone()
+}
+
+pub fn status_label(s: Status) -> str {
+    match s {
+        .Active => "active"
+        .Inactive => "inactive"
+    }
+}
+"""
+    let base_toml = """
+exports = ["api_calc.add", "api_calc.describe_profile", "api_calc.status_label"]
+
+[targets.python]
+package = "api_calc"
+models = "native"
+formatter = "none"
+"""
+    let root = create_api_diff_project("bridge-api-diff", base_src, base_toml) catch {
+        _ => { assert false; return }
+    }
+    defer remove_dir_quiet(root)
+    let out_dir = std.path.join(root, "sdk-out")
+    let src_path = std.path.join(root, "calc.blood")
+    let toml_path = std.path.join(root, "bridge.toml")
+
+    // Exit code 2: invalid command usage (`--api-diff` on non-check)
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["preview", "--api-diff", "--target", "python"], root)
+        assert code == 2
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err.contains("api_diff_command")
+    }
+
+    // Exit code 1: missing baseline before generate
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["check", "--api-diff", "--target", "python", "--out", out_dir.clone()], root)
+        assert code == 1
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err.contains("missing_baseline")
+    }
+
+    // Publish baseline SDK once
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["generate", "--target", "python", "--out", out_dir.clone()], root)
+        assert code == 0
+    }
+
+    // Exit code 0: clean check --api-diff (human + json)
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["check", "--api-diff", "--target", "python", "--out", out_dir.clone(), "--json"], root)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let resp = std.json.decode<CheckResponse>(out) catch { _ => { assert false; return } }
+        assert resp.status == 0
+        let .Some(diff) = resp.targets[0].api_diff else { assert false; return }
+        assert diff.counts.total == 0
+    }
+
+    verify_e2e_docs_only(root, out_dir, src_path, base_src)
+    verify_e2e_additive(root, out_dir, src_path, toml_path, base_src)
+    verify_e2e_review(root, out_dir, src_path, toml_path, base_toml)
+    verify_e2e_breaking(root, out_dir, src_path, toml_path)
+}
+
+priv fn verify_e2e_docs_only(root: str, out_dir: str, src_path: str, base_src: str)
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let doc_src = base_src.replace("/// Add two integers.", "/// Sum two signed 64-bit integers.")
+    std.sys.write_text(src_path, doc_src) catch { _ => { assert false; return } }
+
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["check", "--api-diff", "--target", "python", "--out", out_dir.clone()], root)
+        assert code == 1
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err.contains("Non-breaking / docs")
+        assert err.contains("docs_changed")
+        assert !err.contains("Breaking")
+    }
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["check", "--api-diff", "--target", "python", "--out", out_dir.clone(), "--json"], root)
+        assert code == 1
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let resp = std.json.decode<CheckResponse>(out) catch { _ => { assert false; return } }
+        let .Some(diff) = resp.targets[0].api_diff else { assert false; return }
+        assert diff.counts.breaking == 0
+        assert diff.counts.review == 0
+        assert diff.counts.additive == 0
+        assert diff.counts.docs >= 1
+        assert has_diff_change(diff.docs, "docs_changed", "api_calc.add")
+    }
+}
+
+priv fn verify_e2e_additive(root: str, out_dir: str, src_path: str, toml_path: str, base_src: str)
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let add_src = "$base_src\npub fn multiply(a: i64, b: i64) -> i64 {\n    a * b\n}\n"
+    let add_toml = """
+exports = ["api_calc.add", "api_calc.describe_profile", "api_calc.status_label", "api_calc.multiply"]
+
+[targets.python]
+package = "api_calc"
+models = "native"
+formatter = "none"
+"""
+    std.sys.write_text(src_path, add_src) catch { _ => { assert false; return } }
+    std.sys.write_text(toml_path, add_toml) catch { _ => { assert false; return } }
+
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["check", "--api-diff", "--target", "python", "--out", out_dir.clone()], root)
+        assert code == 1
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err.contains("Additive")
+        assert err.contains("operation_added")
+        assert err.contains("api_calc.multiply")
+    }
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["check", "--api-diff", "--target", "python", "--out", out_dir.clone(), "--json"], root)
+        assert code == 1
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let resp = std.json.decode<CheckResponse>(out) catch { _ => { assert false; return } }
+        let .Some(diff) = resp.targets[0].api_diff else { assert false; return }
+        assert diff.counts.breaking == 0
+        assert diff.counts.additive == 1
+        assert has_diff_change(diff.additive, "operation_added", "api_calc.multiply")
+    }
+}
+
+priv fn verify_e2e_review(root: str, out_dir: str, src_path: str, toml_path: str, base_toml: str)
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let review_src = """
+namespace api_calc
+
+/// User profile record.
+pub struct Profile {
+    pub name: str
+    pub age: u8
+}
+
+pub enum Status {
+    Active
+    Inactive
+    Suspended
+}
+
+/// Add two integers.
+pub fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+pub fn describe_profile(p: Profile) -> str {
+    p.name.clone()
+}
+
+pub fn status_label(s: Status) -> str {
+    match s {
+        .Active => "active"
+        .Inactive => "inactive"
+        .Suspended => "suspended"
+    }
+}
+"""
+    std.sys.write_text(src_path, review_src) catch { _ => { assert false; return } }
+    std.sys.write_text(toml_path, base_toml) catch { _ => { assert false; return } }
+
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["check", "--api-diff", "--target", "python", "--out", out_dir.clone()], root)
+        assert code == 1
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err.contains("Needs review")
+        assert err.contains("variant_added")
+        assert err.contains("[review:")
+    }
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["check", "--api-diff", "--target", "python", "--out", out_dir.clone(), "--json"], root)
+        assert code == 1
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let resp = std.json.decode<CheckResponse>(out) catch { _ => { assert false; return } }
+        let .Some(diff) = resp.targets[0].api_diff else { assert false; return }
+        assert diff.counts.breaking == 0
+        assert diff.counts.review >= 1
+        assert has_diff_change(diff.review, "variant_added", "api_calc.Status")
+    }
+}
+
+priv fn verify_e2e_breaking(root: str, out_dir: str, src_path: str, toml_path: str)
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    // Breaking: remove `status_label` export, rename `Profile.name` -> `Profile.full_name`,
+    // and change required argument `a` on `add` from `i64` to `str`.
+    let breaking_src = """
+namespace api_calc
+
+/// User profile record.
+pub struct Profile {
+    pub full_name: str
+    pub age: u8
+}
+
+/// Add two integers.
+pub fn add(a: str, b: i64) -> i64 {
+    a.len().to_i64() + b
+}
+
+pub fn describe_profile(p: Profile) -> str {
+    p.full_name.clone()
+}
+"""
+    let breaking_toml = """
+exports = ["api_calc.add", "api_calc.describe_profile"]
+
+[targets.python]
+package = "api_calc"
+models = "native"
+formatter = "none"
+"""
+    std.sys.write_text(src_path, breaking_src) catch { _ => { assert false; return } }
+    std.sys.write_text(toml_path, breaking_toml) catch { _ => { assert false; return } }
+
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["check", "--api-diff", "--target", "python", "--out", out_dir.clone()], root)
+        assert code == 1
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err.contains("Breaking")
+        assert err.contains("export_removed")
+        assert err.contains("field_renamed")
+        assert err.contains("param_type_changed")
+    }
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["check", "--api-diff", "--target", "python", "--out", out_dir.clone(), "--json"], root)
+        assert code == 1
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let resp = std.json.decode<CheckResponse>(out) catch { _ => { assert false; return } }
+        assert resp.status == 1
+        let .Some(diff) = resp.targets[0].api_diff else { assert false; return }
+        assert diff.counts.breaking >= 3
+        assert has_diff_change(diff.breaking, "export_removed", "api_calc.status_label")
+        assert has_diff_change(diff.breaking, "field_renamed", "api_calc.Profile")
+        assert has_diff_change(diff.breaking, "param_type_changed", "api_calc.add")
+    }
+}
+
+test "api_diff suppresses synthetic #async companion and docs_changed noise for newly added operation" {
+    let before = sample_api_snapshot()
+    let after = sample_api_snapshot()
+
+    // Add brand-new operation with docs in op.doc, sources, and raw_changes + Python `#async` companion
+    after.description.entries.push(bridge_core.Declaration {
+        origin: "demo.multiply",
+        kind: .Function,
+        operations: [bridge_core.Operation {
+            origin: "demo.multiply",
+            params: [
+                bridge_core.Field { name: "a", ty: "i64" },
+                bridge_core.Field { name: "b", ty: "i64" },
+            ],
+            result: "i64",
+            doc: "Multiply two numbers.",
+        }],
+    })
+    after.description.sources.push(bridge_core.Source {
+        origin: "demo.multiply",
+        doc: "Multiply two numbers.",
+    })
+    after.signatures.push(bridge_core.Signature {
+        origin: "demo.multiply",
+        name: "multiply",
+        signature: "def multiply(a: int, b: int) -> int",
+        docs: "Multiply two numbers.",
+    })
+    after.signatures.push(bridge_core.Signature {
+        origin: "demo.multiply#async",
+        name: "multiply_async",
+        signature: "async def multiply_async(a: int, b: int) -> int",
+        docs: "Multiply two numbers.",
+    })
+    let raw: Vec<bridge_build.Change> = [
+        bridge_build.Change {
+            origin: "demo.multiply",
+            kind: "added",
+            after: .Some("def multiply(a: int, b: int) -> int"),
+        },
+        bridge_build.Change {
+            origin: "demo.multiply#async",
+            kind: "added",
+            after: .Some("async def multiply_async(a: int, b: int) -> int"),
+        },
+        bridge_build.Change {
+            origin: "demo.multiply",
+            kind: "documentation",
+            after: .Some("Multiply two numbers."),
+        },
+        bridge_build.Change {
+            origin: "demo.multiply#async",
+            kind: "documentation",
+            after: .Some("Multiply two numbers."),
+        },
+    ]
+
+    let diff = diff_api_surfaces(before, after, raw)
+    assert diff.counts.breaking == 0
+    assert diff.counts.review == 0
+    assert diff.counts.additive == 1
+    assert diff.counts.docs == 0
+    assert has_diff_change(diff.additive, "operation_added", "demo.multiply")
+}

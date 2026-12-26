@@ -1,0 +1,745 @@
+namespace bridge
+
+// ---------------------------------------------------------------------------
+// `bridge test`: opt-in consumer test runner for authored JSON cases across
+// Python, Node, and Go. Completely separate from `preview` and `check`.
+// ---------------------------------------------------------------------------
+
+priv const TEST_RESULTS_MARKER: str = "BRIDGE_TEST_RESULTS:"
+
+@derive(std.Json, std.Eq)
+priv struct TestCaseResult {
+    id: str
+    operation: str
+    passed: bool
+    expected: str
+    actual: str
+    detail: str = ""
+}
+
+@derive(std.Json, std.Eq)
+priv struct TestTargetSummary {
+    target: str
+    display_name: str
+    status: str
+    passed: u64 = 0
+    failed: u64 = 0
+    total: u64 = 0
+    detail: str = ""
+    remedy: str = ""
+    cases: Vec<TestCaseResult> = []
+}
+
+@derive(std.Json, std.Eq)
+priv struct TestResponse {
+    version: u32 = 1
+    command: str = "test"
+    status: u8 = 0
+    package: str
+    cases_file: str
+    passed_targets: u64 = 0
+    failed_targets: u64 = 0
+    missing_targets: u64 = 0
+    targets: Vec<TestTargetSummary>
+}
+
+priv struct AuthoredExpectError {
+    variant: str
+    fields_json: str
+}
+
+priv enum AuthoredExpect {
+    Ok { value_json: str }
+    Error { err: AuthoredExpectError }
+}
+
+priv struct AuthoredCase {
+    id: str
+    operation: str
+    args_json: str
+    expect: AuthoredExpect
+}
+
+priv struct ResolvedCase {
+    authored: AuthoredCase
+    op: bridge_core.Operation
+}
+
+// ---------------------------------------------------------------------------
+// CLI entrypoint & report rendering
+// ---------------------------------------------------------------------------
+
+priv fn cmd_test(req: bridge_build.CliRequest) -> i32
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let path_env = std.sys.Env.var_non_empty("PATH") ?? ""
+    let resp = run_test_with_path(req, path_env) catch {
+        problem => return emit_problem("test", req.json, problem)
+    }
+    if req.json {
+        write_stdout(std.json.encode(resp))
+    } else if resp.status == 0 {
+        write_stdout(render_test_human(resp))
+    } else {
+        write_stderr(render_test_human(resp))
+    }
+    resp.status.to_i32()
+}
+
+priv fn render_test_human(resp: TestResponse) -> str {
+    let lines: Vec<str> = [
+        "Consumer tests for package '${resp.package}' (${resp.cases_file}):",
+        "Targets: ${resp.passed_targets} passed, ${resp.failed_targets} failed, ${resp.missing_targets} missing",
+    ]
+    for t in resp.targets {
+        let badge = match t.status {
+            "passed" => "PASSED"
+            "missing" => "MISSING"
+            _ => "FAILED"
+        }
+        lines.push("")
+        if t.status == "missing" {
+            lines.push("[${t.target}] $badge (${t.display_name}): ${t.detail}")
+            if !t.remedy.is_empty() {
+                lines.push("  remedy: ${t.remedy}")
+            }
+            continue
+        }
+        lines.push("[${t.target}] $badge (${t.passed}/${t.total} passed)")
+        if !t.detail.is_empty() {
+            lines.push("  detail: ${t.detail}")
+        }
+        for c in t.cases {
+            let mark = if c.passed { "PASS" } else { "FAIL" }
+            lines.push("  [$mark] ${c.id} (${c.operation})")
+            if !c.passed {
+                lines.push("    expected: ${c.expected}")
+                lines.push("    actual:   ${c.actual}")
+                if !c.detail.is_empty() {
+                    lines.push("    detail:   ${c.detail}")
+                }
+            }
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+// ---------------------------------------------------------------------------
+// Cases file loading & lossless JSON parsing
+// ---------------------------------------------------------------------------
+
+priv struct RunnerPaths {
+    bin: str
+    path_env: str
+    work_dir: str
+    sdk_dir: str
+}
+
+priv fn resolve_cases_path(req: bridge_build.CliRequest) -> str
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    if req.cases_file is .Some(raw) {
+        let p = if std.path.is_abs(raw) {
+            std.path.normalize(raw)
+        } else {
+            std.path.normalize(std.path.join(req.project_dir, raw))
+        }
+        if !((try std.sys.Fs.exists(p)) is .Ok(true)) {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "missing_cases", location: p,
+                message: "Cases file '$raw' does not exist.",
+                fix: "Pass an existing JSON cases file with --cases <file>.",
+            })
+        }
+        return p
+    }
+    let fallback = std.path.normalize(std.path.join(req.project_dir, "bridge.cases.json"))
+    if (try std.sys.Fs.exists(fallback)) is .Ok(true) {
+        return fallback
+    }
+    fail bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: "missing_cases", location: "--cases",
+        message: "No consumer test cases file was provided and bridge.cases.json was not found.",
+        fix: "Pass --cases <file> with a JSON array of test cases.",
+    })
+}
+
+priv fn parse_authored_cases(raw_json: str, location: str) -> Vec<AuthoredCase>
+        fails { bridge_core.Problem } {
+    let root = std.json.Value.parse(raw_json) catch {
+        err => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_cases", location: location.clone(),
+            message: "Could not parse cases JSON: ${err.format()}",
+            fix: "Provide valid JSON containing an array of test cases.",
+        })
+    }
+    let arr_val: view std.json.Value = if root.is_array() {
+        root
+    } else if root.is_object() {
+        let .Some(inner) = root.get_view("cases") else {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "invalid_cases", location: location.clone(),
+                message: "Cases JSON object must contain a 'cases' array.",
+                fix: "Use a top-level JSON array [...] or {\"cases\": [...]}.",
+            })
+        }
+        if !inner.is_array() {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "invalid_cases", location: location.clone(),
+                message: "Field 'cases' must be a JSON array.",
+                fix: "Use a top-level JSON array [...] or {\"cases\": [...]}.",
+            })
+        }
+        inner
+    } else {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_cases", location: location.clone(),
+            message: "Cases JSON root must be an array or an object with a 'cases' array.",
+            fix: "Use a top-level JSON array [...] or {\"cases\": [...]}.",
+        })
+    }
+    if arr_val.len() == 0 {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "empty_cases", location: location.clone(),
+            message: "Cases file contains zero test cases.",
+            fix: "Add at least one test case with id, operation, args, and expect.",
+        })
+    }
+    let out: Vec<AuthoredCase> = []
+    let seen_ids: Vec<str> = []
+    for i in 0..arr_val.len() {
+        let .Some(elem) = arr_val.at_view(i) else { continue }
+        let parsed = parse_one_authored_case(elem, location, i)?
+        if seen_ids.contains(parsed.id) {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "duplicate_case_id", location: "$location[$i]",
+                message: "Duplicate test case id '${parsed.id}'.",
+                fix: "Give every test case a unique 'id'.",
+            })
+        }
+        seen_ids.push(parsed.id.clone())
+        out.push(parsed)
+    }
+    out
+}
+
+priv fn parse_one_authored_case(obj: view std.json.Value, location: str, idx: u64) -> AuthoredCase
+        fails { bridge_core.Problem } {
+    let loc = "$location[$idx]"
+    if !obj.is_object() {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_cases", location: loc,
+            message: "Each test case must be a JSON object.",
+            fix: "Use {\"id\": ..., \"operation\": ..., \"args\": {...}, \"expect\": {...}}.",
+        })
+    }
+    let id = require_case_str(obj, "id", loc)?
+    let operation = require_case_str(obj, "operation", loc)?
+    let args_json = parse_case_args_json(obj, loc)?
+    let expect = parse_case_expect(obj, loc, id)?
+    AuthoredCase { id, operation, args_json, expect }
+}
+
+priv fn require_case_str(obj: view std.json.Value, key: str, loc: str) -> str
+        fails { bridge_core.Problem } {
+    let .Some(v) = obj.get_view(key) else {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_cases", location: loc.clone(),
+            message: "Missing required string field '$key'.",
+            fix: "Add a non-empty \"$key\" string to this case.",
+        })
+    }
+    let .Some(s) = v.as_str() else {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_cases", location: loc.clone(),
+            message: "Field '$key' must be a string.",
+            fix: "Set \"$key\" to a non-empty string.",
+        })
+    }
+    if s.trim().is_empty() {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_cases", location: loc.clone(),
+            message: "Field '$key' cannot be empty.",
+            fix: "Set \"$key\" to a non-empty string.",
+        })
+    }
+    s
+}
+
+priv fn parse_case_args_json(obj: view std.json.Value, loc: str) -> str fails { bridge_core.Problem } {
+    let maybe: Option<view std.json.Value> = if obj.get_view("args") is .Some(v) {
+        .Some(v)
+    } else if obj.get_view("input") is .Some(v) {
+        .Some(v)
+    } else {
+        .None
+    }
+    let .Some(args_val) = maybe else { return "{}" }
+    if !args_val.is_object() {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_cases", location: loc.clone(),
+            message: "Field 'args' must be a JSON object.",
+            fix: "Pass operation arguments as a JSON object, e.g. {\"a\": 1, \"b\": 2}.",
+        })
+    }
+    args_val.encode()
+}
+
+priv fn parse_case_expect(obj: view std.json.Value, loc: str, case_id: str) -> AuthoredExpect
+        fails { bridge_core.Problem } {
+    let .Some(exp_view) = obj.get_view("expect") else {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_cases", location: loc.clone(),
+            message: "Case '$case_id' is missing required 'expect' object.",
+            fix: "Provide \"expect\": {\"ok\": ...} or {\"error\": {\"variant\": ...}}.",
+        })
+    }
+    if !exp_view.is_object() {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_cases", location: loc.clone(),
+            message: "Case '$case_id' field 'expect' must be a JSON object.",
+            fix: "Provide \"expect\": {\"ok\": ...} or {\"error\": {\"variant\": ...}}.",
+        })
+    }
+    let has_ok = exp_view.get_view("ok").is_some()
+    let has_err = exp_view.get_view("error").is_some()
+    if has_ok && has_err {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_cases", location: loc.clone(),
+            message: "Case '$case_id' sets both 'expect.ok' and 'expect.error'.",
+            fix: "Set exactly one of 'ok' or 'error' inside 'expect'.",
+        })
+    }
+    if exp_view.get_view("ok") is .Some(ok_val) {
+        return .Ok { value_json: ok_val.encode() }
+    }
+    let .Some(err_view) = exp_view.get_view("error") else {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_cases", location: loc.clone(),
+            message: "Case '$case_id' must set either 'expect.ok' or 'expect.error'.",
+            fix: "Provide \"expect\": {\"ok\": ...} or {\"error\": {\"variant\": ...}}.",
+        })
+    }
+    if !err_view.is_object() {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_cases", location: loc.clone(),
+            message: "Case '$case_id' field 'expect.error' must be a JSON object.",
+            fix: "Use {\"variant\": \"VariantName\", \"fields\": {...}}.",
+        })
+    }
+    let variant = require_case_str(err_view, "variant", loc)?
+    let fields_json = if err_view.get_view("fields") is .Some(fv) {
+        if !fv.is_object() {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "invalid_cases", location: loc.clone(),
+                message: "Case '$case_id' field 'expect.error.fields' must be a JSON object.",
+                fix: "Pass expected error fields as a JSON object or omit 'fields'.",
+            })
+        }
+        fv.encode()
+    } else {
+        "{}"
+    }
+    .Error { err: AuthoredExpectError { variant, fields_json } }
+}
+
+// ---------------------------------------------------------------------------
+// Operation resolution against a TargetPlan (strictly selected ops only)
+// ---------------------------------------------------------------------------
+
+priv fn collect_callable_ops(desc: bridge_core.Description) -> Vec<bridge_core.Operation> {
+    let ops: Vec<bridge_core.Operation> = []
+    for entry in desc.entries {
+        if entry.kind is .Client || entry.kind is .Callback { continue }
+        for op in entry.operations {
+            ops.push(op.clone())
+        }
+    }
+    ops
+}
+
+priv fn resolve_cases_for_plan(
+    cases: Vec<AuthoredCase>,
+    plan: bridge_langs.TargetPlan,
+    location: str,
+) -> Vec<ResolvedCase> fails { bridge_core.Problem } {
+    let ops = collect_callable_ops(plan.selected)
+    let resolved: Vec<ResolvedCase> = []
+    for c in cases {
+        let op = match_operation_for_case(c, ops, location)?
+        validate_case_required_args(c, op, location)?
+        resolved.push(ResolvedCase { authored: c.clone(), op })
+    }
+    resolved
+}
+
+priv fn validate_case_required_args(
+    c: AuthoredCase,
+    op: bridge_core.Operation,
+    location: str,
+) fails { bridge_core.Problem } {
+    let args_val = std.json.Value.parse(c.args_json) catch {
+        err => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_cases", location: location.clone(),
+            message: "Case '${c.id}' has invalid 'args' JSON: ${err.format()}",
+            fix: "Pass operation arguments as a valid JSON object.",
+        })
+    }
+    for p in op.params {
+        if !(p.fallback is .Required) { continue }
+        if args_val.get_view(p.name).is_none() {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "missing_case_arg",
+                location: location.clone(),
+                message: "Case '${c.id}' for operation '${op.origin}' is missing required argument '${p.name}' (${p.ty}).",
+                fix: "Add \"${p.name}\" to the 'args' object of case '${c.id}'.",
+            })
+        }
+    }
+}
+
+priv fn match_operation_for_case(
+    c: AuthoredCase,
+    ops: Vec<bridge_core.Operation>,
+    location: str,
+) -> bridge_core.Operation fails { bridge_core.Problem } {
+    for op in ops {
+        if op.origin == c.operation {
+            return op.clone()
+        }
+    }
+    let suffix_matches: Vec<bridge_core.Operation> = []
+    for op in ops {
+        if bridge_core.last_segment(op.origin) == c.operation {
+            suffix_matches.push(op.clone())
+        }
+    }
+    if suffix_matches.len() == 1 {
+        return suffix_matches[0].clone()
+    }
+    if suffix_matches.len() > 1 {
+        let origins = std.text.join([op.origin.clone() for op in suffix_matches], ", ")
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "ambiguous_operation", location: location.clone(),
+            message: "Case '${c.id}' operation '${c.operation}' matches multiple exported operations: $origins.",
+            fix: "Use the fully qualified Blood origin in 'operation'.",
+        })
+    }
+    fail bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: "unknown_operation", location: location.clone(),
+        message: "Case '${c.id}' references operation '${c.operation}', which is not in the selected API.",
+        fix: "Check exports/exclusions in bridge.toml or fix the 'operation' name in the cases file.",
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Top-level execution across all requested targets
+// ---------------------------------------------------------------------------
+
+priv fn run_test_with_path(req: bridge_build.CliRequest, runner_path_env: str) -> TestResponse
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let cases_path = resolve_cases_path(req)?
+    let cases_text = std.sys.Fs.read_text(cases_path) catch {
+        _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "cases_io", location: cases_path.clone(),
+            message: "Could not read cases file '$cases_path'.",
+            fix: "Check file permissions and UTF-8 encoding.",
+        })
+    }
+    let authored = parse_authored_cases(cases_text, cases_path)?
+
+    let project = bridge_build.open_project(req)?
+    defer project.close()
+    let targets = resolve_targets(req, project)?
+    let plans = prepare_target_plans(targets, project)?
+
+    // Validate all cases against every requested target plan before compiling anything.
+    let resolved_per_target: Vec<Vec<ResolvedCase>> = []
+    for plan in plans {
+        resolved_per_target.push(resolve_cases_for_plan(authored, plan, cases_path)?)
+    }
+
+    let cache: Vec<CachedLibrary> = []
+    let summaries: Vec<TestTargetSummary> = []
+    let passed_targets: u64 = 0
+    let failed_targets: u64 = 0
+    let missing_targets: u64 = 0
+
+    for i in 0..plans.len() {
+        let summary = execute_target_tests(
+            plans[i],
+            resolved_per_target[i],
+            project,
+            runner_path_env,
+            mut cache,
+        )
+        match summary.status {
+            "passed" => passed_targets += 1
+            "missing" => missing_targets += 1
+            _ => failed_targets += 1
+        }
+        summaries.push(summary)
+    }
+
+    let status: u8 = if failed_targets == 0 && missing_targets == 0 && !summaries.is_empty() {
+        0
+    } else {
+        1
+    }
+    TestResponse {
+        status,
+        package: project.package_name(),
+        cases_file: cases_path,
+        passed_targets,
+        failed_targets,
+        missing_targets,
+        targets: summaries,
+    }
+}
+
+priv fn runner_tool_name(tid: bridge_core.TargetId) -> str {
+    match tid {
+        .Python => "python3"
+        .Node => "node"
+        .Go => "go"
+    }
+}
+
+priv fn runner_missing_remedy(tid: bridge_core.TargetId) -> str {
+    match tid {
+        .Python => "Install Python 3.11+ and add python3 to PATH to run Python consumer tests."
+        .Node => "Install Node.js 24+ and add node to PATH to run Node consumer tests."
+        .Go => "Install Go 1.26+ and add go to PATH to run Go consumer tests."
+    }
+}
+
+priv fn missing_runner_summary(info: bridge_langs.TargetInfo) -> TestTargetSummary {
+    let tool = runner_tool_name(info.id)
+    TestTargetSummary {
+        target: bridge_core.TargetId.as_str(info.id),
+        display_name: info.display_name.clone(),
+        status: "missing",
+        detail: "$tool runtime not found on PATH",
+        remedy: runner_missing_remedy(info.id),
+    }
+}
+
+priv fn failed_target_summary(info: bridge_langs.TargetInfo, detail: str) -> TestTargetSummary {
+    TestTargetSummary {
+        target: bridge_core.TargetId.as_str(info.id),
+        display_name: info.display_name.clone(),
+        status: "failed",
+        detail: detail.clone(),
+    }
+}
+
+priv fn summarize_case_results(
+    info: bridge_langs.TargetInfo,
+    results: Vec<TestCaseResult>,
+) -> TestTargetSummary {
+    let passed: u64 = 0
+    let failed: u64 = 0
+    for r in results {
+        if r.passed { passed += 1 } else { failed += 1 }
+    }
+    let status = if failed == 0 && passed > 0 { "passed" } else { "failed" }
+    TestTargetSummary {
+        target: bridge_core.TargetId.as_str(info.id),
+        display_name: info.display_name.clone(),
+        status,
+        passed,
+        failed,
+        total: results.len(),
+        cases: results.clone(),
+    }
+}
+
+priv fn execute_target_tests(
+    plan: bridge_langs.TargetPlan,
+    cases: Vec<ResolvedCase>,
+    project: bridge_build.Project,
+    runner_path_env: str,
+    mut cache: Vec<CachedLibrary>,
+) -> TestTargetSummary needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tool = runner_tool_name(plan.info.id)
+    let .Some(runner_bin) = find_tool_on_path_in(tool, runner_path_env) else {
+        return missing_runner_summary(plan.info)
+    }
+
+    let built = get_or_build_library(project, plan.selected, plan.info.library_kind, mut cache) catch {
+        problem => return failed_target_summary(plan.info, first_problem_message(problem))
+    }
+    let gen = bridge_langs.pack_target_plan(project, plan, built) catch {
+        problem => return failed_target_summary(plan.info, first_problem_message(problem))
+    }
+    let sigs = gen.rendered.signatures.clone()
+    let target_name = bridge_core.TargetId.as_str(plan.info.id)
+    let sdk_root = std.path.join(project.work, "test-sdk")
+    let sdk_out = std.path.join(sdk_root, target_name)
+    std.sys.Fs.make_dir_all(sdk_root) catch {
+        std.sys.IoError { .. } => return failed_target_summary(plan.info, "Could not create test SDK directory.")
+    }
+    let published = bridge_build.publish_output(sdk_out, move gen) catch {
+        problem => return failed_target_summary(plan.info, first_problem_message(problem))
+    }
+
+    let paths = RunnerPaths {
+        bin: runner_bin,
+        path_env: runner_path_env.clone(),
+        work_dir: project.work.clone(),
+        sdk_dir: published.root.clone(),
+    }
+    let results = try {
+        match plan.settings {
+            .Python { settings } => run_python_cases(paths, plan.selected, settings, sigs, cases)?
+            .Node { settings } => run_node_cases(paths, plan.selected, settings, sigs, cases)?
+            .Go { settings } => run_go_cases(paths, plan.selected, settings, cases)?
+        }
+    } catch {
+        problem => return failed_target_summary(plan.info, first_problem_message(problem))
+    }
+    summarize_case_results(plan.info, results)
+}
+
+priv fn first_problem_message(p: bridge_core.Problem) -> str {
+    if p.diagnostics.is_empty() { return "Target test execution failed." }
+    let d = p.diagnostics[0]
+    "[${d.code}] ${d.message}"
+}
+
+// ---------------------------------------------------------------------------
+// Consumer environment & result parsing helpers
+// ---------------------------------------------------------------------------
+
+priv fn consumer_env_for_runner(runner_path_env: str, extra: Vec<str>) -> Vec<str>
+        needs { std.sys.Fs, std.sys.Env } {
+    let kept: Vec<str> = []
+    for dir in runner_path_env.split(":") {
+        if dir.is_empty() { continue }
+        let blood_bin = std.path.join(dir, "blood")
+        if (try std.sys.Fs.stat(blood_bin)) is .Ok(_) { continue }
+        kept.push(dir.clone())
+    }
+    let env: Vec<str> = [
+        "LC_ALL=C",
+        "PATH=${std.text.join(kept, ":")}",
+    ]
+    for key in ["HOME", "TMPDIR", "GOCACHE", "GOPATH", "GOMODCACHE"] {
+        if std.sys.Env.var_non_empty(key) is .Some(v) {
+            env.push("$key=$v")
+        }
+    }
+    for item in extra {
+        env.push(item.clone())
+    }
+    env
+}
+
+priv fn run_consumer_process(program: str, args: Vec<str>, cwd: str, env: Vec<str>)
+        -> std.sys.BytesOutput needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let cmd = std.sys.command(program)
+    cmd.cwd = cwd.clone()
+    cmd.args = args.clone()
+    cmd.env = .Some(env.clone())
+    bridge_build.run(cmd)?
+}
+
+priv fn parse_runner_results(target: str, out: std.sys.BytesOutput) -> Vec<TestCaseResult>
+        fails { bridge_core.Problem } {
+    let stdout = std.text.from_utf8_lossy(out.stdout)
+    let stderr = std.text.from_utf8_lossy(out.stderr)
+    for line in stdout.lines() {
+        if (try line.strip_prefix(TEST_RESULTS_MARKER)) is .Ok(payload) {
+            let parsed = std.json.decode<Vec<TestCaseResult>>(payload.trim()) catch {
+                err => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                    code: "runner_output", location: target.clone(),
+                    message: "Could not decode $target runner JSON: ${err.format()}",
+                    fix: "Inspect the runner output and retry.",
+                })
+            }
+            return parsed
+        }
+    }
+    fail bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: "runner_failed", location: target.clone(),
+        message: "$target consumer runner exited without results.\nstdout: ${stdout.trim()}\nstderr: ${stderr.trim()}",
+        fix: "Inspect the generated SDK and host runtime environment.",
+    })
+}
+
+priv fn lookup_host_fn_name(sigs: Vec<bridge_core.Signature>, origin: str) -> str {
+    for sig in sigs {
+        if sig.origin == origin {
+            return sig.name.clone()
+        }
+    }
+    bridge_core.last_segment(origin)
+}
+
+priv fn build_error_variant_map_json(desc: bridge_core.Description) -> str {
+    let entries: Vec<str> = []
+    for v in desc.values {
+        if !(v.kind is .Enum) { continue }
+        let type_name = bridge_core.last_segment(v.origin)
+        let prefix = if type_name.ends_with("Error") && type_name.len() > 5 {
+            type_name[..type_name.len() - 5].clone()
+        } else {
+            type_name.clone()
+        }
+        for vr in v.variants {
+            let host_cls = "${prefix}${vr.name}Error"
+            entries.push("${std.json.encode(host_cls)}:${std.json.encode(vr.name)}")
+            entries.push("${std.json.encode("${v.origin}.${vr.name}")}:${std.json.encode(vr.name)}")
+            entries.push("${std.json.encode(vr.name)}:${std.json.encode(vr.name)}")
+        }
+    }
+    "{${std.text.join(entries, ",")}}"
+}
+
+priv fn build_records_metadata_json(
+    desc: bridge_core.Description,
+    sigs: Vec<bridge_core.Signature>,
+) -> str {
+    let entries: Vec<str> = []
+    for v in desc.values {
+        if !(v.kind is .Record) { continue }
+        let host_name = lookup_host_fn_name(sigs, v.origin)
+        let fields: Vec<str> = []
+        for f in v.fields {
+            fields.push("{\"name\":${std.json.encode(f.name)},\"ty\":${std.json.encode(f.ty)}}")
+        }
+        entries.push("${std.json.encode(v.origin)}:{\"host_name\":${std.json.encode(host_name)},\"fields\":[${std.text.join(fields, ",")}]}")
+    }
+    "{${std.text.join(entries, ",")}}"
+}
+
+priv fn build_containers_metadata_json(desc: bridge_core.Description) -> str {
+    let entries: Vec<str> = []
+    for v in desc.values {
+        let kind_str = match v.kind {
+            .List => "list"
+            .Option => "option"
+            .Map => "map"
+            _ => ""
+        }
+        if kind_str.is_empty() { continue }
+        entries.push("${std.json.encode(v.origin)}:{\"kind\":${std.json.encode(kind_str)},\"args\":${std.json.encode(v.args)}}")
+    }
+    "{${std.text.join(entries, ",")}}"
+}
+
+priv fn encode_resolved_cases_json(
+    cases: Vec<ResolvedCase>,
+    sigs: Vec<bridge_core.Signature>,
+) -> str {
+    let items: Vec<str> = []
+    for rc in cases {
+        let fn_name = lookup_host_fn_name(sigs, rc.op.origin)
+        let pnames: Vec<str> = [p.name.clone() for p in rc.op.params]
+        let ptypes: Vec<str> = [p.ty.clone() for p in rc.op.params]
+        let expect_json = match rc.authored.expect {
+            .Ok { value_json } => "{\"kind\":\"ok\",\"value\":$value_json}"
+            .Error { err } => "{\"kind\":\"error\",\"variant\":${std.json.encode(err.variant)},\"fields\":${err.fields_json}}"
+        }
+        items.push("{\"id\":${std.json.encode(rc.authored.id)},\"origin\":${std.json.encode(rc.op.origin)},\"fn_name\":${std.json.encode(fn_name)},\"param_names\":${std.json.encode(pnames)},\"param_types\":${std.json.encode(ptypes)},\"args\":${rc.authored.args_json},\"expect\":$expect_json}")
+    }
+    "[${std.text.join(items, ",")}]"
+}

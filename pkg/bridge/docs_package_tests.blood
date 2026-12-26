@@ -1,0 +1,322 @@
+namespace bridge
+
+// ---------------------------------------------------------------------------
+// Tests for `bridge docs`, `bridge package`, and `bridge dist` CLI commands
+// ---------------------------------------------------------------------------
+
+priv fn create_docs_pkg_project(prefix: str, bridge_toml: str) -> str
+        needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let base = std.sys.temp_dir()
+    let (pid, nonce) = std.sys.Fs.temp_seed(prefix)
+    let root = std.path.join(base, "$prefix-$pid-$nonce")
+    std.sys.Fs.make_dir_all(root)?
+    let pkg = "Package {\n    name: \"doc_calc\"\n    version: \"0.1.0\"\n}\n"
+    let src = """
+namespace doc_calc
+
+pub struct Item {
+    pub label: str
+    pub count: u32
+}
+
+pub enum CalcError {
+    Negative
+}
+
+pub fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+pub fn make_item(label: str, count: u32) -> Item fails { CalcError } {
+    if label.is_empty() { fail .Negative }
+    Item { label: label.clone(), count }
+}
+"""
+    std.sys.write_text(std.path.join(root, "package.blood"), pkg)?
+    std.sys.write_text(std.path.join(root, "calc.blood"), src)?
+    if !bridge_toml.is_empty() {
+        std.sys.write_text(std.path.join(root, "bridge.toml"), bridge_toml)?
+    }
+    root
+}
+
+test "docs_package cli parsing supports docs, package, dist and validates command flags" {
+    let .Ok(dreq) = try bridge_build.parse_cli(["docs", "--target", "python,go", "--out", "my-docs", "--json"], "/ws") else {
+        assert false
+        return
+    }
+    assert dreq.action is .Docs
+    assert bridge_build.CliAction.as_str(dreq.action) == "docs"
+    assert dreq.targets == [.Python, .Go]
+    assert dreq.out_dir == .Some("my-docs")
+    assert dreq.json
+
+    let .Ok(preq) = try bridge_build.parse_cli(
+        ["package", "--target", "go", "--sdk-dir", "sdk-out", "--out", "stage-out", "--json"], "/ws",
+    ) else {
+        assert false
+        return
+    }
+    assert preq.action is .Package
+    assert bridge_build.CliAction.as_str(preq.action) == "package"
+    assert preq.targets == [.Go]
+    assert preq.sdk_dir == .Some("sdk-out")
+    assert preq.out_dir == .Some("stage-out")
+
+    let .Ok(dist_req) = try bridge_build.parse_cli(
+        ["dist", "--stage-dir", "stage-out", "--out", "dist/report.json", "--strict-platforms", "--json"], "/ws",
+    ) else {
+        assert false
+        return
+    }
+    assert dist_req.action is .Dist
+    assert bridge_build.CliAction.as_str(dist_req.action) == "dist"
+    assert dist_req.stage_dir == .Some("stage-out")
+    assert dist_req.out_dir == .Some("dist/report.json")
+    assert dist_req.strict_platforms
+
+    let bad_sdk = try bridge_build.parse_cli(["docs", "--sdk-dir", "x"], "/ws")
+    assert bad_sdk is .Err(p) && p.diagnostics[0].code == "sdk_dir_command"
+
+    let bad_stage = try bridge_build.parse_cli(["package", "--stage-dir", "x"], "/ws")
+    assert bad_stage is .Err(p) && p.diagnostics[0].code == "stage_dir_command"
+
+    let bad_strict = try bridge_build.parse_cli(["docs", "--strict-platforms"], "/ws")
+    assert bad_strict is .Err(p) && p.diagnostics[0].code == "strict_platforms_command"
+}
+
+test "docs_package bridge docs writes deterministic markdown pages in human and json modes" {
+    provide { std.sys.Host } {
+        run_docs_cmd_test()
+    }
+}
+
+priv fn run_docs_cmd_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let toml = """
+exports = ["doc_calc.add", "doc_calc.make_item"]
+
+[targets.python]
+package = "doc_calc"
+models = "native"
+formatter = "none"
+
+[targets.go]
+module = "example.com/doc-calc"
+models = "native"
+formatter = "none"
+exclude = ["doc_calc.make_item"]
+"""
+    let root = create_docs_pkg_project("bridge-docs-cmd", toml) catch { _ => { assert false; return } }
+    defer remove_dir_quiet(root)
+
+    // 1. Default output path (`docs/bridge/<target>/`) in human mode
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["docs", "--target", "python,go"], root)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out.contains("Generated reference docs for package 'doc_calc'")
+        assert out.contains("[python]")
+        assert out.contains("[go]")
+        assert out.contains("index.md")
+        assert out.contains("operations.md")
+        assert out.contains("models.md")
+        assert out.contains("errors.md")
+    }
+
+    let py_index_path = std.path.join(root, "docs/bridge/python/index.md")
+    let py_ops_path = std.path.join(root, "docs/bridge/python/operations.md")
+    let py_models_path = std.path.join(root, "docs/bridge/python/models.md")
+    let py_errors_path = std.path.join(root, "docs/bridge/python/errors.md")
+    let go_ops_path = std.path.join(root, "docs/bridge/go/operations.md")
+
+    let py_index_first = std.sys.Fs.read_text(py_index_path) catch { _ => { assert false; return } }
+    let py_ops_first = std.sys.Fs.read_text(py_ops_path) catch { _ => { assert false; return } }
+    let py_models = std.sys.Fs.read_text(py_models_path) catch { _ => { assert false; return } }
+    let py_errors = std.sys.Fs.read_text(py_errors_path) catch { _ => { assert false; return } }
+    let go_ops = std.sys.Fs.read_text(go_ops_path) catch { _ => { assert false; return } }
+
+    assert py_index_first.contains("doc_calc")
+    assert py_ops_first.contains("doc_calc.add")
+    assert py_ops_first.contains("doc_calc.make_item")
+    assert py_models.contains("Item")
+    assert py_errors.contains("CalcError")
+    assert go_ops.contains("doc_calc.add")
+    assert !go_ops.contains("doc_calc.make_item")
+
+    // 2. Custom --out and --json mode; verify determinism against first run
+    let custom_out = std.path.join(root, "custom-docs")
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["docs", "--target", "python", "--out", custom_out.clone(), "--json"], root)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let resp = std.json.decode<DocsResponse>(out) catch { _ => { assert false; return } }
+        assert resp.status == 0
+        assert resp.command == "docs"
+        assert resp.package == "doc_calc"
+        assert resp.targets.len() == 1
+        assert resp.targets[0].target == "python"
+        assert resp.targets[0].pages.len() == 4
+        assert resp.targets[0].total_bytes > 0
+    }
+    let py_index_second = std.sys.Fs.read_text(std.path.join(custom_out, "python/index.md")) catch {
+        _ => { assert false; return }
+    }
+    assert py_index_second == py_index_first
+}
+
+test "docs_package bridge package stages verified SDK and bridge dist rehearses dry-run report" {
+    provide { std.sys.Host } {
+        run_package_and_dist_cmd_test()
+    }
+}
+
+priv fn run_package_and_dist_cmd_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let toml = """
+exports = ["doc_calc.add"]
+
+[targets.go]
+module = "example.com/doc-calc"
+models = "native"
+formatter = "none"
+"""
+    let root = create_docs_pkg_project("bridge-pkg-dist", toml) catch { _ => { assert false; return } }
+    defer remove_dir_quiet(root)
+
+    let sdk_out = std.path.join(root, "sdk-out")
+    let stage_out = std.path.join(root, "dist/packages")
+
+    // 1. `bridge package` before `bridge generate` fails cleanly (missing SDK)
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(
+            ["package", "--target", "go", "--sdk-dir", sdk_out.clone(), "--out", stage_out.clone()], root,
+        )
+        assert code == 2
+    }
+
+    // 2. Generate Go SDK
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["generate", "--target", "go", "--out", sdk_out.clone()], root)
+        assert code == 0
+    }
+
+    // 3. Stage Go SDK via `bridge package --json`
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(
+            ["package", "--target", "go", "--sdk-dir", sdk_out.clone(), "--out", stage_out.clone(), "--json"], root,
+        )
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let resp = std.json.decode<PackageResponse>(out) catch { _ => { assert false; return } }
+        assert resp.status == 0
+        assert resp.command == "package"
+        assert resp.package == "doc_calc"
+        assert resp.targets.len() == 1
+        assert resp.targets[0].target == "go"
+        assert !resp.targets[0].artifacts.is_empty()
+        assert resp.targets[0].total_bytes > 0
+        assert resp.targets[0].artifacts[0].checksum_algorithm == "sha256"
+        assert resp.targets[0].artifacts[0].checksum.len() == 64
+    }
+
+    // Also test human output for `bridge package`
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(
+            ["package", "--target", "go", "--sdk-dir", sdk_out.clone(), "--out", stage_out.clone()], root,
+        )
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out.contains("Staged packages for 'doc_calc'")
+        assert out.contains("sha256:")
+    }
+
+    // 4. Rehearse distribution via `bridge dist` in human and `--json` modes with `--out`
+    let report_dir = std.path.join(root, "dist/reports")
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(
+            ["dist", "--stage-dir", stage_out.clone(), "--out", report_dir.clone(), "--json"], root,
+        )
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let resp = std.json.decode<DistResponse>(out) catch { _ => { assert false; return } }
+        assert resp.status == 0
+        assert resp.command == "dist"
+        assert resp.report.dry_run
+        assert !resp.report.publish_performed
+        assert resp.report.package == "doc_calc"
+        assert resp.report.version == "0.1.0"
+        assert resp.report.entries.len() == 1
+        assert resp.report.entries[0].target == "go"
+        assert resp.report_path.ends_with(bridge_build.DISTRIBUTION_REPORT_FILE)
+    }
+
+    let report_file = std.path.join(report_dir, bridge_build.DISTRIBUTION_REPORT_FILE)
+    let report_text = std.sys.Fs.read_text(report_file) catch { _ => { assert false; return } }
+    let parsed_report = bridge_build.parse_distribution_report_json(report_text) catch {
+        _ => { assert false; return }
+    }
+    assert parsed_report.dry_run && !parsed_report.publish_performed
+    assert parsed_report.entries.len() == 1
+
+    // Human mode and custom .json file output
+    let custom_report = std.path.join(root, "dist/custom-dry-run.json")
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["dist", "--out", custom_report.clone()], root)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out.contains("Distribution Dry-Run Report")
+        assert out.contains("publish_performed: false")
+        assert out.contains("Report written:")
+    }
+    assert (try std.sys.Fs.exists(custom_report)) is .Ok(true)
+
+    // Strict platforms fails cleanly when only the current host platform is staged
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["dist", "--stage-dir", stage_out.clone(), "--strict-platforms"], root)
+        assert code == 2
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err.contains("missing_platform")
+    }
+
+    // 5. Tamper with generated SDK -> `bridge package` MUST reject stale/edited output
+    let go_mod_path = std.path.join(sdk_out, "go/go.mod")
+    std.sys.write_text(go_mod_path, "module tampered\n\ngo 1.26\n") catch { _ => { assert false; return } }
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(
+            ["package", "--target", "go", "--sdk-dir", sdk_out.clone(), "--out", stage_out.clone()], root,
+        )
+        assert code == 2
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err.contains("edited_file")
+    }
+}
+
+test "docs_package resolve_package_sdk_dir falls back to project.out instead of hardcoded bridge-out" {
+    provide { std.sys.Host } {
+        let toml = """
+exports = ["doc_calc.add"]
+
+[targets.go]
+module = "example.com/doc-calc"
+models = "native"
+formatter = "none"
+"""
+        let root = create_docs_pkg_project("bridge-pkg-outdir", toml) catch { _ => { assert false; return } }
+        defer remove_dir_quiet(root)
+
+        let gen_req = bridge_build.parse_cli(["generate", "--target", "go", "--out", "custom-out"], root) catch {
+            _ => { assert false; return }
+        }
+        let project = bridge_build.open_project(gen_req) catch { _ => { assert false; return } }
+        defer project.close()
+
+        let pkg_req = bridge_build.parse_cli(["package", "--target", "go"], root) catch {
+            _ => { assert false; return }
+        }
+        let tc = project.config().target_config(.Go)
+        let info = bridge_langs.target_info(.Go)
+        let resolved = resolve_package_sdk_dir(pkg_req, project, tc, info)
+        let expected = std.path.normalize(std.path.join(project.out, info.default_subdir))
+        assert resolved == expected
+        assert resolved.ends_with("custom-out/go")
+    }
+}

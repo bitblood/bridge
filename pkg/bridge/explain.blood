@@ -1,0 +1,648 @@
+namespace bridge
+
+// ---------------------------------------------------------------------------
+// `bridge preview --explain <origin>` (alias: `--op <origin>`)
+// Inspects one operation across requested targets using prepared `TargetPlan`
+// facts and in-memory rendering without compiling any native library.
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, std.Eq)
+priv struct ExplainParam {
+    name: str
+    blood_type: str
+    mode: str
+    default_value: str
+    wire: str
+}
+
+@derive(std.Json, std.Eq)
+priv struct ExplainDirectCall {
+    tier: str
+    reason_code: str
+    reason: str
+}
+
+@derive(std.Json, std.Eq)
+priv struct ExplainConversion {
+    mode: str
+    summary: str
+    types_style: str
+    models_style: str
+    return_wire: str
+}
+
+@derive(std.Json, std.Eq)
+priv struct ExplainTargetSummary {
+    target: str
+    display_name: str
+    library_kind: str
+    excluded: bool = false
+    excluded_by: str = ""
+    exclusion_reason: str = ""
+    dispatch: u32 = 0
+    host_name: str = ""
+    signature: str = ""
+    async_signature: str = ""
+    docs: str = ""
+    params: Vec<ExplainParam> = []
+    return_type: str = ""
+    errors: Vec<str> = []
+    error_style: str = ""
+    delivery: str = ""
+    conversion: Option<ExplainConversion> = .None
+    direct_call: Option<ExplainDirectCall> = .None
+    operation_needs: Option<bridge_core.RuntimeNeeds> = .None
+    operation_features: Vec<str> = []
+    runtime_needs: bridge_core.RuntimeNeeds = bridge_core.RuntimeNeeds {}
+    runtime_features: Vec<str> = []
+    deferred: Vec<bridge_core.DeferredRule> = []
+}
+
+@derive(std.Json, std.Eq)
+priv struct ExplainResponse {
+    version: u32 = 1
+    command: str = "preview"
+    mode: str = "explain"
+    status: u8 = 0
+    package: str
+    origin: str
+    declaration_kind: str
+    targets: Vec<ExplainTargetSummary>
+}
+
+priv struct FoundOperation {
+    decl_origin: str
+    kind: bridge_core.Kind
+    op: bridge_core.Operation
+}
+
+// ---------------------------------------------------------------------------
+// Command entrypoint
+// ---------------------------------------------------------------------------
+
+priv fn cmd_preview_explain(req: bridge_build.CliRequest, origin: str) -> i32
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let resp = run_preview_explain(req, origin) catch {
+        problem => return emit_problem("preview", req.json, problem)
+    }
+    if req.json {
+        write_stdout(std.json.encode(resp))
+    } else {
+        write_stdout(render_explain_human(resp))
+    }
+    0
+}
+
+priv fn run_preview_explain(req: bridge_build.CliRequest, origin: str) -> ExplainResponse
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let project = bridge_build.open_project(req)?
+    defer project.close()
+    let targets = resolve_targets(req, project)?
+    let full = project.description()
+    let plans = prepare_target_plans(targets, project)?
+    let host = bridge_build.host_target(project.work)?
+    let rendered_list: Vec<bridge_core.Rendered> = []
+    for plan in plans {
+        let abi = bridge_build.native_interface_for_target(
+            project, plan.selected, plan.info.library_kind, host,
+        )?
+        rendered_list.push(bridge_langs.render_target_plan(plan, abi)?)
+    }
+    explain_operation_from_plans(full, plans, rendered_list, origin)?
+}
+
+// ---------------------------------------------------------------------------
+// Pure explanation engine (reuses prepared TargetPlan + Rendered facts)
+// ---------------------------------------------------------------------------
+
+priv fn explain_operation_from_plans(
+    full: bridge_core.Description,
+    plans: Vec<bridge_langs.TargetPlan>,
+    rendered_list: Vec<bridge_core.Rendered>,
+    origin: str,
+) -> ExplainResponse fails { bridge_core.Problem } {
+    let .Some(found_full) = find_operation_in_description(full, origin) else {
+        fail unknown_operation_problem(full, origin)
+    }
+    let summaries: Vec<ExplainTargetSummary> = []
+    for i in 0..plans.len() {
+        let plan = plans[i]
+        let rendered = rendered_list[i]
+        summaries.push(explain_one_target(plan, rendered, found_full))
+    }
+    ExplainResponse {
+        package: full.package.clone(),
+        origin: found_full.op.origin.clone(),
+        declaration_kind: decl_kind_str(found_full.kind),
+        targets: summaries,
+    }
+}
+
+priv fn unknown_operation_problem(full: bridge_core.Description, origin: str) -> bridge_core.Problem {
+    let available = collect_all_operation_origins(full)
+    let fix = if available.is_empty() {
+        "Run 'bridge preview' to inspect exported operations in this package."
+    } else {
+        "Available operations: ${std.text.join(available, ", ")}."
+    }
+    bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: "unknown_operation",
+        location: origin.clone(),
+        message: "Operation '$origin' does not exist in package '${full.package}'.",
+        fix,
+    })
+}
+
+priv fn explain_one_target(
+    plan: bridge_langs.TargetPlan,
+    rendered: bridge_core.Rendered,
+    found_full: FoundOperation,
+) -> ExplainTargetSummary {
+    let target_id = bridge_core.TargetId.as_str(plan.info.id)
+    let target_features = runtime_needs_labels(plan.needs)
+    let .Some(found) = find_operation_in_description(plan.selected, found_full.op.origin) else {
+        let matched = find_matching_exclusion(plan.selection.exclude, found_full)
+        let reason = if matched.is_empty() {
+            "Excluded by target '$target_id' configuration."
+        } else {
+            "Excluded by target '$target_id' configuration (exclude = [\"$matched\"])."
+        }
+        return ExplainTargetSummary {
+            target: target_id,
+            display_name: plan.info.display_name.clone(),
+            library_kind: library_kind_str(plan.info.library_kind),
+            excluded: true,
+            excluded_by: matched,
+            exclusion_reason: reason,
+            runtime_needs: plan.needs,
+            runtime_features: target_features,
+        }
+    }
+
+    let op = found.op
+    let sig_primary = find_signature(rendered.signatures, op.origin)
+    let sig_async = find_signature(rendered.signatures, "${op.origin}#async")
+    let eligibility = bridge_core.classify_direct_call(plan.selected, found.kind, op)
+    let direct_call = explain_direct_call(eligibility)
+    let conversion = explain_conversion(plan, op, eligibility)
+    let params = explain_params(plan.selected, op)
+    let op_needs = derive_operation_needs(plan.selected, found, plan.config.common.arrow)
+    let deferred = collect_operation_deferred_rules(plan.selected, op, rendered.deferred)
+
+    ExplainTargetSummary {
+        target: target_id,
+        display_name: plan.info.display_name.clone(),
+        library_kind: library_kind_str(plan.info.library_kind),
+        dispatch: lookup_dispatch_id(plan.dispatch_ids, op.origin, op.dispatch),
+        host_name: sig_primary.clone().map { move s => s.name } ?? op.origin.clone(),
+        signature: sig_primary.clone().map { move s => s.signature } ?? "",
+        async_signature: sig_async.map { move s => s.signature } ?? "",
+        docs: sig_primary.map { move s => s.docs } ?? op.doc.clone(),
+        params,
+        return_type: op.result.clone(),
+        errors: op.failures.clone(),
+        error_style: target_error_style(plan),
+        delivery: format_delivery(op.delivery),
+        conversion: .Some(conversion),
+        direct_call: .Some(direct_call),
+        operation_needs: .Some(op_needs),
+        operation_features: runtime_needs_labels(op_needs),
+        runtime_needs: plan.needs,
+        runtime_features: target_features,
+        deferred,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Operation lookup & exclusion helpers
+// ---------------------------------------------------------------------------
+
+priv fn find_operation_in_description(d: bridge_core.Description, origin: str) -> Option<FoundOperation> {
+    for decl in d.entries {
+        for op in decl.operations {
+            if op.origin == origin {
+                return .Some(FoundOperation {
+                    decl_origin: decl.origin.clone(),
+                    kind: decl.kind,
+                    op: op.clone(),
+                })
+            }
+        }
+    }
+    for c in d.clients {
+        if c.open.origin == origin {
+            return .Some(FoundOperation {
+                decl_origin: c.origin.clone(),
+                kind: .Client,
+                op: c.open.clone(),
+            })
+        }
+        if c.close is .Some(cl) && cl.origin == origin {
+            return .Some(FoundOperation {
+                decl_origin: c.origin.clone(),
+                kind: .Client,
+                op: cl.clone(),
+            })
+        }
+    }
+    for cb in d.callbacks {
+        for op in cb.operations {
+            if op.origin == origin {
+                return .Some(FoundOperation {
+                    decl_origin: cb.origin.clone(),
+                    kind: .Callback,
+                    op: op.clone(),
+                })
+            }
+        }
+    }
+    .None
+}
+
+priv fn collect_all_operation_origins(d: bridge_core.Description) -> Vec<str> {
+    let out: Vec<str> = []
+    for decl in d.entries {
+        for op in decl.operations {
+            if !out.contains(op.origin) { out.push(op.origin.clone()) }
+        }
+    }
+    for c in d.clients {
+        if !out.contains(c.open.origin) { out.push(c.open.origin.clone()) }
+        if c.close is .Some(cl) && !out.contains(cl.origin) {
+            out.push(cl.origin.clone())
+        }
+    }
+    for cb in d.callbacks {
+        for op in cb.operations {
+            if !out.contains(op.origin) { out.push(op.origin.clone()) }
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn find_matching_exclusion(exclude: Vec<str>, found: FoundOperation) -> str {
+    if exclude.contains(found.op.origin) { return found.op.origin.clone() }
+    if exclude.contains(found.decl_origin) { return found.decl_origin.clone() }
+    ""
+}
+
+priv fn find_signature(sigs: Vec<bridge_core.Signature>, origin: str) -> Option<bridge_core.Signature> {
+    for s in sigs {
+        if s.origin == origin { return .Some(s.clone()) }
+    }
+    .None
+}
+
+priv fn lookup_dispatch_id(entries: Vec<bridge_core.DispatchEntry>, origin: str, fallback: u32) -> u32 {
+    for e in entries {
+        if e.origin == origin { return e.dispatch }
+    }
+    fallback
+}
+
+// ---------------------------------------------------------------------------
+// Direct-call eligibility, conversion, runtime needs, and deferred rules
+// ---------------------------------------------------------------------------
+
+priv fn explain_direct_call(e: bridge_core.DirectCallEligibility) -> ExplainDirectCall {
+    match e {
+        .DirectPrimitive { signature } => {
+            let p_tags: Vec<str> = [bridge_core.PrimitiveWireType.tag(p) for p in signature.params]
+            let r_tag = bridge_core.PrimitiveWireType.tag(signature.result)
+            let p_list = std.text.join(p_tags, ", ")
+            ExplainDirectCall {
+                tier: "DirectPrimitive",
+                reason_code: "eligible",
+                reason: "All parameters and return type are required primitives (($p_list) -> $r_tag); eligible for direct typed primitive fast path.",
+            }
+        }
+        .DirectSyncOnly { reason } => match reason {
+            .NonPrimitiveResult { ty } => ExplainDirectCall {
+                tier: "DirectSyncOnly",
+                reason_code: "non_primitive_result",
+                reason: "Eligible for direct inline sync call, but return type '$ty' is not a primitive wire type.",
+            }
+            .OptionalParam { name } => ExplainDirectCall {
+                tier: "DirectSyncOnly",
+                reason_code: "optional_param",
+                reason: "Eligible for direct inline sync call, but parameter '$name' has a default/optional value.",
+            }
+            .NonPrimitiveParam { name, ty } => ExplainDirectCall {
+                tier: "DirectSyncOnly",
+                reason_code: "non_primitive_param",
+                reason: "Eligible for direct inline sync call, but parameter '$name' has non-primitive type '$ty'.",
+            }
+        }
+        .Indirect { reason } => match reason {
+            .NotTopLevelFunction => ExplainDirectCall {
+                tier: "Indirect",
+                reason_code: "not_top_level_function",
+                reason: "Ineligible for direct sync call: operation is not a top-level function.",
+            }
+            .UsesTasks => ExplainDirectCall {
+                tier: "Indirect",
+                reason_code: "uses_tasks",
+                reason: "Ineligible for direct sync call: operation uses Blood tasks (std.tasks.Tasks).",
+            }
+            .RequiresServices => ExplainDirectCall {
+                tier: "Indirect",
+                reason_code: "requires_services",
+                reason: "Ineligible for direct sync call: operation requires runtime services.",
+            }
+            .RequiresCallbacks => ExplainDirectCall {
+                tier: "Indirect",
+                reason_code: "requires_callbacks",
+                reason: "Ineligible for direct sync call: operation invokes host callbacks.",
+            }
+            .NonSingleDelivery => ExplainDirectCall {
+                tier: "Indirect",
+                reason_code: "non_single_delivery",
+                reason: "Ineligible for direct sync call: operation uses paginated or streaming delivery.",
+            }
+        }
+    }
+}
+
+priv fn explain_conversion(
+    plan: bridge_langs.TargetPlan,
+    op: bridge_core.Operation,
+    eligibility: bridge_core.DirectCallEligibility,
+) -> ExplainConversion {
+    let (mode, summary) = match eligibility {
+        .DirectPrimitive { signature } => {
+            let p_tags: Vec<str> = [bridge_core.PrimitiveWireType.tag(p) for p in signature.params]
+            let r_tag = bridge_core.PrimitiveWireType.tag(signature.result)
+            (
+                "direct-primitive",
+                "Direct typed primitive ABI fast path (no frame serialization): (${std.text.join(p_tags, ", ")}) -> $r_tag",
+            )
+        }
+        .DirectSyncOnly { .. } => (
+            "direct-sync-wire",
+            "Direct inline synchronous call using Bridge v1 binary wire framing (little-endian, declaration-order fields)",
+        )
+        .Indirect { .. } => (
+            "indirect-wire",
+            "Indirect runtime-managed call using Bridge v1 binary wire framing (little-endian, declaration-order fields)",
+        )
+    }
+    let types_style = match plan.config.common.types {
+        .Native => "native"
+        .Exact => "exact"
+    }
+    let models_style = match plan.config.common.models {
+        .Native => "native"
+        .Validated => "validated"
+    }
+    ExplainConversion {
+        mode,
+        summary,
+        types_style,
+        models_style,
+        return_wire: describe_wire_type(plan.selected, op.result),
+    }
+}
+
+priv fn explain_params(d: bridge_core.Description, op: bridge_core.Operation) -> Vec<ExplainParam> {
+    let out: Vec<ExplainParam> = []
+    for p in bridge_core.visible_params(op) {
+        let mode = match p.mode {
+            .Read => "read"
+            .Move => "move"
+        }
+        let default_value = match p.fallback {
+            .Required => "required"
+            .Computed => "computed"
+            .Literal { kind, value } => "literal($kind: $value)"
+        }
+        out.push(ExplainParam {
+            name: p.name.clone(),
+            blood_type: p.ty.clone(),
+            mode,
+            default_value,
+            wire: describe_wire_type(d, p.ty),
+        })
+    }
+    out
+}
+
+priv fn describe_wire_type(d: bridge_core.Description, ty: str) -> str {
+    if bridge_core.classify_primitive_wire_type(d, ty) is .Some(prim) {
+        let tag = bridge_core.PrimitiveWireType.tag(prim)
+        return match bridge_core.PrimitiveWireType.fixed_wire_width(prim) {
+            .Some(0) => "unit (0 bytes)"
+            .Some(w) => "primitive $tag ($w bytes, little-endian)"
+            .None => if prim is .Str {
+                "length-prefixed UTF-8 string (u32 len + bytes)"
+            } else {
+                "length-prefixed bytes (u32 len + bytes)"
+            }
+        }
+    }
+    let .Some(v) = bridge_core.find_value(d, ty) else {
+        return "wire value ($ty)"
+    }
+    match v.kind {
+        .Record => "wire record (${v.fields.len()} fields in declaration order)"
+        .Enum => if bridge_core.is_plain_enum(v) || v.plain {
+            "plain enum (u32 variant tag, ${v.variants.len()} variants)"
+        } else {
+            "tagged enum (u32 variant tag + payload, ${v.variants.len()} variants)"
+        }
+        .List => "wire list (u32 count + elements of ${first_arg_or(v.args, "item")})"
+        .Bytes => "length-prefixed bytes (u32 len + bytes)"
+        .Map => "wire map (u32 count + UTF-8 key-sorted entries)"
+        .Option => "wire option (1-byte tag 0=absent/1=present + ${first_arg_or(v.args, "value")})"
+        .Result => "wire result (1-byte tag 0=ok/1=err)"
+        .Patch => "wire patch (per-field two-tag encoding: 0=unchanged, 1+0=clear, 1+1+value=set)"
+        .Timestamp => "wire timestamp (i64 nanoseconds, 8 bytes little-endian)"
+        .Duration => "wire duration (i64 nanoseconds, 8 bytes little-endian)"
+        .ArrowBatch => "zero-copy Arrow C Data Interface handle (ArrowTake/ArrowRelease)"
+    }
+}
+
+priv fn first_arg_or(args: Vec<str>, fallback: str) -> str {
+    args.get_cloned(0) ?? fallback.clone()
+}
+
+priv fn derive_operation_needs(
+    selected: bridge_core.Description,
+    found: FoundOperation,
+    arrow_flag: bool,
+) -> bridge_core.RuntimeNeeds {
+    let single = bridge_core.Description {
+        versions: selected.versions.clone(),
+        package: selected.package.clone(),
+        version: selected.version.clone(),
+        entries: [bridge_core.Declaration {
+            origin: found.decl_origin.clone(),
+            kind: found.kind,
+            operations: [found.op.clone()],
+        }],
+        callbacks: selected.callbacks.clone(),
+        clients: if found.kind is .Client { selected.clients.clone() } else { [] },
+        values: selected.values.clone(),
+        sources: selected.sources.clone(),
+        providers: selected.providers.clone(),
+        capabilities: selected.capabilities.clone(),
+    }
+    bridge_core.derive_runtime_needs(single, arrow_flag)
+}
+
+priv fn runtime_needs_labels(n: bridge_core.RuntimeNeeds) -> Vec<str> {
+    let out: Vec<str> = []
+    if n.has_async_or_tasks { out.push("async_or_tasks") }
+    if n.has_clients { out.push("clients") }
+    if n.has_callbacks { out.push("callbacks") }
+    if n.has_streams { out.push("streams") }
+    if n.has_pages { out.push("pages") }
+    if n.has_arrow { out.push("arrow") }
+    if n.has_failures { out.push("failures") }
+    if n.has_bytes { out.push("bytes") }
+    if n.has_datetime { out.push("datetime") }
+    if n.has_duration { out.push("duration") }
+    if n.has_patch { out.push("patch") }
+    if n.has_result { out.push("result") }
+    if n.has_shape { out.push("shape") }
+    out
+}
+
+priv fn collect_op_reachable_types(d: bridge_core.Description, ty: str, mut visited: Vec<str>) {
+    if visited.contains(ty) { return }
+    visited.push(ty.clone())
+    let .Some(v) = bridge_core.find_value(d, ty) else { return }
+    for arg in v.args { collect_op_reachable_types(d, arg, mut visited) }
+    for f in v.fields { collect_op_reachable_types(d, f.ty, mut visited) }
+    for vr in v.variants {
+        for f in vr.fields { collect_op_reachable_types(d, f.ty, mut visited) }
+    }
+}
+
+priv fn collect_operation_deferred_rules(
+    d: bridge_core.Description,
+    op: bridge_core.Operation,
+    all_deferred: Vec<bridge_core.DeferredRule>,
+) -> Vec<bridge_core.DeferredRule> {
+    let types: Vec<str> = []
+    for p in op.params { collect_op_reachable_types(d, p.ty, mut types) }
+    collect_op_reachable_types(d, op.result, mut types)
+    for err_ty in op.failures { collect_op_reachable_types(d, err_ty, mut types) }
+    match op.delivery {
+        .Single => ()
+        .Page { item, .. } => collect_op_reachable_types(d, item, mut types)
+        .Stream { item, .. } => collect_op_reachable_types(d, item, mut types)
+    }
+
+    let out: Vec<bridge_core.DeferredRule> = []
+    for rule in all_deferred {
+        if deferred_rule_matches(rule.origin, op.origin, types) {
+            out.push(rule.clone())
+        }
+    }
+    out
+}
+
+priv fn deferred_rule_matches(rule_origin: str, op_origin: str, types: Vec<str>) -> bool {
+    if rule_origin == op_origin || rule_origin.starts_with("$op_origin.") {
+        return true
+    }
+    for ty in types {
+        if rule_origin == ty || rule_origin.starts_with("$ty.") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn decl_kind_str(kind: bridge_core.Kind) -> str {
+    match kind {
+        .Function => "function"
+        .Quick => "quick"
+        .Client => "client"
+        .Callback => "callback"
+    }
+}
+
+priv fn target_error_style(plan: bridge_langs.TargetPlan) -> str {
+    if plan.info.id is .Go { return "go-error" }
+    match plan.config.errors {
+        .Throw => "throw"
+        .Result => "result"
+    }
+}
+
+priv fn format_delivery(delivery: bridge_core.Delivery) -> str {
+    match delivery {
+        .Single => "single"
+        .Page { item, size, .. } => "page(item=$item, size=$size)"
+        .Stream { item, demand, .. } => "stream(item=$item, demand=$demand)"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Human-readable renderer
+// ---------------------------------------------------------------------------
+
+priv fn render_explain_human(resp: ExplainResponse) -> str {
+    let lines: Vec<str> = [
+        "Operation: ${resp.origin} (${resp.declaration_kind})",
+        "Package: ${resp.package}",
+    ]
+    for t in resp.targets {
+        lines.push("")
+        lines.push("=== Target: ${t.target} (${t.display_name}, ${t.library_kind}) ===")
+        if t.excluded {
+            lines.push("Status: EXCLUDED")
+            lines.push("Reason: ${t.exclusion_reason}")
+            lines.push("Runtime requirements (target SDK): ${format_feature_list(t.runtime_features)}")
+            continue
+        }
+        render_explain_target_body(t, mut lines)
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn render_explain_target_body(t: ExplainTargetSummary, mut lines: Vec<str>) {
+    lines.push("Host name: ${t.host_name} (dispatch #${t.dispatch})")
+    if !t.signature.is_empty() {
+        lines.push("Signature: ${t.signature}")
+    }
+    if !t.async_signature.is_empty() {
+        lines.push("Async signature: ${t.async_signature}")
+    }
+    if t.params.is_empty() {
+        lines.push("Parameters: none")
+    } else {
+        lines.push("Parameters (${t.params.len()}):")
+        for p in t.params {
+            lines.push("  ${p.name}: ${p.blood_type} [${p.mode}, ${p.default_value}] -> ${p.wire}")
+        }
+    }
+    let ret_wire = t.conversion.clone().map { move c => c.return_wire } ?? ""
+    lines.push("Return: ${t.return_type} -> $ret_wire")
+    let errs = if t.errors.is_empty() { "none" } else { std.text.join(t.errors, ", ") }
+    lines.push("Errors: $errs (style: ${t.error_style}) | Delivery: ${t.delivery}")
+    if t.conversion is .Some(conv) {
+        lines.push("Conversion: ${conv.mode} (models=${conv.models_style}, types=${conv.types_style})")
+        lines.push("  ${conv.summary}")
+    }
+    if t.direct_call is .Some(dc) {
+        lines.push("Direct call: ${dc.tier} (${dc.reason_code})")
+        lines.push("  ${dc.reason}")
+    }
+    lines.push("Runtime requirements (operation): ${format_feature_list(t.operation_features)}")
+    lines.push("Runtime requirements (target SDK): ${format_feature_list(t.runtime_features)}")
+    if t.deferred.is_empty() {
+        lines.push("Deferred validation: none")
+    } else {
+        lines.push("Deferred validation (${t.deferred.len()}):")
+        for r in t.deferred {
+            lines.push("  ${r.origin}: ${r.rule} (validated in Blood)")
+        }
+    }
+}
+
+priv fn format_feature_list(features: Vec<str>) -> str {
+    if features.is_empty() { "none" } else { std.text.join(features, ", ") }
+}

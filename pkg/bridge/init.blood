@@ -1,0 +1,724 @@
+namespace bridge
+
+// ---------------------------------------------------------------------------
+// Smart `bridge init`: inspect current Blood package or emit generic starter
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct InitSkippedExport {
+    origin: str
+    reason: str
+}
+
+@derive(std.Json)
+priv struct InitResponse {
+    version: u32 = 1
+    command: str = "init"
+    status: u8 = 0
+    path: str
+    mode: str = "generic"
+    package: str = ""
+    exports: Vec<str> = []
+    marked_apis: Vec<str> = []
+    targets: Vec<str> = []
+    skipped: Vec<InitSkippedExport> = []
+}
+
+priv struct InitPackage {
+    workspace_root: str
+    member_rel: str
+    name: str
+    entry: str
+}
+
+priv struct InitMember {
+    name: str
+    dir: str
+    rel: str
+    entry: str
+}
+
+@derive(std.Json)
+priv struct InitMapSymbol {
+    name: str
+    file: str
+    kind: str
+    visibility: str
+    sig: str
+}
+
+@derive(std.Json)
+priv struct InitMapListing {
+    sigs: Vec<InitMapSymbol>
+    skipped: u64
+}
+
+priv struct InitDiscovery {
+    exports: Vec<str> = []
+    marked_apis: Vec<str> = []
+    skipped: Vec<InitSkippedExport> = []
+}
+
+priv fn cmd_init(req: bridge_build.CliRequest) -> i32
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let resp = run_init(req) catch {
+        problem => return emit_problem("init", req.json, problem)
+    }
+    if req.json {
+        write_stdout(std.json.encode(resp))
+    } else {
+        write_stdout(render_init_human(resp))
+    }
+    0
+}
+
+priv fn render_init_human(resp: InitResponse) -> str {
+    if resp.mode != "package" {
+        return "Created ${resp.path}\nNext: update exports in bridge.toml and run 'bridge preview'."
+    }
+    let lines: Vec<str> = ["Created ${resp.path} for package '${resp.package}'"]
+    if !resp.marked_apis.is_empty() {
+        lines.push("Marked APIs: ${std.text.join(resp.marked_apis, ", ")}")
+    }
+    if !resp.exports.is_empty() {
+        lines.push("Exports: ${std.text.join(resp.exports, ", ")}")
+    }
+    if !resp.targets.is_empty() {
+        lines.push("Targets: ${std.text.join(resp.targets, ", ")}")
+    }
+    if !resp.skipped.is_empty() {
+        lines.push("Skipped unsupported exports (${resp.skipped.len()}):")
+        for item in resp.skipped {
+            lines.push("  ${item.origin}: ${item.reason}")
+        }
+    }
+    lines.push("Next: run 'bridge preview' to inspect the generated SDKs.")
+    std.text.join(lines, "\n")
+}
+
+priv fn run_init(req: bridge_build.CliRequest) -> InitResponse
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let dest = resolve_init_dest(req)
+    ensure_not_exists(dest)?
+    let targets = if req.targets.is_empty() { bridge_core.TargetId.all() } else { req.targets.clone() }
+    let target_names: Vec<str> = [bridge_core.TargetId.as_str(t) for t in targets]
+
+    let pkg_opt = locate_init_package(req)?
+    let .Some(pkg) = pkg_opt else {
+        let content = render_generic_bridge_toml(targets)
+        write_init_file(dest, content)?
+        return InitResponse {
+            path: dest,
+            mode: "generic",
+            exports: ["my_pkg.hello"],
+            targets: target_names,
+        }
+    }
+
+    let disc = inspect_init_package(pkg)?
+    if disc.marked_apis.is_empty() && disc.exports.is_empty() {
+        fail no_supported_exports_problem(pkg.name, disc.skipped)
+    }
+    let content = render_package_bridge_toml(pkg.name, disc, targets)
+    write_init_file(dest, content)?
+    InitResponse {
+        path: dest,
+        mode: "package",
+        package: pkg.name,
+        exports: disc.exports,
+        marked_apis: disc.marked_apis,
+        targets: target_names,
+        skipped: disc.skipped,
+    }
+}
+
+priv fn resolve_init_dest(req: bridge_build.CliRequest) -> str {
+    let raw = req.out_dir.clone() ?? "bridge.toml"
+    if std.path.is_abs(raw) {
+        std.path.normalize(raw)
+    } else {
+        std.path.normalize(std.path.join(req.project_dir, raw))
+    }
+}
+
+priv fn ensure_not_exists(dest: str) needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let exists = std.sys.Fs.exists(dest) catch {
+        std.sys.IoError { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "init_io",
+            location: dest.clone(),
+            message: "Could not inspect destination path.",
+            fix: "Check directory permissions and retry.",
+        })
+    }
+    if exists {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "file_exists",
+            location: dest.clone(),
+            message: "Refusing to overwrite existing configuration file.",
+            fix: "Edit the existing file or choose a different path with --out.",
+        })
+    }
+}
+
+priv fn write_init_file(dest: str, content: str) needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let parent = std.path.parent(dest) ?? ""
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch {
+            std.sys.IoError { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "init_io",
+                location: parent.clone(),
+                message: "Could not create parent directory for bridge.toml.",
+                fix: "Check directory permissions and retry.",
+            })
+        }
+    }
+    std.sys.write_text(dest, content) catch {
+        std.sys.IoError { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "init_io",
+            location: dest.clone(),
+            message: "Could not write starter bridge.toml.",
+            fix: "Check directory permissions and free disk space.",
+        })
+    }
+}
+
+priv fn no_supported_exports_problem(pkg_name: str, skipped: Vec<InitSkippedExport>) -> bridge_core.Problem {
+    let detail = if skipped.is_empty() {
+        "No public functions or @derive(bridge_core.Api) exports were found in package '$pkg_name'."
+    } else {
+        let reasons: Vec<str> = ["${s.origin} (${s.reason})" for s in skipped]
+        "No supported exports were found in package '$pkg_name'. Skipped: ${std.text.join(reasons, "; ")}."
+    }
+    bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: "no_supported_exports",
+        location: pkg_name.clone(),
+        message: detail,
+        fix: "Add a supported `pub fn` or `@derive(bridge_core.Api)` export, then re-run `bridge init`.",
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Package & workspace discovery
+// ---------------------------------------------------------------------------
+
+priv fn init_file_exists(path: str) -> bool needs { std.sys.Fs } fails { bridge_core.Problem } {
+    std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "init_io",
+            location: path.clone(),
+            message: "Could not inspect project file.",
+            fix: "Check directory permissions and retry.",
+        })
+    }
+}
+
+priv fn init_read_text(path: str) -> str needs { std.sys.Fs } fails { bridge_core.Problem } {
+    std.sys.Fs.read_text(path) catch {
+        _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "init_io",
+            location: path.clone(),
+            message: "Could not read project file.",
+            fix: "Check file permissions and UTF-8 encoding.",
+        })
+    }
+}
+
+priv fn find_above(from: str, name: str) -> Option<str> needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let dir = from.clone()
+    loop {
+        if init_file_exists(std.path.join(dir, name))? { return .Some(dir) }
+        let up = std.path.parent(dir) ?? ""
+        if up.is_empty() || up == dir { return .None }
+        dir = up
+    }
+}
+
+priv fn locate_init_package(req: bridge_build.CliRequest) -> Option<InitPackage>
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let here = std.path.normalize(req.project_dir)
+    let nearest = find_above(here, "package.blood")?
+    let ws_root = find_above(here, "workspace.blood")?
+    if nearest.is_none() && ws_root.is_none() {
+        if req.package is .Some(wanted) {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "package_missing",
+                location: here,
+                message: "Requested package '$wanted', but no package.blood or workspace.blood was found.",
+                fix: "Run `bridge init` inside a Blood package or omit --package for a generic starter.",
+            })
+        }
+        return .None
+    }
+    if ws_root is .Some(root) {
+        return .Some(locate_workspace_package(req, root, nearest ?? "")?)
+    }
+    let pkg_dir = nearest ?? here
+    let member = read_package_member(pkg_dir, pkg_dir)?
+    if req.package is .Some(wanted) && wanted != member.name {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "package_missing",
+            location: pkg_dir,
+            message: "Requested package '$wanted', but current package is '${member.name}'.",
+            fix: "Omit --package or pass --package ${member.name}.",
+        })
+    }
+    .Some(InitPackage {
+        workspace_root: pkg_dir,
+        member_rel: ".",
+        name: member.name,
+        entry: member.entry,
+    })
+}
+
+priv fn locate_workspace_package(req: bridge_build.CliRequest, root: str, nearest: str)
+        -> InitPackage needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let ws_path = std.path.join(root, "workspace.blood")
+    let paths = parse_workspace_members(init_read_text(ws_path)?, ws_path)?
+    let members = collect_init_members(root, paths)?
+    let chosen = pick_init_member(req, root, members, nearest)?
+    InitPackage {
+        workspace_root: root.clone(),
+        member_rel: chosen.rel,
+        name: chosen.name,
+        entry: chosen.entry,
+    }
+}
+
+priv fn read_package_member(root: str, dir: str) -> InitMember
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let path = std.path.join(dir, "package.blood")
+    let tokens = tokenize_manifest(init_read_text(path)?)
+    let .Some(name) = manifest_string_field(tokens, "name", path)? else {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "manifest",
+            location: path,
+            message: "The package has no name in package.blood.",
+            fix: "Set `name: \"...\"` in package.blood.",
+        })
+    }
+    let entry = manifest_string_field(tokens, "entry", path)? ?? ""
+    let rel = std.path.relative(root, dir)
+    InitMember { name, dir: std.path.normalize(dir), rel, entry }
+}
+
+priv fn collect_init_members(root: str, paths: Vec<str>) -> Vec<InitMember>
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let members: Vec<InitMember> = []
+    for p in paths {
+        let leaf = std.path.file_name(p) ?? ""
+        if leaf == "*" || leaf == "**" {
+            let from = std.path.join(root, std.path.parent(p) ?? "")
+            if init_file_exists(from)? {
+                walk_init_members(root, from, leaf == "**", mut members)?
+            }
+        } else {
+            let dir = std.path.normalize(std.path.join(root, p))
+            if init_file_exists(std.path.join(dir, "package.blood"))? {
+                push_init_member(mut members, read_package_member(root, dir)?)
+            }
+        }
+    }
+    members.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    members
+}
+
+priv fn walk_init_members(root: str, dir: str, recursive: bool, mut members: Vec<InitMember>)
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let items = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "init_io",
+            location: dir.clone(),
+            message: "Could not list directory.",
+            fix: "Check directory permissions.",
+        })
+    }
+    items.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    for item in items {
+        if !(item.kind is .Dir) || item.name.starts_with(".") || item.name == "bridge-out" { continue }
+        let sub = std.path.join(dir, item.name)
+        if init_file_exists(std.path.join(sub, "package.blood"))? {
+            push_init_member(mut members, read_package_member(root, sub)?)
+        }
+        if recursive { walk_init_members(root, sub, true, mut members)? }
+    }
+}
+
+priv fn push_init_member(mut members: Vec<InitMember>, move m: InitMember) {
+    for prev in members {
+        if prev.rel == m.rel { return }
+    }
+    members.push(move m)
+}
+
+priv fn pick_init_member(req: bridge_build.CliRequest, root: str, members: Vec<InitMember>, nearest: str)
+        -> InitMember fails { bridge_core.Problem } {
+    let requested = req.package.clone() ?? ""
+    for m in members {
+        if !requested.is_empty() {
+            if m.name == requested { return m.clone() }
+        } else if !nearest.is_empty() && m.dir == std.path.normalize(nearest) {
+            return m.clone()
+        }
+    }
+    if requested.is_empty() && members.len() == 1 { return members[0].clone() }
+    let choices: Vec<str> = ["bridge init --package ${m.name}" for m in members]
+    let missing = !requested.is_empty() || members.is_empty()
+    let code = if missing { "package_missing" } else { "package_ambiguous" }
+    let msg = if missing { "The requested package is not a workspace member." } else { "Choose a workspace member for bridge init." }
+    let fix = if choices.is_empty() { "Run bridge init inside a Blood package." } else { std.text.join(choices, "\n") }
+    fail bridge_core.Problem.one(bridge_core.Diagnostic { code, location: root.clone(), message: msg, fix })
+}
+
+// ---------------------------------------------------------------------------
+// Minimal Blood manifest tokenizer (for package.blood & workspace.blood)
+// ---------------------------------------------------------------------------
+
+priv fn is_ident_byte(c: u8) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c >= 128
+}
+
+priv fn skip_line_comment(b: [u8], start: u64) -> u64 {
+    let i = start
+    while i < b.len() && b[i] != 10 { i += 1 }
+    i
+}
+
+priv fn skip_block_comment(b: [u8], start: u64) -> u64 {
+    let i = start
+    let nesting: u64 = 1
+    while i + 1 < b.len() && nesting > 0 {
+        let pair_open = b[i] == 47 && b[i + 1] == 42
+        let pair_close = b[i] == 42 && b[i + 1] == 47
+        if pair_open { nesting += 1; i += 2 }
+        else if pair_close { nesting -= 1; i += 2 }
+        else { i += 1 }
+    }
+    if nesting == 0 { i } else { b.len() }
+}
+
+priv fn skip_manifest_string(b: [u8], start: u64) -> u64 {
+    let i = start + 1
+    while i < b.len() {
+        let c = b[i]
+        i += 1
+        if c == 92 && i < b.len() { i += 1 }
+        else if c == 34 { return i }
+    }
+    i
+}
+
+priv fn tokenize_manifest(text: str) -> Vec<str> {
+    let bs: [u8] = text
+    let at: u64 = 0
+    let out: Vec<str> = []
+    while at < bs.len() {
+        let start = at
+        let c = bs[at]
+        at += 1
+        if c <= 32 { continue }
+        if c == 47 && at < bs.len() {
+            if bs[at] == 47 { at = skip_line_comment(bs, at + 1); continue }
+            if bs[at] == 42 { at = skip_block_comment(bs, at + 1); continue }
+        }
+        if c == 34 {
+            at = skip_manifest_string(bs, start)
+        } else if is_ident_byte(c) {
+            while at < bs.len() && is_ident_byte(bs[at]) { at += 1 }
+        }
+        out.push(text[start..at].clone())
+    }
+    out
+}
+
+priv fn manifest_field_index(tokens: Vec<str>, field: str) -> Option<u64> {
+    let depth: u64 = 0
+    for i in 0..tokens.len() {
+        let tok = tokens[i]
+        if tok == "{" || tok == "[" { depth += 1 }
+        if (tok == "}" || tok == "]") && depth > 0 { depth -= 1 }
+        if depth == 1 && tok == field && i + 2 < tokens.len() && tokens[i + 1] == ":" {
+            return .Some(i + 2)
+        }
+    }
+    .None
+}
+
+priv fn decode_manifest_str(tok: str, path: str) -> str fails { bridge_core.Problem } {
+    std.json.decode<str>(tok) catch {
+        std.json.Bad { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "manifest",
+            location: path.clone(),
+            message: "Expected a string literal in manifest.",
+            fix: "Check manifest syntax with `blood check`.",
+        })
+    }
+}
+
+priv fn manifest_string_field(tokens: Vec<str>, field: str, path: str)
+        -> Option<str> fails { bridge_core.Problem } {
+    let .Some(idx) = manifest_field_index(tokens, field) else { return .None }
+    .Some(decode_manifest_str(tokens[idx], path)?)
+}
+
+priv fn parse_workspace_members(text: str, path: str) -> Vec<str> fails { bridge_core.Problem } {
+    let tokens = tokenize_manifest(text)
+    if manifest_field_index(tokens, "members") is .Some(i) && tokens[i] == "[" {
+        let out: Vec<str> = []
+        for j in i + 1..tokens.len() {
+            if tokens[j] == "]" { return out }
+            if tokens[j] == "," { continue }
+            let val = decode_manifest_str(tokens[j], path)?
+            if !val.is_empty() && !std.path.is_abs(val) {
+                out.push(std.path.normalize(val))
+            }
+        }
+    }
+    fail bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: "members",
+        location: path.clone(),
+        message: "Cannot determine workspace membership in workspace.blood.",
+        fix: "List member packages in `members: [...]` inside workspace.blood.",
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Package symbol inspection via `blood map`
+// ---------------------------------------------------------------------------
+
+priv fn gather_member_blood_files(ws_root: str, rel: str, mut out: Vec<str>)
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let dir = std.path.join(ws_root, rel)
+    let items = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "init_io",
+            location: dir,
+            message: "Could not list package directory.",
+            fix: "Check directory permissions.",
+        })
+    }
+    items.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    for item in items {
+        let path = std.path.normalize(std.path.join(rel, item.name))
+        if item.kind is .Dir {
+            if item.name.starts_with(".") || item.name == "bridge-out" { continue }
+            let sub_manifest = std.path.join(std.path.join(ws_root, path), "package.blood")
+            if !init_file_exists(sub_manifest)? {
+                gather_member_blood_files(ws_root, path, mut out)?
+            }
+        } else if item.kind is .File && item.name.ends_with(".blood")
+                && item.name != "package.blood" && item.name != "workspace.blood"
+                && !item.name.ends_with("_tests.blood") {
+            out.push(path)
+        }
+    }
+}
+
+priv fn map_package_symbols(pkg: InitPackage) -> Vec<InitMapSymbol>
+        needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let args: Vec<str> = ["--json", "map", "--all", "--sig", "--limit", "100000"]
+    let res = bridge_build.run_tool("blood", args, pkg.workspace_root, ["BLOOD_NO_VERDICT_CACHE=1"]) catch {
+        error => {
+            if !error.diagnostics.is_empty() && error.diagnostics[0].code == "child_spawn" {
+                fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                    code: "missing_blood",
+                    location: "blood",
+                    message: "Could not start Blood ${bridge_core.BLOOD_VERSION}.",
+                    fix: "Install Blood ${bridge_core.BLOOD_VERSION} and add it to PATH, then retry.",
+                })
+            }
+            fail error
+        }
+    }
+    if !(res.status is .Code { code } && code == 0) {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "init_inspect",
+            location: pkg.name.clone(),
+            message: "Blood could not inspect package '${pkg.name}'.",
+            fix: "Run `blood check` to fix compilation issues, then retry `bridge init`.",
+        })
+    }
+    let text = std.text.from_utf8(res.stdout) catch {
+        std.Malformed { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "compiler_output",
+            location: pkg.name.clone(),
+            message: "Blood returned invalid UTF-8 during package inspection.",
+            fix: "Use Blood ${bridge_core.BLOOD_VERSION} and retry.",
+        })
+    }
+    let listing = std.json.decode<InitMapListing>(text) catch {
+        std.json.Bad { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "compiler_output",
+            location: pkg.name.clone(),
+            message: "Blood returned an unexpected symbol map response.",
+            fix: "Run `blood check` with Blood ${bridge_core.BLOOD_VERSION} and retry.",
+        })
+    }
+    move listing.sigs
+}
+
+priv fn init_symbol_namespace(name: str) -> str {
+    let parts = name.split(".")
+    let _ = parts.pop() ?? ""
+    std.text.join(parts, ".")
+}
+
+priv fn is_generic_fn_sig(sig: str) -> bool {
+    let .Ok(open_p) = try sig.find("(") else { return false }
+    sig[..open_p].contains("<")
+}
+
+priv fn is_derive_helper_fn(name: str) -> bool {
+    name.ends_with(".bridge_metadata") || name.contains(".bridge_quick_api")
+}
+
+priv fn find_non_public_custom_type(custom_types: Vec<str>, all_sigs: Vec<InitMapSymbol>) -> Option<str> {
+    for ct in custom_types {
+        for s in all_sigs {
+            if s.name == ct && s.kind != "impl" && s.visibility != "pub" {
+                return .Some(ct.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn inspect_init_package(pkg: InitPackage) -> InitDiscovery
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let member_files: Vec<str> = []
+    gather_member_blood_files(pkg.workspace_root, pkg.member_rel, mut member_files)?
+    let all_sigs = map_package_symbols(pkg)?
+    let disc = InitDiscovery {}
+
+    for s in all_sigs {
+        if !member_files.contains(s.file) { continue }
+        if s.kind == "impl" {
+            collect_marked_api(s, mut disc.marked_apis)
+            continue
+        }
+        if s.kind == "fn" && s.visibility == "pub" {
+            classify_pub_fn(s, pkg.entry, all_sigs, mut disc)
+        }
+    }
+
+    disc.marked_apis.sort()
+    disc.exports.sort()
+    disc.skipped.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
+    disc
+}
+
+priv fn collect_marked_api(s: InitMapSymbol, mut marked: Vec<str>) {
+    let sig = s.sig.replace("r#", "")
+    let is_api = sig.starts_with("impl bridge_core.Api for ") || sig.starts_with("impl bridge_core.QuickApi for ")
+    if !is_api { return }
+    let words = sig.split(" ")
+    let target = words.pop() ?? ""
+    if target.is_empty() { return }
+    let origin = if target.contains(".") { target } else { "${init_symbol_namespace(s.name)}.$target" }
+    if !marked.contains(origin) { marked.push(origin) }
+}
+
+priv fn classify_pub_fn(s: InitMapSymbol, pkg_entry: str, all_sigs: Vec<InitMapSymbol>, mut disc: InitDiscovery) {
+    if is_derive_helper_fn(s.name) { return }
+    if !pkg_entry.is_empty() && s.name == pkg_entry {
+        disc.skipped.push(InitSkippedExport { origin: s.name.clone(), reason: "package entry point" })
+        return
+    }
+    if is_generic_fn_sig(s.sig) {
+        disc.skipped.push(InitSkippedExport {
+            origin: s.name.clone(),
+            reason: "generic functions cannot be exported directly",
+        })
+        return
+    }
+    let parsed = bridge_build.parse_fn_signature(s.name, s.sig) catch {
+        problem => {
+            let reason = if !problem.diagnostics.is_empty() {
+                problem.diagnostics[0].message.clone()
+            } else {
+                "unsupported function signature"
+            }
+            disc.skipped.push(InitSkippedExport { origin: s.name.clone(), reason })
+            return
+        }
+    }
+    if find_non_public_custom_type(parsed.custom_types, all_sigs) is .Some(priv_ty) {
+        disc.skipped.push(InitSkippedExport {
+            origin: s.name.clone(),
+            reason: "references non-public type '$priv_ty'",
+        })
+        return
+    }
+    if !disc.exports.contains(s.name) { disc.exports.push(s.name.clone()) }
+}
+
+// ---------------------------------------------------------------------------
+// Starter bridge.toml rendering
+// ---------------------------------------------------------------------------
+
+priv fn kebab_case_name(raw: str) -> str {
+    let words = bridge_core.split_ident_words(raw)
+    if words.is_empty() { return raw.replace("_", "-") }
+    std.text.join(words, "-")
+}
+
+priv fn append_target_sections(mut lines: Vec<str>, snake_name: str, kebab_name: str,
+        targets: Vec<bridge_core.TargetId>) {
+    for tid in targets {
+        lines.push("")
+        match tid {
+            .Python => {
+                lines.push("[targets.python]")
+                lines.push("package = \"$snake_name\"")
+                lines.push("models = \"native\"")
+                lines.push("formatter = \"auto\"")
+            }
+            .Node => {
+                lines.push("[targets.node]")
+                lines.push("package = \"$kebab_name\"")
+                lines.push("models = \"native\"")
+                lines.push("errors = \"throw\"")
+                lines.push("formatter = \"auto\"")
+            }
+            .Go => {
+                lines.push("[targets.go]")
+                lines.push("module = \"example.com/$kebab_name\"")
+                lines.push("models = \"native\"")
+                lines.push("formatter = \"auto\"")
+            }
+        }
+    }
+}
+
+priv fn render_generic_bridge_toml(targets: Vec<bridge_core.TargetId>) -> str {
+    let lines: Vec<str> = [
+        "# Blood Bridge configuration",
+        "# List public Blood functions or services to export to host SDKs.",
+        "exports = [\"my_pkg.hello\"]",
+        "",
+        "# Optional: enums rendered as plain strings/values in host SDKs.",
+        "# plain_enums = [\"my_pkg.Status\"]",
+    ]
+    append_target_sections(mut lines, "my_pkg", "my-pkg", targets)
+    "${std.text.join(lines, "\n")}\n"
+}
+
+priv fn render_package_bridge_toml(pkg_name: str, disc: InitDiscovery,
+        targets: Vec<bridge_core.TargetId>) -> str {
+    let lines: Vec<str> = ["# Blood Bridge configuration for package '$pkg_name'"]
+    if !disc.marked_apis.is_empty() {
+        lines.push("# Discovered @derive(bridge_core.Api) exports: ${std.text.join(disc.marked_apis, ", ")}")
+    } else {
+        let quoted: Vec<str> = [std.json.encode(e) for e in disc.exports]
+        lines.push("exports = [${std.text.join(quoted, ", ")}]")
+    }
+    if !disc.skipped.is_empty() {
+        lines.push("# Skipped unsupported exports:")
+        for item in disc.skipped {
+            lines.push("#   ${item.origin}: ${item.reason}")
+        }
+    }
+    let snake = bridge_core.to_snake_case(pkg_name)
+    let kebab = kebab_case_name(pkg_name)
+    append_target_sections(mut lines, snake, kebab, targets)
+    "${std.text.join(lines, "\n")}\n"
+}

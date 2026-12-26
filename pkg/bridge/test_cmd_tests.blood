@@ -1,0 +1,511 @@
+namespace bridge
+
+// ---------------------------------------------------------------------------
+// Tests for `bridge test` (U06 + U07):
+// - Opt-in Python consumer tests (success, declared failure, wrong expectation)
+// - Strict no-unlisted-operation execution guarantee (unlisted trap never runs)
+// - Multi-target execution across python, node, and go with the same JSON cases
+// - Distinct `passed`, `failed`, and `missing` target states in human & JSON
+// - Missing runner prevents all-passed exit while keeping other results visible
+// ---------------------------------------------------------------------------
+
+priv fn create_test_cmd_project(prefix: str) -> str
+        needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let base = std.sys.temp_dir()
+    let (pid, nonce) = std.sys.Fs.temp_seed(prefix)
+    let root = std.path.join(base, "$prefix-$pid-$nonce")
+    std.sys.Fs.make_dir_all(root)?
+    let pkg = "Package { name: \"tcalc\" }\n"
+    let src = """
+namespace tcalc
+
+pub enum CalcError {
+    DivideByZero
+    NegativeInput { value: i64 }
+}
+
+pub fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+pub fn safe_div(a: i64, b: i64) -> i64 fails { CalcError } {
+    if b == 0 {
+        fail .DivideByZero
+    }
+    if a < 0 {
+        fail .NegativeInput { value: a }
+    }
+    a / b
+}
+
+pub fn boom_unlisted() -> i64 {
+    assert false
+    0
+}
+"""
+    let toml = """
+exports = ["tcalc.add", "tcalc.safe_div", "tcalc.boom_unlisted"]
+
+[targets.python]
+package = "tcalc"
+models = "native"
+formatter = "none"
+
+[targets.node]
+package = "tcalc-sdk"
+models = "native"
+errors = "throw"
+formatter = "none"
+
+[targets.go]
+module = "example.com/tcalc"
+models = "native"
+formatter = "none"
+"""
+    std.sys.write_text(std.path.join(root, "package.blood"), pkg)?
+    std.sys.write_text(std.path.join(root, "tcalc.blood"), src)?
+    std.sys.write_text(std.path.join(root, "bridge.toml"), toml)?
+    root
+}
+
+priv const SHARED_PASSING_CASES_JSON: str = r#"[
+  {
+    "id": "add_exact_i64",
+    "operation": "tcalc.add",
+    "args": { "a": "9007199254740992", "b": "5" },
+    "expect": { "ok": "9007199254740997" }
+  },
+  {
+    "id": "safe_div_ok",
+    "operation": "tcalc.safe_div",
+    "args": { "a": 20, "b": 4 },
+    "expect": { "ok": 5 }
+  },
+  {
+    "id": "safe_div_zero",
+    "operation": "tcalc.safe_div",
+    "args": { "a": 10, "b": 0 },
+    "expect": { "error": { "variant": "DivideByZero" } }
+  },
+  {
+    "id": "safe_div_negative",
+    "operation": "tcalc.safe_div",
+    "args": { "a": "-9007199254740993", "b": 2 },
+    "expect": { "error": { "variant": "NegativeInput", "fields": { "value": "-9007199254740993" } } }
+  }
+]"#
+
+priv const WRONG_EXPECT_CASES_JSON: str = r#"[
+  {
+    "id": "add_wrong_expect",
+    "operation": "tcalc.add",
+    "args": { "a": 19, "b": 23 },
+    "expect": { "ok": 999 }
+  },
+  {
+    "id": "safe_div_zero_ok",
+    "operation": "tcalc.safe_div",
+    "args": { "a": 10, "b": 0 },
+    "expect": { "error": { "variant": "DivideByZero" } }
+  }
+]"#
+
+priv fn path_without_tool(path_env: str, tool: str) -> str needs { std.sys.Fs } {
+    let kept: Vec<str> = []
+    for dir in path_env.split(":") {
+        if dir.is_empty() { continue }
+        let candidate = std.path.join(dir, tool)
+        if (try std.sys.Fs.stat(candidate)) is .Ok(_) { continue }
+        kept.push(dir.clone())
+    }
+    std.text.join(kept, ":")
+}
+
+test "test_cmd parses authored cases and rejects invalid schemas" {
+    let cases = parse_authored_cases(SHARED_PASSING_CASES_JSON, "cases.json") catch {
+        _ => { assert false; return }
+    }
+    assert cases.len() == 4
+    assert cases[0].id == "add_exact_i64"
+    assert cases[0].operation == "tcalc.add"
+    assert cases[2].id == "safe_div_zero"
+
+    // Object wrapper `{"cases": [...]}` is also accepted
+    let wrapped = "{\"cases\": $SHARED_PASSING_CASES_JSON}"
+    let wrapped_cases = parse_authored_cases(wrapped, "wrapped.json") catch {
+        _ => { assert false; return }
+    }
+    assert wrapped_cases.len() == 4
+
+    // Duplicate IDs rejected
+    let dup = r#"[{"id":"dup","operation":"a","expect":{"ok":1}},{"id":"dup","operation":"a","expect":{"ok":2}}]"#
+    let dup_res = try parse_authored_cases(dup, "dup.json")
+    assert dup_res is .Err(_)
+
+    // Setting both ok and error rejected
+    let both = r#"[{"id":"bad","operation":"a","expect":{"ok":1,"error":{"variant":"E"}}}]"#
+    let both_res = try parse_authored_cases(both, "both.json")
+    assert both_res is .Err(_)
+
+    // `--cases` is rejected on preview and check (strictly separate from preview/check)
+    let bad_preview = try bridge_build.parse_cli(["preview", "--cases", "cases.json"], ".")
+    assert bad_preview is .Err(_)
+    let bad_check = try bridge_build.parse_cli(["check", "--cases", "cases.json"], ".")
+    assert bad_check is .Err(_)
+}
+
+test "test_cmd python runs authored success and declared failure cases without calling unlisted ops" {
+    provide { std.sys.Host } {
+        run_test_cmd_python_u06()
+    }
+}
+
+priv fn run_test_cmd_python_u06() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let root = create_test_cmd_project("bridge-test-py") catch { _ => { assert false; return } }
+    defer remove_dir_quiet(root)
+
+    let cases_path = std.path.join(root, "cases.json")
+    std.sys.write_text(cases_path, SHARED_PASSING_CASES_JSON) catch { _ => { assert false; return } }
+
+    // 1. Passing run: success (64-bit exact) + declared failures; `boom_unlisted` must NOT run!
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["test", "--target", "python", "--cases", "cases.json", "--json"], root)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let resp = std.json.decode<TestResponse>(out) catch { _ => { assert false; return } }
+        assert resp.status == 0
+        assert resp.command == "test"
+        assert resp.package == "tcalc"
+        assert resp.passed_targets == 1
+        assert resp.failed_targets == 0
+        assert resp.missing_targets == 0
+        assert resp.targets.len() == 1
+        assert resp.targets[0].target == "python"
+        assert resp.targets[0].status == "passed"
+        assert resp.targets[0].passed == 4
+        assert resp.targets[0].failed == 0
+        assert resp.targets[0].total == 4
+        assert resp.targets[0].cases[0].id == "add_exact_i64"
+        assert resp.targets[0].cases[0].passed
+        assert resp.targets[0].cases[2].id == "safe_div_zero"
+        assert resp.targets[0].cases[2].passed
+        assert resp.targets[0].cases[3].id == "safe_div_negative"
+        assert resp.targets[0].cases[3].passed
+    }
+
+    // 2. Wrong expected value: nonzero exit code, reports case id, target, expected, and actual
+    let wrong_path = std.path.join(root, "wrong.json")
+    std.sys.write_text(wrong_path, WRONG_EXPECT_CASES_JSON) catch { _ => { assert false; return } }
+
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["test", "--target", "python", "--cases", "wrong.json", "--json"], root)
+        assert code == 1
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let resp = std.json.decode<TestResponse>(out) catch { _ => { assert false; return } }
+        assert resp.status == 1
+        assert resp.passed_targets == 0
+        assert resp.failed_targets == 1
+        assert resp.missing_targets == 0
+        assert resp.targets[0].target == "python"
+        assert resp.targets[0].status == "failed"
+        assert resp.targets[0].passed == 1
+        assert resp.targets[0].failed == 1
+        assert resp.targets[0].cases[0].id == "add_wrong_expect"
+        assert !resp.targets[0].cases[0].passed
+        assert resp.targets[0].cases[0].expected.contains("999")
+        assert resp.targets[0].cases[0].actual.contains("42")
+        assert resp.targets[0].cases[1].id == "safe_div_zero_ok"
+        assert resp.targets[0].cases[1].passed
+    }
+
+    // Human mode prints case id, target, expected vs actual on stderr
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["test", "--target", "python", "--cases", "wrong.json"], root)
+        assert code == 1
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err.contains("[python] FAILED")
+        assert err.contains("add_wrong_expect")
+        assert err.contains("expected:")
+        assert err.contains("actual:")
+        assert err.contains("42")
+        assert err.contains("999")
+    }
+}
+
+test "test_cmd runs same cases across python, node, and go and reports missing runner distinctly" {
+    provide { std.sys.Host } {
+        run_test_cmd_all_targets_u07()
+    }
+}
+
+priv fn run_test_cmd_all_targets_u07() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let root = create_test_cmd_project("bridge-test-all") catch { _ => { assert false; return } }
+    defer remove_dir_quiet(root)
+
+    let cases_path = std.path.join(root, "cases.json")
+    std.sys.write_text(cases_path, SHARED_PASSING_CASES_JSON) catch { _ => { assert false; return } }
+
+    // 1. Run across python + node + go with `go` stripped from runner PATH
+    let real_path = std.sys.Env.var_non_empty("PATH") ?? ""
+    let no_go_path = path_without_tool(real_path, "go")
+    let req = bridge_build.parse_cli(
+        ["test", "--target", "all", "--cases", "cases.json", "--json"],
+        root,
+    ) catch { _ => { assert false; return } }
+
+    let resp = run_test_with_path(req, no_go_path) catch { _ => { assert false; return } }
+    // Missing `go` MUST prevent an all-passed exit code!
+    assert resp.status == 1
+    assert resp.passed_targets == 2
+    assert resp.failed_targets == 0
+    assert resp.missing_targets == 1
+    assert resp.targets.len() == 3
+
+    // Python passed and all 4 cases are visible
+    assert resp.targets[0].target == "python"
+    assert resp.targets[0].status == "passed"
+    assert resp.targets[0].passed == 4
+    assert resp.targets[0].failed == 0
+
+    // Node passed and all 4 cases are visible
+    assert resp.targets[1].target == "node"
+    assert resp.targets[1].status == "passed"
+    assert resp.targets[1].passed == 4
+    assert resp.targets[1].failed == 0
+
+    // Go is distinctly marked `missing` with remedy
+    assert resp.targets[2].target == "go"
+    assert resp.targets[2].status == "missing"
+    assert resp.targets[2].detail.contains("go")
+    assert !resp.targets[2].remedy.is_empty()
+
+    // Human report distinguishes PASSED vs MISSING and shows remedy
+    let human = render_test_human(resp)
+    assert human.contains("2 passed, 0 failed, 1 missing")
+    assert human.contains("[python] PASSED")
+    assert human.contains("[node] PASSED")
+    assert human.contains("[go] MISSING")
+    assert human.contains("remedy:")
+
+    // 2. Verify all three states (failed + missing) when node is missing and python has a wrong expectation
+    let wrong_path = std.path.join(root, "wrong.json")
+    std.sys.write_text(wrong_path, WRONG_EXPECT_CASES_JSON) catch { _ => { assert false; return } }
+    let no_node_path = path_without_tool(no_go_path, "node")
+    let req2 = bridge_build.parse_cli(
+        ["test", "--target", "python,node", "--cases", "wrong.json", "--json"],
+        root,
+    ) catch { _ => { assert false; return } }
+    let resp2 = run_test_with_path(req2, no_node_path) catch { _ => { assert false; return } }
+    assert resp2.status == 1
+    assert resp2.passed_targets == 0
+    assert resp2.failed_targets == 1
+    assert resp2.missing_targets == 1
+    assert resp2.targets[0].target == "python"
+    assert resp2.targets[0].status == "failed"
+    assert resp2.targets[1].target == "node"
+    assert resp2.targets[1].status == "missing"
+    let human2 = render_test_human(resp2)
+    assert human2.contains("[python] FAILED")
+    assert human2.contains("[node] MISSING")
+    assert human2.contains("add_wrong_expect")
+}
+
+test "test_cmd rejects unknown operation before compiling and generates minimal Go runner" {
+    provide { std.sys.Host } {
+        let root = create_test_cmd_project("bridge-test-meta") catch { _ => { assert false; return } }
+        defer remove_dir_quiet(root)
+
+        let bad_cases = r#"[{"id":"unknown_op","operation":"tcalc.does_not_exist","args":{},"expect":{"ok":1}}]"#
+        std.sys.write_text(std.path.join(root, "bad.json"), bad_cases) catch { _ => { assert false; return } }
+
+        provide { std.sys.Stdio.Capture } {
+            let code = run_cli_in(["test", "--target", "python", "--cases", "bad.json"], root)
+            assert code == 2
+            let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+            assert err.contains("unknown_operation")
+        }
+
+        // Verify Go runner source generation ONLY references listed operations (never boom_unlisted)
+        let req = bridge_build.parse_cli(["test", "--target", "go"], root) catch { _ => { assert false; return } }
+        let project = bridge_build.open_project(req) catch { _ => { assert false; return } }
+        defer project.close()
+        let plans = prepare_target_plans([.Go], project) catch { _ => { assert false; return } }
+        let authored = parse_authored_cases(SHARED_PASSING_CASES_JSON, "cases.json") catch {
+            _ => { assert false; return }
+        }
+        let resolved = resolve_cases_for_plan(authored, plans[0], "cases.json") catch {
+            _ => { assert false; return }
+        }
+        let host = bridge_build.host_target(project.work) catch { _ => { assert false; return } }
+        let abi = bridge_build.native_interface_for_target(project, plans[0].selected, plans[0].info.library_kind, host) catch {
+            _ => { assert false; return }
+        }
+        let rendered = bridge_langs.render_target_plan(plans[0], abi) catch { _ => { assert false; return } }
+        assert !rendered.signatures.is_empty()
+        let .Go { settings } = plans[0].settings else { assert false; return }
+        let go_src = render_go_runner_source(plans[0].selected, settings, resolved) catch {
+            _ => { assert false; return }
+        }
+        assert go_src.contains("sdk.Add(")
+        assert go_src.contains("sdk.SafeDiv(")
+        assert !go_src.contains("BoomUnlisted")
+        assert !go_src.contains("boom_unlisted")
+    }
+}
+
+test "test_cmd rejects missing required argument before compiling" {
+    provide { std.sys.Host } {
+        let root = create_test_cmd_project("bridge-test-missing-arg") catch { _ => { assert false; return } }
+        defer remove_dir_quiet(root)
+
+        let missing_arg_cases = r#"[{"id":"add_missing_b","operation":"tcalc.add","args":{"a":1},"expect":{"ok":2}}]"#
+        std.sys.write_text(std.path.join(root, "missing_arg.json"), missing_arg_cases) catch {
+            _ => { assert false; return }
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let code = run_cli_in(["test", "--target", "all", "--cases", "missing_arg.json"], root)
+            assert code == 2
+            let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+            assert err.contains("missing_case_arg")
+            assert err.contains("add_missing_b")
+            assert err.contains("'b'")
+        }
+    }
+}
+
+test "test_cmd go runner uses Go initialisms, renames, and subpackage imports" {
+    let sub_rec = bridge_core.Value {
+        origin: "shop.catalog.Item",
+        kind: .Record,
+        fields: [
+            bridge_core.Field { name: "id", ty: "u64" },
+            bridge_core.Field { name: "api_url", ty: "str" },
+            bridge_core.Field { name: "sku_code", ty: "str" },
+            bridge_core.Field { name: "display_name", ty: "str" },
+        ],
+    }
+    let op = bridge_core.Operation {
+        origin: "shop.catalog.describe_item",
+        params: [bridge_core.Field { name: "item", ty: "shop.catalog.Item" }],
+        result: "str",
+        dispatch: 1,
+    }
+    let desc = bridge_core.Description {
+        versions: bridge_core.versions(),
+        package: "shop",
+        version: "0.1.0",
+        entries: [bridge_core.Declaration {
+            origin: "shop.catalog.describe_item",
+            kind: .Function,
+            operations: [op],
+        }],
+        values: [sub_rec],
+    }
+    let cfg = bridge_build.parse_config("""
+[targets.go]
+module = "example.com/shop"
+models = "native"
+formatter = "none"
+initialisms = ["SKU"]
+
+[targets.go.renames]
+"shop.catalog.Item.display_name" = "Title"
+""") catch { _ => { assert false; return } }
+    let plan = bridge_langs.prepare_target_plan(.Go, desc, cfg.target_config(.Go)) catch {
+        _ => { assert false; return }
+    }
+    let .Go { settings } = plan.settings else { assert false; return }
+    let cases = parse_authored_cases(r#"[{
+        "id": "subpkg_item",
+        "operation": "shop.catalog.describe_item",
+        "args": { "item": { "id": 7, "api_url": "https://x", "sku_code": "A1", "display_name": "Hat" } },
+        "expect": { "ok": "ok" }
+    }]"#, "cases.json") catch { _ => { assert false; return } }
+    let resolved = resolve_cases_for_plan(cases, plan, "cases.json") catch { _ => { assert false; return } }
+    let go_src = render_go_runner_source(plan.selected, settings, resolved) catch { _ => { assert false; return } }
+
+    assert go_src.contains("sdk_catalog \"example.com/shop/catalog\"")
+    assert !go_src.contains("sdk.catalog.")
+    assert go_src.contains("sdk_catalog.DescribeItem(sdk_catalog.Item{")
+    assert go_src.contains("ID: uint64(7)")
+    assert go_src.contains("APIURL: \"https://x\"")
+    assert go_src.contains("SKUCode: \"A1\"")
+    assert go_src.contains("Title: \"Hat\"")
+}
+
+test "test_cmd readme greeter passes across python, node, and go" {
+    provide { std.sys.Host } {
+        run_readme_greeter_e2e_test()
+    }
+}
+
+priv fn run_readme_greeter_e2e_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let base = std.sys.temp_dir()
+    let (pid, nonce) = std.sys.Fs.temp_seed("bridge-test-greeter")
+    let root = std.path.join(base, "bridge-test-greeter-$pid-$nonce")
+    std.sys.Fs.make_dir_all(root) catch { _ => { assert false; return } }
+    defer remove_dir_quiet(root)
+
+    let pkg = "Package {\n    name: \"greeter\"\n}\n"
+    let src = r#"namespace greeter
+
+pub struct User {
+    pub id: u64
+    pub name: str
+    pub roles: Vec<str>
+}
+
+pub enum GreetError {
+    EmptyName
+}
+
+pub fn greet(user: User) -> str fails { GreetError } {
+    if user.name.trim().is_empty() {
+        fail .EmptyName
+    }
+    "Hello, ${user.name} (#${user.id})!"
+}
+"#
+    let toml = """
+exports = ["greeter.greet"]
+targets = ["python", "node", "go"]
+"""
+    let cases = r#"[
+  {
+    "id": "greet_ok",
+    "operation": "greeter.greet",
+    "args": {
+      "user": { "id": 42, "name": "Ada", "roles": ["admin", "dev"] }
+    },
+    "expect": { "ok": "Hello, Ada (#42)!" }
+  },
+  {
+    "id": "greet_empty_name",
+    "operation": "greeter.greet",
+    "args": {
+      "user": { "id": 7, "name": "   ", "roles": [] }
+    },
+    "expect": { "error": { "variant": "EmptyName" } }
+  }
+]"#
+    std.sys.write_text(std.path.join(root, "package.blood"), pkg) catch { _ => { assert false; return } }
+    std.sys.write_text(std.path.join(root, "greeter.blood"), src) catch { _ => { assert false; return } }
+    std.sys.write_text(std.path.join(root, "bridge.toml"), toml) catch { _ => { assert false; return } }
+    std.sys.write_text(std.path.join(root, "cases.json"), cases) catch { _ => { assert false; return } }
+
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["test", "--target", "all", "--cases", "cases.json", "--json"], root)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let resp = std.json.decode<TestResponse>(out) catch { _ => { assert false; return } }
+        assert resp.status == 0
+        assert resp.passed_targets == 3
+        assert resp.failed_targets == 0
+        assert resp.missing_targets == 0
+        assert resp.targets.len() == 3
+        assert resp.targets[0].target == "python" && resp.targets[0].status == "passed"
+        assert resp.targets[1].target == "node" && resp.targets[1].status == "passed"
+        assert resp.targets[2].target == "go" && resp.targets[2].status == "passed"
+    }
+}

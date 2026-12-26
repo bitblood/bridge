@@ -1,0 +1,328 @@
+namespace bridge
+
+// ---------------------------------------------------------------------------
+// Tests for `bridge doctor`:
+// - Node target with & without required native tools (`clang`, `ar`, `node_api.h`)
+// - Distinction between `generate`, `test`, and `optional` categories
+// - Missing optional formatters (`ruff`, `prettier`, `gofmt`) warn without failing
+// - Controlled PATH probing and zero SDK files created on disk
+// ---------------------------------------------------------------------------
+
+priv fn full_probe(is_macos: bool) -> DoctorProbe {
+    let tools: Map<str, str> = Map.new()
+    for name in [
+        "blood", "clang", "nm", "otool", "readelf", "ld", "objcopy",
+        "ar", "python3", "ruff", "node", "npm", "prettier", "go", "gofmt",
+    ] {
+        tools.insert(name.clone(), "/usr/local/bin/$name")
+    }
+    DoctorProbe {
+        is_macos,
+        tools,
+        python_include: .Some("/usr/local/include/python3.12"),
+        node_include: .Some("/usr/local/include/node"),
+    }
+}
+
+priv fn find_check(checks: Vec<DoctorCheck>, name: str) -> Option<DoctorCheck> {
+    for c in checks {
+        if c.name == name { return .Some(c.clone()) }
+    }
+    .None
+}
+
+test "doctor node json passes when all generate, test, and optional tools exist" {
+    let resp = evaluate_doctor([.Node], full_probe(true))
+    assert resp.status == 0
+    assert resp.command == "doctor"
+    assert resp.ready_to_generate
+    assert resp.ready_to_test
+    assert resp.targets.len() == 1
+    assert resp.targets[0].target == "node"
+    assert resp.targets[0].ready_to_generate
+    assert resp.targets[0].ready_to_test
+
+    let encoded = std.json.encode(resp)
+    let decoded = std.json.decode<DoctorResponse>(encoded) catch { _ => { assert false; return } }
+    assert decoded == resp
+}
+
+test "doctor node diagnoses missing required native tool (clang and node_api.h)" {
+    // 1. Missing clang (core generate prerequisite)
+    let no_clang = full_probe(true)
+    let _ = no_clang.tools.remove("clang")
+    let resp_clang = evaluate_doctor([.Node], no_clang)
+    assert resp_clang.status == 1
+    assert !resp_clang.ready_to_generate
+    assert resp_clang.ready_to_test
+    assert !resp_clang.targets[0].ready_to_generate
+    assert resp_clang.targets[0].ready_to_test
+    let .Some(clang_check) = find_check(resp_clang.core, "clang") else { assert false; return }
+    assert clang_check.target == "core"
+    assert clang_check.category == "generate"
+    assert clang_check.status == "missing"
+    assert clang_check.required
+    assert !clang_check.remedy.is_empty()
+
+    // 2. Missing node_api.h (node-specific generate prerequisite)
+    let no_napi = full_probe(true)
+    no_napi.node_include = .None
+    let resp_napi = evaluate_doctor([.Node], no_napi)
+    assert resp_napi.status == 1
+    assert !resp_napi.ready_to_generate
+    assert resp_napi.ready_to_test
+    let .Some(napi_check) = find_check(resp_napi.targets[0].checks, "node-napi-headers") else {
+        assert false
+        return
+    }
+    assert napi_check.target == "node"
+    assert napi_check.category == "generate"
+    assert napi_check.status == "missing"
+    assert napi_check.required
+    assert napi_check.remedy.contains("NODE_INCLUDE_DIR")
+
+    // Human view includes target, prerequisite, category, and remedy
+    let human = render_doctor_human(resp_napi)
+    assert human.contains("[node]")
+    assert human.contains("[MISSING]")
+    assert human.contains("(generate)")
+    assert human.contains("node-napi-headers")
+    assert human.contains("remedy:")
+}
+
+test "doctor distinguishes generate prerequisites from test runners" {
+    // Missing `node` and `npm`: generate is still READY, test is MISSING
+    let no_node = full_probe(true)
+    let _ = no_node.tools.remove("node")
+    let _ = no_node.tools.remove("npm")
+    let resp = evaluate_doctor([.Node], no_node)
+    assert resp.status == 1
+    assert resp.ready_to_generate
+    assert !resp.ready_to_test
+    assert resp.targets[0].ready_to_generate
+    assert !resp.targets[0].ready_to_test
+
+    let .Some(node_chk) = find_check(resp.targets[0].checks, "node") else { assert false; return }
+    assert node_chk.target == "node"
+    assert node_chk.category == "test"
+    assert node_chk.status == "missing"
+    assert node_chk.required
+    assert !node_chk.remedy.is_empty()
+
+    // Same for Go: missing `go` still allows generating libbridge.a + .go files
+    let no_go = full_probe(false)
+    let _ = no_go.tools.remove("go")
+    let go_resp = evaluate_doctor([.Go], no_go)
+    assert go_resp.status == 1
+    assert go_resp.ready_to_generate
+    assert !go_resp.ready_to_test
+    let .Some(go_chk) = find_check(go_resp.targets[0].checks, "go") else { assert false; return }
+    assert go_chk.category == "test"
+    assert go_chk.status == "missing"
+    assert !go_chk.remedy.is_empty()
+}
+
+test "doctor treats missing optional formatters and abi3 headers as warnings, not failures" {
+    let probe = full_probe(true)
+    let _ = probe.tools.remove("ruff")
+    let _ = probe.tools.remove("prettier")
+    let _ = probe.tools.remove("gofmt")
+    probe.python_include = .None
+
+    let resp = evaluate_doctor([.Python, .Node, .Go], probe)
+    assert resp.status == 0
+    assert resp.ready_to_generate
+    assert resp.ready_to_test
+
+    let .Some(ruff) = find_check(resp.targets[0].checks, "ruff") else { assert false; return }
+    assert ruff.target == "python"
+    assert ruff.category == "optional"
+    assert ruff.status == "warn"
+    assert !ruff.required
+    assert !ruff.remedy.is_empty()
+
+    let .Some(py_hdr) = find_check(resp.targets[0].checks, "python3-headers") else { assert false; return }
+    assert py_hdr.category == "optional"
+    assert py_hdr.status == "warn"
+    assert !py_hdr.required
+
+    let .Some(prettier) = find_check(resp.targets[1].checks, "prettier") else { assert false; return }
+    assert prettier.target == "node"
+    assert prettier.category == "optional"
+    assert prettier.status == "warn"
+    assert !prettier.required
+
+    let .Some(gofmt) = find_check(resp.targets[2].checks, "gofmt") else { assert false; return }
+    assert gofmt.target == "go"
+    assert gofmt.category == "optional"
+    assert gofmt.status == "warn"
+    assert !gofmt.required
+
+    let human = render_doctor_human(resp)
+    assert human.contains("[WARN]")
+    assert human.contains("(optional)")
+    assert human.contains("prettier")
+    assert human.contains("ruff")
+    assert human.contains("gofmt")
+}
+
+test "doctor checks linux ELF toolchain prerequisites when not on macOS" {
+    let probe = full_probe(false)
+    let _ = probe.tools.remove("readelf")
+    let _ = probe.tools.remove("objcopy")
+    let resp = evaluate_doctor([.Python], probe)
+    assert resp.status == 1
+    assert !resp.ready_to_generate
+    let .Some(re) = find_check(resp.core, "readelf") else { assert false; return }
+    assert re.category == "generate"
+    assert re.status == "missing"
+    let .Some(oc) = find_check(resp.core, "objcopy") else { assert false; return }
+    assert oc.category == "generate"
+    assert oc.status == "missing"
+    assert find_check(resp.core, "otool").is_none()
+}
+
+test "doctor controlled PATH probe detects present and missing tools without creating SDK output" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bridge-doctor-path-") catch { _ => { assert false; return } }
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let bin_dir = std.path.join(root, "bin")
+        let inc_dir = std.path.join(root, "node-inc")
+        let proj_dir = std.path.join(root, "proj")
+        std.sys.Fs.make_dir_all(bin_dir) catch { _ => { assert false; return } }
+        std.sys.Fs.make_dir_all(inc_dir) catch { _ => { assert false; return } }
+        std.sys.Fs.make_dir_all(proj_dir) catch { _ => { assert false; return } }
+
+        // Populate controlled bin dir with required tools, omitting `prettier`
+        for name in ["blood", "clang", "nm", "otool", "ar", "node", "npm"] {
+            std.sys.write_text(std.path.join(bin_dir, name), "#!/bin/sh\n") catch { _ => { assert false; return } }
+        }
+        std.sys.write_text(std.path.join(inc_dir, "node_api.h"), "// stub\n") catch { _ => { assert false; return } }
+
+        // 1. All required Node tools present, optional prettier missing -> status 0
+        let probe_ok = probe_environment_in(proj_dir, [.Node], true, bin_dir, .Some(inc_dir.clone()), .None, false)
+        let resp_ok = evaluate_doctor([.Node], probe_ok)
+        assert resp_ok.status == 0
+        assert resp_ok.ready_to_generate
+        assert resp_ok.ready_to_test
+        let .Some(p_chk) = find_check(resp_ok.targets[0].checks, "prettier") else { assert false; return }
+        assert p_chk.status == "warn"
+        assert p_chk.category == "optional"
+
+        // 2. Empty PATH without clang / blood / ar / node -> status 1
+        let empty_bin = std.path.join(root, "empty-bin")
+        std.sys.Fs.make_dir_all(empty_bin) catch { _ => { assert false; return } }
+        let probe_miss = probe_environment_in(proj_dir, [.Node], true, empty_bin, .None, .None, false)
+        let resp_miss = evaluate_doctor([.Node], probe_miss)
+        assert resp_miss.status == 1
+        assert !resp_miss.ready_to_generate
+        assert !resp_miss.ready_to_test
+
+        // 3. Project directory remains completely empty (no SDK output created)
+        let entries = std.sys.Fs.list(proj_dir) catch { _ => { assert false; return } }
+        assert entries.is_empty()
+    }
+}
+
+test "doctor CLI command supports --target, --json, human output, bridge.toml targets, and creates no files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bridge-doctor-cli-") catch { _ => { assert false; return } }
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+
+        // 1. `bridge doctor --target node --json`
+        provide { std.sys.Stdio.Capture } {
+            let code = run_cli_in(["doctor", "--target", "node", "--json"], dir)
+            assert code == 0 || code == 1
+            let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+            let parsed = std.json.decode<DoctorResponse>(out) catch { _ => { assert false; return } }
+            assert parsed.command == "doctor"
+            assert parsed.status.to_i32() == code
+            assert parsed.targets.len() == 1
+            assert parsed.targets[0].target == "node"
+            assert !parsed.core.is_empty()
+        }
+
+        // 2. Human-readable `bridge doctor --target all`
+        provide { std.sys.Stdio.Capture } {
+            let code = run_cli_in(["doctor", "--target", "all"], dir)
+            assert code == 0 || code == 1
+            let out = if code == 0 {
+                std.sys.Stdio.Capture.stdout_text() ?? ""
+            } else {
+                std.sys.Stdio.Capture.stderr_text() ?? ""
+            }
+            assert out.contains("Bridge doctor:")
+            assert out.contains("[core]")
+            assert out.contains("[python]")
+            assert out.contains("[node]")
+            assert out.contains("[go]")
+        }
+
+        // Verify zero files were created in dir
+        let entries = std.sys.Fs.list(dir) catch { _ => { assert false; return } }
+        assert entries.is_empty()
+
+        // 3. Respects configured targets in bridge.toml when --target is omitted
+        std.sys.write_text(std.path.join(dir, "bridge.toml"), "targets = [\"go\"]\n") catch {
+            _ => { assert false; return }
+        }
+        provide { std.sys.Stdio.Capture } {
+            let code = run_cli_in(["doctor", "--json"], dir)
+            assert code == 0 || code == 1
+            let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+            let parsed = std.json.decode<DoctorResponse>(out) catch { _ => { assert false; return } }
+            assert parsed.targets.len() == 1
+            assert parsed.targets[0].target == "go"
+        }
+
+        // Only bridge.toml exists in dir (no bridge-out or SDK artifacts)
+        let after = std.sys.Fs.list(dir) catch { _ => { assert false; return } }
+        assert after.len() == 1
+        assert after[0].name == "bridge.toml"
+    }
+}
+
+test "doctor writes failing human output to stderr and surfaces unreadable bridge.toml" {
+    provide { std.sys.Host } {
+        // 1. Failing human output goes to stderr; passing goes to stdout; failing JSON stays on stdout
+        let ok_resp = evaluate_doctor([.Node], full_probe(true))
+        assert ok_resp.status == 0
+        provide { std.sys.Stdio.Capture } {
+            let code = emit_doctor_report(false, ok_resp)
+            assert code == 0
+            assert (std.sys.Stdio.Capture.stdout_text() ?? "").contains("Bridge doctor:")
+            assert (std.sys.Stdio.Capture.stderr_text() ?? "").is_empty()
+        }
+
+        let no_clang = full_probe(true)
+        let _ = no_clang.tools.remove("clang")
+        let fail_resp = evaluate_doctor([.Node], no_clang)
+        assert fail_resp.status == 1
+        provide { std.sys.Stdio.Capture } {
+            let code = emit_doctor_report(false, fail_resp)
+            assert code == 1
+            assert (std.sys.Stdio.Capture.stdout_text() ?? "").is_empty()
+            assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("Bridge doctor:")
+        }
+        provide { std.sys.Stdio.Capture } {
+            let code = emit_doctor_report(true, fail_resp)
+            assert code == 1
+            assert (std.sys.Stdio.Capture.stdout_text() ?? "").contains("\"command\":\"doctor\"")
+            assert (std.sys.Stdio.Capture.stderr_text() ?? "").is_empty()
+        }
+
+        // 2. Unreadable existing `bridge.toml` (directory instead of file) surfaces config_io error
+        let tmp = std.r#test.TempDir.with_prefix("bridge-doctor-io-") catch { _ => { assert false; return } }
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        std.sys.Fs.make_dir_all(std.path.join(dir, "bridge.toml")) catch { _ => { assert false; return } }
+        provide { std.sys.Stdio.Capture } {
+            let code = run_cli_in(["doctor"], dir)
+            assert code == 2
+            let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+            assert err.contains("config_io")
+        }
+    }
+}
