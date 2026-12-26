@@ -4,6 +4,16 @@ namespace bridge_build
 // D04: Multi-host distribution rehearsal & inventory combiner tests
 // ---------------------------------------------------------------------------
 
+priv fn other_distribution_platforms(host_platform: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in default_distribution_platforms() {
+        if p != host_platform {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
 priv fn rehearsal_target(platform: str) -> Target {
     if platform == PLATFORM_DARWIN_ARM64 {
         return Target {
@@ -157,43 +167,46 @@ priv fn run_dist_rehearsal_full_matrix_test()
     let host = host_target(tmp.path()) catch {
         e => { dbg("host_target failed: ${e.diagnostics[0].message}"); assert false; return }
     }
-    let linux_arm = rehearsal_target(PLATFORM_LINUX_ARM64)
-    let linux_x64 = rehearsal_target(PLATFORM_LINUX_X86_64)
+    let host_platform = "${host.os}-${host.arch}"
+    let other = other_distribution_platforms(host_platform)
+    assert other.len() == 2
+    let peer_a = rehearsal_target(other[0])
+    let peer_b = rehearsal_target(other[1])
 
-    let staged_mac = rehearsal_stage_python(tmp.path(), "mac", host, "0.2.0") catch {
-        e => { dbg("stage mac failed: ${e.diagnostics[0].message}"); assert false; return }
+    let staged_host = rehearsal_stage_python(tmp.path(), "host", host, "0.2.0") catch {
+        e => { dbg("stage host failed: ${e.diagnostics[0].message}"); assert false; return }
     }
-    let staged_arm = rehearsal_stage_python(tmp.path(), "linux-arm", linux_arm, "0.2.0") catch {
-        e => { dbg("stage linux-arm failed: ${e.diagnostics[0].message}"); assert false; return }
+    let staged_a = rehearsal_stage_python(tmp.path(), "peer-a", peer_a, "0.2.0") catch {
+        e => { dbg("stage peer-a failed: ${e.diagnostics[0].message}"); assert false; return }
     }
-    let staged_x64 = rehearsal_stage_python(tmp.path(), "linux-x64", linux_x64, "0.2.0") catch {
-        e => { dbg("stage linux-x64 failed: ${e.diagnostics[0].message}"); assert false; return }
+    let staged_b = rehearsal_stage_python(tmp.path(), "peer-b", peer_b, "0.2.0") catch {
+        e => { dbg("stage peer-b failed: ${e.diagnostics[0].message}"); assert false; return }
     }
 
-    // Native consumer check executed live on this host (darwin-arm64).
-    let mac_consumer = rehearsal_run_native_python_consumer(staged_mac.stage_dir, staged_mac, host) catch {
+    // Native consumer check executed live on this host.
+    let host_consumer = rehearsal_run_native_python_consumer(staged_host.stage_dir, staged_host, host) catch {
         e => { dbg("native python consumer failed: ${e.diagnostics[0].message}"); assert false; return }
     }
-    assert mac_consumer.passed
-    let arm_consumer = make_consumer("python", linux_arm, "python3 (glibc 2.28)", "verified on linux-arm64")
-    let x64_consumer = make_consumer("python", linux_x64, "python3 (glibc 2.28)", "verified on linux-x86_64")
-
-    let sub_mac = HostSubmission { stage_dir: staged_mac.stage_dir.clone(), consumer: mac_consumer }
-    let sub_arm = HostSubmission { stage_dir: staged_arm.stage_dir.clone(), consumer: arm_consumer }
-    let sub_x64 = HostSubmission { stage_dir: staged_x64.stage_dir.clone(), consumer: x64_consumer }
+    assert host_consumer.passed
+    let peer_a_consumer = make_consumer("python", peer_a, "python3", "verified on ${other[0]}")
+    let peer_b_consumer = make_consumer("python", peer_b, "python3", "verified on ${other[1]}")
 
     let rep_a = rehearse_distribution(RehearsalRequest {
         strict_platforms: true,
-        submissions: [sub_mac, sub_arm, sub_x64],
+        submissions: [
+            HostSubmission { stage_dir: staged_host.stage_dir.clone(), consumer: host_consumer.clone() },
+            HostSubmission { stage_dir: staged_a.stage_dir.clone(), consumer: peer_a_consumer.clone() },
+            HostSubmission { stage_dir: staged_b.stage_dir.clone(), consumer: peer_b_consumer.clone() },
+        ],
     }) catch {
         e => { dbg("rehearse A failed: ${e.diagnostics[0].message}"); assert false; return }
     }
     let rep_b = rehearse_distribution(RehearsalRequest {
         strict_platforms: true,
         submissions: [
-            HostSubmission { stage_dir: staged_x64.stage_dir.clone(), consumer: make_consumer("python", linux_x64, "python3 (glibc 2.28)", "verified on linux-x86_64") },
-            HostSubmission { stage_dir: staged_mac.stage_dir.clone(), consumer: rep_a.entries[0].consumer.clone() },
-            HostSubmission { stage_dir: staged_arm.stage_dir.clone(), consumer: make_consumer("python", linux_arm, "python3 (glibc 2.28)", "verified on linux-arm64") },
+            HostSubmission { stage_dir: staged_b.stage_dir.clone(), consumer: peer_b_consumer },
+            HostSubmission { stage_dir: staged_host.stage_dir.clone(), consumer: host_consumer },
+            HostSubmission { stage_dir: staged_a.stage_dir.clone(), consumer: peer_a_consumer },
         ],
     }) catch {
         e => { dbg("rehearse B failed: ${e.diagnostics[0].message}"); assert false; return }
@@ -235,7 +248,7 @@ priv fn run_dist_rehearsal_full_matrix_test()
         _ => { dbg("read written report failed"); assert false; return }
     }
     assert disk_json == json_a
-    assert (try verify_staged_package(staged_mac.stage_dir)) is .Ok(_)
+    assert (try verify_staged_package(staged_host.stage_dir)) is .Ok(_)
 }
 
 test "dist_rehearsal marks missing platforms unverified in dry-run and rejects them in strict mode" {
@@ -254,12 +267,15 @@ priv fn run_dist_rehearsal_missing_platforms_test()
     let host = host_target(tmp.path()) catch {
         e => { dbg("host_target failed: ${e.diagnostics[0].message}"); assert false; return }
     }
+    let host_platform = "${host.os}-${host.arch}"
+    let other = other_distribution_platforms(host_platform)
+    assert other.len() == 2
     let (staged_node, node_consumer) = rehearsal_run_native_node_consumer(tmp.path(), host, "0.2.0") catch {
         e => { dbg("native node consumer failed: ${e.diagnostics[0].message}"); assert false; return }
     }
     assert node_consumer.passed
 
-    // 1. Dry-run mode succeeds and explicitly lists unprovided Linux platforms as unverified.
+    // 1. Dry-run mode succeeds and explicitly lists unprovided platforms as unverified.
     let dry_report = rehearse_distribution(RehearsalRequest {
         strict_platforms: false,
         submissions: [HostSubmission {
@@ -273,17 +289,17 @@ priv fn run_dist_rehearsal_missing_platforms_test()
     assert !dry_report.publish_performed
     assert !dry_report.complete
     assert dry_report.entries.len() == 1
-    assert dry_report.entries[0].platform == "${host.os}-${host.arch}"
+    assert dry_report.entries[0].platform == host_platform
     assert dry_report.unverified_platforms.len() == 2
-    assert dry_report.unverified_platforms[0].platform == PLATFORM_LINUX_ARM64
+    assert dry_report.unverified_platforms[0].platform == other[0]
     assert dry_report.unverified_platforms[0].status == "unverified"
-    assert dry_report.unverified_platforms[1].platform == PLATFORM_LINUX_X86_64
+    assert dry_report.unverified_platforms[1].platform == other[1]
     assert dry_report.unverified_platforms[1].status == "unverified"
 
     let human = render_distribution_report_human(dry_report)
-    assert human.contains("[verified] node/darwin-arm64")
-    assert human.contains("[unverified] node/linux-arm64")
-    assert human.contains("[unverified] node/linux-x86_64")
+    assert human.contains("[verified] node/$host_platform")
+    assert human.contains("[unverified] node/${other[0]}")
+    assert human.contains("[unverified] node/${other[1]}")
     assert human.contains("2 unverified platform slot(s)")
 
     // 2. Strict mode rejects the exact same partial submission with missing_platform.
@@ -296,8 +312,8 @@ priv fn run_dist_rehearsal_missing_platforms_test()
     })) {
         .Err(p) => {
             assert p.diagnostics[0].code == "missing_platform"
-            assert p.diagnostics[0].message.contains("node/linux-arm64")
-            assert p.diagnostics[0].message.contains("node/linux-x86_64")
+            assert p.diagnostics[0].message.contains("node/${other[0]}")
+            assert p.diagnostics[0].message.contains("node/${other[1]}")
         }
         .Ok(_) => { dbg("expected missing_platform rejection in strict mode"); assert false }
     }
@@ -415,32 +431,35 @@ priv fn run_dist_rehearsal_multi_target_test()
     let host = host_target(tmp.path()) catch {
         e => { dbg("host_target failed: ${e.diagnostics[0].message}"); assert false; return }
     }
-    let linux_arm = rehearsal_target(PLATFORM_LINUX_ARM64)
-    let linux_x64 = rehearsal_target(PLATFORM_LINUX_X86_64)
+    let host_platform = "${host.os}-${host.arch}"
+    let other = other_distribution_platforms(host_platform)
+    assert other.len() == 2
+    let peer_a = rehearsal_target(other[0])
+    let peer_b = rehearsal_target(other[1])
 
-    let py_mac = rehearsal_stage_python(tmp.path(), "py-mac", host, "0.2.0") catch {
-        e => { dbg("stage py-mac failed: ${e.diagnostics[0].message}"); assert false; return }
+    let py_host = rehearsal_stage_python(tmp.path(), "py-host", host, "0.2.0") catch {
+        e => { dbg("stage py-host failed: ${e.diagnostics[0].message}"); assert false; return }
     }
-    let py_arm = rehearsal_stage_python(tmp.path(), "py-arm", linux_arm, "0.2.0") catch {
-        e => { dbg("stage py-arm failed: ${e.diagnostics[0].message}"); assert false; return }
+    let py_a = rehearsal_stage_python(tmp.path(), "py-a", peer_a, "0.2.0") catch {
+        e => { dbg("stage py-a failed: ${e.diagnostics[0].message}"); assert false; return }
     }
-    let py_x64 = rehearsal_stage_python(tmp.path(), "py-x64", linux_x64, "0.2.0") catch {
-        e => { dbg("stage py-x64 failed: ${e.diagnostics[0].message}"); assert false; return }
+    let py_b = rehearsal_stage_python(tmp.path(), "py-b", peer_b, "0.2.0") catch {
+        e => { dbg("stage py-b failed: ${e.diagnostics[0].message}"); assert false; return }
     }
-    let (node_mac, node_consumer) = rehearsal_run_native_node_consumer(tmp.path(), host, "0.2.0") catch {
+    let (node_host, node_consumer) = rehearsal_run_native_node_consumer(tmp.path(), host, "0.2.0") catch {
         e => { dbg("native node consumer failed: ${e.diagnostics[0].message}"); assert false; return }
     }
-    let py_mac_consumer = rehearsal_run_native_python_consumer(py_mac.stage_dir, py_mac, host) catch {
+    let py_host_consumer = rehearsal_run_native_python_consumer(py_host.stage_dir, py_host, host) catch {
         e => { dbg("native py consumer failed: ${e.diagnostics[0].message}"); assert false; return }
     }
 
     let report = rehearse_distribution(RehearsalRequest {
         strict_platforms: false,
         submissions: [
-            HostSubmission { stage_dir: py_mac.stage_dir, consumer: py_mac_consumer },
-            HostSubmission { stage_dir: py_arm.stage_dir, consumer: make_consumer("python", linux_arm, "python3", "ok arm64") },
-            HostSubmission { stage_dir: py_x64.stage_dir, consumer: make_consumer("python", linux_x64, "python3", "ok x86_64") },
-            HostSubmission { stage_dir: node_mac.stage_dir, consumer: node_consumer },
+            HostSubmission { stage_dir: py_host.stage_dir, consumer: py_host_consumer },
+            HostSubmission { stage_dir: py_a.stage_dir, consumer: make_consumer("python", peer_a, "python3", "ok ${other[0]}") },
+            HostSubmission { stage_dir: py_b.stage_dir, consumer: make_consumer("python", peer_b, "python3", "ok ${other[1]}") },
+            HostSubmission { stage_dir: node_host.stage_dir, consumer: node_consumer },
         ],
     }) catch {
         e => { dbg("multi-target rehearsal failed: ${e.diagnostics[0].message}"); assert false; return }
@@ -454,9 +473,9 @@ priv fn run_dist_rehearsal_multi_target_test()
     assert report.platform_matrix.len() == 6
     assert report.unverified_platforms.len() == 2
     assert report.unverified_platforms[0].target == "node"
-    assert report.unverified_platforms[0].platform == PLATFORM_LINUX_ARM64
+    assert report.unverified_platforms[0].platform == other[0]
     assert report.unverified_platforms[1].target == "node"
-    assert report.unverified_platforms[1].platform == PLATFORM_LINUX_X86_64
+    assert report.unverified_platforms[1].platform == other[1]
 }
 
 test "dist_rehearsal rejects mismatched per-target API hashes and unsafe report_dir" {
