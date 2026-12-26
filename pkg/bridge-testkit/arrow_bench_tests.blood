@@ -513,9 +513,9 @@ def bench_pyarrow(pa, n: int):
         sc, ac = batch.__arrow_c_array__()
         t1 = time.perf_counter_ns()
         arr = pa.Array._import_from_c_capsule(sc, ac)
-        _ = arr.buffers()[1]
+        buf = arr.buffers()[1]
         t2 = time.perf_counter_ns()
-        del sc, ac, arr, batch
+        del buf, sc, ac, arr, batch
         t3 = time.perf_counter_ns()
 
         create_durs.append(t1 - t0)
@@ -760,13 +760,23 @@ priv fn arrow_bench_problem(location: str, message: str) -> bridge_core.Problem 
 }
 
 priv fn arrow_bench_resolve_tool(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if name == "python3" || name == "python" {
+        if std.sys.Env.var_non_empty("VIRTUAL_ENV") is .Some(venv) {
+            let venv_candidate = std.path.join(std.path.join(venv, "bin"), name)
+            if (try std.sys.Fs.resolve(venv_candidate)) is .Ok(resolved) {
+                if (try std.sys.Fs.stat(resolved)) is .Ok(st) && st.kind is .File {
+                    return .Some(venv_candidate)
+                }
+            }
+        }
+    }
     let .Some(path_env) = std.sys.Env.var_non_empty("PATH") else { return .None }
     for dir in path_env.split(":") {
         if dir.is_empty() { continue }
         let candidate = std.path.join(dir, name)
         if (try std.sys.Fs.resolve(candidate)) is .Ok(resolved) {
             if (try std.sys.Fs.stat(resolved)) is .Ok(st) && st.kind is .File {
-                return .Some(resolved)
+                return .Some(candidate)
             }
         }
     }
@@ -787,7 +797,7 @@ priv fn arrow_bench_env_without_blood(extra: Vec<str>) -> Vec<str> needs { std.s
         "LC_ALL=C",
         "PATH=${std.text.join(kept, ":")}",
     ]
-    for key in ["HOME", "TMPDIR"] {
+    for key in ["HOME", "TMPDIR", "VIRTUAL_ENV"] {
         if std.sys.Env.var_non_empty(key) is .Some(v) {
             env.push("$key=$v")
         }
