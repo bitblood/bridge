@@ -1,0 +1,1046 @@
+namespace bridge_build
+
+// ---------------------------------------------------------------------------
+// Path B: `@derive(bridge_core.Api)` / `QuickApi` markers, clients & services
+// ---------------------------------------------------------------------------
+
+priv struct Marker {
+    origin: str
+    quick: bool
+    reader: str
+}
+
+priv fn marked_api_roots(catalog: Vec<Symbol>, files: Vec<str>) -> Vec<Marker> {
+    let roots: Vec<Marker> = []
+    for s in catalog {
+        if s.kind != "impl" || !files.contains(s.file) { continue }
+        let sig = s.sig.replace("r#", "")
+        let quick = sig.starts_with("impl bridge_core.QuickApi for ")
+        if !quick && !sig.starts_with("impl bridge_core.Api for ") { continue }
+        let words = sig.split(" ")
+        let target = words.pop() ?? ""
+        let origin = if target.contains(".") { target.clone() } else { "${symbol_namespace(s.name)}.$target" }
+        let escaped = std.text.join(["r#$part" for part in origin.split(".")], ".")
+        let call = if quick { "${s.name}()" } else { "$escaped.bridge_metadata()" }
+        roots.push(Marker { origin, quick, reader: call })
+    }
+    roots.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
+    roots
+}
+
+priv fn read_marked_roots(t: Tools, m: Member, roots: Vec<Marker>, sources: Vec<bridge_core.Source>)
+        -> Vec<bridge_core.Fragment>
+        needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    for root in roots { bridge_core.check_companion(root.origin, root.quick, sources)? }
+    let expressions = [r.reader.clone() for r in roots]
+    let texts = run_probe(t, m.path, m.name, "", expressions)?
+    let parts: Vec<bridge_core.Fragment> = []
+    for i in 0..roots.len() {
+        let f = decode_output<bridge_core.Fragment>(texts[i], roots[i].origin)?
+        if f.entry.origin != roots[i].origin || (f.entry.kind is .Quick) != roots[i].quick {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "wrong_reader",
+                location: roots[i].origin.clone(),
+                message: "The reader describes a different entry.",
+                fix: "Remove conflicting helper names and rebuild with the matching Bridge version.",
+            })
+        }
+        verify_producer(f)?
+        parts.push(move f)
+    }
+    parts
+}
+
+priv fn verify_producer(f: bridge_core.Fragment) fails { bridge_core.Problem } {
+    let advertised = bridge_core.Description {
+        package: f.entry.origin.clone(),
+        versions: f.versions.clone(),
+        version: "",
+        entries: [],
+    }
+    bridge_core.check(advertised, bridge_core.versions())?
+}
+
+priv fn collect_public_origins(t: Tools, parts: Vec<bridge_core.Fragment>,
+        values: Vec<bridge_core.Value>, catalog: Vec<Symbol>)
+        -> Vec<str> needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let names: Vec<str> = []
+    for part in parts {
+        push_unique_str(mut names, part.entry.origin)
+        for v in part.values {
+            if v.kind is .Record || v.kind is .Enum { push_unique_str(mut names, v.origin) }
+        }
+    }
+    for v in values {
+        if v.kind is .Record || v.kind is .Enum { push_unique_str(mut names, v.origin) }
+    }
+    let found: Vec<str> = []
+    for s in catalog {
+        if s.visibility == "pub" && s.kind != "impl" && names.contains(s.name) {
+            push_unique_str(mut found, s.name)
+        }
+    }
+    let other = [n.clone() for n in names if !found.contains(n)]
+    if !other.is_empty() {
+        for s in symbols(t, other)? {
+            if s.visibility == "pub" && s.kind != "impl" && names.contains(s.name) {
+                push_unique_str(mut found, s.name)
+            }
+        }
+    }
+    found
+}
+
+priv fn record_doc(mut sources: Vec<bridge_core.Source>, name: str, doc: str) {
+    if doc.is_empty() { return }
+    for source in mut sources {
+        if source.origin == name {
+            source.doc = doc.clone()
+            return
+        }
+    }
+    sources.push(bridge_core.Source { origin: name.clone(), doc: doc.clone() })
+}
+
+priv fn compiler_docs(t: Tools, origins: Vec<str>, mut sources: Vec<bridge_core.Source>)
+        needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let at: u64 = 0
+    while at < origins.len() {
+        let last = std.num.min(origins.len(), at + 64)
+        let args: Vec<str> = ["--json", "--frozen", "show", "--docs"]
+        for i in at..last { args.push(origins[i].clone()) }
+        let text = command_text(t, args, CommandFailure {
+            location: origins[at].clone(),
+            code: "author_docs",
+            fix: "Check the selected API with blood show --docs.",
+        })?
+        let docs: Vec<DocEntry> = if last == at + 1 {
+            [decode_output<DocEntry>(text, origins[at])?]
+        } else {
+            let group = decode_output<DocGroup>(text, origins[at])?
+            move group.items
+        }
+        for item in docs {
+            record_doc(mut sources, item.name, item.doc)
+            for field in item.member_docs {
+                record_doc(mut sources, "${item.name}.${field.name}", field.doc)
+            }
+        }
+        at = last
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Source spans & written annotation verification
+// ---------------------------------------------------------------------------
+
+priv struct OriginalSource {
+    path: str
+    selected: bool
+    words: Vec<Word>
+    starts: Vec<u64>
+    lines: Vec<str>
+    targets: Vec<str> = []
+}
+
+priv fn parse_original(path: str, text: str, selected: bool) -> OriginalSource {
+    let starts: Vec<u64> = [0]
+    for i in 0..text.len() {
+        if text.byte(i) == 10 { starts.push(i + 1) }
+    }
+    OriginalSource { path: path.clone(), selected, words: tokenize_blood(text), starts, lines: text.lines() }
+}
+
+priv fn OriginalSource.word(f: OriginalSource, index: u64) -> view str from { f } {
+    if index < f.words.len() { return f.words[index].text }
+    ""
+}
+
+priv fn OriginalSource.line_of(f: OriginalSource, offset: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = f.starts.len()
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if f.starts[mid] <= offset { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+priv fn OriginalSource.doc_at(f: OriginalSource, first: u64) -> str {
+    if first >= f.words.len() { return "" }
+    let at = f.words[first].start
+    let line = f.line_of(at)
+    if first > 0 && f.words[first - 1].start >= f.starts[line] { return "" }
+    let start = line
+    while start > 0 && f.lines[start - 1].trim().starts_with("///") { start -= 1 }
+    let doc = ""
+    for i in start..line {
+        if i != start { doc.push("\n") }
+        let comment = f.lines[i].trim()
+        let offset: u64 = if comment.starts_with("/// ") { 4 } else { 3 }
+        doc.push(comment[offset..])
+    }
+    doc
+}
+
+priv fn OriginalSource.record(f: OriginalSource, origin: str, first: u64, name: u64,
+        mut out: Vec<bridge_core.Source>) {
+    if name >= f.words.len() { return }
+    let word = f.words[name]
+    let line = f.line_of(word.start)
+    let column = word.start - f.starts[line] + 1
+    let width = if word.text == "r" && f.word(name + 1) == "#" { 2 + f.word(name + 2).len() } else { word.text.len() }
+    let span = bridge_core.Span {
+        path: f.path.clone(),
+        line: line + 1,
+        column,
+        end_line: line + 1,
+        end_column: column + width,
+    }
+    out.push(bridge_core.Source { origin: origin.clone(), span: .Some(span), doc: f.doc_at(first) })
+}
+
+priv fn OriginalSource.skip(f: OriginalSource, at: u64) -> u64 {
+    let open = f.word(at)
+    let close = match open {
+        "(" => ")"
+        "[" => "]"
+        "{" => "}"
+        _ => return at + 1
+    }
+    let depth: u64 = 1
+    let i = at + 1
+    while depth > 0 && i < f.words.len() {
+        if f.word(i) == open { depth += 1 }
+        if f.word(i) == close { depth -= 1 }
+        i += 1
+    }
+    i
+}
+
+priv fn OriginalSource.read_name(f: OriginalSource, mut i: u64) -> str {
+    let name = ""
+    loop {
+        if f.word(i) == "r" && f.word(i + 1) == "#" { i += 2 }
+        let part = f.word(i)
+        if part.is_empty() || !identifier_byte(part.byte(0)) { break }
+        if !name.is_empty() { name.push(".") }
+        name.push(part)
+        i += 1
+        if f.word(i) != "." { break }
+        i += 1
+    }
+    name
+}
+
+priv fn OriginalSource.location(f: OriginalSource, at: u64) -> str {
+    let .Some(word) = f.words.get_view(at) else { return f.path.clone() }
+    let line = f.line_of(word.start)
+    let column = word.start - f.starts[line] + 1
+    "${f.path}:${line + 1}:$column"
+}
+
+priv struct WrittenAttr { name: str, location: str }
+
+priv fn OriginalSource.prefix(f: OriginalSource, mut i: u64) -> (Vec<WrittenAttr>, bool) {
+    let attrs: Vec<WrittenAttr> = []
+    while f.word(i) == "@" {
+        let at = i
+        i += 1
+        let name = f.read_name(mut i)
+        if f.selected && name.starts_with("bridge_core.") {
+            attrs.push(WrittenAttr { name, location: f.location(at) })
+        }
+        if f.word(i) == "(" { i = f.skip(i) }
+    }
+    let public = f.word(i) == "pub"
+    if public || f.word(i) == "priv" { i += 1 }
+    if f.word(i) == "linear" || f.word(i) == "extern" { i += 1 }
+    if f.word(i) == "shareable" && f.word(i + 1) == "service" { i += 1 }
+    (attrs, public)
+}
+
+priv fn scan_declarations(f: OriginalSource, owner: str, roots: Vec<Marker>, at: u64, service: bool,
+        mut out: Vec<bridge_core.Source>, mut candidates: Vec<bridge_core.Source>)
+        -> u64 fails { bridge_core.Problem } {
+    let ns = owner.clone()
+    let i = at
+    while i < f.words.len() {
+        if service && f.word(i) == "}" { return i + 1 }
+        if f.word(i) == "namespace" {
+            i += 1
+            ns = f.read_name(mut i)
+            continue
+        }
+        let first = i
+        let (attrs, public) = f.prefix(mut i)
+        let kind = f.word(i)
+        if !is_decl_keyword(kind, service) {
+            check_written_attrs(attrs, ns, false, false)?
+            i = f.skip(i)
+            continue
+        }
+        i += 1
+        let start = i
+        let name = f.read_name(mut i)
+        if name.is_empty() { continue }
+        let origin = "$ns.$name"
+        if !service && !f.targets.is_empty() && !f.targets.contains(origin) { continue }
+        let is_marked = f.selected && !service && marked_origin(roots, origin)
+        if is_marked && !public {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "private_entry",
+                location: f.location(start),
+                message: "Marked entry $origin is private.",
+                fix: "Declare $origin with pub or remove the Bridge derive.",
+            })
+        }
+        let binding = (is_marked && kind == "service") || (public && kind == "enum")
+        let operation = f.selected && service && marked_origin(roots, ns)
+        check_written_attrs(attrs, origin, binding, operation)?
+        let leaf = f.word(i - 1)
+        let candidate = leaf == "bridge_metadata" || leaf.starts_with("QuickApi_for_")
+        if kind == "fn" && !service && !public && !candidate { continue }
+        let idx = out.len()
+        f.record(origin, first, start, mut out)
+        if f.selected && candidate {
+            if out.get_cloned(idx) is .Some(s) { candidates.push(s) }
+        }
+        i = scan_decl_members(f, kind, origin, roots, i, mut out, mut candidates)?
+    }
+    i
+}
+
+priv fn is_decl_keyword(kind: str, service: bool) -> bool {
+    match kind {
+        "fn" => true
+        "service" | "layer" | "struct" | "enum" | "trait" | "type" | "bundle" | "const" => !service
+        _ => false
+    }
+}
+
+priv fn scan_decl_members(f: OriginalSource, kind: str, origin: str, roots: Vec<Marker>, at: u64,
+        mut out: Vec<bridge_core.Source>, mut candidates: Vec<bridge_core.Source>)
+        -> u64 fails { bridge_core.Problem } {
+    let i = at
+    if kind == "fn" && f.word(i) == "(" { i = scan_fields(f, origin, i, mut out)? }
+    if kind == "service" || kind == "struct" || kind == "enum" {
+        while i < f.words.len() && f.word(i) != "{" { i += 1 }
+        i = match kind {
+            "service" => scan_declarations(f, origin, roots, i + 1, true, mut out, mut candidates)?
+            "enum" => scan_variants(f, origin, i, mut out)?
+            _ => scan_fields(f, origin, i, mut out)?
+        }
+    }
+    i
+}
+
+priv fn scan_fields(f: OriginalSource, origin: str, at: u64,
+        mut out: Vec<bridge_core.Source>) -> u64 fails { bridge_core.Problem } {
+    let i = at + 1
+    while i < f.words.len() {
+        if f.word(i) == ")" || f.word(i) == "}" { return i + 1 }
+        let first = i
+        let (attrs, _) = f.prefix(mut i)
+        if f.word(i) == "mut" || f.word(i) == "move" { i += 1 }
+        let start = i
+        let name = f.read_name(mut i)
+        if !attrs.is_empty() { check_written_attrs(attrs, "$origin.$name", false, false)? }
+        if !name.is_empty() && f.word(i) == ":" { f.record("$origin.$name", first, start, mut out) }
+        if start == i { i = f.skip(i) }
+    }
+    i
+}
+
+priv fn scan_variants(f: OriginalSource, origin: str, at: u64,
+        mut out: Vec<bridge_core.Source>) -> u64 fails { bridge_core.Problem } {
+    let i = at + 1
+    while i < f.words.len() {
+        if f.word(i) == "}" { return i + 1 }
+        let first = i
+        let (attrs, _) = f.prefix(mut i)
+        let start = i
+        let name = f.read_name(mut i)
+        if name.is_empty() { i = f.skip(i); continue }
+        let key = "$origin.$name"
+        check_written_attrs(attrs, key, false, false)?
+        f.record(key, first, start, mut out)
+        if f.word(i) == "{" { i = scan_fields(f, key, i, mut out)? }
+        if f.word(i) == "(" { i = scan_positions(f, key, i, mut out) }
+    }
+    i
+}
+
+priv fn scan_positions(f: OriginalSource, origin: str, at: u64,
+        mut out: Vec<bridge_core.Source>) -> u64 {
+    let depth: u64 = 0
+    let index: u64 = 0
+    let i = at + 1
+    let start = i
+    while i < f.words.len() {
+        if f.word(i) == ")" { return i + 1 }
+        if f.word(i) == "," && depth == 0 { start = i + 1 }
+        else if start == i {
+            f.record("$origin.$index", start, start, mut out)
+            index += 1
+        }
+        if f.word(i) == "<" { depth += 1 }
+        if f.word(i) == ">" && depth > 0 { depth -= 1 }
+        i = f.skip(i)
+    }
+    i
+}
+
+priv fn marked_origin(roots: Vec<Marker>, origin: str) -> bool {
+    for root in roots {
+        if root.origin == origin { return true }
+    }
+    false
+}
+
+priv fn check_written_attrs(attrs: Vec<WrittenAttr>, origin: str, binding: bool, operation: bool)
+        fails { bridge_core.Problem } {
+    let names: Vec<str> = []
+    for attr in attrs {
+        match attr.name {
+            "bridge_core.Api" | "bridge_core.Call" | "bridge_core.Pages" | "bridge_core.Stream" => ()
+            _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "unknown_annotation",
+                location: attr.location.clone(),
+                message: "Unknown @${attr.name} on $origin.",
+                fix: "Choose @bridge_core.Api for a service or @bridge_core.Call, @bridge_core.Pages or @bridge_core.Stream for a client operation.",
+            })
+        }
+        if names.contains(attr.name) {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "duplicate_annotation",
+                location: attr.location.clone(),
+                message: "Repeated @${attr.name} on $origin.",
+                fix: "Keep one @${attr.name} annotation on $origin.",
+            })
+        }
+        names.push(attr.name.clone())
+    }
+    for attr in attrs {
+        let allowed = if attr.name == "bridge_core.Api" { binding } else { operation }
+        if !allowed {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "orphan_annotation",
+                location: attr.location.clone(),
+                message: "@${attr.name} has no matching derive on $origin.",
+                fix: "Use @derive(bridge_core.Api) with @bridge_core.Api on a public service.",
+            })
+        }
+    }
+}
+
+priv fn source_facts(t: Tools, m: Member, inputs: Vec<Input>, roots: Vec<Marker>,
+        mut info: bridge_core.PackageInfo) -> Vec<bridge_core.Source>
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let candidates: Vec<bridge_core.Source> = []
+    for file in inputs {
+        if file.package.is_empty() || !file.commit.is_empty() || !file.path.ends_with(".blood") { continue }
+        if (std.path.file_name(file.path) ?? "") == "package.blood" { continue }
+        let selected = file.package == m.name
+        let path = if selected {
+            std.path.relative(m.path, file.path)
+        } else {
+            std.path.relative(package_dir(file.package, inputs)?, file.path)
+        }
+        let text = read_text(std.path.join(t.root, file.path))?
+        let source = parse_original(path, text, selected)
+        let _ = scan_declarations(source, file.package, roots, 0, false, mut info.sources, mut candidates)?
+    }
+    candidates
+}
+
+priv fn package_dir(package: str, inputs: Vec<Input>) -> str fails { bridge_core.Problem } {
+    for file in inputs {
+        if file.package == package && (std.path.file_name(file.path) ?? "") == "package.blood" {
+            return std.path.parent(file.path) ?? "."
+        }
+    }
+    fail bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: "manifest",
+        location: package.clone(),
+        message: "Missing package manifest for $package.",
+        fix: "Check package.blood in the workspace member.",
+    })
+}
+
+priv fn dependency_sources(t: Tools, catalog: Vec<Symbol>, mut info: bridge_core.PackageInfo)
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let ids: Vec<u64> = []
+    for i in 0..catalog.len() {
+        let s = catalog[i]
+        if s.visibility != "pub" || !s.file.starts_with(".blood/pkgs/") { continue }
+        if s.kind != "struct" && s.kind != "enum" && s.kind != "service" { continue }
+        if info.public_origins.contains(s.name) { ids.push(i) }
+    }
+    ids.sort_by { i, j => std.text.cmp(catalog[i].file, catalog[j].file) }
+    let i: u64 = 0
+    while i < ids.len() {
+        let first = catalog[ids[i]]
+        let path = locked_source_path(first.file)?
+        let text = read_text(std.path.join(t.root, first.file))?
+        let source = parse_original(path, text, false)
+        while i < ids.len() && catalog[ids[i]].file == first.file {
+            source.targets.push(catalog[ids[i]].name.clone())
+            i += 1
+        }
+        let facts: Vec<bridge_core.Source> = []
+        let candidates: Vec<bridge_core.Source> = []
+        let _ = scan_declarations(source, symbol_namespace(first.name), [], 0, false, mut facts, mut candidates)?
+        for fact in move facts { merge_location_source(mut info.sources, move fact) }
+    }
+}
+
+priv fn locked_source_path(file: str) -> str fails { bridge_core.Problem } {
+    let prefix = ".blood/pkgs/"
+    let end = file.find_from("/", prefix.len()) ?? file.len()
+    let control = for c in file.chars() {
+        if c < 32 || c == 127 { break true }
+    } else { false }
+    let lower = std.text.ascii_lower_str(file)
+    if end <= prefix.len() || end == file.len() || !file.ends_with(".blood")
+        || control || file.contains("\\") || std.path.normalize(file) != file
+        || lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "locked_input",
+            location: "package.lock",
+            message: "Invalid source path in the locked package catalog.",
+            fix: "Check package.lock and restore its dependencies with blood pkg fetch.",
+        })
+    }
+    file[end + 1..].clone()
+}
+
+priv fn merge_location_source(mut sources: Vec<bridge_core.Source>, move fact: bridge_core.Source) {
+    for s in mut sources {
+        if s.origin != fact.origin { continue }
+        if s.doc.is_empty() { s.doc = move fact.doc }
+        if s.span.is_none() { s.span = move fact.span }
+        return
+    }
+    sources.push(move fact)
+}
+
+// ---------------------------------------------------------------------------
+// Services, client bindings, callbacks, providers & state shareability
+// ---------------------------------------------------------------------------
+
+priv fn valid_ident_segment(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !identifier_byte(s.byte(i)) && !(i == 1 && s.starts_with("r#")) { return false }
+    }
+    true
+}
+
+priv fn show_symbol_text(t: Tools, name: str, sig: bool, code: str) -> str
+        needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    for label in name.split(".") {
+        if !valid_ident_segment(label) { fail bad_service_sig(code, name) }
+    }
+    let args: Vec<str> = ["--json", "--frozen", "show"]
+    if sig { args.push("--sig") }
+    args.push(name.clone())
+    let text = command_text(t, args, CommandFailure {
+        location: name.clone(),
+        code: code.clone(),
+        fix: "Check the declaration with blood show.",
+    })?
+    let shown = decode_output<ShownText>(text, name)?
+    if shown.name != name { fail bad_service_sig(code, name) }
+    move shown.text
+}
+
+priv fn bad_service_sig(code: str, name: str) -> bridge_core.Problem {
+    let fix = match code {
+        "client_close" => "Provide a public close(move state: State) returning unit."
+        "stream_sink" => "Provide one operation fn emit(item: T) -> () fails { bridge_core.StreamStopped }."
+        "client_provider" => "Provide a public layer for this service with one parameter state: view State."
+        _ => "Provide a public, concrete declaration for $name."
+    }
+    bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: code.clone(),
+        location: name.clone(),
+        message: "Missing or incompatible declaration for $name.",
+        fix: fix.clone(),
+    })
+}
+
+priv struct ServiceSig {
+    operation: bridge_core.Operation
+    by_view: bool = false
+}
+
+priv fn find_pub_symbol_sig(catalog: Vec<Symbol>, name: str, kind: str, code: str)
+        -> str fails { bridge_core.Problem } {
+    for s in catalog {
+        if s.name == name && s.kind == kind && s.visibility == "pub" { return s.sig.clone() }
+    }
+    fail bad_service_sig(code, name)
+}
+
+priv fn parse_service_sig(name: str, signature: str, code: str) -> ServiceSig fails { bridge_core.Problem } {
+    let scope = symbol_namespace(name)
+    let sig = strip_vis_prefix(signature)
+    let failures = take_effect_row(scope, mut sig, "fails")
+    let services = take_effect_row(scope, mut sig, "needs")
+    let .Ok(open_p) = try sig.find("(") else { fail bad_service_sig(code, name) }
+    let .Some(close_p) = find_matching_paren(sig, open_p) else { fail bad_service_sig(code, name) }
+    let tail = sig[close_p + 1..].trim()
+    let result = if code == "client_provider" && tail.starts_with(": ") {
+        tail[2..].clone()
+    } else if tail.is_empty() {
+        "()"
+    } else if tail.starts_with("-> ") && !tail.starts_with("-> view ") {
+        qualify_type_tokens(scope, tail[3..])
+    } else {
+        fail bad_service_sig(code, name)
+    }
+    let parsed = ServiceSig {
+        operation: bridge_core.Operation { origin: name.clone(), params: [], result, services, failures },
+    }
+    parse_service_params(scope, sig[open_p + 1..close_p], code, mut parsed)?
+    parsed
+}
+
+priv fn qualify_type_tokens(scope: str, ty: str) -> str {
+    let result = ""
+    let name = ""
+    for word in tokenize_blood(ty) {
+        match word.text {
+            "<" | ">" | "," => {
+                if !name.is_empty() { result.push(qualify_in_scope(scope, name)); name = "" }
+                result.push(word.text)
+            }
+            _ => name.push(word.text)
+        }
+    }
+    if !name.is_empty() { result.push(qualify_in_scope(scope, name)) }
+    result
+}
+
+priv fn parse_service_params(scope: str, list: str, code: str, mut sig: ServiceSig) fails { bridge_core.Problem } {
+    if list.trim().is_empty() { return }
+    for param in split_top_level(list, 44) {
+        let parts = param.split(": ")
+        if parts.len() != 2 || parts[0].starts_with("mut ") {
+            fail bad_service_sig(code, sig.operation.origin)
+        }
+        let owned = parts[0].starts_with("move ")
+        let pname = if owned { parts[0][5..].clone() } else { parts[0].clone() }
+        let borrowed = parts[1].starts_with("view ")
+        if borrowed || (code == "client_provider" && !owned) { sig.by_view = true }
+        let ty = if borrowed { parts[1][5..].clone() } else { parts[1].clone() }
+        sig.operation.params.push(bridge_core.Field {
+            name: pname,
+            ty: qualify_type_tokens(scope, ty),
+            mode: if owned { bridge_core.Mode.Move } else { bridge_core.Mode.Read },
+        })
+    }
+}
+
+priv fn client_binding(entry: bridge_core.Declaration, binding: bridge_core.Binding, catalog: Vec<Symbol>)
+        -> bridge_core.ClientFacts fails { bridge_core.Problem } {
+    let open = parse_service_sig(binding.open,
+        find_pub_symbol_sig(catalog, binding.open, "fn", "client_state")?, "client_state")?.operation
+    let layer = parse_service_sig(binding.layer,
+        find_pub_symbol_sig(catalog, binding.layer, "layer", "client_provider")?, "client_provider")?
+    if open.result.is_empty() || open.result == "()" { fail bad_service_sig("client_state", binding.open) }
+    if !layer.by_view || layer.operation.params.len() != 1 || layer.operation.params[0].mode is .Move
+            || layer.operation.params[0].ty != open.result || !layer.operation.failures.is_empty() {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "client_state",
+            location: binding.layer.clone(),
+            message: "The client layer must borrow the state returned by ${binding.open}.",
+            fix: "Use one parameter state: view ${open.result} on ${binding.layer}.",
+        })
+    }
+    let scope = symbol_namespace(binding.layer)
+    let supplied = [qualify_in_scope(scope, s.trim()) for s in layer.operation.result.split(",") if !s.trim().is_empty()]
+    if !supplied.contains(entry.origin) { fail bad_service_sig("client_provider", binding.layer) }
+    let close: Option<bridge_core.Operation> = .None
+    if !binding.close.is_empty() {
+        let end = parse_service_sig(binding.close,
+            find_pub_symbol_sig(catalog, binding.close, "fn", "client_close")?, "client_close")?
+        if end.by_view || end.operation.result != "()" || end.operation.params.len() != 1
+                || end.operation.params[0].ty != open.result || !(end.operation.params[0].mode is .Move) {
+            fail bad_service_sig("client_close", binding.close)
+        }
+        close = .Some(end.operation)
+    }
+    bridge_core.ClientFacts {
+        origin: entry.origin.clone(),
+        layer: binding.layer.clone(),
+        state: open.result.clone(),
+        by_view: true,
+        shareable: true,
+        needs_cleanup: false,
+        open,
+        close,
+        services: layer.operation.services,
+    }
+}
+
+priv fn read_sink(t: Tools, catalog: Vec<Symbol>, sink: str) -> bridge_core.Sink
+        needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let _ = find_pub_symbol_sig(catalog, sink, "service", "stream_sink")?
+    let lines = show_symbol_text(t, sink, true, "stream_sink")?.lines()
+    if lines.len() != 2 { fail bad_service_sig("stream_sink", sink) }
+    let parsed = parse_service_sig(sink, lines[1].trim(), "stream_sink")?
+    let op = parsed.operation
+    if parsed.by_view || !op.services.is_empty() || op.result != "()"
+            || op.failures != ["bridge_core.StreamStopped"]
+            || op.params.len() != 1 || !(op.params[0].mode is .Read) {
+        fail bad_service_sig("stream_sink", sink)
+    }
+    op.origin = "$sink.emit"
+    bridge_core.Sink { origin: sink.clone(), operations: [op] }
+}
+
+priv fn service_facts(t: Tools, member: str, parts: Vec<bridge_core.Fragment>, catalog: Vec<Symbol>,
+        mut info: bridge_core.PackageInfo)
+        needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let seen: Vec<str> = []
+    for part in parts {
+        let .Some(binding) = part.entry.client else { continue }
+        let client = client_binding(part.entry, binding, catalog)?
+        let previous = for found in info.clients {
+            if found.state == client.state { break Option.Some(found.needs_cleanup) }
+        } else { Option.None }
+        client.needs_cleanup = if previous is .Some(cleanup) { cleanup }
+            else { state_needs_cleanup(t, member, info.name, client.state)? }
+        info.clients.push(client)
+        for op in part.entry.operations {
+            if op.delivery is .Stream { sink, .. } && !seen.contains(sink) {
+                info.sinks.push(read_sink(t, catalog, sink)?)
+                seen.push(sink.clone())
+            }
+        }
+    }
+    let queue: Vec<str> = []
+    for part in parts {
+        for op in part.entry.operations {
+            for svc in op.services { push_unique_str(mut queue, svc) }
+        }
+    }
+    for client in info.clients {
+        for svc in client.services { push_unique_str(mut queue, svc) }
+        for svc in client.open.services { push_unique_str(mut queue, svc) }
+        if client.close is .Some(cl) {
+            for svc in cl.services { push_unique_str(mut queue, svc) }
+        }
+    }
+    provider_facts_for_services(t, queue, catalog, mut info)?
+    helper_values(t, member, mut info)?
+}
+
+priv fn dependency_callbacks(t: Tools, m: Member, catalog: Vec<Symbol>, mut parts: Vec<bridge_core.Fragment>)
+        needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let names: Vec<str> = []
+    for part in parts {
+        let .Some(binding) = part.entry.client else { continue }
+        for cb in binding.callbacks { push_unique_str(mut names, cb) }
+        for op in part.entry.operations {
+            for cb in op.callbacks { push_unique_str(mut names, cb) }
+        }
+    }
+    let known = [p.entry.origin.clone() for p in parts]
+    names.retain { name => !known.contains(name) }
+    if names.is_empty() { return }
+    let files: Vec<str> = []
+    let services: Vec<str> = []
+    for s in catalog {
+        if s.kind == "service" && s.visibility == "pub" && names.contains(s.name) {
+            files.push(s.file.clone())
+            services.push(s.name.clone())
+        }
+    }
+    let roots = marked_api_roots(catalog, files)
+    roots.retain { root => !root.quick && services.contains(root.origin) }
+    if roots.is_empty() { return }
+    let written = callback_declarations(t, catalog, roots)?
+    for part in read_marked_roots(t, m, roots, written)? {
+        if part.entry.kind is .Callback { parts.push(part.clone()) }
+    }
+}
+
+priv fn callback_declarations(t: Tools, catalog: Vec<Symbol>, roots: Vec<Marker>)
+        -> Vec<bridge_core.Source> needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let packages: Vec<str> = []
+    let inputs: Vec<Input> = []
+    for s in catalog {
+        if s.kind != "service" || !marked_origin(roots, s.name) { continue }
+        let start = std.path.join(t.root, std.path.parent(s.file) ?? ".")
+        let .Some(dir) = above(start, "package.blood")? else { fail file_problem(s.file) }
+        if packages.contains(dir) { continue }
+        packages.push(dir.clone())
+        gather_sources(t.root, symbol_namespace(s.name), std.path.relative(t.root, dir), mut inputs)?
+    }
+    let written: Vec<bridge_core.Source> = []
+    for input in inputs {
+        let text = read_text(std.path.join(t.root, input.path))?
+        if !text.contains("bridge_metadata") { continue }
+        let source = parse_original(input.path, text, false)
+        let candidates: Vec<bridge_core.Source> = []
+        let _ = scan_declarations(source, input.package, roots, 0, false, mut written, mut candidates)?
+    }
+    written
+}
+
+priv fn provider_layer(s: Symbol) -> Vec<bridge_core.Provider> {
+    if s.kind != "layer" || s.visibility != "pub" { return [] }
+    let sig = strip_vis_prefix(s.sig)
+    if !sig.starts_with("layer ") { return [] }
+    let .Ok(colon) = try sig.find(": ") else { return [] }
+    if sig[..colon].contains("(") { return [] }
+    let scope = symbol_namespace(s.name)
+    let rest = sig[colon + 2..].clone()
+    if !take_effect_row(scope, mut rest, "fails").is_empty() { return [] }
+    let services = take_effect_row(scope, mut rest, "needs")
+    let out: Vec<bridge_core.Provider> = []
+    for raw in rest.split(",") {
+        let svc = qualify_in_scope(scope, raw.trim().replace("r#", ""))
+        if !svc.is_empty() {
+            out.push(bridge_core.Provider { service: svc, layer: s.name.clone(), services: services.clone() })
+        }
+    }
+    out
+}
+
+priv fn default_provider_layer(service: str, catalog: Vec<Symbol>) -> str {
+    if service == "std.tasks.Tasks" { return "std.tasks.PoolTasks" }
+    for s in catalog {
+        if s.kind != "service" || s.name != service { continue }
+        if s.sig.contains("extern service ") && service.starts_with("std.") { return service.clone() }
+        let parts = s.sig.split(" default ")
+        if parts.len() == 2 { return qualify_in_scope(symbol_namespace(service), parts[1].trim()) }
+    }
+    ""
+}
+
+priv fn provider_facts_for_services(t: Tools, initial: Vec<str>, catalog: Vec<Symbol>,
+        mut info: bridge_core.PackageInfo)
+        needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    if initial.is_empty() { return }
+    let queue = initial.clone()
+    let candidates: Vec<bridge_core.Provider> = []
+    for s in catalog {
+        for p in provider_layer(s) { candidates.push(p.clone()) }
+    }
+    let standard: Vec<Symbol> = []
+    let i: u64 = 0
+    while i < queue.len() {
+        let service = queue[i].clone()
+        i += 1
+        let already = for prev in info.providers {
+            if prev.service == service { break true }
+        } else { false }
+        if already { continue }
+        let live = service.starts_with("std.")
+        if live && standard.is_empty() {
+            standard = symbols(t, ["std.sys.*", "std.tasks.PoolTasks", "std.Log", "std.os.*"])?
+            for s in standard {
+                for p in provider_layer(s) { candidates.push(p.clone()) }
+            }
+        }
+        let chosen = if live { default_provider_layer(service, standard) } else { default_provider_layer(service, catalog) }
+        if live && chosen.is_empty() { continue }
+        if live && chosen == service {
+            info.providers.push(bridge_core.Provider { service: service.clone(), layer: chosen })
+            continue
+        }
+        for p in candidates {
+            if p.service != service || (!chosen.is_empty() && p.layer != chosen) { continue }
+            info.providers.push(p.clone())
+            for child in p.services { push_unique_str(mut queue, child) }
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct StateCheckOutput { ok: bool, diagnostics: Vec<str> }
+
+priv struct StateQuery { member: str, package: str, state: str }
+
+@derive(Copy)
+priv enum StateVerdict { Shared, Linear, Unshareable }
+
+priv fn state_verdict(t: Tools, query: StateQuery, field: str, check_cleanup: bool) -> StateVerdict
+        needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let rel = std.path.normalize(std.path.join(query.member, "bridge_read_state_tests.blood"))
+    let path = std.path.join(t.root, rel)
+    if file_exists(path)? {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "companion_collision",
+            location: rel.clone(),
+            message: "A file conflicts with Bridge's private state reader.",
+            fix: "Rename bridge_read_state_tests.blood and retry.",
+        })
+    }
+    let state = query.state
+    let text = "namespace ${query.package}\n"
+    text.push("priv fn bridge_read_shared<T: std.Shareable + ?Discard>(value: T) {}\n")
+    text.push("priv fn bridge_read_discard<T>(value: T) {}\n")
+    text.push("priv fn bridge_read_state(state: $state) {\n    bridge_read_shared($field)\n")
+    if check_cleanup { text.push("    bridge_read_discard(state)\n") }
+    text.push("}\n")
+    write_text(path, text)?
+    defer { let _ = try std.sys.Fs.remove(path) }
+    let output = invoke_blood(t, ["--json", "check", rel.clone()])?
+    let checked = decode_output<StateCheckOutput>(as_text(output.stdout, state)?, state)?
+    if output.status is .Code { code } && code == 0 && checked.ok { return .Shared }
+    for detail in checked.diagnostics {
+        if !detail.contains(rel) || !detail.contains("bridge_read_state") { continue }
+        if detail.contains("rejected trait_impl: no impl of `Shareable`") { return .Unshareable }
+        if check_cleanup && detail.contains("bridge_read_discard` requires `Discard`") { return .Linear }
+    }
+    fail bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: "client_state",
+        location: state.clone(),
+        message: "Could not verify state ownership.",
+        fix: "Return a concrete owned state accessible from the client package and run blood check.",
+    })
+}
+
+priv fn rejected_state_field(t: Tools, query: StateQuery) -> str
+        needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let path = "state"
+    let ty = query.state.clone()
+    for _ in 0..64 {
+        if ty.starts_with("std.") || !ty.contains(".") || ty.contains("<") { break }
+        let shape = show_symbol_text(t, ty, false, "client_state")?
+        let before = path.len()
+        for line in shape.lines() {
+            if !line.starts_with("    ") || line.starts_with("     ") { continue }
+            let pair = line.trim().replace("priv ", "").replace("pub ", "").split(": ")
+            if pair.len() != 2 || !valid_ident_segment(pair[0]) { continue }
+            let field = "$path.${pair[0]}"
+            if state_verdict(t, query, field, false)? is .Unshareable {
+                path = field
+                ty = qualify_type_tokens(symbol_namespace(ty), pair[1].split(" = ")[0])
+                break
+            }
+        }
+        if path.len() == before { break }
+    }
+    path
+}
+
+priv fn state_needs_cleanup(t: Tools, member: str, package: str, state: str) -> bool
+        needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let query = StateQuery { member: member.clone(), package: package.clone(), state: state.clone() }
+    let verdict = state_verdict(t, query, "state", true)?
+    if verdict is .Shared { return false }
+    if verdict is .Linear && state_verdict(t, query, "state", false)? is .Shared { return true }
+    let path = rejected_state_field(t, query)?
+    fail bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: "client_state",
+        location: state.clone(),
+        message: "Client state is not shareable at $path.",
+        fix: "Protect mutable state with std.sync.Mutex or atomics.",
+    })
+}
+
+priv struct HelperValueReq {
+    origin: str
+    code: str
+    declaration: str
+    expression: str
+}
+
+priv fn add_helper_req(op: bridge_core.Operation, code: str, mut reqs: Vec<HelperValueReq>) {
+    for prev in reqs {
+        if prev.origin == op.origin { return }
+    }
+    let params: Vec<str> = []
+    if code != "client_close" {
+        for p in op.params {
+            let prefix = if p.mode is .Move { "move " } else { "" }
+            params.push("$prefix${p.name}: ${p.ty}")
+        }
+    }
+    let failures = if code == "stream_sink" || op.failures.is_empty() {
+        ""
+    } else { " fails { ${std.text.join(op.failures, ", ")} }" }
+    if params.is_empty() && failures.is_empty() { return }
+    let name = "bridge_read_values_${reqs.len()}"
+    let declaration = "@derive(bridge_core.Api)\npriv fn $name(${std.text.join(params, ", ")})$failures {}\n"
+    reqs.push(HelperValueReq {
+        origin: op.origin.clone(),
+        code: code.clone(),
+        declaration,
+        expression: "$name.bridge_metadata()",
+    })
+}
+
+priv fn helper_values(t: Tools, member: str, mut info: bridge_core.PackageInfo)
+        needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let reqs: Vec<HelperValueReq> = []
+    for client in info.clients {
+        add_helper_req(client.open, "client_state", mut reqs)
+        if client.close is .Some(cl) { add_helper_req(cl, "client_close", mut reqs) }
+    }
+    for sink in info.sinks {
+        for op in sink.operations { add_helper_req(op, "stream_sink", mut reqs) }
+    }
+    if reqs.is_empty() { return }
+    let source = ""
+    for r in reqs { source.push(r.declaration) }
+    let exprs = [r.expression.clone() for r in reqs]
+    let responses = run_probe(t, member, info.name, source, exprs) catch {
+        bridge_core.Problem { diagnostics } => {
+            if diagnostics.len() == 1 && diagnostics[0].code == "metadata_probe" {
+                for r in reqs {
+                    if reqs.len() == 1
+                        || (try run_probe(t, member, info.name, r.declaration, [r.expression.clone()])) is .Err(_) {
+                        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                            code: r.code.clone(),
+                            location: r.origin.clone(),
+                            message: "The helper uses unsupported public data.",
+                            fix: "Use a concrete public value or typed failure with public fields.",
+                        })
+                    }
+                }
+            }
+            fail bridge_core.Problem { diagnostics }
+        }
+    }
+    apply_helper_responses(reqs, responses, mut info)?
+}
+
+priv fn apply_helper_responses(reqs: Vec<HelperValueReq>, responses: Vec<str>,
+        mut info: bridge_core.PackageInfo) fails { bridge_core.Problem } {
+    for i in 0..responses.len() {
+        let req = reqs[i]
+        let part = decode_output<bridge_core.Fragment>(responses[i], req.origin)?
+        verify_producer(part)?
+        if part.entry.operations.len() != 1 {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "metadata_count",
+                location: req.origin.clone(),
+                message: "Expected exactly one helper operation.",
+                fix: "Use the same Bridge version for the package and generator.",
+            })
+        }
+        let typed = part.entry.operations[0]
+        for client in mut info.clients {
+            if client.open.origin == req.origin {
+                client.open.params = typed.params.clone()
+                client.open.failures = typed.failures.clone()
+            }
+            if client.close is .Some(cl) && cl.origin == req.origin {
+                client.close = .Some(bridge_core.Operation { failures: typed.failures.clone(), ..cl.clone() })
+            }
+        }
+        for sink in mut info.sinks {
+            for op in mut sink.operations {
+                if op.origin == req.origin { op.params = typed.params.clone() }
+            }
+        }
+        for v in part.values { info.values.push(v.clone()) }
+    }
+}

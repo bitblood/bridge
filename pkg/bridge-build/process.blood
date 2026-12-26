@@ -1,0 +1,235 @@
+namespace bridge_build
+
+pub const CHILD_BYTES: u64 = 16 * 1024 * 1024
+pub const CHILD_TIMEOUT_NS: u64 = 600_000_000_000
+
+priv fn child_problem(code: str, message: str, fix: str) -> bridge_core.Problem {
+    bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: code.clone(),
+        location: "tool",
+        message: message.clone(),
+        fix: fix.clone(),
+    })
+}
+
+priv fn child_timeout() -> bridge_core.Problem {
+    child_problem("child_timeout", "The tool exceeded its time limit.",
+        "Check for a stalled tool and retry.")
+}
+
+priv fn child_elapsed(started: u64, waited: u64, budget: u64) -> u64
+    needs { std.sys.Clock } fails { bridge_core.Problem }
+{
+    let now = std.sys.Clock.now()
+    if now < started { fail child_timeout() }
+    let elapsed = std.num.max(now - started, waited)
+    if elapsed >= budget { fail child_timeout() }
+    elapsed
+}
+
+priv fn child_io() -> bridge_core.Problem {
+    child_problem("child_io", "Could not collect the tool result.",
+        "Check the tool installation and retry.")
+}
+
+priv struct ChildStream {
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    closed: bool = false
+}
+
+// Poll each pipe with a zero timeout so both stdout and stderr drain
+// incrementally and obey the combined 16 MiB output cap immediately.
+priv fn ChildStream.poll(mut stream: ChildStream, mut child: std.sys.IoChild,
+        stderr: bool, mut scratch: std.bytes.Bytes, mut remaining: u64) -> bool fails { bridge_core.Problem } {
+    if stream.closed { return false }
+    scratch.clear()
+    let count = try {
+        if stderr { child.read_stderr_within(mut scratch, 0)? }
+        else { child.read_stdout_within(mut scratch, 0)? }
+    } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return false
+        std.sys.IoError { .. } => fail child_io()
+    }
+    if count > remaining {
+        fail child_problem("child_output_limit", "Combined tool output exceeded 16 MiB.",
+            "Reduce the tool output and retry.")
+    }
+    remaining -= count
+    stream.closed = count == 0
+    stream.bytes.push_bytes(scratch)
+    count != 0
+}
+
+priv fn collect_child(mut child: std.sys.IoChild, started: u64, budget: u64)
+        -> std.sys.BytesOutput needs { std.sys.Clock } fails { bridge_core.Problem } {
+    let stdout = ChildStream {}
+    let stderr = ChildStream {}
+    let scratch = std.bytes.Bytes.new()
+    let remaining = CHILD_BYTES
+    let waited: u64 = 0
+    loop {
+        let elapsed = child_elapsed(started, waited, budget)?
+        let has_out = stdout.poll(mut child, false, mut scratch, mut remaining)?
+        let has_err = stderr.poll(mut child, true, mut scratch, mut remaining)?
+        if stdout.closed && stderr.closed {
+            let exit = child.try_wait() catch { std.sys.IoError { .. } => fail child_io() }
+            if exit is .Some(status) {
+                return std.sys.BytesOutput {
+                    status,
+                    stdout: std.bytes.Bytes.into_vec(move stdout.bytes),
+                    stderr: std.bytes.Bytes.into_vec(move stderr.bytes),
+                    elapsed_ms: child_elapsed(started, waited, budget)? / 1_000_000,
+                }
+            }
+        }
+        if !has_out && !has_err {
+            let idle = std.num.min(budget - elapsed, 1_000_000)
+            std.sys.Clock.sleep(std.time.Duration { ns: idle.to_i64() })
+            waited = elapsed + idle
+        }
+    }
+}
+
+priv fn is_shell_program(program: str) -> bool {
+    let base = std.path.file_name(program) ?? ""
+    let lower = std.text.ascii_lower_str(base)
+    match lower {
+        "sh" | "bash" | "dash" | "ash" | "ksh" | "zsh" | "csh" | "tcsh" | "fish"
+            | "cmd" | "cmd.exe" | "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe" => true
+        _ => false
+    }
+}
+
+/// Run a trusted executable with literal argv arguments. Refuses shell
+/// interpreters, enforces a bounded deadline, caps combined output at 16 MiB,
+/// and forwards only the explicitly supplied environment.
+pub fn run(cmd: std.sys.Command) -> std.sys.BytesOutput
+        needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    if cmd.raw_win_args.is_some() || is_shell_program(cmd.program) {
+        fail child_problem("child_command", "The tool command requests shell evaluation.",
+            "Run the tool directly with a list of arguments.")
+    }
+    let launched = cmd.clone()
+    if launched.timeout_ns == 0 || launched.timeout_ns > CHILD_TIMEOUT_NS {
+        launched.timeout_ns = CHILD_TIMEOUT_NS
+    }
+    if launched.env.is_none() { launched.env = .Some([]) }
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    let started = std.sys.Clock.now()
+    let child = std.sys.spawn_io(launched, options) catch {
+        std.sys.IoError { .. } => fail child_problem(
+            "child_spawn", "Could not start the tool.", "Check the installation and retry.")
+    }
+    let output = collect_child(mut child, started, launched.timeout_ns) catch {
+        problem => {
+            child.abort()
+            fail problem
+        }
+    }
+    let _ = child.wait() catch { std.sys.IoError { .. } => fail child_io() }
+    output
+}
+
+/// Build a minimal, deterministic process environment containing locale and
+/// core host directories, plus any caller-provided `KEY=VALUE` entries.
+pub fn minimal_env(extra: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = ["LC_ALL=C"]
+    for key in ["PATH", "HOME", "XDG_CACHE_HOME", "TMPDIR"] {
+        if std.sys.Env.var_non_empty(key) is .Some(v) {
+            env.push("$key=$v")
+        }
+    }
+    for entry in extra {
+        env.push(entry.clone())
+    }
+    env
+}
+
+/// Run an external tool with a minimal environment and literal arguments.
+pub fn run_tool(tool: str, args: Vec<str>, cwd: str, extra_env: Vec<str>) -> std.sys.BytesOutput
+        needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let cmd = std.sys.command(tool)
+    cmd.cwd = cwd.clone()
+    cmd.args = args.clone()
+    cmd.env = .Some(minimal_env(extra_env))
+    run(cmd)?
+}
+
+/// Check whether `tool` resolves to a regular file on PATH (or directly when
+/// containing a path separator) without invoking a shell.
+pub fn tool_available(tool: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if tool.is_empty() || is_shell_program(tool) { return false }
+    if tool.contains("/") || tool.contains("\\") {
+        return is_existing_file(tool)
+    }
+    let .Some(path_env) = std.sys.Env.var_non_empty("PATH") else { return false }
+    for dir in path_env.split(":") {
+        if dir.is_empty() { continue }
+        let candidate = std.path.join(dir, tool)
+        if is_existing_file(candidate) { return true }
+    }
+    false
+}
+
+priv fn is_existing_file(path: str) -> bool needs { std.sys.Fs } {
+    let resolved = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return false }
+    let st = std.sys.Fs.stat(resolved) catch { std.sys.IoError { .. } => return false }
+    st.kind is .File
+}
+
+priv fn safe_scratch_rel(path: str) -> bool {
+    if path.is_empty() || path.contains("\\") || path.contains(":") { return false }
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+/// Stage files inside `scratch_dir`, run the formatter `tool` with `args`, and
+/// read the formatted bytes back in declaration order. Cleans up `scratch_dir`
+/// on exit.
+pub fn format_staged_files(tool: str, args: Vec<str>, files: Vec<bridge_core.File>, scratch_dir: str)
+        -> Vec<bridge_core.File>
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    if files.is_empty() { return [] }
+    std.sys.Fs.make_dir_all(scratch_dir) catch {
+        std.sys.IoError { .. } => fail child_problem("formatter_io",
+            "Could not prepare formatter scratch directory.", "Check TMPDIR permissions and retry.")
+    }
+    defer {
+        let _ = try std.sys.Fs.remove_tree(scratch_dir)
+    }
+    for f in files {
+        if !safe_scratch_rel(f.path) {
+            fail child_problem("invalid_path", "Refused unsafe relative path during formatting.",
+                "Ensure generated file paths are clean relative paths.")
+        }
+        let dest = std.path.join(scratch_dir, f.path)
+        let parent = std.path.parent(dest) ?? ""
+        let parent_dir = if parent.is_empty() { scratch_dir } else { parent }
+        std.sys.Fs.make_dir_all(parent_dir) catch {
+            std.sys.IoError { .. } => fail child_problem("formatter_io",
+                "Could not create directory for formatter staging.", "Check TMPDIR space and retry.")
+        }
+        std.sys.Fs.write(dest, f.bytes) catch {
+            std.sys.IoError { .. } => fail child_problem("formatter_io",
+                "Could not write staged file for formatting.", "Check TMPDIR space and retry.")
+        }
+    }
+    let out = run_tool(tool, args, scratch_dir, [])?
+    if !(out.status is .Code { code } && code == 0) {
+        fail child_problem("formatter_failed", "Formatter '$tool' exited with a non-zero status.",
+            "Check formatter '$tool' configuration or set formatter = \"none\" in bridge.toml.")
+    }
+    let formatted: Vec<bridge_core.File> = []
+    for f in files {
+        let dest = std.path.join(scratch_dir, f.path)
+        let bytes = std.sys.Fs.read(dest) catch {
+            std.sys.IoError { .. } => fail child_problem("formatter_io",
+                "Could not read back formatted file '${f.path}'.", "Check formatter '$tool' behavior and retry.")
+        }
+        formatted.push(bridge_core.File { path: f.path.clone(), bytes })
+    }
+    formatted
+}

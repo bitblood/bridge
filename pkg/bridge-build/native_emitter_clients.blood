@@ -1,0 +1,1237 @@
+namespace bridge_build
+
+// ---------------------------------------------------------------------------
+// Zero-Unsafe Blood binding emitter (Part B):
+// Clients, Tasks cancellation, Bidirectional callbacks, Live streams, and
+// top-level `@export` dispatch functions.
+// ---------------------------------------------------------------------------
+
+priv struct StreamSinkInfo {
+    sink: str
+    item: str
+}
+
+priv fn has_clients(d: bridge_core.Description) -> bool {
+    !d.clients.is_empty()
+}
+
+priv fn has_callbacks(d: bridge_core.Description) -> bool {
+    !d.callbacks.is_empty()
+}
+
+priv fn has_streams(d: bridge_core.Description) -> bool {
+    for entry in d.entries {
+        for op in entry.operations {
+            if op.delivery is .Stream { .. } { return true }
+        }
+    }
+    false
+}
+
+priv fn has_tasks(d: bridge_core.Description) -> bool {
+    for entry in d.entries {
+        for op in entry.operations {
+            if op.uses_tasks { return true }
+        }
+    }
+    for client in d.clients {
+        if client.open.uses_tasks { return true }
+        if client.close is .Some(close) && close.uses_tasks { return true }
+    }
+    false
+}
+
+priv fn client_index_for(d: bridge_core.Description, origin: str) -> Option<u64> {
+    for i in 0..d.clients.len() {
+        if d.clients[i].origin == origin { return .Some(i) }
+    }
+    .None
+}
+
+priv fn callback_index_for(d: bridge_core.Description, origin: str) -> Option<u64> {
+    for i in 0..d.callbacks.len() {
+        if d.callbacks[i].origin == origin { return .Some(i) }
+    }
+    .None
+}
+
+priv fn client_binding_for(d: bridge_core.Description, origin: str) -> Option<bridge_core.Binding> {
+    for entry in d.entries {
+        if entry.origin == origin && entry.kind == .Client {
+            return entry.client.clone()
+        }
+    }
+    .None
+}
+
+priv fn stream_sinks(d: bridge_core.Description) -> Vec<StreamSinkInfo> {
+    let out: Vec<StreamSinkInfo> = []
+    let seen: Vec<str> = []
+    for entry in d.entries {
+        for op in entry.operations {
+            if op.delivery is .Stream { sink, item, .. } {
+                if !seen.contains(sink) {
+                    seen.push(sink.clone())
+                    out.push(StreamSinkInfo { sink: sink.clone(), item: item.clone() })
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn sink_index_for(sinks: Vec<StreamSinkInfo>, origin: str) -> Option<u64> {
+    for i in 0..sinks.len() {
+        if sinks[i].sink == origin { return .Some(i) }
+    }
+    .None
+}
+
+priv fn op_name_of(origin: str) -> str {
+    let parts = origin.split(".")
+    parts.pop() ?? origin.clone()
+}
+
+priv fn collect_provider_layers(d: bridge_core.Description, service: str, skip_tasks: bool,
+        mut visited: Vec<str>, mut layers: Vec<str>) {
+    if visited.contains(service) { return }
+    visited.push(service.clone())
+    for p in d.providers {
+        if p.service != service { continue }
+        for child in p.services {
+            collect_provider_layers(d, child, skip_tasks, mut visited, mut layers)
+        }
+        if p.layer == p.service { return }
+        if skip_tasks && p.layer == "std.tasks.PoolTasks" { return }
+        if !layers.contains(p.layer) { layers.push(p.layer.clone()) }
+        return
+    }
+}
+
+priv fn provider_layers(d: bridge_core.Description, services: Vec<str>, skip_tasks: bool) -> Vec<str> {
+    let visited: Vec<str> = []
+    let layers: Vec<str> = []
+    for s in services {
+        collect_provider_layers(d, s, skip_tasks, mut visited, mut layers)
+    }
+    layers
+}
+
+priv fn emit_provide_open(mut out: str, layers: Vec<str>, indent: str) {
+    for layer in layers {
+        out.push("${indent}provide { ${qualify_path(layer)} } {\n")
+    }
+}
+
+priv fn emit_provide_close(mut out: str, layers: Vec<str>, indent: str) {
+    for _ in layers {
+        out.push("${indent}}\n")
+    }
+}
+
+priv fn is_builtin_extern_service(name: str) -> bool {
+    name == "Return" || name == "Callback" || name == "Stream" || name == "Arrow"
+}
+
+priv fn needs_clause(base: Vec<str>, extra: Vec<str>) -> str {
+    let all = base.clone()
+    for s in extra {
+        if !all.contains(s) { all.push(s.clone()) }
+    }
+    if all.is_empty() { return "" }
+    let parts = [
+        if is_builtin_extern_service(s) { s.clone() } else { qualify_path(s) }
+        for s in all
+    ]
+    " needs { ${std.text.join(parts, ", ")} }"
+}
+
+priv fn emit_release_shared(mut out: str, client: bridge_core.ClientFacts,
+        var_name: str, indent: str) {
+    if client.close is .Some(close_op) {
+        let close_sym = qualify_path(close_op.origin)
+        out.push("${indent}std.sync.Shared.release_with(move $var_name, { move st =>\n")
+        if close_op.failures.is_empty() {
+            out.push("${indent}    $close_sym(move st)\n")
+        } else {
+            out.push("${indent}    let _ = try $close_sym(move st)\n")
+        }
+        out.push("${indent}})\n")
+    } else {
+        out.push("${indent}std.sync.Shared.release(move $var_name)\n")
+    }
+}
+
+priv fn emit_cancel_runtime(mut out: str, prefix: str) {
+    out.push("@export(\"${prefix}cancel_new\")\n")
+    out.push("pub fn cancel_new(channel: u64) -> u32 needs { Return } {\n")
+    out.push("    let c = std.tasks.CancelSource.new()\n")
+    out.push("    let host = std.tasks.CancelSource.share(c)\n")
+    out.push("    let a = match std.hot.try_box_new_shared(move c) {\n")
+    out.push("        .Ok(id) => id\n")
+    out.push("        .Err(orig) => {\n")
+    out.push("            orig.close()\n")
+    out.push("            host.close()\n")
+    out.push("            return 17\n")
+    out.push("        }\n")
+    out.push("    }\n")
+    out.push("    let b = match std.hot.try_box_new_shared(move host) {\n")
+    out.push("        .Ok(id) => id\n")
+    out.push("        .Err(orig) => {\n")
+    out.push("            orig.close()\n")
+    out.push("            if std.hot.try_box_into_inner<std.tasks.CancelSource>(a) is .Some(first) { first.close() }\n")
+    out.push("            return 17\n")
+    out.push("        }\n")
+    out.push("    }\n")
+    out.push("    Return.pair(channel, a, b)\n")
+    out.push("}\n\n")
+    out.push("@export(\"${prefix}cancel_fire\")\n")
+    out.push("pub fn cancel_fire(host_box: u64) {\n")
+    out.push("    let _ = std.hot.try_with_box<std.tasks.CancelSource, ()>(host_box, { c => c.cancel() })\n")
+    out.push("}\n\n")
+    out.push("@export(\"${prefix}cancel_drop\")\n")
+    out.push("pub fn cancel_drop(host_box: u64) {\n")
+    out.push("    if std.hot.try_box_into_inner<std.tasks.CancelSource>(host_box) is .Some(c) {\n")
+    out.push("        c.close()\n")
+    out.push("    }\n")
+    out.push("}\n\n")
+}
+
+// ---------------------------------------------------------------------------
+// Parameter decoding & invoke-to-pair helpers
+// ---------------------------------------------------------------------------
+
+priv fn emit_decode_params(mut out: str, d: bridge_core.Description,
+        op: bridge_core.Operation, models: Vec<str>) -> Vec<str> fails { bridge_core.Problem } {
+    let has_shape = op_uses_shape(d, op, models)
+    let multi_param = op.params.len() > 1
+    out.push("    let w = WireIn.new(input)\n")
+    if has_shape { out.push("    let acc = ValAcc {}\n") }
+    let args: Vec<str> = []
+    let shape_arg_ids: Vec<u64> = []
+    for i in 0..op.params.len() {
+        let field = op.params[i]
+        if !(field.fallback is .Required) || !field.refinement.is_empty() {
+            fail native_unsupported(op.origin)
+        }
+        let seen: Vec<str> = []
+        let p_shape = has_shape && type_contains_shape(d, field.ty, models, mut seen)
+        let prefix = if p_shape && multi_param {
+            out.push("    let pref_$i = val_push_key(\"\", ${std.json.encode(field.name)})\n")
+            "pref_$i"
+        } else { "\"\"" }
+        let dec = decode_expr(d, field.ty, "1", p_shape, "true", prefix)?
+        let var_name = if p_shape { "opt_arg_$i" } else { "arg_$i" }
+        out.push("    let $var_name = try { $dec } catch { WireErr { code } => return code }\n")
+        if p_shape { shape_arg_ids.push(i) }
+        args.push(if field.mode == .Move { "move arg_$i" } else { "arg_$i" })
+    }
+    out.push("    let fin = try w.finish()\n")
+    out.push("    if fin is .Err(e) { return e.code }\n")
+    if has_shape {
+        out.push("    if acc.has_error() { return send_validation_error(channel, acc) }\n")
+        for i in shape_arg_ids {
+            out.push("    let .Some(arg_$i) = opt_arg_$i else { return 11 }\n")
+        }
+    }
+    args
+}
+
+priv fn emit_invoke_to_pair(mut out: str, d: bridge_core.Description,
+        op: bridge_core.Operation, symbol: str, args: Vec<str>, indent: str)
+        fails { bridge_core.Problem } {
+    let call_expr = "$symbol(${std.text.join(args, ", ")})"
+    if op.failures.is_empty() {
+        let result = if op.result == "()" { "_" } else { "result" }
+        out.push("${indent}let $result = $call_expr\n")
+        out.push("${indent}let w = WireOut.new()\n")
+        out.push("${indent}let enc = try { ${encode_stmt(d, op.result, "result", "1")?} }\n")
+        out.push("${indent}if enc is .Err(e) { (e.code, std.bytes.Bytes.new()) } else { (1, move w.buf) }\n")
+        return
+    }
+    if op.failures.len() == 1 {
+        let err_ty = op.failures[0]
+        out.push("${indent}let outcome = try $call_expr\n")
+        out.push("${indent}let w = WireOut.new()\n")
+        out.push("${indent}match outcome {\n")
+        out.push("${indent}    .Ok(result) => {\n")
+        if op.result == "()" { out.push("${indent}        let _ = result\n") }
+        out.push("${indent}        let enc = try { ${encode_stmt(d, op.result, "result", "1")?} }\n")
+        out.push("${indent}        if enc is .Err(e) { (e.code, std.bytes.Bytes.new()) } else { (1, move w.buf) }\n")
+        out.push("${indent}    }\n")
+        out.push("${indent}    .Err(err) => {\n")
+        out.push("${indent}        let enc = try { ${encode_stmt(d, err_ty, "err", "1")?} }\n")
+        out.push("${indent}        if enc is .Err(e) { (e.code, std.bytes.Bytes.new()) } else { (2, move w.buf) }\n")
+        out.push("${indent}    }\n")
+        out.push("${indent}}\n")
+        return
+    }
+    out.push("${indent}let w = WireOut.new()\n")
+    out.push("${indent}let failed = false\n")
+    out.push("${indent}let enc = try {\n")
+    out.push("${indent}    try {\n")
+    let result = if op.result == "()" { "_" } else { "result" }
+    out.push("${indent}        let $result = $call_expr?\n")
+    out.push("${indent}        ${encode_stmt(d, op.result, "result", "1")?}\n")
+    out.push("${indent}    } catch {\n")
+    emit_failure_catch_arms(mut out, d, op.failures, "${indent}        ", true, false)?
+    out.push("${indent}        WireErr { code } => fail WireErr { code }\n")
+    out.push("${indent}    }\n")
+    out.push("${indent}}\n")
+    out.push("${indent}if enc is .Err(e) { (e.code, std.bytes.Bytes.new()) } else { (if failed { 2 } else { 1 }, move w.buf) }\n")
+}
+
+priv fn emit_send_pair(mut out: str) {
+    out.push("    let (st, buf) = pair\n")
+    out.push("    if st != 1 && st != 2 { return st }\n")
+    out.push("    let send = Return.frame(channel, buf.view_of())\n")
+    out.push("    if send != 1 { return send }\n")
+    out.push("    st\n")
+}
+
+// ---------------------------------------------------------------------------
+// Bidirectional callback layer emitter
+// ---------------------------------------------------------------------------
+
+priv fn emit_callback_decode_failure(mut out: str, d: bridge_core.Description, err_ty: str,
+        models: Vec<str>, indent: str) fails { bridge_core.Problem } {
+    let seen: Vec<str> = []
+    let has_shape = type_contains_shape(d, err_ty, models, mut seen)
+    let proto_err = "fail r#bridge_core.r#HostError.from_token(Callback.protocol_error(call_id))"
+    if has_shape {
+        out.push("${indent}let acc = ValAcc {}\n")
+        let dec = decode_expr(d, err_ty, "1", true, "false", "\"\"")?
+        out.push("${indent}let opt_err = try { $dec } catch { WireErr { .. } => $proto_err }\n")
+        out.push("${indent}let fin = try w.finish()\n")
+        out.push("${indent}if fin is .Err(_) { $proto_err }\n")
+        out.push("${indent}let .Some(err) = opt_err else { $proto_err }\n")
+        out.push("${indent}fail move err\n")
+    } else {
+        let dec = decode_expr(d, err_ty, "1", false, "false", "\"\"")?
+        out.push("${indent}let err = try { $dec } catch { WireErr { .. } => $proto_err }\n")
+        out.push("${indent}let fin = try w.finish()\n")
+        out.push("${indent}if fin is .Err(_) { $proto_err }\n")
+        out.push("${indent}fail move err\n")
+    }
+}
+
+priv fn emit_callback_success_decode(mut out: str, d: bridge_core.Description,
+        op: bridge_core.Operation, models: Vec<str>) fails { bridge_core.Problem } {
+    let proto_err = "fail r#bridge_core.r#HostError.from_token(Callback.protocol_error(call_id))"
+    out.push("            let sz = Callback.reply_size(cb_id)\n")
+    out.push("            let rbuf = std.bytes.Bytes.zeroed(sz.to_u64())\n")
+    out.push("            if sz > 0 {\n")
+    out.push("                let copied = Callback.take_reply(cb_id, mut rbuf.slice_mut(0, sz.to_u64()))\n")
+    out.push("                if copied != 1 { $proto_err }\n")
+    out.push("            }\n")
+    out.push("            let w = WireIn.new(rbuf.view_of())\n")
+    let res_shape = callback_result_has_shape(d, op, models)
+    if res_shape {
+        out.push("            let acc = ValAcc {}\n")
+        let dec = decode_expr(d, op.result, "1", true, "true", "\"\"")?
+        out.push("            let opt_res = try { $dec } catch { WireErr { .. } => $proto_err }\n")
+        out.push("            let fin = try w.finish()\n")
+        out.push("            if fin is .Err(_) { $proto_err }\n")
+        out.push("            if acc.has_error() {\n")
+        out.push("                let vbytes = encode_validation_error(acc) catch { WireErr { .. } => $proto_err }\n")
+        out.push("                let tok = Callback.validation_error(call_id, vbytes.view_of())\n")
+        out.push("                fail r#bridge_core.r#HostError.from_token(tok)\n")
+        out.push("            }\n")
+        out.push("            let .Some(res) = opt_res else { $proto_err }\n")
+    } else {
+        let dec = decode_expr(d, op.result, "1", false, "false", "\"\"")?
+        out.push("            let res = try { $dec } catch { WireErr { .. } => $proto_err }\n")
+        out.push("            let fin = try w.finish()\n")
+        out.push("            if fin is .Err(_) { $proto_err }\n")
+    }
+    if op.result == "()" {
+        out.push("            let _ = res\n")
+        out.push("            return ()\n")
+    } else {
+        out.push("            return move res\n")
+    }
+}
+
+priv fn emit_callback_layer(mut out: str, d: bridge_core.Description, idx: u64,
+        cb: bridge_core.Declaration, models: Vec<str>, arrow_flag: bool)
+        fails { bridge_core.Problem } {
+    let svc_ty = qualify_path(cb.origin)
+    let cb_needs = if arrow_flag { "needs { Callback, Arrow }" } else { "needs { Callback }" }
+    let proto_err = "fail r#bridge_core.r#HostError.from_token(Callback.protocol_error(call_id))"
+    out.push("priv layer Cb_$idx(move call_id_cell: std.sync.Atomic<u64>, move mode_cell: std.sync.Atomic<u32>): $svc_ty $cb_needs {\n")
+    for op in cb.operations {
+        let mname = op_name_of(op.origin)
+        let params: Vec<str> = []
+        for i in 0..op.params.len() {
+            let f = op.params[i]
+            let bty = blood_type(d, f.ty)?
+            if f.mode == .Move { params.push("move p_$i: $bty") }
+            else { params.push("p_$i: $bty") }
+        }
+        let ret_ty = blood_type(d, op.result)?
+        let fail_tys: Vec<str> = [qualify_path(e) for e in op.failures]
+        fail_tys.push("r#bridge_core.r#HostError")
+        out.push("    fn r#$mname(${std.text.join(params, ", ")}) -> $ret_ty fails { ${std.text.join(fail_tys, ", ")} } {\n")
+        out.push("        let call_id = call_id_cell.load(.Relaxed)\n")
+        out.push("        let mode = mode_cell.load(.Relaxed)\n")
+        out.push("        if mode == 3 { $proto_err }\n")
+        out.push("        let req_buf: std.bytes.Bytes = {\n")
+        out.push("            let w = WireOut.new()\n")
+        out.push("            let enc = try {\n")
+        for i in 0..op.params.len() {
+            out.push("                ${encode_stmt(d, op.params[i].ty, "p_$i", "1")?}\n")
+        }
+        out.push("            }\n")
+        out.push("            if enc is .Err(_) { $proto_err }\n")
+        out.push("            move w.buf\n")
+        out.push("        }\n")
+        out.push("        let is_per_call: u32 = if mode == 0 { 0 } else { 1 }\n")
+        out.push("        let optional: u32 = if mode == 2 { 1 } else { 0 }\n")
+        out.push("        let cb_id = Callback.invoke(call_id, ${op.dispatch}, is_per_call, optional, req_buf.view_of())\n")
+        out.push("        if cb_id == 0 { $proto_err }\n")
+        out.push("        defer Callback.finish(cb_id)\n")
+        out.push("        let st = Callback.status(cb_id)\n")
+        out.push("        if st == 1 {\n")
+        emit_callback_success_decode(mut out, d, op, models)?
+        out.push("        }\n")
+        out.push("        if st == 2 {\n")
+        if op.failures.is_empty() {
+            out.push("            $proto_err\n")
+        } else {
+            out.push("            let sz = Callback.reply_size(cb_id)\n")
+            out.push("            let rbuf = std.bytes.Bytes.zeroed(sz.to_u64())\n")
+            out.push("            if sz > 0 {\n")
+            out.push("                let copied = Callback.take_reply(cb_id, mut rbuf.slice_mut(0, sz.to_u64()))\n")
+            out.push("                if copied != 1 { $proto_err }\n")
+            out.push("            }\n")
+            out.push("            let w = WireIn.new(rbuf.view_of())\n")
+            if op.failures.len() == 1 {
+                emit_callback_decode_failure(mut out, d, op.failures[0], models, "            ")?
+            } else {
+                out.push("            let fidx = try { w.read_variant(${op.failures.len()})? } catch { WireErr { .. } => $proto_err }\n")
+                out.push("            match fidx {\n")
+                for fi in 0..op.failures.len() {
+                    out.push("                $fi => {\n")
+                    emit_callback_decode_failure(mut out, d, op.failures[fi], models, "                    ")?
+                    out.push("                }\n")
+                }
+                out.push("                _ => $proto_err\n")
+                out.push("            }\n")
+            }
+        }
+        out.push("        }\n")
+        out.push("        fail r#bridge_core.r#HostError.from_token(Callback.token(cb_id))\n")
+        out.push("    }\n")
+    }
+    out.push("}\n\n")
+}
+
+// ---------------------------------------------------------------------------
+// Live stream sink layer & producer emitter
+// ---------------------------------------------------------------------------
+
+priv fn emit_sink_layer(mut out: str, d: bridge_core.Description, idx: u64,
+        info: StreamSinkInfo, arrow_flag: bool) fails { bridge_core.Problem } {
+    let svc_ty = qualify_path(info.sink)
+    let item_ty = blood_type(d, info.item)?
+    let sink_needs = if arrow_flag { "needs { Stream, Arrow }" } else { "needs { Stream }" }
+    out.push("priv layer Sink_$idx(move stream_id_cell: std.sync.Atomic<u64>): $svc_ty $sink_needs {\n")
+    out.push("    fn emit(item: $item_ty) -> () fails { r#bridge_core.r#StreamStopped } {\n")
+    out.push("        let sid = stream_id_cell.load(.SeqCst)\n")
+    out.push("        if sid == 0 { fail r#bridge_core.r#StreamStopped {} }\n")
+    out.push("        let w = WireOut.new()\n")
+    out.push("        let enc = try { ${encode_stmt(d, info.item, "item", "1")?} }\n")
+    out.push("        if enc is .Err(e) {\n")
+    out.push("            Stream.emit_fail(sid, e.code)\n")
+    out.push("            fail r#bridge_core.r#StreamStopped {}\n")
+    out.push("        }\n")
+    out.push("        let st = Stream.emit(sid, w.buf.view_of())\n")
+    out.push("        if st != 1 { fail r#bridge_core.r#StreamStopped {} }\n")
+    out.push("    }\n")
+    out.push("}\n\n")
+}
+
+priv fn emit_catch_result_tail(mut out: str, indent: str, has_he: bool, with_stopped: bool) {
+    if has_he {
+        out.push("${indent}}\n")
+        out.push("${indent}if outer is .Err(he) { (13, r#bridge_core.r#HostError.token_id(he), std.bytes.Bytes.new()) }\n")
+        out.push("${indent}else if enc_err != 0 { (enc_err, 0, std.bytes.Bytes.new()) }\n")
+    } else {
+        out.push("${indent}if enc_err != 0 { (enc_err, 0, std.bytes.Bytes.new()) }\n")
+    }
+    if with_stopped {
+        out.push("${indent}else if stopped { (23, 0, std.bytes.Bytes.new()) }\n")
+    }
+    out.push("${indent}else { (if failed { 2 } else { 1 }, 0, move w.buf) }\n")
+}
+
+priv fn emit_stream_invoke(mut out: str, d: bridge_core.Description, op: bridge_core.Operation,
+        symbol: str, args: Vec<str>, indent: str) fails { bridge_core.Problem } {
+    let call_expr = "$symbol(${std.text.join(args, ", ")})"
+    let has_he = op.host_error
+    if op.failures.is_empty() && !has_he {
+        out.push("${indent}let outcome = try $call_expr\n")
+        out.push("${indent}match outcome {\n")
+        out.push("${indent}    .Ok(_) => (1, 0, std.bytes.Bytes.new())\n")
+        out.push("${indent}    .Err(_) => (23, 0, std.bytes.Bytes.new())\n")
+        out.push("${indent}}\n")
+        return
+    }
+    let multi_fail = op.failures.len() > 1
+    out.push("${indent}let w = WireOut.new()\n")
+    out.push("${indent}let failed = false\n")
+    out.push("${indent}let stopped = false\n")
+    out.push("${indent}let enc_err: u32 = 0\n")
+    if has_he { out.push("${indent}let outer = try {\n") }
+    let ci = if has_he { "$indent    " } else { indent.clone() }
+    out.push("${ci}try {\n")
+    out.push("${ci}    $call_expr?\n")
+    out.push("${ci}} catch {\n")
+    out.push("${ci}    r#bridge_core.r#StreamStopped { .. } => { stopped = true }\n")
+    emit_failure_catch_arms(mut out, d, op.failures, "${ci}    ", multi_fail, true)?
+    if has_he { out.push("${ci}    _ => ?\n") }
+    out.push("${ci}}\n")
+    emit_catch_result_tail(mut out, indent, has_he, true)
+}
+
+// ---------------------------------------------------------------------------
+// Client open/clone/close & method/page/stream/tasks emitters
+// ---------------------------------------------------------------------------
+
+priv fn emit_open_call_expr(mut out: str, d: bridge_core.Description,
+        client: bridge_core.ClientFacts, open_op: bridge_core.Operation,
+        call_expr: str, indent: str) fails { bridge_core.Problem } {
+    if open_op.failures.is_empty() {
+        out.push("${indent}let state = $call_expr\n")
+        out.push("${indent}let shared = std.sync.Shared.new(move state)\n")
+        out.push("${indent}match std.hot.try_box_new_shared(move shared) {\n")
+        out.push("${indent}    .Ok(id) => (1, id, std.bytes.Bytes.new())\n")
+        out.push("${indent}    .Err(dropped) => {\n")
+        emit_release_shared(mut out, client, "dropped", "${indent}        ")
+        out.push("${indent}        (17, 0, std.bytes.Bytes.new())\n")
+        out.push("${indent}    }\n")
+        out.push("${indent}}\n")
+        return
+    }
+    if open_op.failures.len() == 1 {
+        let err_ty = open_op.failures[0]
+        out.push("${indent}let outcome = try $call_expr\n")
+        out.push("${indent}match outcome {\n")
+        out.push("${indent}    .Ok(state) => {\n")
+        out.push("${indent}        let shared = std.sync.Shared.new(move state)\n")
+        out.push("${indent}        match std.hot.try_box_new_shared(move shared) {\n")
+        out.push("${indent}            .Ok(id) => (1, id, std.bytes.Bytes.new())\n")
+        out.push("${indent}            .Err(dropped) => {\n")
+        emit_release_shared(mut out, client, "dropped", "${indent}                ")
+        out.push("${indent}                (17, 0, std.bytes.Bytes.new())\n")
+        out.push("${indent}            }\n")
+        out.push("${indent}        }\n")
+        out.push("${indent}    }\n")
+        out.push("${indent}    .Err(err) => {\n")
+        out.push("${indent}        let w = WireOut.new()\n")
+        out.push("${indent}        let enc = try { ${encode_stmt(d, err_ty, "err", "1")?} }\n")
+        out.push("${indent}        if enc is .Err(e) { (e.code, 0, std.bytes.Bytes.new()) } else { (2, 0, move w.buf) }\n")
+        out.push("${indent}    }\n")
+        out.push("${indent}}\n")
+        return
+    }
+    out.push("${indent}let w = WireOut.new()\n")
+    out.push("${indent}let box_id: u64 = 0\n")
+    out.push("${indent}let failed = false\n")
+    out.push("${indent}let alloc_fail = false\n")
+    out.push("${indent}let enc = try {\n")
+    out.push("${indent}    try {\n")
+    out.push("${indent}        let state = $call_expr?\n")
+    out.push("${indent}        let shared = std.sync.Shared.new(move state)\n")
+    out.push("${indent}        match std.hot.try_box_new_shared(move shared) {\n")
+    out.push("${indent}            .Ok(id) => box_id = id\n")
+    out.push("${indent}            .Err(dropped) => {\n")
+    emit_release_shared(mut out, client, "dropped", "${indent}                ")
+    out.push("${indent}                alloc_fail = true\n")
+    out.push("${indent}            }\n")
+    out.push("${indent}        }\n")
+    out.push("${indent}    } catch {\n")
+    emit_failure_catch_arms(mut out, d, open_op.failures, "${indent}        ", true, false)?
+    out.push("${indent}        WireErr { code } => fail WireErr { code }\n")
+    out.push("${indent}    }\n")
+    out.push("${indent}}\n")
+    out.push("${indent}if enc is .Err(e) { (e.code, 0, std.bytes.Bytes.new()) }\n")
+    out.push("${indent}else if alloc_fail { (17, 0, std.bytes.Bytes.new()) }\n")
+    out.push("${indent}else if failed { (2, 0, move w.buf) }\n")
+    out.push("${indent}else { (1, box_id, std.bytes.Bytes.new()) }\n")
+}
+
+priv fn emit_client_helpers(mut out: str, d: bridge_core.Description, idx: u64,
+        client: bridge_core.ClientFacts, models: Vec<str>, arrow_flag: bool)
+        fails { bridge_core.Problem } {
+    let state_ty = qualify_path(client.state)
+    let open_op = client.open
+    let open_sym = qualify_path(open_op.origin)
+    let close_svcs: Vec<str> = if client.close is .Some(cl) { cl.services.clone() } else { [] }
+    let open_svcs = open_op.services.clone()
+    for s in close_svcs { if !open_svcs.contains(s) { open_svcs.push(s.clone()) } }
+    if open_op.uses_tasks && !open_svcs.contains("std.tasks.Tasks") { open_svcs.push("std.tasks.Tasks") }
+    let open_base: Vec<str> = ["Return"]
+    let close_base: Vec<str> = ["Return"]
+    if arrow_flag {
+        open_base.push("Arrow")
+        close_base.push("Arrow")
+    }
+    let open_needs = needs_clause(open_base, open_svcs)
+    let clone_needs = needs_clause([], close_svcs)
+    let close_needs = needs_clause(close_base, close_svcs)
+
+    if open_op.uses_tasks {
+        out.push("priv fn open_body_$idx(c: std.tasks.CancelSource, channel: u64, input: [u8]) -> u32$open_needs {\n")
+    } else {
+        out.push("priv fn open_$idx(cancel_box: u64, channel: u64, input: [u8]) -> u32$open_needs {\n")
+        out.push("    let _ = cancel_box\n")
+    }
+    let args = emit_decode_params(mut out, d, open_op, models)?
+    let call_expr = "$open_sym(${std.text.join(args, ", ")})"
+    out.push("    let opened: (u32, u64, std.bytes.Bytes) = {\n")
+    if open_op.uses_tasks {
+        out.push("        scope {\n")
+        out.push("            let me = std.tasks.scope_token()\n")
+        out.push("            let watcher = fork {\n")
+        out.push("                c.token().wait()\n")
+        out.push("                me.cancel()\n")
+        out.push("            }\n")
+        out.push("            let res: (u32, u64, std.bytes.Bytes) = {\n")
+        emit_open_call_expr(mut out, d, client, open_op, call_expr, "                ")?
+        out.push("            }\n")
+        out.push("            c.cancel()\n")
+        out.push("            let _ = std.tasks.Task.join(move watcher)\n")
+        out.push("            move res\n")
+        out.push("        }\n")
+    } else {
+        emit_open_call_expr(mut out, d, client, open_op, call_expr, "        ")?
+    }
+    out.push("    }\n")
+    out.push("    let (st, box_id, err_buf) = opened\n")
+    out.push("    if st == 1 { return Return.client(channel, box_id) }\n")
+    out.push("    if st == 2 {\n")
+    out.push("        let send = Return.frame(channel, err_buf.view_of())\n")
+    out.push("        if send != 1 { return send }\n")
+    out.push("        return 2\n")
+    out.push("    }\n")
+    out.push("    st\n}\n\n")
+    if open_op.uses_tasks {
+        out.push("priv fn open_$idx(cancel_box: u64, channel: u64, input: [u8]) -> u32$open_needs {\n")
+        out.push("    let .Some(c) = std.hot.try_box_into_inner<std.tasks.CancelSource>(cancel_box) else { return 11 }\n")
+        out.push("    let st = open_body_$idx(c, channel, input)\n")
+        out.push("    c.close()\n")
+        out.push("    st\n}\n\n")
+    }
+
+    out.push("priv fn clone_$idx(owner_box: u64) -> u64$clone_needs {\n")
+    out.push("    let .Some(cloned) = std.hot.try_with_box<std.sync.Shared<$state_ty>, u64>(owner_box, { s =>\n")
+    out.push("        let copy = std.sync.Shared.share(s)\n")
+    out.push("        match std.hot.try_box_new_shared(move copy) {\n")
+    out.push("            .Ok(id) => id\n")
+    out.push("            .Err(dropped) => {\n")
+    emit_release_shared(mut out, client, "dropped", "                ")
+    out.push("                0\n")
+    out.push("            }\n")
+    out.push("        }\n")
+    out.push("    }) else { return 0 }\n")
+    out.push("    cloned\n}\n\n")
+
+    out.push("priv fn close_$idx(owner_box: u64, channel: u64) -> u32$close_needs {\n")
+    out.push("    let .Some(s) = std.hot.try_box_into_inner<std.sync.Shared<$state_ty>>(owner_box) else { return 15 }\n")
+    out.push("    let state = match std.sync.Shared.try_unwrap(move s) {\n")
+    out.push("        .Ok(v) => move v\n")
+    out.push("        .Err(still_shared) => {\n")
+    emit_release_shared(mut out, client, "still_shared", "            ")
+    out.push("            return 11\n")
+    out.push("        }\n")
+    out.push("    }\n")
+    if client.close is .Some(close_op) {
+        let close_sym = qualify_path(close_op.origin)
+        out.push("    let pair: (u32, std.bytes.Bytes) = {\n")
+        emit_invoke_to_pair(mut out, d, close_op, close_sym, ["move state"], "        ")?
+        out.push("    }\n")
+        out.push("    let (st, buf) = pair\n")
+        out.push("    if st == 1 { return 1 }\n")
+        out.push("    if st == 2 {\n")
+        out.push("        let send = Return.frame(channel, buf.view_of())\n")
+        out.push("        if send != 1 { return send }\n")
+        out.push("        return 2\n")
+        out.push("    }\n")
+        out.push("    st\n}\n\n")
+    } else {
+        out.push("    let _ = channel\n")
+        out.push("    let _ = state\n")
+        out.push("    1\n}\n\n")
+    }
+}
+
+priv fn param_index_by_name(op: bridge_core.Operation, name: str) -> Option<u64> {
+    for i in 0..op.params.len() {
+        if op.params[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn emit_page_validation(mut out: str, after_idx: u64, limit_idx: u64, indent: str) {
+    out.push("${indent}if result.items.len() > arg_$limit_idx.to_u64() { fail WireErr { code: 11 } }\n")
+    out.push("${indent}if result.next.is_some() && result.items.is_empty() { fail WireErr { code: 11 } }\n")
+    out.push("${indent}if arg_$after_idx is .Some(prev_cur) {\n")
+    out.push("${indent}    if result.next is .Some(next_cur) {\n")
+    out.push("${indent}        if next_cur <= prev_cur { fail WireErr { code: 11 } }\n")
+    out.push("${indent}    }\n")
+    out.push("${indent}}\n")
+}
+
+priv fn emit_method_invoke(mut out: str, d: bridge_core.Description, op: bridge_core.Operation,
+        symbol: str, args: Vec<str>, page_after: Option<u64>, page_limit: Option<u64>,
+        indent: str) fails { bridge_core.Problem } {
+    let call_expr = "$symbol(${std.text.join(args, ", ")})"
+    let is_page = page_after.is_some() && page_limit.is_some()
+    let has_he = op.host_error
+    if !has_he && !is_page {
+        out.push("${indent}let pair: (u32, std.bytes.Bytes) = {\n")
+        emit_invoke_to_pair(mut out, d, op, symbol, args, "$indent    ")?
+        out.push("${indent}}\n")
+        out.push("${indent}let (pst, pbuf) = pair\n")
+        out.push("${indent}(pst, 0, move pbuf)\n")
+        return
+    }
+    if op.failures.is_empty() && !has_he {
+        let result = if op.result == "()" { "_" } else { "result" }
+        out.push("${indent}let $result = $call_expr\n")
+        out.push("${indent}let w = WireOut.new()\n")
+        out.push("${indent}let enc = try {\n")
+        if page_after is .Some(ai) && page_limit is .Some(li) {
+            emit_page_validation(mut out, ai, li, "$indent    ")
+        }
+        out.push("${indent}    ${encode_stmt(d, op.result, "result", "1")?}\n")
+        out.push("${indent}}\n")
+        out.push("${indent}if enc is .Err(e) { (e.code, 0, std.bytes.Bytes.new()) } else { (1, 0, move w.buf) }\n")
+        return
+    }
+    if op.failures.len() <= 1 && (!has_he || op.failures.is_empty()) {
+        out.push("${indent}let outcome = try $call_expr\n")
+        out.push("${indent}let w = WireOut.new()\n")
+        out.push("${indent}match outcome {\n")
+        out.push("${indent}    .Ok(result) => {\n")
+        if op.result == "()" { out.push("${indent}        let _ = result\n") }
+        out.push("${indent}        let enc = try {\n")
+        if page_after is .Some(ai) && page_limit is .Some(li) {
+            emit_page_validation(mut out, ai, li, "$indent            ")
+        }
+        out.push("${indent}            ${encode_stmt(d, op.result, "result", "1")?}\n")
+        out.push("${indent}        }\n")
+        out.push("${indent}        if enc is .Err(e) { (e.code, 0, std.bytes.Bytes.new()) } else { (1, 0, move w.buf) }\n")
+        out.push("${indent}    }\n")
+        if has_he {
+            out.push("${indent}    .Err(he) => (13, r#bridge_core.r#HostError.token_id(he), std.bytes.Bytes.new())\n")
+        } else {
+            out.push("${indent}    .Err(err) => {\n")
+            out.push("${indent}        let enc = try { ${encode_stmt(d, op.failures[0], "err", "1")?} }\n")
+            out.push("${indent}        if enc is .Err(e) { (e.code, 0, std.bytes.Bytes.new()) } else { (2, 0, move w.buf) }\n")
+            out.push("${indent}    }\n")
+        }
+        out.push("${indent}}\n")
+        return
+    }
+    let multi_fail = op.failures.len() > 1
+    out.push("${indent}let w = WireOut.new()\n")
+    out.push("${indent}let failed = false\n")
+    out.push("${indent}let enc_err: u32 = 0\n")
+    if has_he { out.push("${indent}let outer = try {\n") }
+    let ci = if has_he { "$indent    " } else { indent.clone() }
+    out.push("${ci}try {\n")
+    let result = if op.result == "()" { "_" } else { "result" }
+    out.push("${ci}    let $result = $call_expr?\n")
+    out.push("${ci}    let senc = try {\n")
+    if page_after is .Some(ai) && page_limit is .Some(li) {
+        emit_page_validation(mut out, ai, li, "$ci        ")
+    }
+    out.push("${ci}        ${encode_stmt(d, op.result, "result", "1")?}\n")
+    out.push("${ci}    }\n")
+    out.push("${ci}    if senc is .Err(we) { enc_err = we.code }\n")
+    out.push("${ci}} catch {\n")
+    emit_failure_catch_arms(mut out, d, op.failures, "${ci}    ", multi_fail, true)?
+    if has_he { out.push("${ci}    _ => ?\n") }
+    out.push("${ci}}\n")
+    emit_catch_result_tail(mut out, indent, has_he, false)
+}
+
+priv struct MethodServices {
+    client_cbs: Vec<str> = []
+    cb_svcs: Vec<str> = []
+    sink_svcs: Vec<str> = []
+    all_services: Vec<str> = []
+}
+
+priv fn classify_service(d: bridge_core.Description, sinks: Vec<StreamSinkInfo>, s: str,
+        mut ms: MethodServices) {
+    if callback_index_for(d, s).is_some() {
+        if !ms.cb_svcs.contains(s) { ms.cb_svcs.push(s.clone()) }
+    } else if sink_index_for(sinks, s).is_some() {
+        if !ms.sink_svcs.contains(s) { ms.sink_svcs.push(s.clone()) }
+    } else if !ms.all_services.contains(s) {
+        ms.all_services.push(s.clone())
+    }
+}
+
+priv fn collect_method_services(d: bridge_core.Description, client: bridge_core.ClientFacts,
+        op: bridge_core.Operation, sinks: Vec<StreamSinkInfo>, active_sink: str) -> MethodServices {
+    let ms = MethodServices {}
+    if client_binding_for(d, client.origin) is .Some(b) { ms.client_cbs = b.callbacks.clone() }
+    for s in client.services { classify_service(d, sinks, s, mut ms) }
+    if !active_sink.is_empty() && sink_index_for(sinks, active_sink).is_some()
+            && !ms.sink_svcs.contains(active_sink) {
+        ms.sink_svcs.push(active_sink.clone())
+    }
+    for s in ms.client_cbs {
+        if callback_index_for(d, s).is_some() && !ms.cb_svcs.contains(s) { ms.cb_svcs.push(s.clone()) }
+    }
+    for s in op.callbacks {
+        if callback_index_for(d, s).is_some() && !ms.cb_svcs.contains(s) { ms.cb_svcs.push(s.clone()) }
+    }
+    for s in op.services { classify_service(d, sinks, s, mut ms) }
+    if client.close is .Some(cl) {
+        for s in cl.services { if !ms.all_services.contains(s) { ms.all_services.push(s.clone()) } }
+    }
+    if op.uses_tasks && !ms.all_services.contains("std.tasks.Tasks") {
+        ms.all_services.push("std.tasks.Tasks")
+    }
+    ms
+}
+
+priv fn emit_cb_and_sink_provides(mut out: str, d: bridge_core.Description,
+        op: bridge_core.Operation, ms: MethodServices, sinks: Vec<StreamSinkInfo>,
+        active_sink: str) -> str fails { bridge_core.Problem } {
+    let indent = "    "
+    for s in ms.cb_svcs {
+        let .Some(cbi) = callback_index_for(d, s) else { fail native_unsupported(s) }
+        let mode: u32 = if ms.client_cbs.contains(s) { 0 }
+            else if op.callbacks.contains(s) { if op.optional { 2 } else { 1 } }
+            else { 3 }
+        out.push("${indent}let cb_cid_$cbi = std.sync.Atomic.new(call_id)\n")
+        out.push("${indent}let cb_mode_val_$cbi: u32 = $mode\n")
+        out.push("${indent}let cb_mode_$cbi = std.sync.Atomic.new(cb_mode_val_$cbi)\n")
+        out.push("${indent}provide { Cb_$cbi(move cb_cid_$cbi, move cb_mode_$cbi) } {\n")
+        indent.push("    ")
+    }
+    for s in ms.sink_svcs {
+        let .Some(si) = sink_index_for(sinks, s) else { fail native_unsupported(s) }
+        if !active_sink.is_empty() && s == active_sink {
+            out.push("${indent}let sink_sid_$si = std.sync.Atomic.new(stream_id)\n")
+        } else {
+            out.push("${indent}let sink_zero_$si: u64 = 0\n")
+            out.push("${indent}let sink_sid_$si = std.sync.Atomic.new(sink_zero_$si)\n")
+        }
+        out.push("${indent}provide { Sink_$si(move sink_sid_$si) } {\n")
+        indent.push("    ")
+    }
+    indent
+}
+
+priv fn emit_cb_and_sink_closes(mut out: str, ms: MethodServices, mut indent: str) {
+    let total = ms.sink_svcs.len() + ms.cb_svcs.len()
+    for _ in 0..total {
+        indent = indent[..indent.len() - 4].clone()
+        out.push("${indent}}\n")
+    }
+}
+
+priv fn emit_shared_body_wrapper(mut out: str, state_ty: str, exec_call: str, uses_tasks: bool) {
+    out.push("    let triple: (u32, u64, std.bytes.Bytes) = {\n")
+    if uses_tasks {
+        out.push("        scope {\n")
+        out.push("            let me = std.tasks.scope_token()\n")
+        out.push("            let watcher = fork {\n")
+        out.push("                c.token().wait()\n")
+        out.push("                me.cancel()\n")
+        out.push("            }\n")
+        out.push("            let r: (u32, u64, std.bytes.Bytes) = std.sync.Shared.with<$state_ty, (u32, u64, std.bytes.Bytes)>(s, { st => $exec_call })\n")
+        out.push("            c.cancel()\n")
+        out.push("            let _ = std.tasks.Task.join(move watcher)\n")
+        out.push("            move r\n")
+        out.push("        }\n")
+    } else {
+        out.push("        std.sync.Shared.with<$state_ty, (u32, u64, std.bytes.Bytes)>(s, { st => $exec_call })\n")
+    }
+    out.push("    }\n")
+}
+
+priv struct ExecParamLists {
+    exec_params: Vec<str>
+    exec_args: Vec<str>
+    call_args: Vec<str>
+}
+
+priv fn build_exec_params(d: bridge_core.Description, op: bridge_core.Operation,
+        prefix_params: Vec<str>, prefix_args: Vec<str>) -> ExecParamLists fails { bridge_core.Problem } {
+    let exec_params = prefix_params.clone()
+    let exec_args = prefix_args.clone()
+    let call_args: Vec<str> = []
+    for i in 0..op.params.len() {
+        let field = op.params[i]
+        let ty = blood_type(d, field.ty)?
+        if field.mode == .Move {
+            exec_params.push("move arg_$i: $ty")
+            exec_args.push("move arg_$i")
+            call_args.push("move arg_$i")
+        } else {
+            exec_params.push("arg_$i: $ty")
+            exec_args.push("arg_$i")
+            call_args.push("arg_$i")
+        }
+    }
+    ExecParamLists { exec_params, exec_args, call_args }
+}
+
+priv fn emit_client_method(mut out: str, d: bridge_core.Description,
+        client: bridge_core.ClientFacts, op: bridge_core.Operation,
+        sinks: Vec<StreamSinkInfo>, models: Vec<str>, arrow_flag: bool)
+        fails { bridge_core.Problem } {
+    let page_after: Option<u64> = .None
+    let page_limit: Option<u64> = .None
+    match op.delivery {
+        .Single => ()
+        .Page { after, limit, size, .. } => {
+            if size == 0 { fail native_unsupported(op.origin) }
+            let .Some(ai) = param_index_by_name(op, after) else { fail native_unsupported(op.origin) }
+            let .Some(li) = param_index_by_name(op, limit) else { fail native_unsupported(op.origin) }
+            page_after = .Some(ai)
+            page_limit = .Some(li)
+        }
+        .Stream { .. } => fail native_unsupported(op.origin)
+    }
+    let ms = collect_method_services(d, client, op, sinks, "")
+    let state_ty = qualify_path(client.state)
+    let layer_sym = qualify_path(client.layer)
+    let method_sym = qualify_path(op.origin)
+    let m_base: Vec<str> = ["Return"]
+    let exec_base: Vec<str> = []
+    if !ms.cb_svcs.is_empty() { m_base.push("Callback"); exec_base.push("Callback") }
+    if !ms.sink_svcs.is_empty() { m_base.push("Stream"); exec_base.push("Stream") }
+    if arrow_flag { m_base.push("Arrow"); exec_base.push("Arrow") }
+    let m_needs = needs_clause(m_base, ms.all_services)
+    let exec_needs = needs_clause(exec_base, ms.all_services)
+
+    let pl = build_exec_params(d, op, ["call_id: u64", "st: $state_ty"], ["call_id", "st"])?
+    out.push("priv fn method_exec_${op.dispatch}(${std.text.join(pl.exec_params, ", ")}) -> (u32, u64, std.bytes.Bytes)$exec_needs {\n")
+    if ms.cb_svcs.is_empty() { out.push("    let _ = call_id\n") }
+    let indent = emit_cb_and_sink_provides(mut out, d, op, ms, sinks, "")?
+    out.push("${indent}provide { $layer_sym(st) } {\n")
+    emit_method_invoke(mut out, d, op, method_sym, pl.call_args, page_after, page_limit, "$indent    ")?
+    out.push("${indent}}\n")
+    emit_cb_and_sink_closes(mut out, ms, mut indent)
+    out.push("}\n\n")
+
+    if op.uses_tasks {
+        out.push("priv fn method_body_${op.dispatch}(call_id: u64, s: std.sync.Shared<$state_ty>, c: std.tasks.CancelSource, channel: u64, input: [u8]) -> u32$m_needs {\n")
+    } else {
+        out.push("priv fn method_body_${op.dispatch}(call_id: u64, s: std.sync.Shared<$state_ty>, channel: u64, input: [u8]) -> u32$m_needs {\n")
+    }
+    let _ = emit_decode_params(mut out, d, op, models)?
+    if page_limit is .Some(li) { out.push("    if arg_$li == 0 { return 4 }\n") }
+    emit_shared_body_wrapper(mut out, state_ty, "method_exec_${op.dispatch}(${std.text.join(pl.exec_args, ", ")})", op.uses_tasks)
+    out.push("    let (st, tok, buf) = triple\n")
+    if op.host_error { out.push("    if st == 13 { return Return.host_error(channel, call_id, tok) }\n") }
+    else { out.push("    let _ = tok\n") }
+    out.push("    if st != 1 && st != 2 { return st }\n")
+    out.push("    let send = Return.frame(channel, buf.view_of())\n")
+    out.push("    if send != 1 { return send }\n")
+    out.push("    st\n}\n\n")
+
+    out.push("priv fn method_${op.dispatch}(call_id: u64, call_box: u64, cancel_box: u64, channel: u64, input: [u8]) -> u32$m_needs {\n")
+    out.push("    let .Some(s) = std.hot.try_box_into_inner<std.sync.Shared<$state_ty>>(call_box) else { return 15 }\n")
+    if op.uses_tasks {
+        out.push("    let .Some(c) = std.hot.try_box_into_inner<std.tasks.CancelSource>(cancel_box) else {\n")
+        emit_release_shared(mut out, client, "s", "        ")
+        out.push("        return 11\n")
+        out.push("    }\n")
+        out.push("    let st = method_body_${op.dispatch}(call_id, s, c, channel, input)\n")
+        out.push("    c.close()\n")
+    } else {
+        out.push("    let _ = cancel_box\n")
+        out.push("    let st = method_body_${op.dispatch}(call_id, s, channel, input)\n")
+    }
+    emit_release_shared(mut out, client, "s", "    ")
+    out.push("    st\n}\n\n")
+}
+
+priv fn emit_stream_method(mut out: str, d: bridge_core.Description,
+        client: bridge_core.ClientFacts, op: bridge_core.Operation, active_sink: str,
+        sinks: Vec<StreamSinkInfo>, models: Vec<str>, arrow_flag: bool)
+        fails { bridge_core.Problem } {
+    if op.result != "()" { fail native_unsupported(op.origin) }
+    let ms = collect_method_services(d, client, op, sinks, active_sink)
+    let state_ty = qualify_path(client.state)
+    let layer_sym = qualify_path(client.layer)
+    let method_sym = qualify_path(op.origin)
+    let m_base: Vec<str> = ["Return", "Stream"]
+    let exec_base: Vec<str> = ["Stream"]
+    if !ms.cb_svcs.is_empty() { m_base.push("Callback"); exec_base.push("Callback") }
+    if arrow_flag { m_base.push("Arrow"); exec_base.push("Arrow") }
+    let m_needs = needs_clause(m_base, ms.all_services)
+    let exec_needs = needs_clause(exec_base, ms.all_services)
+
+    let pl = build_exec_params(d, op, ["call_id: u64", "stream_id: u64", "st: $state_ty"],
+        ["call_id", "stream_id", "st"])?
+    out.push("priv fn stream_exec_${op.dispatch}(${std.text.join(pl.exec_params, ", ")}) -> (u32, u64, std.bytes.Bytes)$exec_needs {\n")
+    if ms.cb_svcs.is_empty() { out.push("    let _ = call_id\n") }
+    if ms.sink_svcs.is_empty() { out.push("    let _ = stream_id\n") }
+    let indent = emit_cb_and_sink_provides(mut out, d, op, ms, sinks, active_sink)?
+    out.push("${indent}provide { $layer_sym(st) } {\n")
+    emit_stream_invoke(mut out, d, op, method_sym, pl.call_args, "$indent    ")?
+    out.push("${indent}}\n")
+    emit_cb_and_sink_closes(mut out, ms, mut indent)
+    out.push("}\n\n")
+
+    if op.uses_tasks {
+        out.push("priv fn stream_body_${op.dispatch}(call_id: u64, stream_id: u64, s: std.sync.Shared<$state_ty>, c: std.tasks.CancelSource, channel: u64, input: [u8]) -> u32$m_needs {\n")
+    } else {
+        out.push("priv fn stream_body_${op.dispatch}(call_id: u64, stream_id: u64, s: std.sync.Shared<$state_ty>, channel: u64, input: [u8]) -> u32$m_needs {\n")
+    }
+    let _ = emit_decode_params(mut out, d, op, models)?
+    emit_shared_body_wrapper(mut out, state_ty, "stream_exec_${op.dispatch}(${std.text.join(pl.exec_args, ", ")})", op.uses_tasks)
+    out.push("    let (st, tok, buf) = triple\n")
+    if op.host_error { out.push("    if st == 13 { return Return.host_error(channel, call_id, tok) }\n") }
+    else { out.push("    let _ = tok\n") }
+    out.push("    if st == 2 {\n")
+    out.push("        let send = Return.frame(channel, buf.view_of())\n")
+    out.push("        if send != 1 { return send }\n")
+    out.push("        return 2\n")
+    out.push("    }\n")
+    out.push("    st\n}\n\n")
+
+    out.push("priv fn stream_${op.dispatch}(call_id: u64, stream_id: u64, call_box: u64, cancel_box: u64, channel: u64, input: [u8]) -> u32$m_needs {\n")
+    out.push("    let .Some(s) = std.hot.try_box_into_inner<std.sync.Shared<$state_ty>>(call_box) else { return 15 }\n")
+    if op.uses_tasks {
+        out.push("    let .Some(c) = std.hot.try_box_into_inner<std.tasks.CancelSource>(cancel_box) else {\n")
+        emit_release_shared(mut out, client, "s", "        ")
+        out.push("        return 11\n")
+        out.push("    }\n")
+        out.push("    let st = stream_body_${op.dispatch}(call_id, stream_id, s, c, channel, input)\n")
+        out.push("    c.close()\n")
+    } else {
+        out.push("    let _ = cancel_box\n")
+        out.push("    let st = stream_body_${op.dispatch}(call_id, stream_id, s, channel, input)\n")
+    }
+    emit_release_shared(mut out, client, "s", "    ")
+    out.push("    st\n}\n\n")
+}
+
+priv fn emit_plain_tasks_call(mut out: str, d: bridge_core.Description,
+        op: bridge_core.Operation, models: Vec<str>, arrow_flag: bool)
+        fails { bridge_core.Problem } {
+    if !op.callbacks.is_empty() || !(op.delivery is .Single) {
+        fail native_unsupported(op.origin)
+    }
+    let symbol = qualify_path(op.origin)
+    let svcs = op.services.clone()
+    if !svcs.contains("std.tasks.Tasks") { svcs.push("std.tasks.Tasks") }
+    let base: Vec<str> = ["Return"]
+    if arrow_flag { base.push("Arrow") }
+    let t_needs = needs_clause(base, svcs)
+    out.push("priv fn tasks_body_${op.dispatch}(c: std.tasks.CancelSource, channel: u64, input: [u8]) -> u32$t_needs {\n")
+    let args = emit_decode_params(mut out, d, op, models)?
+    out.push("    let pair: (u32, std.bytes.Bytes) = {\n")
+    out.push("        scope {\n")
+    out.push("            let me = std.tasks.scope_token()\n")
+    out.push("            let watcher = fork {\n")
+    out.push("                c.token().wait()\n")
+    out.push("                me.cancel()\n")
+    out.push("            }\n")
+    out.push("            let r: (u32, std.bytes.Bytes) = {\n")
+    emit_invoke_to_pair(mut out, d, op, symbol, args, "                ")?
+    out.push("            }\n")
+    out.push("            c.cancel()\n")
+    out.push("            let _ = std.tasks.Task.join(move watcher)\n")
+    out.push("            move r\n")
+    out.push("        }\n")
+    out.push("    }\n")
+    emit_send_pair(mut out)
+    out.push("}\n\n")
+    out.push("priv fn tasks_${op.dispatch}(cancel_box: u64, channel: u64, input: [u8]) -> u32$t_needs {\n")
+    out.push("    let .Some(c) = std.hot.try_box_into_inner<std.tasks.CancelSource>(cancel_box) else { return 11 }\n")
+    out.push("    let st = tasks_body_${op.dispatch}(c, channel, input)\n")
+    out.push("    c.close()\n")
+    out.push("    st\n}\n\n")
+}
+
+// ---------------------------------------------------------------------------
+// Top-level @export dispatchers (`run`, `run_tasks`, `*_client`, `run_stream`)
+// ---------------------------------------------------------------------------
+
+priv struct DispatchCases {
+    cases: str = ""
+    tasks_cases: str = ""
+    method_cases: str = ""
+    stream_cases: str = ""
+    open_cases: str = ""
+    clone_cases: str = ""
+    close_cases: str = ""
+}
+
+priv fn emit_provided_match(mut out: str, extern_svcs: Vec<str>, layers: Vec<str>,
+        match_expr: str, cases: str, default_ret: str) {
+    let ind = "    "
+    for svc in extern_svcs {
+        out.push("${ind}provide { $svc } {\n")
+        ind.push("    ")
+    }
+    emit_provide_open(mut out, layers, ind)
+    out.push("${ind}match $match_expr {\n$cases${ind}    _ => $default_ret\n${ind}}\n")
+    emit_provide_close(mut out, layers, ind)
+    for _ in extern_svcs {
+        ind = ind[..ind.len() - 4].clone()
+        out.push("${ind}}\n")
+    }
+}
+
+priv struct ClientExportServices {
+    open_svcs: Vec<str> = []
+    close_svcs: Vec<str> = []
+    method_svcs: Vec<str> = []
+}
+
+priv fn collect_client_export_services(d: bridge_core.Description) -> ClientExportServices {
+    let svcs = ClientExportServices {}
+    for c in d.clients {
+        for s in c.open.services { push_unique_str(mut svcs.open_svcs, s) }
+        if c.open.uses_tasks { push_unique_str(mut svcs.open_svcs, "std.tasks.Tasks") }
+        if c.close is .Some(cl) {
+            for s in cl.services {
+                push_unique_str(mut svcs.close_svcs, s)
+                push_unique_str(mut svcs.open_svcs, s)
+                push_unique_str(mut svcs.method_svcs, s)
+            }
+        }
+        for s in c.services { push_unique_str(mut svcs.method_svcs, s) }
+    }
+    for entry in d.entries {
+        if entry.kind != .Client { continue }
+        for op in entry.operations {
+            for s in op.services { push_unique_str(mut svcs.method_svcs, s) }
+            if op.uses_tasks { push_unique_str(mut svcs.method_svcs, "std.tasks.Tasks") }
+        }
+    }
+    svcs
+}
+
+priv fn emit_client_exports(mut out: str, d: bridge_core.Description, prefix: str,
+        dc: DispatchCases, callbacks_flag: bool, streams_flag: bool, arrow_flag: bool) {
+    let svcs = collect_client_export_services(d)
+    let open_layers = provider_layers(d, svcs.open_svcs, false)
+    let close_layers = provider_layers(d, svcs.close_svcs, false)
+    let method_layers = provider_layers(d, svcs.method_svcs, false)
+    let base_ext: Vec<str> = ["Return"]
+    if arrow_flag { base_ext.push("Arrow") }
+
+    out.push("\n@export(\"${prefix}open_client\")\n")
+    out.push("pub fn open_client(operation: u32, cancel_box: u64, channel: u64, input: [u8]) -> u32 {\n")
+    emit_provided_match(mut out, base_ext, open_layers, "operation", dc.open_cases, "14")
+    out.push("}\n")
+
+    out.push("\n@export(\"${prefix}clone_client\")\n")
+    out.push("pub fn clone_client(client_idx: u32, owner_box: u64) -> u64 {\n")
+    emit_provided_match(mut out, [], close_layers, "client_idx", dc.clone_cases, "0")
+    out.push("}\n")
+
+    let rc_ext = base_ext.clone()
+    if callbacks_flag { rc_ext.push("Callback") }
+    if streams_flag { rc_ext.push("Stream") }
+    out.push("\n@export(\"${prefix}run_client\")\n")
+    out.push("pub fn run_client(operation: u32, call_id: u64, call_box: u64, cancel_box: u64, channel: u64, input: [u8]) -> u32 {\n")
+    emit_provided_match(mut out, rc_ext, method_layers, "operation", dc.method_cases, "14")
+    out.push("}\n")
+
+    if streams_flag {
+        let rs_ext = base_ext.clone()
+        if callbacks_flag { rs_ext.push("Callback") }
+        rs_ext.push("Stream")
+        out.push("\n@export(\"${prefix}run_stream\")\n")
+        out.push("pub fn run_stream(operation: u32, call_id: u64, stream_id: u64, call_box: u64, cancel_box: u64, channel: u64, input: [u8]) -> u32 {\n")
+        emit_provided_match(mut out, rs_ext, method_layers, "operation", dc.stream_cases, "14")
+        out.push("}\n")
+    }
+
+    out.push("\n@export(\"${prefix}close_client\")\n")
+    out.push("pub fn close_client(client_idx: u32, owner_box: u64, channel: u64) -> u32 {\n")
+    emit_provided_match(mut out, base_ext, close_layers, "client_idx", dc.close_cases, "14")
+    out.push("}\n")
+}
+
+priv fn emit_all_entry_dispatchers(mut out: str, d: bridge_core.Description, prefix: str,
+        sinks: Vec<StreamSinkInfo>, models: Vec<str>, clients_flag: bool, tasks_flag: bool,
+        callbacks_flag: bool, streams_flag: bool, arrow_flag: bool)
+        fails { bridge_core.Problem } {
+    let dc = DispatchCases {}
+    for ci in 0..d.clients.len() {
+        emit_client_helpers(mut out, d, ci, d.clients[ci], models, arrow_flag)?
+        dc.open_cases.push("        ${d.clients[ci].open.dispatch} => open_$ci(cancel_box, channel, input)\n")
+        dc.clone_cases.push("        $ci => clone_$ci(owner_box)\n")
+        dc.close_cases.push("        $ci => close_$ci(owner_box, channel)\n")
+    }
+    for entry in d.entries {
+        if entry.kind == .Client {
+            let .Some(ci) = client_index_for(d, entry.origin) else { fail native_unsupported(entry.origin) }
+            for op in entry.operations {
+                if op.delivery is .Stream { sink, .. } {
+                    emit_stream_method(mut out, d, d.clients[ci], op, sink, sinks, models, arrow_flag)?
+                    dc.stream_cases.push("        ${op.dispatch} => stream_${op.dispatch}(call_id, stream_id, call_box, cancel_box, channel, input)\n")
+                } else {
+                    emit_client_method(mut out, d, d.clients[ci], op, sinks, models, arrow_flag)?
+                    dc.method_cases.push("        ${op.dispatch} => method_${op.dispatch}(call_id, call_box, cancel_box, channel, input)\n")
+                }
+            }
+            continue
+        }
+        let quick = entry.kind == .Quick
+        for op in entry.operations {
+            if is_fast_operation(op) {
+                out.push(native_fast_call(op, quick)?)
+            } else {
+                out.push(native_general_call(d, op, quick, models, arrow_flag)?)
+            }
+            dc.cases.push("        ${op.dispatch} => call_${op.dispatch}(selector, channel, input)\n")
+            if op.uses_tasks {
+                emit_plain_tasks_call(mut out, d, op, models, arrow_flag)?
+                dc.tasks_cases.push("        ${op.dispatch} => tasks_${op.dispatch}(cancel_box, channel, input)\n")
+            }
+        }
+    }
+    let plain_svcs: Vec<str> = []
+    let plain_tasks_svcs: Vec<str> = []
+    for entry in d.entries {
+        if entry.kind == .Client { continue }
+        for op in entry.operations {
+            for s in op.services {
+                if !plain_svcs.contains(s) { plain_svcs.push(s.clone()) }
+                if op.uses_tasks && !plain_tasks_svcs.contains(s) { plain_tasks_svcs.push(s.clone()) }
+            }
+        }
+    }
+    let plain_layers = provider_layers(d, plain_svcs, false)
+    let run_ext: Vec<str> = ["Return"]
+    if arrow_flag { run_ext.push("Arrow") }
+    out.push("@export(\"${prefix}run\")\n")
+    if plain_layers.is_empty() && !arrow_flag {
+        out.push("pub fn run(selector: u32, operation: u32, channel: u64, input: [u8]) -> u32 needs { Return } {\n")
+        out.push("    match operation {\n${dc.cases}        _ => 14\n    }\n")
+        out.push("}\n")
+    } else {
+        out.push("pub fn run(selector: u32, operation: u32, channel: u64, input: [u8]) -> u32 {\n")
+        emit_provided_match(mut out, run_ext, plain_layers, "operation", dc.cases, "14")
+        out.push("}\n")
+    }
+    if tasks_flag {
+        if !plain_tasks_svcs.contains("std.tasks.Tasks") { plain_tasks_svcs.push("std.tasks.Tasks") }
+        let pt_layers = provider_layers(d, plain_tasks_svcs, false)
+        out.push("\n@export(\"${prefix}run_tasks\")\n")
+        out.push("pub fn run_tasks(operation: u32, cancel_box: u64, channel: u64, input: [u8]) -> u32 {\n")
+        emit_provided_match(mut out, run_ext, pt_layers, "operation", dc.tasks_cases, "14")
+        out.push("}\n")
+    }
+    if clients_flag {
+        emit_client_exports(mut out, d, prefix, dc, callbacks_flag, streams_flag, arrow_flag)
+    }
+}

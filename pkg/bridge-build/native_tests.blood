@@ -1,0 +1,837 @@
+namespace bridge_build
+
+// ---------------------------------------------------------------------------
+// Native ABI, identity, target verification, C11 runtime, Blood emitter &
+// real end-to-end native compile + C11 execution tests
+// ---------------------------------------------------------------------------
+
+priv fn test_sample_target() -> Target {
+    Target {
+        os: "darwin",
+        arch: "arm64",
+        cpu: "apple-m1",
+        abi: "mach-o",
+        minimum_os: "15.0",
+        runtime: "libSystem",
+        minimum_runtime: "",
+        backend: "Apple clang 21.0.0",
+    }
+}
+
+priv fn test_sample_compiler() -> Compiler {
+    Compiler {
+        version: bridge_core.BLOOD_VERSION,
+        compiler: "blood-0.0.23-test",
+        store_vintage: "vintage-test",
+    }
+}
+
+priv fn test_sample_description(with_arrow: bool) -> bridge_core.Description {
+    let features: Vec<str> = []
+    let values: Vec<bridge_core.Value> = [
+        bridge_core.Value {
+            origin: "demo.Greeting",
+            kind: .Record,
+            fields: [
+                bridge_core.Field { name: "message", ty: "str" },
+                bridge_core.Field { name: "count", ty: "i64" },
+            ],
+            doc: "Greeting payload.",
+        },
+        bridge_core.Value {
+            origin: "demo.Status",
+            kind: .Enum,
+            variants: [
+                bridge_core.Variant { name: "Active", fields: [], positional: false, doc: "" },
+                bridge_core.Variant { name: "Paused", fields: [], positional: false, doc: "" },
+            ],
+            plain: true,
+        },
+    ]
+    let ops: Vec<bridge_core.Operation> = [
+        bridge_core.Operation {
+            origin: "demo.add",
+            params: [
+                bridge_core.Field { name: "a", ty: "i64" },
+                bridge_core.Field { name: "b", ty: "i64" },
+            ],
+            result: "i64",
+            dispatch: 1,
+            doc: "Add two numbers.",
+        },
+        bridge_core.Operation {
+            origin: "demo.greet",
+            params: [
+                bridge_core.Field { name: "name", ty: "str" },
+                bridge_core.Field { name: "status", ty: "demo.Status" },
+            ],
+            result: "demo.Greeting",
+            dispatch: 2,
+        },
+    ]
+    if with_arrow {
+        features.push("arrow")
+        values.push(bridge_core.Value {
+            origin: "bridge_core.ArrowBatch",
+            kind: .ArrowBatch,
+        })
+        ops.push(bridge_core.Operation {
+            origin: "demo.export_batch",
+            params: [bridge_core.Field { name: "limit", ty: "u64" }],
+            result: "bridge_core.ArrowBatch",
+            dispatch: 3,
+        })
+    }
+    bridge_core.Description {
+        versions: bridge_core.Versions {
+            blood: bridge_core.BLOOD_VERSION,
+            producer: bridge_core.VERSION,
+            schema: 1,
+            abi: 1,
+            features,
+        },
+        package: "demo",
+        version: "0.1.0",
+        entries: [
+            bridge_core.Declaration {
+                origin: "demo.add",
+                kind: .Function,
+                operations: [ops[0].clone()],
+            },
+            bridge_core.Declaration {
+                origin: "demo.greet",
+                kind: .Function,
+                operations: [ops[1].clone()],
+            },
+        ],
+        values,
+    }
+}
+
+priv fn add_arrow_entry(mut d: bridge_core.Description) {
+    d.entries.push(bridge_core.Declaration {
+        origin: "demo.export_batch",
+        kind: .Function,
+        operations: [
+            bridge_core.Operation {
+                origin: "demo.export_batch",
+                params: [bridge_core.Field { name: "limit", ty: "u64" }],
+                result: "bridge_core.ArrowBatch",
+                dispatch: 3,
+            },
+        ],
+    })
+}
+
+priv fn field_offset(layout: bridge_core.Layout, name: str) -> u32 {
+    for f in layout.fields {
+        if f.name == name { return f.offset }
+    }
+    9999
+}
+
+test "native abi layouts are exact 96B request and 64B reply with 22 or 24 commands" {
+    let q = request_layout()
+    let r = reply_layout()
+    assert q.name == "bridge_request_v1"
+    assert q.size == 96 && q.alignment == 8 && q.fields.len() == 15
+    assert field_offset(q, "version") == 0
+    assert field_offset(q, "owner") == 16
+    assert field_offset(q, "handle") == 24
+    assert field_offset(q, "input") == 32
+    assert field_offset(q, "input_size") == 40
+    assert field_offset(q, "capacity") == 44
+    assert field_offset(q, "destination") == 48
+    assert field_offset(q, "target") == 56
+    assert field_offset(q, "callback") == 88
+
+    assert r.name == "bridge_reply_v1"
+    assert r.size == 64 && r.alignment == 8 && r.fields.len() == 10
+    assert field_offset(r, "version") == 0
+    assert field_offset(r, "trap_code") == 12
+    assert field_offset(r, "owner") == 16
+    assert field_offset(r, "target") == 32
+    assert field_offset(r, "build") == 56
+
+    let id = bridge_core.LibraryIdentity {
+        target: "darwin-arm64",
+        api: "a".repeat(64),
+        implementation: "b".repeat(64),
+        build: "c".repeat(64),
+    }
+    let std_iface = describe_native(id, false)
+    assert std_iface.commands.len() == 22
+    assert !std_iface.declarations.contains("ARROW_C_DATA_INTERFACE")
+    assert !std_iface.declarations.contains("struct ArrowSchema")
+
+    let arrow_iface = describe_native(id, true)
+    assert arrow_iface.commands.len() == 24
+    assert arrow_iface.commands[22].command == .ArrowTake
+    assert arrow_iface.commands[23].command == .ArrowRelease
+    assert arrow_iface.declarations.contains("ARROW_C_DATA_INTERFACE")
+    assert arrow_iface.declarations.contains("struct ArrowSchema")
+    assert arrow_iface.declarations.contains("struct ArrowArray")
+}
+
+test "4-tier blake3 identity is deterministic and separates api, implementation and build" {
+    let d1 = test_sample_description(false)
+    let d2 = d1.clone()
+    d2.entries[0].operations[0].doc = "Updated documentation only."
+    d2.values[0].doc = "Updated record documentation."
+    let inputs1: Vec<Input> = [
+        Input { package: "demo", path: "demo.blood", hash: "blake3:1111" },
+    ]
+    let inputs2: Vec<Input> = [
+        Input { package: "demo", path: "demo.blood", hash: "blake3:2222" },
+    ]
+    let comp = test_sample_compiler()
+    let tgt = test_sample_target()
+
+    let id_a = native_fingerprints(d1, inputs1, comp, .Shared, tgt)
+    let id_b = native_fingerprints(d2, inputs1, comp, .Shared, tgt)
+    assert id_a.target == "darwin-arm64"
+    assert id_a.api.len() == 64 && id_a.implementation.len() == 64 && id_a.build.len() == 64
+    // Doc-only changes keep API and implementation identical!
+    assert id_a.api == id_b.api
+    assert id_a.implementation == id_b.implementation
+    assert id_a.build == id_b.build
+
+    // Source change keeps API identical, changes implementation & build.
+    let id_src = native_fingerprints(d1, inputs2, comp, .Shared, tgt)
+    assert id_src.api == id_a.api
+    assert id_src.implementation != id_a.implementation
+    assert id_src.build != id_a.build
+
+    // Static vs Shared keeps API and implementation identical, changes build.
+    let id_static = native_fingerprints(d1, inputs1, comp, .Static, tgt)
+    assert id_static.api == id_a.api
+    assert id_static.implementation == id_a.implementation
+    assert id_static.build != id_a.build
+}
+
+test "c11 runtime emits static layout checks and zero arrow code unless arrow feature is enabled" {
+    let d_plain = test_sample_description(false)
+    let id = native_fingerprints(d_plain, [], test_sample_compiler(), .Shared, test_sample_target())
+    let abi_plain = describe_native(id, false)
+    let c_plain = invoke_source(d_plain, abi_plain, "b0123456789abcdef0123456789abcd")
+    assert c_plain.contains("_Static_assert(sizeof(bridge_request_v1) == 96")
+    assert c_plain.contains("_Static_assert(sizeof(bridge_reply_v1) == 64")
+    assert c_plain.contains("reply_sink_t")
+    assert c_plain.contains("pool_state[2]")
+    assert c_plain.contains("OPS_INDEX")
+    assert c_plain.contains("rt_detach_after_trap")
+    assert c_plain.contains("pthread_atfork")
+    assert c_plain.contains("host_error_live")
+    assert c_plain.contains("handle_admit")
+    assert c_plain.contains("handle_close")
+    assert !c_plain.contains("ARROW_C_DATA_INTERFACE")
+    assert !c_plain.contains("CMD_ARROW_TAKE")
+    assert !c_plain.contains("CMD_ARROW_RELEASE")
+    assert !c_plain.contains("arrow_batches")
+
+    let d_arrow = test_sample_description(true)
+    add_arrow_entry(mut d_arrow)
+    let abi_arrow = describe_native(id, true)
+    let c_arrow = invoke_source(d_arrow, abi_arrow, "b0123456789abcdef0123456789abcd")
+    assert c_arrow.contains("ARROW_C_DATA_INTERFACE")
+    assert c_arrow.contains("struct ArrowSchema")
+    assert c_arrow.contains("struct ArrowArray")
+    assert c_arrow.contains("CMD_ARROW_TAKE")
+    assert c_arrow.contains("CMD_ARROW_RELEASE")
+    assert c_arrow.contains("handle_arrow_take")
+    assert c_arrow.contains("handle_arrow_release")
+    assert c_arrow.contains("ARROW_REGISTER")
+}
+
+test "blood emitter handles plain toml exports, shape, clients, streams and arrow without std.Unsafe" {
+    let d_plain = test_sample_description(false)
+    let inputs: Vec<Input> = [Input { package: "demo", path: "demo.blood", hash: "blake3:aa" }]
+    let manifest = binding_manifest(inputs, d_plain, "bridge_b123", "b123_")
+    assert manifest.contains("Dep { name: \"demo\"")
+    assert !manifest.contains("bridge_core")
+    assert !manifest.contains("\"shape\"")
+    assert !manifest.contains("arrow_register")
+
+    let code = native_exports(d_plain, "b123_", "bridge_b123") catch {
+        e => {
+            dbg("emit plain failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert !code.contains("std.Unsafe")
+    assert !code.contains("extern service Arrow")
+    assert code.contains("call_1") && code.contains("call_2")
+    assert code.contains("@export(\"b123_run\")")
+
+    // With Shape validation on an input parameter
+    let d_shape = d_plain.clone()
+    d_shape.entries.push(bridge_core.Declaration {
+        origin: "demo.save_greeting",
+        kind: .Function,
+        operations: [
+            bridge_core.Operation {
+                origin: "demo.save_greeting",
+                params: [bridge_core.Field { name: "g", ty: "demo.Greeting" }],
+                result: "()",
+                dispatch: 4,
+            },
+        ],
+    })
+    d_shape.sources.push(bridge_core.Source { origin: "demo.Greeting", shape: true })
+    let inputs_shape: Vec<Input> = [
+        Input { package: "demo", path: "demo.blood", hash: "blake3:aa" },
+        Input { package: "shape", path: "shape.blood", hash: "blake3:bb" },
+    ]
+    let m_shape = binding_manifest(inputs_shape, d_shape, "bridge_b123", "b123_")
+    assert m_shape.contains("Dep { name: \"shape\" }")
+    let c_shape = native_exports(d_shape, "b123_", "bridge_b123") catch {
+        _ => { assert false; return }
+    }
+    assert c_shape.contains("shape.validate_with")
+    assert c_shape.contains("encode_validation_error")
+
+    // With ArrowBatch
+    let d_arrow = test_sample_description(true)
+    add_arrow_entry(mut d_arrow)
+    let inputs_arrow: Vec<Input> = [
+        Input { package: "demo", path: "demo.blood", hash: "blake3:aa" },
+        Input { package: "bridge_core", path: "bridge_core.blood", hash: "blake3:cc" },
+    ]
+    let m_arrow = binding_manifest(inputs_arrow, d_arrow, "bridge_b123", "b123_")
+    assert m_arrow.contains("b123_arrow_register")
+    assert m_arrow.contains("Dep { name: \"bridge_core\" }")
+    let c_arrow = native_exports(d_arrow, "b123_", "bridge_b123") catch {
+        _ => { assert false; return }
+    }
+    assert c_arrow.contains("extern service Arrow")
+    assert c_arrow.contains("Arrow.register")
+    assert !c_arrow.contains("std.Unsafe")
+
+    // Fallible op returning primitive/text uses Return.scalar / Return.text directly on .Ok
+    let d_fallible = d_plain.clone()
+    d_fallible.values.push(bridge_core.Value {
+        origin: "demo.DivZero",
+        kind: .Record,
+        fields: [bridge_core.Field { name: "note", ty: "str" }],
+    })
+    d_fallible.entries.push(bridge_core.Declaration {
+        origin: "demo.safe_div",
+        kind: .Function,
+        operations: [
+            bridge_core.Operation {
+                origin: "demo.safe_div",
+                params: [
+                    bridge_core.Field { name: "a", ty: "i64" },
+                    bridge_core.Field { name: "b", ty: "i64" },
+                ],
+                result: "i64",
+                failures: ["demo.DivZero"],
+                dispatch: 5,
+            },
+        ],
+    })
+    let c_fallible = native_exports(d_fallible, "b123_", "bridge_b123") catch {
+        _ => { assert false; return }
+    }
+    assert c_fallible.contains("call_5")
+    assert c_fallible.contains(".Ok(result) => {\n            Return.scalar(channel, result.to_u64(), 8)")
+}
+
+test "blood emitter supports clients, callbacks and live streams with Blood 0.0.23 closure syntax" {
+    let d = bridge_core.Description {
+        versions: bridge_core.Versions {
+            blood: bridge_core.BLOOD_VERSION,
+            producer: bridge_core.VERSION,
+            schema: 1,
+            abi: 1,
+            features: ["callbacks", "clients", "streams"],
+        },
+        package: "svc",
+        version: "0.1.0",
+        entries: [
+            bridge_core.Declaration {
+                origin: "svc.Store",
+                kind: .Client,
+                client: .Some(bridge_core.Binding {
+                    open: "svc.open_store",
+                    layer: "svc.StoreLayer",
+                    close: "svc.close_store",
+                    callbacks: ["svc.Hooks"],
+                }),
+                operations: [
+                    bridge_core.Operation {
+                        origin: "svc.Store.watch",
+                        params: [bridge_core.Field { name: "topic", ty: "str" }],
+                        result: "()",
+                        callbacks: ["svc.Hooks"],
+                        host_error: true,
+                        delivery: .Stream {
+                            sink: "svc.EventSink",
+                            item: "str",
+                            stop: "bridge_core.StreamStopped",
+                            demand: 1,
+                        },
+                        uses_tasks: true,
+                        dispatch: 2,
+                    },
+                ],
+            },
+        ],
+        callbacks: [
+            bridge_core.Declaration {
+                origin: "svc.Hooks",
+                kind: .Callback,
+                operations: [
+                    bridge_core.Operation {
+                        origin: "svc.Hooks.on_tick",
+                        params: [bridge_core.Field { name: "n", ty: "u64" }],
+                        result: "bool",
+                        dispatch: 10,
+                    },
+                ],
+            },
+        ],
+        clients: [
+            bridge_core.ClientFacts {
+                origin: "svc.Store",
+                layer: "svc.StoreLayer",
+                state: "svc.StoreState",
+                by_view: false,
+                shareable: true,
+                needs_cleanup: true,
+                open: bridge_core.Operation {
+                    origin: "svc.open_store",
+                    params: [],
+                    result: "svc.StoreState",
+                    dispatch: 1,
+                },
+                close: .Some(bridge_core.Operation {
+                    origin: "svc.close_store",
+                    params: [bridge_core.Field { name: "st", ty: "svc.StoreState", mode: .Move }],
+                    result: "()",
+                    dispatch: 0,
+                }),
+            },
+        ],
+    }
+    let code = native_exports(d, "b999_", "bridge_b999") catch {
+        e => {
+            dbg("client/stream emit failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert !code.contains("std.Unsafe")
+    assert !code.contains("|st|") && !code.contains("|s|") && !code.contains("|c|")
+    assert code.contains("{ st =>") && code.contains("{ s =>") && code.contains("{ c =>")
+    assert code.contains("priv layer Cb_0")
+    assert code.contains("priv layer Sink_0")
+    assert code.contains("@export(\"b999_open_client\")")
+    assert code.contains("@export(\"b999_run_stream\")")
+    assert code.contains("r#bridge_core.r#StreamStopped")
+    assert code.contains("r#bridge_core.r#HostError")
+}
+
+test "target verification checks clang ir, mach-o, elf64/glibc floor and live host target" {
+    let mac_ir = """
+target triple = "arm64-apple-macosx15.0.0"
+attributes #0 = { "target-cpu"="apple-m1" "target-features"="+fp-armv8,+neon" }
+!5 = !{!"Apple clang version 21.0.0 (clang-2100.1.1.101)"}
+"""
+    let mac = compiler_target("darwin", "arm64", mac_ir) catch { _ => { assert false; return } }
+    assert mac.os == "darwin" && mac.arch == "arm64" && mac.minimum_os == "15.0"
+
+    let linux_ir = """
+target triple = "x86_64-pc-linux-gnu"
+attributes #0 = { "target-cpu"="x86-64" "target-features"="+cx8,+fxsr,+mmx,+sse,+sse2,+x87" }
+!5 = !{!"clang version 18.1.3"}
+"""
+    let lx = compiler_target("linux", "x86_64", linux_ir) catch { _ => { assert false; return } }
+    assert lx.os == "linux" && lx.arch == "x86_64" && lx.cpu == "x86-64" && lx.runtime == "glibc"
+
+    let old_arm_ir = """
+target triple = "aarch64-unknown-linux-gnu"
+attributes #0 = { "target-cpu"="generic" "target-features"="+fp-armv8,+neon,+v8a" }
+!5 = !{!"clang version 16.0.6"}
+"""
+    assert (try compiler_target("linux", "arm64", old_arm_ir)).is_err()
+
+    let mach_dylib = """
+libtest.dylib:
+Mach header
+      magic  cputype cpusubtype  caps    filetype ncmds sizeofcmds      flags
+MH_MAGIC_64 ARM64 ALL 0x00 DYLIB 10 1000 NOUNDEFS
+Load command 0
+      cmd LC_BUILD_VERSION
+  cmdsize 32
+ platform MACOS
+    minos 15.0
+"""
+    assert (try check_mach(mach_dylib, .Shared)).is_ok()
+    assert (try check_mach(mach_dylib, .Static)).is_err()
+
+    let elf_shared = """
+ELF Header:
+  Class:                             ELF64
+  Data:                              2's complement, little endian
+  OS/ABI:                            UNIX - System V
+  Type:                              DYN (Shared object file)
+  Machine:                           Advanced Micro Devices X86-64
+Version needs section '.gnu.version_r' contains 1 entry:
+  0x0020:   Name: GLIBC_2.27  Flags: none  Version: 2
+  0x0030:   Name: GLIBC_ABI_DT_RELR  Flags: none  Version: 3
+String dump of section '.comment':
+  [     0]  clang version 18.1.3
+Displaying notes found in: .note.ABI-tag
+    OS: Linux, ABI: 3.2.0
+"""
+    let verified = inspect_elf(elf_shared, lx, .Shared) catch { _ => { assert false; return } }
+    assert verified.minimum_runtime == "2.36"
+    assert verified.minimum_os == "3.2.0"
+
+    provide { std.sys.Host } {
+        let live = host_target("") catch {
+            e => {
+                dbg("host_target failed: ${e.diagnostics[0].message}")
+                assert false
+                return
+            }
+        }
+        assert live.os == "darwin" || live.os == "linux"
+        assert live.arch == "arm64" || live.arch == "x86_64"
+    }
+}
+
+priv fn c_caller_source(built: BuiltLibrary, add_op: u32, greet_op: u32, div_op: u32) -> str {
+    let id = built.interface.identity
+    let src = """
+#if !defined(_POSIX_C_SOURCE) && !defined(__APPLE__)
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+#include <time.h>
+#include "bridge.h"
+
+static bridge_request_v1 base_req(uint32_t selector) {
+    bridge_request_v1 q;
+    memset(&q, 0, sizeof q);
+    q.version = 1;
+    q.selector = selector;
+    q.target = "${id.target}";
+    q.api = "${id.api}";
+    q.implementation = "${id.implementation}";
+    q.build = "${id.build}";
+    return q;
+}
+
+static bridge_request_v1 cached_req(uint32_t selector, const bridge_reply_v1 *id_rep) {
+    bridge_request_v1 q;
+    memset(&q, 0, sizeof q);
+    q.version = 1;
+    q.selector = selector;
+    q.target = id_rep->target;
+    q.api = id_rep->api;
+    q.implementation = id_rep->implementation;
+    q.build = id_rep->build;
+    return q;
+}
+
+int main(void) {
+    bridge_reply_v1 id_rep;
+    bridge_reply_v1 r;
+    bridge_request_v1 q = base_req(1);
+    if (${built.symbol}(&q, &id_rep) != 1) return 10;
+    if (strcmp(id_rep.build, "${id.build}") != 0) return 11;
+
+    /* Pointer-cached identity from SEL_IDENTITY must succeed cleanly. */
+    q = cached_req(1, &id_rep);
+    if (${built.symbol}(&q, &r) != 1) return 13;
+
+    /* Wrong build identity must return WRONG_LIBRARY (9). */
+    q.build = "0000000000000000000000000000000000000000000000000000000000000000";
+    if (${built.symbol}(&q, &r) != 9) return 12;
+
+    /* Mixed invalid destination/capacity must return PROTOCOL_ERROR (11). */
+    uint8_t add_in[16];
+    int64_t a = 19, b = 23;
+    memcpy(add_in, &a, 8);
+    memcpy(add_in + 8, &b, 8);
+    uint8_t add_out[8];
+    q = cached_req(2, &id_rep);
+    q.operation = $add_op;
+    q.input = add_in;
+    q.input_size = 16;
+    q.destination = add_out;
+    q.capacity = 0;
+    if (${built.symbol}(&q, &r) != 11) return 14;
+    q.destination = NULL;
+    q.capacity = 8;
+    if (${built.symbol}(&q, &r) != 11) return 15;
+
+    /* Legacy mode preserved: destination == NULL && capacity == 0 -> HANDLE_FRAME (5) + TAKE. */
+    q = base_req(2);
+    q.operation = $add_op;
+    q.input = add_in;
+    q.input_size = 16;
+    if (${built.symbol}(&q, &r) != 1) return 20;
+    if (r.kind != 5 || r.handle == 0 || r.size != 8) return 21;
+
+    q = base_req(5);
+    q.kind = r.kind;
+    q.owner = r.owner;
+    q.handle = r.handle;
+    q.destination = add_out;
+    q.capacity = sizeof add_out;
+    if (${built.symbol}(&q, &r) != 1) return 22;
+    int64_t sum = 0;
+    memcpy(&sum, add_out, 8);
+    if (sum != 42) return 23;
+
+    /* Inline reply delivery (scalar): r.kind == 0 && r.handle == 0 && r.size == 8, zero SEL_TAKE. */
+    memset(add_out, 0, sizeof add_out);
+    q = cached_req(2, &id_rep);
+    q.operation = $add_op;
+    q.input = add_in;
+    q.input_size = 16;
+    q.destination = add_out;
+    q.capacity = sizeof add_out;
+    if (${built.symbol}(&q, &r) != 1) return 24;
+    if (r.kind != 0 || r.handle != 0 || r.size != 8) return 25;
+    sum = 0;
+    memcpy(&sum, add_out, 8);
+    if (sum != 42) return 26;
+
+    /* Inline reply delivery (struct/string): make_greeting("Blood", 7) -> "Hello, Blood!", 7. */
+    uint8_t greet_in[4 + 5 + 8];
+    uint32_t name_len = 5;
+    int64_t count = 7;
+    memcpy(greet_in, &name_len, 4);
+    memcpy(greet_in + 4, "Blood", 5);
+    memcpy(greet_in + 9, &count, 8);
+    uint8_t greet_out[64];
+    q = cached_req(2, &id_rep);
+    q.operation = $greet_op;
+    q.input = greet_in;
+    q.input_size = sizeof greet_in;
+    q.destination = greet_out;
+    q.capacity = sizeof greet_out;
+    if (${built.symbol}(&q, &r) != 1) return 30;
+    if (r.kind != 0 || r.handle != 0 || r.size != 25) return 31;
+    uint32_t msg_len = 0;
+    memcpy(&msg_len, greet_out, 4);
+    if (msg_len != 13) return 33;
+    if (memcmp(greet_out + 4, "Hello, Blood!", 13) != 0) return 34;
+    int64_t out_count = 0;
+    memcpy(&out_count, greet_out + 17, 8);
+    if (out_count != 7) return 35;
+
+    /* Overflow fallback: tiny_buf (cap 2) -> r.kind == HANDLE_FRAME (5), SEL_TAKE retrieves full payload. */
+    uint8_t tiny_buf[2];
+    q = cached_req(2, &id_rep);
+    q.operation = $greet_op;
+    q.input = greet_in;
+    q.input_size = sizeof greet_in;
+    q.destination = tiny_buf;
+    q.capacity = sizeof tiny_buf;
+    if (${built.symbol}(&q, &r) != 1) return 36;
+    if (r.kind != 5 || r.handle == 0 || r.size != 25) return 37;
+
+    memset(greet_out, 0, sizeof greet_out);
+    q = cached_req(5, &id_rep);
+    q.kind = r.kind;
+    q.owner = r.owner;
+    q.handle = r.handle;
+    q.destination = greet_out;
+    q.capacity = sizeof greet_out;
+    if (${built.symbol}(&q, &r) != 1) return 38;
+    msg_len = 0;
+    memcpy(&msg_len, greet_out, 4);
+    if (msg_len != 13 || memcmp(greet_out + 4, "Hello, Blood!", 13) != 0) return 39;
+    memcpy(&out_count, greet_out + 17, 8);
+    if (out_count != 7) return 40;
+
+    /* Fallible op fast .Ok scalar return & .Err inline delivery. */
+    uint8_t div_in[16];
+    int64_t da = 84, db = 2;
+    memcpy(div_in, &da, 8);
+    memcpy(div_in + 8, &db, 8);
+    uint8_t div_out[32];
+    q = cached_req(2, &id_rep);
+    q.operation = $div_op;
+    q.input = div_in;
+    q.input_size = 16;
+    q.destination = div_out;
+    q.capacity = sizeof div_out;
+    if (${built.symbol}(&q, &r) != 1) return 41;
+    if (r.kind != 0 || r.handle != 0 || r.size != 8) return 42;
+    int64_t quot = 0;
+    memcpy(&quot, div_out, 8);
+    if (quot != 42) return 43;
+
+    db = 0;
+    memcpy(div_in + 8, &db, 8);
+    if (${built.symbol}(&q, &r) != 2) return 44;
+    if (r.kind != 0 || r.handle != 0 || r.size != 8) return 45;
+
+    /* High-throughput sanity: 10,000 inline calls to add(19, 23) == 42. */
+    q = cached_req(2, &id_rep);
+    q.operation = $add_op;
+    q.input = add_in;
+    q.input_size = 16;
+    q.destination = add_out;
+    q.capacity = sizeof add_out;
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (int i = 0; i < 10000; i++) {
+        if (${built.symbol}(&q, &r) != 1) return 50;
+        if (r.kind != 0 || r.handle != 0 || r.size != 8) return 51;
+        memcpy(&sum, add_out, 8);
+        if (sum != 42) return 52;
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double ns = ((double)(t1.tv_sec - t0.tv_sec) * 1e9 + (double)(t1.tv_nsec - t0.tv_nsec)) / 10000.0;
+    printf("inline_add_ns=%.1f\\n", ns);
+
+    return 0;
+}
+"""
+    src
+}
+
+priv fn find_dispatch_id(d: bridge_core.Description, origin: str) -> u32 {
+    for entry in d.entries {
+        for op in entry.operations {
+            if op.origin == origin { return op.dispatch }
+        }
+    }
+    0
+}
+
+test "end-to-end native build compiles plain toml package to shared and static libs and runs from C11" {
+    provide { std.sys.Host } {
+        run_e2e_native_test()
+    }
+}
+
+priv fn run_e2e_native_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-native-e2e") catch { _ => { assert false; return } }
+    defer { let _ = try tmp.close() }
+    let root = tmp.path()
+
+    let pkg_blood = "Package { name: \"demo_math\" }\n"
+    let src_blood = """
+namespace demo_math
+
+pub struct Greeting {
+    pub message: str
+    pub count: i64
+}
+
+pub struct DivZero {
+    pub code: i64
+}
+
+pub fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+pub fn make_greeting(name: str, count: i64) -> Greeting {
+    Greeting { message: "Hello, $$name!", count }
+}
+
+pub fn safe_div(a: i64, b: i64) -> i64 fails { DivZero } {
+    if b == 0 { fail DivZero { code: 1 } }
+    a / b
+}
+"""
+    let toml = "exports = [\"demo_math.add\", \"demo_math.make_greeting\", \"demo_math.safe_div\"]\n"
+    std.sys.write_text(std.path.join(root, "package.blood"), pkg_blood) catch { _ => { assert false; return } }
+    std.sys.write_text(std.path.join(root, "demo_math.blood"), src_blood) catch { _ => { assert false; return } }
+    std.sys.write_text(std.path.join(root, "bridge.toml"), toml) catch { _ => { assert false; return } }
+
+    let req = CliRequest { action: .Generate, project_dir: root.clone() }
+    let project = open_project(req) catch {
+        e => {
+            dbg("open_project failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer project.close()
+
+    let desc = project.description()
+    let add_op = find_dispatch_id(desc, "demo_math.add")
+    let greet_op = find_dispatch_id(desc, "demo_math.make_greeting")
+    let div_op = find_dispatch_id(desc, "demo_math.safe_div")
+    assert add_op > 0 && greet_op > 0 && div_op > 0
+
+    let shared = build_library(project, desc, .Shared) catch {
+        e => {
+            dbg("build_library Shared failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert shared.kind == .Shared
+    assert !shared.bytes.is_empty()
+    assert shared.symbol == shared.interface.invoke
+    assert shared.header.contains(shared.symbol)
+
+    let stat = build_library(project, desc, .Static) catch {
+        e => {
+            dbg("build_library Static failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert stat.kind == .Static
+    assert !stat.bytes.is_empty()
+    assert stat.interface.identity.api == shared.interface.identity.api
+    assert stat.interface.identity.implementation == shared.interface.identity.implementation
+    assert stat.interface.identity.build != shared.interface.identity.build
+
+    // Stage generated header + shared library + C11 test caller and execute natively.
+    let run_dir = std.path.join(root, "c_caller")
+    std.sys.Fs.make_dir_all(run_dir) catch { _ => { assert false; return } }
+    let lib_path = std.path.join(run_dir, shared.filename)
+    std.sys.Fs.write(lib_path, shared.bytes) catch { _ => { assert false; return } }
+    std.sys.write_text(std.path.join(run_dir, "bridge.h"), shared.header) catch { _ => { assert false; return } }
+    std.sys.write_text(std.path.join(run_dir, "caller.c"), c_caller_source(shared, add_op, greet_op, div_op)) catch { _ => { assert false; return } }
+
+    let cc = run_tool("clang", [
+        "-std=c11", "-O2", "caller.c", shared.filename.clone(),
+        "-Wl,-rpath,.", "-o", "caller",
+    ], run_dir, []) catch {
+        e => {
+            dbg("clang caller failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    if !(cc.status is .Code { code } && code == 0) {
+        let err_text = std.text.from_utf8_slice(cc.stderr.view_of()) catch {
+            std.Malformed { .. } => "<non-utf8>"
+        }
+        dbg("clang caller stderr: $err_text")
+        assert false
+    }
+
+    let exec = run_tool(std.path.join(run_dir, "caller"), [], run_dir, []) catch {
+        e => {
+            dbg("caller exec failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    let stdout_text = std.text.from_utf8_slice(exec.stdout.view_of()) catch {
+        _ => { assert false; return }
+    }
+    if !(exec.status is .Code { code } && code == 0) {
+        dbg("caller failed: status=${std.text.show(exec.status)} stdout=$stdout_text")
+        assert false
+    }
+    assert stdout_text.contains("inline_add_ns=")
+}

@@ -1,0 +1,701 @@
+namespace bridge_build
+
+/// 1-based line and column coordinates inside a TOML document.
+@derive(Copy, std.Json, std.Eq)
+pub struct TomlSpan {
+    pub line: u64
+    pub col: u64
+}
+
+pub fn TomlSpan.format(s: TomlSpan, file: str) -> str {
+    "$file:${s.line}:${s.col}"
+}
+
+/// One key-value entry inside a TOML table, with the key's starting span.
+@derive(std.Eq)
+pub struct TomlEntry {
+    pub key: str
+    pub value: TomlValue
+    pub span: TomlSpan
+}
+
+/// An ordered TOML table preserving declaration order.
+@derive(std.Eq)
+pub struct TomlTable {
+    pub entries: Vec<TomlEntry> = []
+    pub span: TomlSpan = TomlSpan { line: 1, col: 1 }
+    priv explicit: bool = false
+    priv inline_locked: bool = false
+}
+
+/// Owned TOML value.
+@derive(std.Eq)
+pub enum TomlValue {
+    Str { value: str }
+    Int { value: i64 }
+    Bool { value: bool }
+    Array { items: Vec<TomlValue> }
+    Table { table: TomlTable }
+}
+
+/// Parsed TOML document root.
+@derive(std.Eq)
+pub struct TomlDoc {
+    pub file: str
+    pub root: TomlTable
+}
+
+/// One string key-value pair extracted from an inline or nested table.
+@derive(std.Eq)
+pub struct TomlStrPair {
+    pub key: str
+    pub value: str
+    pub span: TomlSpan
+}
+
+// ---------------------------------------------------------------------------
+// Lookup helpers
+// ---------------------------------------------------------------------------
+
+pub fn TomlTable.get_entry(t: TomlTable, key: str) -> Option<TomlEntry> {
+    for e in t.entries {
+        if e.key == key { return .Some(e.clone()) }
+    }
+    .None
+}
+
+pub fn TomlTable.get_str(t: TomlTable, key: str) -> Option<str> {
+    let .Some(e) = t.get_entry(key) else { return .None }
+    match e.value {
+        .Str { value } => .Some(value)
+        _ => .None
+    }
+}
+
+pub fn TomlTable.get_int(t: TomlTable, key: str) -> Option<i64> {
+    let .Some(e) = t.get_entry(key) else { return .None }
+    match e.value {
+        .Int { value } => .Some(value)
+        _ => .None
+    }
+}
+
+pub fn TomlTable.get_bool(t: TomlTable, key: str) -> Option<bool> {
+    let .Some(e) = t.get_entry(key) else { return .None }
+    match e.value {
+        .Bool { value } => .Some(value)
+        _ => .None
+    }
+}
+
+pub fn TomlTable.get_table(t: TomlTable, key: str) -> Option<TomlTable> {
+    let .Some(e) = t.get_entry(key) else { return .None }
+    match e.value {
+        .Table { table } => .Some(table)
+        _ => .None
+    }
+}
+
+pub fn TomlTable.get_str_array(t: TomlTable, key: str) -> Option<Vec<str>> {
+    let .Some(e) = t.get_entry(key) else { return .None }
+    let .Array { items } = e.value else { return .None }
+    let out: Vec<str> = []
+    for item in items {
+        let .Str { value } = item else { return .None }
+        out.push(value.clone())
+    }
+    .Some(out)
+}
+
+pub fn TomlTable.get_inline_str_map(t: TomlTable, key: str) -> Option<Vec<TomlStrPair>> {
+    let .Some(sub) = t.get_table(key) else { return .None }
+    let out: Vec<TomlStrPair> = []
+    for e in sub.entries {
+        let .Str { value } = e.value else { return .None }
+        out.push(TomlStrPair { key: e.key.clone(), value: value.clone(), span: e.span })
+    }
+    .Some(out)
+}
+
+pub fn TomlDoc.get_table(doc: TomlDoc, path: str) -> Option<TomlTable> {
+    if path.is_empty() { return .Some(doc.root.clone()) }
+    let cur = doc.root.clone()
+    for seg in path.split(".") {
+        let .Some(next) = cur.get_table(seg) else { return .None }
+        cur = next
+    }
+    .Some(cur)
+}
+
+// ---------------------------------------------------------------------------
+// Parser state & diagnostics
+// ---------------------------------------------------------------------------
+
+priv struct TomlParser {
+    file: str
+    src: str
+    pos: u64 = 0
+    line: u64 = 1
+    col: u64 = 1
+}
+
+/// Parse TOML text attributed to `bridge.toml`.
+pub fn parse_toml(text: str) -> TomlDoc fails { bridge_core.Problem } {
+    parse_toml_named("bridge.toml", text)?
+}
+
+/// Parse TOML text attributed to a named file for exact `file:line:col` diagnostics.
+pub fn parse_toml_named(file: str, text: str) -> TomlDoc fails { bridge_core.Problem } {
+    let p = TomlParser { file: file.clone(), src: text.clone() }
+    let root = TomlTable {}
+    let section: Vec<str> = []
+    loop {
+        p.skip_ws_and_comments(true)
+        if p.eof() { break }
+        if p.peek() == 91 {
+            let span = p.span()
+            section = p.parse_table_header()?
+            p.expect_line_end()?
+            ensure_section(mut root, section, span, file)?
+        } else {
+            let span = p.span()
+            let key_path = p.parse_key_path()?
+            p.skip_inline_ws()
+            if p.eof() || p.peek() != 61 {
+                fail p.err_at(p.span(), "Expected '=' after key.")
+            }
+            p.advance()
+            p.skip_inline_ws()
+            let val = p.parse_value()?
+            p.expect_line_end()?
+            let full_path = section.clone()
+            for k in key_path { full_path.push(k.clone()) }
+            insert_path(mut root, full_path, move val, span, file)?
+        }
+    }
+    TomlDoc { file: file.clone(), root }
+}
+
+priv fn TomlParser.eof(p: TomlParser) -> bool {
+    p.pos >= p.src.len()
+}
+
+priv fn TomlParser.peek(p: TomlParser) -> u8 {
+    if p.pos < p.src.len() { p.src.byte(p.pos) } else { 0 }
+}
+
+priv fn TomlParser.peek_at(p: TomlParser, offset: u64) -> u8 {
+    if p.pos + offset < p.src.len() { p.src.byte(p.pos + offset) } else { 0 }
+}
+
+priv fn TomlParser.span(p: TomlParser) -> TomlSpan {
+    TomlSpan { line: p.line, col: p.col }
+}
+
+priv fn TomlParser.advance(mut p: TomlParser) -> u8 {
+    if p.pos >= p.src.len() { return 0 }
+    let b = p.src.byte(p.pos)
+    p.pos += 1
+    if b == 10 {
+        p.line += 1
+        p.col = 1
+    } else {
+        p.col += 1
+    }
+    b
+}
+
+priv fn TomlParser.err_at(p: TomlParser, span: TomlSpan, msg: str) -> bridge_core.Problem {
+    toml_problem(p.file, span, "settings_syntax", msg,
+        "Check bridge.toml syntax: use [section] headers, unique keys, and valid TOML values.")
+}
+
+priv fn toml_problem(file: str, span: TomlSpan, code: str, msg: str, fix: str) -> bridge_core.Problem {
+    bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: code.clone(),
+        location: span.format(file),
+        message: msg.clone(),
+        fix: fix.clone(),
+    })
+}
+
+priv fn TomlParser.skip_inline_ws(mut p: TomlParser) {
+    while !p.eof() {
+        let b = p.peek()
+        if b == 32 || b == 9 {
+            let _ = p.advance()
+        } else {
+            break
+        }
+    }
+}
+
+priv fn TomlParser.skip_comment(mut p: TomlParser) {
+    if !p.eof() && p.peek() == 35 {
+        while !p.eof() && p.peek() != 10 {
+            let _ = p.advance()
+        }
+    }
+}
+
+priv fn TomlParser.skip_ws_and_comments(mut p: TomlParser, allow_newlines: bool) {
+    loop {
+        let b = p.peek()
+        if b == 32 || b == 9 {
+            let _ = p.advance()
+        } else if allow_newlines && (b == 10 || b == 13) {
+            let _ = p.advance()
+        } else if b == 35 {
+            p.skip_comment()
+        } else {
+            break
+        }
+    }
+}
+
+priv fn TomlParser.expect_line_end(mut p: TomlParser) fails { bridge_core.Problem } {
+    p.skip_inline_ws()
+    p.skip_comment()
+    if p.eof() { return }
+    if p.peek() == 13 {
+        let _ = p.advance()
+        if !p.eof() && p.peek() == 10 { let _ = p.advance() }
+        return
+    }
+    if p.peek() == 10 {
+        let _ = p.advance()
+        return
+    }
+    fail p.err_at(p.span(), "Unexpected trailing token on line.")
+}
+
+// ---------------------------------------------------------------------------
+// Keys and table headers
+// ---------------------------------------------------------------------------
+
+priv fn is_bare_key_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        || (b >= 48 && b <= 57) || b == 95 || b == 45
+}
+
+priv fn TomlParser.parse_key_segment(mut p: TomlParser) -> str fails { bridge_core.Problem } {
+    let b = p.peek()
+    if b == 34 { return p.parse_basic_string()? }
+    if b == 39 { return p.parse_literal_string()? }
+    let start = p.pos
+    let start_span = p.span()
+    while !p.eof() && is_bare_key_byte(p.peek()) {
+        let _ = p.advance()
+    }
+    if p.pos == start {
+        fail p.err_at(start_span, "Expected a key name.")
+    }
+    p.src[start..p.pos].clone()
+}
+
+priv fn TomlParser.parse_key_path(mut p: TomlParser) -> Vec<str> fails { bridge_core.Problem } {
+    let segs: Vec<str> = [p.parse_key_segment()?]
+    loop {
+        p.skip_inline_ws()
+        if !p.eof() && p.peek() == 46 {
+            let _ = p.advance()
+            p.skip_inline_ws()
+            segs.push(p.parse_key_segment()?)
+        } else {
+            break
+        }
+    }
+    segs
+}
+
+priv fn TomlParser.parse_table_header(mut p: TomlParser) -> Vec<str> fails { bridge_core.Problem } {
+    let span = p.span()
+    let _ = p.advance() // '['
+    if !p.eof() && p.peek() == 91 {
+        fail p.err_at(span, "Array-of-tables headers [[...]] are not supported in bridge.toml.")
+    }
+    p.skip_inline_ws()
+    let path = p.parse_key_path()?
+    p.skip_inline_ws()
+    if p.eof() || p.peek() != 93 {
+        fail p.err_at(p.span(), "Expected ']' to close table header.")
+    }
+    let _ = p.advance()
+    path
+}
+
+// ---------------------------------------------------------------------------
+// Strings, values, arrays, and inline tables
+// ---------------------------------------------------------------------------
+
+priv fn TomlParser.parse_value(mut p: TomlParser) -> TomlValue fails { bridge_core.Problem } {
+    if p.eof() { fail p.err_at(p.span(), "Expected a value.") }
+    let b = p.peek()
+    if b == 34 {
+        if p.peek_at(1) == 34 && p.peek_at(2) == 34 {
+            return .Str { value: p.parse_multiline_basic_string()? }
+        }
+        return .Str { value: p.parse_basic_string()? }
+    }
+    if b == 39 {
+        if p.peek_at(1) == 39 && p.peek_at(2) == 39 {
+            return .Str { value: p.parse_multiline_literal_string()? }
+        }
+        return .Str { value: p.parse_literal_string()? }
+    }
+    if b == 91 { return p.parse_array()? }
+    if b == 123 { return p.parse_inline_table()? }
+    p.parse_scalar()?
+}
+
+priv fn TomlParser.parse_escape(mut p: TomlParser, mut out: std.bytes.Bytes) fails { bridge_core.Problem } {
+    let esc_span = p.span()
+    if p.eof() { fail p.err_at(esc_span, "Unterminated escape sequence in string.") }
+    let ch = p.advance()
+    match ch {
+        110 => out.push_byte(10)
+        116 => out.push_byte(9)
+        114 => out.push_byte(13)
+        98 => out.push_byte(8)
+        102 => out.push_byte(12)
+        34 => out.push_byte(34)
+        92 => out.push_byte(92)
+        117 => p.parse_unicode_escape(4, esc_span, mut out)?
+        85 => p.parse_unicode_escape(8, esc_span, mut out)?
+        _ => fail p.err_at(esc_span, "Unknown escape sequence in string.")
+    }
+}
+
+priv fn TomlParser.parse_unicode_escape(mut p: TomlParser, count: u64, span: TomlSpan,
+        mut out: std.bytes.Bytes) fails { bridge_core.Problem } {
+    let code: u32 = 0
+    for _ in 0..count {
+        if p.eof() { fail p.err_at(span, "Incomplete unicode escape sequence.") }
+        let b = p.advance()
+        let .Some(nib) = std.enc.hex_nibble(b) else {
+            fail p.err_at(span, "Invalid hex digit in unicode escape sequence.")
+        }
+        code = (code << 4) | nib.to_u32()
+    }
+    let .Some(ch) = std.text.Char.check(code) else {
+        fail p.err_at(span, "Invalid unicode scalar value in escape sequence.")
+    }
+    let tmp = ""
+    std.text.push_char(mut tmp, ch)
+    out.push_str(tmp)
+}
+
+priv fn TomlParser.parse_basic_string(mut p: TomlParser) -> str fails { bridge_core.Problem } {
+    let start_span = p.span()
+    let _ = p.advance() // '"'
+    let out = std.bytes.Bytes.new()
+    while !p.eof() {
+        let b = p.advance()
+        if b == 34 {
+            return out.to_str() catch { std.Malformed { .. } => fail p.err_at(start_span, "Invalid UTF-8 string.") }
+        }
+        if b == 10 || b == 13 {
+            fail p.err_at(start_span, "Unterminated basic string before end of line.")
+        }
+        if b == 92 {
+            p.parse_escape(mut out)?
+        } else {
+            out.push_byte(b)
+        }
+    }
+    fail p.err_at(start_span, "Unterminated basic string.")
+}
+
+priv fn TomlParser.skip_multiline_open(mut p: TomlParser) {
+    let _ = p.advance()
+    let _ = p.advance()
+    let _ = p.advance()
+    if p.peek() == 13 && p.peek_at(1) == 10 {
+        let _ = p.advance()
+        let _ = p.advance()
+    } else if p.peek() == 10 {
+        let _ = p.advance()
+    }
+}
+
+priv fn TomlParser.parse_multiline_basic_string(mut p: TomlParser) -> str fails { bridge_core.Problem } {
+    let start_span = p.span()
+    p.skip_multiline_open()
+    let out = std.bytes.Bytes.new()
+    while !p.eof() {
+        if p.peek() == 34 && p.peek_at(1) == 34 && p.peek_at(2) == 34 {
+            let _ = p.advance()
+            let _ = p.advance()
+            let _ = p.advance()
+            return out.to_str() catch { std.Malformed { .. } => fail p.err_at(start_span, "Invalid UTF-8 string.") }
+        }
+        let b = p.advance()
+        if b == 92 {
+            if p.skip_line_ending_backslash() { continue }
+            p.parse_escape(mut out)?
+        } else {
+            out.push_byte(b)
+        }
+    }
+    fail p.err_at(start_span, "Unterminated multiline basic string.")
+}
+
+priv fn TomlParser.skip_line_ending_backslash(mut p: TomlParser) -> bool {
+    let saved_pos = p.pos
+    let saved_line = p.line
+    let saved_col = p.col
+    p.skip_inline_ws()
+    if p.peek() == 13 { let _ = p.advance() }
+    if p.peek() == 10 {
+        let _ = p.advance()
+        while !p.eof() {
+            let c = p.peek()
+            if c == 32 || c == 9 || c == 10 || c == 13 { let _ = p.advance() } else { break }
+        }
+        return true
+    }
+    p.pos = saved_pos
+    p.line = saved_line
+    p.col = saved_col
+    false
+}
+
+priv fn TomlParser.parse_literal_string(mut p: TomlParser) -> str fails { bridge_core.Problem } {
+    let start_span = p.span()
+    let _ = p.advance() // '\''
+    let start = p.pos
+    while !p.eof() {
+        let b = p.peek()
+        if b == 39 {
+            let text = p.src[start..p.pos].clone()
+            let _ = p.advance()
+            return text
+        }
+        if b == 10 || b == 13 {
+            fail p.err_at(start_span, "Unterminated literal string before end of line.")
+        }
+        let _ = p.advance()
+    }
+    fail p.err_at(start_span, "Unterminated literal string.")
+}
+
+priv fn TomlParser.parse_multiline_literal_string(mut p: TomlParser) -> str fails { bridge_core.Problem } {
+    let start_span = p.span()
+    p.skip_multiline_open()
+    let start = p.pos
+    while !p.eof() {
+        if p.peek() == 39 && p.peek_at(1) == 39 && p.peek_at(2) == 39 {
+            let text = p.src[start..p.pos].clone()
+            let _ = p.advance()
+            let _ = p.advance()
+            let _ = p.advance()
+            return text
+        }
+        let _ = p.advance()
+    }
+    fail p.err_at(start_span, "Unterminated multiline literal string.")
+}
+
+priv fn TomlParser.parse_array(mut p: TomlParser) -> TomlValue fails { bridge_core.Problem } {
+    let start_span = p.span()
+    let _ = p.advance() // '['
+    let items: Vec<TomlValue> = []
+    loop {
+        p.skip_ws_and_comments(true)
+        if p.eof() { fail p.err_at(start_span, "Unterminated array.") }
+        if p.peek() == 93 {
+            let _ = p.advance()
+            return .Array { items }
+        }
+        items.push(p.parse_value()?)
+        p.skip_ws_and_comments(true)
+        if p.eof() { fail p.err_at(start_span, "Unterminated array.") }
+        if p.peek() == 44 {
+            let _ = p.advance()
+        } else if p.peek() == 93 {
+            let _ = p.advance()
+            return .Array { items }
+        } else {
+            fail p.err_at(p.span(), "Expected ',' or ']' in array.")
+        }
+    }
+}
+
+priv fn TomlParser.parse_inline_table(mut p: TomlParser) -> TomlValue fails { bridge_core.Problem } {
+    let start_span = p.span()
+    let _ = p.advance() // '{'
+    let table = TomlTable { span: start_span, explicit: true, inline_locked: true }
+    p.skip_inline_ws()
+    if !p.eof() && p.peek() == 125 {
+        let _ = p.advance()
+        return .Table { table }
+    }
+    loop {
+        p.skip_inline_ws()
+        if p.eof() { fail p.err_at(start_span, "Unterminated inline table.") }
+        let entry_span = p.span()
+        let key_path = p.parse_key_path()?
+        p.skip_inline_ws()
+        if p.eof() || p.peek() != 61 {
+            fail p.err_at(p.span(), "Expected '=' in inline table.")
+        }
+        let _ = p.advance()
+        p.skip_inline_ws()
+        let val = p.parse_value()?
+        insert_path_unlocked(mut table, key_path, move val, entry_span, p.file)?
+        p.skip_inline_ws()
+        if p.eof() { fail p.err_at(start_span, "Unterminated inline table.") }
+        if p.peek() == 44 {
+            let _ = p.advance()
+            p.skip_inline_ws()
+            if !p.eof() && p.peek() == 125 {
+                let _ = p.advance()
+                return .Table { table }
+            }
+        } else if p.peek() == 125 {
+            let _ = p.advance()
+            return .Table { table }
+        } else {
+            fail p.err_at(p.span(), "Expected ',' or '}' in inline table.")
+        }
+    }
+}
+
+priv fn is_scalar_delim(b: u8) -> bool {
+    b == 0 || b == 32 || b == 9 || b == 10 || b == 13 || b == 35 || b == 44 || b == 93 || b == 125
+}
+
+priv fn TomlParser.parse_scalar(mut p: TomlParser) -> TomlValue fails { bridge_core.Problem } {
+    let start = p.pos
+    let span = p.span()
+    while !p.eof() && !is_scalar_delim(p.peek()) {
+        let _ = p.advance()
+    }
+    let raw = p.src[start..p.pos].clone()
+    if raw == "true" { return .Bool { value: true } }
+    if raw == "false" { return .Bool { value: false } }
+    let clean = strip_int_underscores(raw, p.file, span)?
+    let n = std.num.parse_i64(clean) catch {
+        _ => fail p.err_at(span, "Invalid TOML value '$raw'. Quote string values.")
+    }
+    .Int { value: n }
+}
+
+priv fn strip_int_underscores(raw: str, file: str, span: TomlSpan) -> str fails { bridge_core.Problem } {
+    if raw.is_empty() { fail toml_problem(file, span, "settings_syntax", "Empty value.", "Provide a valid TOML value.") }
+    if !raw.contains("_") { return raw.clone() }
+    let out = std.bytes.Bytes.new()
+    let prev_digit = false
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == 95 {
+            let next_digit = i + 1 < raw.len() && raw.byte(i + 1) >= 48 && raw.byte(i + 1) <= 57
+            if !prev_digit || !next_digit {
+                fail toml_problem(file, span, "settings_syntax", "Invalid underscore in integer '$raw'.",
+                    "Place underscores only between digits.")
+            }
+            prev_digit = false
+        } else {
+            out.push_byte(b)
+            prev_digit = b >= 48 && b <= 57
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => raw.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Table insertion & duplicate key/table rejection
+// ---------------------------------------------------------------------------
+
+priv fn find_entry_index(t: TomlTable, key: str) -> Option<u64> {
+    for i in 0..t.entries.len() {
+        if t.entries[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ensure_section(mut table: TomlTable, path: Vec<str>, span: TomlSpan, file: str) fails { bridge_core.Problem } {
+    ensure_section_at(mut table, path, 0, span, file)?
+}
+
+priv fn ensure_section_at(mut table: TomlTable, path: Vec<str>, idx: u64,
+        span: TomlSpan, file: str) fails { bridge_core.Problem } {
+    let key = path[idx]
+    let last = idx + 1 == path.len()
+    if find_entry_index(table, key) is .Some(pos) {
+        let entry = table.entries[pos].clone()
+        let .Table { table: sub } = entry.value else {
+            fail toml_problem(file, span, "duplicate_key",
+                "Cannot define table [$key]: key already defined as a non-table value.",
+                "Remove the conflicting key or rename the table.")
+        }
+        if sub.inline_locked {
+            fail toml_problem(file, span, "duplicate_table",
+                "Cannot extend inline table '$key' with a [section] header.",
+                "Define all keys in one table.")
+        }
+        if last {
+            if sub.explicit {
+                fail toml_problem(file, span, "duplicate_table",
+                    "Duplicate table header [${std.text.join(path, ".")}].",
+                    "Keep only one [${std.text.join(path, ".")}] section in $file.")
+            }
+            sub.explicit = true
+            sub.span = span
+            table.entries[pos].value = .Table { table: sub }
+            return
+        }
+        ensure_section_at(mut sub, path, idx + 1, span, file)?
+        table.entries[pos].value = .Table { table: sub }
+        return
+    }
+    let created = TomlTable { span, explicit: last }
+    if !last {
+        ensure_section_at(mut created, path, idx + 1, span, file)?
+    }
+    table.entries.push(TomlEntry { key: key.clone(), value: .Table { table: created }, span })
+}
+
+priv fn insert_path(mut table: TomlTable, path: Vec<str>, move value: TomlValue,
+        span: TomlSpan, file: str) fails { bridge_core.Problem } {
+    insert_at(mut table, path, 0, move value, span, file, true)?
+}
+
+priv fn insert_path_unlocked(mut table: TomlTable, path: Vec<str>, move value: TomlValue,
+        span: TomlSpan, file: str) fails { bridge_core.Problem } {
+    insert_at(mut table, path, 0, move value, span, file, false)?
+}
+
+priv fn insert_at(mut table: TomlTable, path: Vec<str>, idx: u64, move value: TomlValue,
+        span: TomlSpan, file: str, check_inline: bool) fails { bridge_core.Problem } {
+    let key = path[idx]
+    let last = idx + 1 == path.len()
+    if last {
+        if find_entry_index(table, key).is_some() {
+            fail toml_problem(file, span, "duplicate_key",
+                "Duplicate key '${std.text.join(path, ".")}'.",
+                "Define each key at most once in $file.")
+        }
+        table.entries.push(TomlEntry { key: key.clone(), value, span })
+        return
+    }
+    if find_entry_index(table, key) is .Some(pos) {
+        let entry = table.entries[pos].clone()
+        let .Table { table: sub } = entry.value else {
+            fail toml_problem(file, span, "duplicate_key",
+                "Key '$key' is already defined as a non-table value.",
+                "Remove the conflicting key definition.")
+        }
+        if check_inline && sub.inline_locked {
+            fail toml_problem(file, span, "duplicate_key",
+                "Cannot add dotted keys into inline table '$key'.",
+                "Put all keys inside the inline table or use a [section] header.")
+        }
+        insert_at(mut sub, path, idx + 1, move value, span, file, check_inline)?
+        table.entries[pos].value = .Table { table: sub }
+        return
+    }
+    let created = TomlTable { span }
+    insert_at(mut created, path, idx + 1, move value, span, file, check_inline)?
+    table.entries.push(TomlEntry { key: key.clone(), value: .Table { table: created }, span })
+}

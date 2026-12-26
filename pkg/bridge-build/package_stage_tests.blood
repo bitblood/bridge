@@ -1,0 +1,1223 @@
+namespace bridge_build
+
+// ---------------------------------------------------------------------------
+// D02: Local package staging & deterministic SHA-256 inventory tests
+// ---------------------------------------------------------------------------
+
+priv struct TestZipEntry {
+    path: str
+    bytes: Vec<u8>
+}
+
+priv struct TestZipRecord {
+    path: str
+    crc: u32
+    size: u32
+    offset: u32
+}
+
+priv fn test_build_zip(entries: Vec<TestZipEntry>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let records: Vec<TestZipRecord> = []
+    for e in entries {
+        let offset = out.len().to_u32()
+        let crc = std.hash.crc32(e.bytes.view_of())
+        let size = e.bytes.len().to_u32()
+        let name = std.bytes.of_str(e.path)
+        let name_len = name.len().to_u16()
+        out.push_u32_le(0x04034b50)
+        out.push_u16_le(20)
+        out.push_u16_le(0x0800)
+        out.push_u16_le(0)
+        out.push_u16_le(0)
+        out.push_u16_le(0x0021)
+        out.push_u32_le(crc)
+        out.push_u32_le(size)
+        out.push_u32_le(size)
+        out.push_u16_le(name_len)
+        out.push_u16_le(0)
+        out.push_bytes(name.view_of())
+        out.push_bytes(e.bytes.view_of())
+        records.push(TestZipRecord { path: e.path.clone(), crc, size, offset })
+    }
+    let cd_offset = out.len().to_u32()
+    for r in records {
+        let name = std.bytes.of_str(r.path)
+        out.push_u32_le(0x02014b50)
+        out.push_u16_le(0x0314)
+        out.push_u16_le(20)
+        out.push_u16_le(0x0800)
+        out.push_u16_le(0)
+        out.push_u16_le(0)
+        out.push_u16_le(0x0021)
+        out.push_u32_le(r.crc)
+        out.push_u32_le(r.size)
+        out.push_u32_le(r.size)
+        out.push_u16_le(name.len().to_u16())
+        out.push_u16_le(0)
+        out.push_u16_le(0)
+        out.push_u16_le(0)
+        out.push_u16_le(0)
+        out.push_u32_le(0o100644 << 16)
+        out.push_u32_le(r.offset)
+        out.push_bytes(name.view_of())
+    }
+    let cd_size = out.len().to_u32() - cd_offset
+    let count = records.len().to_u16()
+    out.push_u32_le(0x06054b50)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u16_le(count)
+    out.push_u16_le(count)
+    out.push_u32_le(cd_size)
+    out.push_u32_le(cd_offset)
+    out.push_u16_le(0)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn test_wheel_tag(target: Target) -> str {
+    if target.os == "darwin" {
+        return "macosx_15_0_${target.arch}"
+    }
+    let arch = if target.arch == "arm64" { "aarch64" } else { target.arch.clone() }
+    "manylinux_2_28_$arch"
+}
+
+priv fn test_build_wheel(pkg: str, ver: str, target: Target, include_native: bool) -> bridge_core.File {
+    let tag = test_wheel_tag(target)
+    let filename = "${pkg}-${ver}-py3-none-${tag}.whl"
+    let dist_info = "${pkg}-${ver}.dist-info"
+    let entries: Vec<TestZipEntry> = [
+        TestZipEntry { path: "$pkg/__init__.py", bytes: std.bytes.of_str("def greet(x: int) -> str: ...\n") },
+        TestZipEntry { path: "$dist_info/METADATA", bytes: std.bytes.of_str("Metadata-Version: 2.1\nName: $pkg\nVersion: $ver\n") },
+        TestZipEntry { path: "$dist_info/WHEEL", bytes: std.bytes.of_str("Wheel-Version: 1.0\nGenerator: bridge\nRoot-Is-Purelib: false\nTag: py3-none-$tag\n") },
+        TestZipEntry { path: "$dist_info/RECORD", bytes: std.bytes.of_str("$dist_info/RECORD,,\n") },
+    ]
+    if include_native {
+        let ext = if target.os == "darwin" { "dylib" } else { "so" }
+        entries.push(TestZipEntry {
+            path: "$pkg/_native/lib$pkg.$ext",
+            bytes: std.bytes.of_str("MOCK_NATIVE_BINARY_${target.os}_${target.arch}"),
+        })
+    }
+    bridge_core.File { path: filename, bytes: test_build_zip(entries) }
+}
+
+priv fn test_stage_generation(target: Target, ver: str, artifact_files: Vec<bridge_core.File>) -> Generation {
+    let hex64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let platform = "${target.os}-${target.arch}"
+    let op = bridge_core.Operation {
+        origin: "demo.greet",
+        params: [bridge_core.Field { name: "x", ty: "u64" }],
+        result: "str",
+        dispatch: 1,
+    }
+    let desc = bridge_core.Description {
+        versions: bridge_core.versions(),
+        package: "demo",
+        version: ver.clone(),
+        entries: [bridge_core.Declaration {
+            origin: "demo.greet",
+            kind: .Function,
+            operations: [op],
+        }],
+    }
+    let id = bridge_core.LibraryIdentity {
+        target: platform,
+        api: hex64.clone(),
+        implementation: hex64.clone(),
+        build: hex64.clone(),
+    }
+    let rendered = bridge_core.Rendered {
+        files: [bridge_core.File { path: "demo/__init__.py", bytes: std.bytes.of_str("def greet(x: int) -> str: ...\n") }],
+        signatures: [bridge_core.Signature {
+            origin: "demo.greet",
+            name: "greet",
+            signature: "def greet(x: int) -> str",
+            docs: "Greet a caller",
+        }],
+        examples: [],
+        deferred: [],
+        formatting: [],
+        preview: "demo preview",
+    }
+    Generation {
+        language: "python",
+        description: desc,
+        inputs: [Input { package: "demo", path: "demo.blood", hash: "blake3:$hex64" }],
+        rendered,
+        artifact: Artifact {
+            library: .Shared,
+            target: target.clone(),
+            identity: id,
+            files: artifact_files.clone(),
+        },
+    }
+}
+
+priv fn alternate_target(host: Target) -> Target {
+    if host.os == "darwin" {
+        return Target {
+            os: "linux", arch: "x86_64", cpu: "x86-64", abi: "elf",
+            minimum_os: "", runtime: "glibc", minimum_runtime: "2.28", backend: "clang 18.0",
+        }
+    }
+    Target {
+        os: "darwin", arch: "arm64", cpu: "apple-m1", abi: "mach-o",
+        minimum_os: "15.0", runtime: "libSystem", minimum_runtime: "", backend: "Apple clang 16.0",
+    }
+}
+
+test "package_stage stages native python wheel deterministically and leaves sdk untouched" {
+    provide { std.sys.Host } {
+        run_package_stage_native_test()
+    }
+}
+
+priv fn run_package_stage_native_test()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-pkg-stage-") catch {
+        _ => { dbg("tempdir failed"); assert false; return }
+    }
+    defer { let _ = try tmp.close() }
+
+    let host = host_target(tmp.path()) catch {
+        e => { dbg("host_target failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let wheel = test_build_wheel("demo", "0.2.0", host, true)
+    let expected_sha = sha256_hex(wheel.bytes.view_of())
+    let sdk_dir = std.path.join(tmp.path(), "py-sdk")
+    let gen = test_stage_generation(host, "0.2.0", [wheel.clone()])
+    let pub_out = publish_output(sdk_dir, move gen) catch {
+        e => { dbg("publish failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+
+    let link_before = std.sys.Fs.read_link(sdk_dir) catch {
+        _ => { dbg("read_link before failed"); assert false; return }
+    }
+    let inv_file = std.path.join(tmp.path(), ".py-sdk.bridge/${pub_out.generation_key}/inventory.json")
+    let inv_before = std.sys.Fs.read(inv_file) catch {
+        _ => { dbg("read sdk inventory before failed"); assert false; return }
+    }
+
+    let expected_gen = test_stage_generation(host, "0.2.0", [])
+    let stage_1 = std.path.join(tmp.path(), "stage-1")
+    let staged_1 = stage_package(PackageStageRequest {
+        sdk_dir: sdk_dir.clone(),
+        stage_dir: stage_1.clone(),
+        expected: .Some(expected_gen.clone()),
+    }) catch {
+        e => { dbg("stage 1 failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+
+    let stage_2 = std.path.join(tmp.path(), "stage-2")
+    let staged_2 = stage_package(PackageStageRequest {
+        sdk_dir: sdk_dir.clone(),
+        stage_dir: stage_2.clone(),
+        expected: .Some(expected_gen.clone()),
+    }) catch {
+        e => { dbg("stage 2 failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+
+    // Re-stage into stage_1 to verify idempotent overwrite determinism.
+    let staged_1_again = stage_package(PackageStageRequest {
+        sdk_dir: sdk_dir.clone(),
+        stage_dir: stage_1.clone(),
+        expected: .Some(expected_gen),
+    }) catch {
+        e => { dbg("stage 1 repeat failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+
+    assert staged_1.inventory == staged_2.inventory
+    assert staged_1.inventory_json == staged_2.inventory_json
+    assert staged_1.inventory_json == staged_1_again.inventory_json
+    assert staged_1.inventory.target == "python"
+    assert staged_1.inventory.package == "demo"
+    assert staged_1.inventory.version == "0.2.0"
+    assert staged_1.inventory.platform == "${host.os}-${host.arch}"
+    assert staged_1.inventory.os == host.os
+    assert staged_1.inventory.arch == host.arch
+    assert staged_1.inventory.artifacts.len() == 1
+
+    let art = staged_1.inventory.artifacts[0]
+    assert art.relative_path == "artifacts/${wheel.path}"
+    assert art.bytes == wheel.bytes.len()
+    assert art.checksum_algorithm == "sha256"
+    assert art.checksum == expected_sha
+    assert art.checksum.len() == 64
+
+    let verified = verify_staged_package(stage_1) catch {
+        e => { dbg("verify failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    assert verified == staged_1.inventory
+
+    // Confirm installed/generated SDK directory is completely untouched.
+    let link_after = std.sys.Fs.read_link(sdk_dir) catch {
+        _ => { dbg("read_link after failed"); assert false; return }
+    }
+    let inv_after = std.sys.Fs.read(inv_file) catch {
+        _ => { dbg("read sdk inventory after failed"); assert false; return }
+    }
+    assert link_after == link_before
+    assert inv_after == inv_before
+}
+
+test "package_stage rejects stale generation, mismatched arch, missing native file and tampered stage" {
+    provide { std.sys.Host } {
+        run_package_stage_rejection_tests()
+    }
+}
+
+priv fn run_package_stage_rejection_tests()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-pkg-reject-") catch {
+        _ => { dbg("tempdir failed"); assert false; return }
+    }
+    defer { let _ = try tmp.close() }
+
+    let host = host_target(tmp.path()) catch {
+        e => { dbg("host_target failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let other = alternate_target(host)
+
+    // 1. Stale generation (expected version differs from published SDK).
+    let sdk_stale = std.path.join(tmp.path(), "sdk-stale")
+    let wheel = test_build_wheel("demo", "0.2.0", host, true)
+    let gen_stale = test_stage_generation(host, "0.2.0", [wheel.clone()])
+    let _ = publish_output(sdk_stale, move gen_stale) catch {
+        e => { dbg("publish stale setup failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let newer_expected = test_stage_generation(host, "0.3.0", [])
+    match (try stage_package(PackageStageRequest {
+        sdk_dir: sdk_stale.clone(),
+        stage_dir: std.path.join(tmp.path(), "stage-stale"),
+        expected: .Some(newer_expected),
+        host_override: .Some(host.clone()),
+    })) {
+        .Err(p) => assert p.diagnostics[0].code == "stale_output"
+        .Ok(_) => { dbg("expected stale_output rejection"); assert false }
+    }
+
+    // 2. Mismatched host architecture / target record.
+    let sdk_wrong_arch = std.path.join(tmp.path(), "sdk-wrong-arch")
+    let other_wheel = test_build_wheel("demo", "0.2.0", other, true)
+    let gen_other = test_stage_generation(other, "0.2.0", [other_wheel.clone()])
+    let _ = publish_output(sdk_wrong_arch, move gen_other) catch {
+        e => { dbg("publish wrong-arch setup failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    match (try stage_package(PackageStageRequest {
+        sdk_dir: sdk_wrong_arch,
+        stage_dir: std.path.join(tmp.path(), "stage-wrong-arch"),
+        host_override: .Some(host.clone()),
+    })) {
+        .Err(p) => assert p.diagnostics[0].code == "target_mismatch"
+        .Ok(_) => { dbg("expected target_mismatch rejection"); assert false }
+    }
+
+    // 3. Mismatched wheel platform tag under host target record.
+    let sdk_wrong_tag = std.path.join(tmp.path(), "sdk-wrong-tag")
+    let gen_wrong_tag = test_stage_generation(host, "0.2.0", [other_wheel])
+    let _ = publish_output(sdk_wrong_tag, move gen_wrong_tag) catch {
+        e => { dbg("publish wrong-tag setup failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    match (try stage_package(PackageStageRequest {
+        sdk_dir: sdk_wrong_tag,
+        stage_dir: std.path.join(tmp.path(), "stage-wrong-tag"),
+        host_override: .Some(host.clone()),
+    })) {
+        .Err(p) => assert p.diagnostics[0].code == "target_mismatch"
+        .Ok(_) => { dbg("expected wheel tag target_mismatch rejection"); assert false }
+    }
+
+    // 4. Missing native library inside the wheel archive.
+    let sdk_no_native = std.path.join(tmp.path(), "sdk-no-native")
+    let wheel_no_native = test_build_wheel("demo", "0.2.0", host, false)
+    let gen_no_native = test_stage_generation(host, "0.2.0", [wheel_no_native])
+    let _ = publish_output(sdk_no_native, move gen_no_native) catch {
+        e => { dbg("publish no-native setup failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    match (try stage_package(PackageStageRequest {
+        sdk_dir: sdk_no_native,
+        stage_dir: std.path.join(tmp.path(), "stage-no-native"),
+        host_override: .Some(host.clone()),
+    })) {
+        .Err(p) => assert p.diagnostics[0].code == "missing_native_file"
+        .Ok(_) => { dbg("expected missing_native_file rejection"); assert false }
+    }
+
+    // 5. Missing wheel artifact (only raw non-wheel file recorded).
+    let sdk_no_whl = std.path.join(tmp.path(), "sdk-no-whl")
+    let raw_file = bridge_core.File { path: "native/libdemo.dylib", bytes: std.bytes.of_str("RAW") }
+    let gen_no_whl = test_stage_generation(host, "0.2.0", [raw_file])
+    let _ = publish_output(sdk_no_whl, move gen_no_whl) catch {
+        e => { dbg("publish no-whl setup failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    match (try stage_package(PackageStageRequest {
+        sdk_dir: sdk_no_whl,
+        stage_dir: std.path.join(tmp.path(), "stage-no-whl"),
+        host_override: .Some(host.clone()),
+    })) {
+        .Err(p) => assert p.diagnostics[0].code == "missing_artifact"
+        .Ok(_) => { dbg("expected missing_artifact rejection"); assert false }
+    }
+
+    // 6. Refuses staging directory overlapping the SDK directory.
+    match (try stage_package(PackageStageRequest {
+        sdk_dir: sdk_stale.clone(),
+        stage_dir: std.path.join(sdk_stale, "nested"),
+        host_override: .Some(host.clone()),
+    })) {
+        .Err(p) => assert p.diagnostics[0].code == "unsafe_stage_dir"
+        .Ok(_) => { dbg("expected unsafe_stage_dir rejection"); assert false }
+    }
+
+    // 7. Deleted wheel on disk inside published SDK is rejected before staging.
+    assert (try std.sys.Fs.remove(std.path.join(sdk_stale, wheel.path))) is .Ok(_)
+    match (try stage_package(PackageStageRequest {
+        sdk_dir: sdk_stale,
+        stage_dir: std.path.join(tmp.path(), "stage-missing-disk"),
+        host_override: .Some(host),
+    })) {
+        .Err(p) => assert p.diagnostics[0].code == "missing_file"
+        .Ok(_) => { dbg("expected missing_file rejection"); assert false }
+    }
+}
+
+test "package_stage verify_staged_package detects tampered wheel checksum" {
+    provide { std.sys.Host } {
+        run_package_stage_tamper_test()
+    }
+}
+
+priv fn run_package_stage_tamper_test()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-pkg-tamper-") catch {
+        _ => { dbg("tempdir failed"); assert false; return }
+    }
+    defer { let _ = try tmp.close() }
+
+    let host = Target {
+        os: "darwin", arch: "arm64", cpu: "apple-m1", abi: "mach-o",
+        minimum_os: "15.0", runtime: "libSystem", minimum_runtime: "", backend: "Apple clang 16.0",
+    }
+    let wheel = test_build_wheel("demo", "0.2.0", host, true)
+    let sdk_dir = std.path.join(tmp.path(), "sdk")
+    let gen = test_stage_generation(host, "0.2.0", [wheel])
+    let _ = publish_output(sdk_dir, move gen) catch {
+        e => { dbg("publish failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let stage_dir = std.path.join(tmp.path(), "stage")
+    let staged = stage_package(PackageStageRequest {
+        sdk_dir,
+        stage_dir: stage_dir.clone(),
+        host_override: .Some(host),
+    }) catch {
+        e => { dbg("stage failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let art_path = std.path.join(stage_dir, staged.inventory.artifacts[0].relative_path)
+    assert (try std.sys.write_text(art_path, "CORRUPTED_WHEEL")) is .Ok(_)
+    match (try verify_staged_package(stage_dir)) {
+        .Err(p) => assert p.diagnostics[0].code == "checksum_mismatch"
+        .Ok(_) => { dbg("expected checksum_mismatch rejection"); assert false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// D03: Node npm tarball (.tgz) & Go module staging, relocation & consumer tests
+// ---------------------------------------------------------------------------
+
+priv fn test_consumer_env_without_blood(extra: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let kept: Vec<str> = []
+    if std.sys.Env.var_non_empty("PATH") is .Some(path_env) {
+        for dir in path_env.split(":") {
+            if dir.is_empty() { continue }
+            let blood_bin = std.path.join(dir, "blood")
+            if (try std.sys.Fs.stat(blood_bin)) is .Ok(_) { continue }
+            kept.push(dir.clone())
+        }
+    }
+    let env: Vec<str> = [
+        "LC_ALL=C",
+        "PATH=${std.text.join(kept, ":")}",
+    ]
+    for key in ["HOME", "TMPDIR"] {
+        if std.sys.Env.var_non_empty(key) is .Some(v) {
+            env.push("$key=$v")
+        }
+    }
+    for item in extra {
+        env.push(item.clone())
+    }
+    env
+}
+
+priv fn test_run_with_env(program: str, args: Vec<str>, cwd: str, env: Vec<str>)
+        -> std.sys.BytesOutput needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let cmd = std.sys.command(program)
+    cmd.cwd = cwd.clone()
+    cmd.args = args.clone()
+    cmd.env = .Some(env.clone())
+    run(cmd)?
+}
+
+priv fn test_find_node_include(cwd: str) -> Option<str>
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if std.sys.Env.var_non_empty("NODE_INCLUDE_DIR") is .Some(d) {
+        if (try std.sys.Fs.exists(std.path.join(d, "node_api.h"))) is .Ok(true) {
+            return .Some(d)
+        }
+    }
+    let script = "const p=require('path'); console.log(p.resolve(p.dirname(process.execPath),'..','include','node'));"
+    if (try run_tool("node", ["-e", script], cwd, [])) is .Ok(out)
+            && out.status is .Code { code } && code == 0 {
+        let dir = std.text.from_utf8_lossy(out.stdout).trim()
+        if (try std.sys.Fs.exists(std.path.join(dir, "node_api.h"))) is .Ok(true) {
+            return .Some(dir)
+        }
+    }
+    for cand in ["/usr/include/node", "/usr/local/include/node", "/opt/homebrew/include/node"] {
+        if (try std.sys.Fs.exists(std.path.join(cand, "node_api.h"))) is .Ok(true) {
+            return .Some(cand.clone())
+        }
+    }
+    .None
+}
+
+priv fn test_compile_minimal_napi_addon(work_dir: str, host: Target) -> Vec<u8>
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let .Some(node_inc) = test_find_node_include(work_dir) else {
+        fail stage_io(work_dir, "Could not locate node_api.h for test N-API addon.")
+    }
+    let c_src = r#"#include <node_api.h>
+static napi_value greet_fn(napi_env env, napi_callback_info info) {
+    (void)info;
+    napi_value out;
+    napi_create_string_utf8(env, "hello-from-relocated-addon", NAPI_AUTO_LENGTH, &out);
+    return out;
+}
+static napi_value init(napi_env env, napi_value exports) {
+    napi_value fn;
+    napi_create_function(env, "greet", NAPI_AUTO_LENGTH, greet_fn, NULL, &fn);
+    napi_set_named_property(env, exports, "greet", fn);
+    return exports;
+}
+NAPI_MODULE(NODE_GYP_MODULE_NAME, init)
+"#
+    let c_path = std.path.join(work_dir, "mini_addon.c")
+    let out_path = std.path.join(work_dir, "addon.node")
+    std.sys.write_text(c_path, c_src) catch {
+        std.sys.IoError { .. } => fail stage_io(c_path, "Could not write mini_addon.c")
+    }
+    let args: Vec<str> = ["-std=c11", "-O2", "-fPIC", "-I$node_inc"]
+    if host.os == "darwin" {
+        args.push("-bundle")
+        args.push("-undefined")
+        args.push("dynamic_lookup")
+        args.push("-mmacosx-version-min=15.0")
+    } else {
+        args.push("-shared")
+    }
+    args.push(c_path)
+    args.push("-o")
+    args.push(out_path.clone())
+    let extra_env: Vec<str> = []
+    if std.sys.Env.var_non_empty("SDKROOT") is .Some(sdk) {
+        extra_env.push("SDKROOT=$sdk")
+    }
+    let res = run_tool("clang", args, work_dir, extra_env)?
+    if !(res.status is .Code { code } && code == 0) {
+        let err = std.text.from_utf8_lossy(res.stderr)
+        fail stage_io(out_path, "clang failed building test N-API addon: $err")
+    }
+    std.sys.Fs.read(out_path) catch {
+        std.sys.IoError { .. } => fail stage_io(out_path, "Could not read test addon.node")
+    }
+}
+
+priv fn test_make_generation(lang: str, lib: Library, target: Target, ver: str,
+        rendered_files: Vec<bridge_core.File>, artifact_files: Vec<bridge_core.File>) -> Generation {
+    let hex64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let platform = "${target.os}-${target.arch}"
+    let op = bridge_core.Operation {
+        origin: "demo.greet",
+        params: [],
+        result: "str",
+        dispatch: 1,
+    }
+    let desc = bridge_core.Description {
+        versions: bridge_core.versions(),
+        package: "demo",
+        version: ver.clone(),
+        entries: [bridge_core.Declaration {
+            origin: "demo.greet",
+            kind: .Function,
+            operations: [op],
+        }],
+    }
+    let id = bridge_core.LibraryIdentity {
+        target: platform,
+        api: hex64.clone(),
+        implementation: hex64.clone(),
+        build: hex64.clone(),
+    }
+    let rendered = bridge_core.Rendered {
+        files: rendered_files.clone(),
+        signatures: [bridge_core.Signature {
+            origin: "demo.greet",
+            name: "greet",
+            signature: "greet() -> str",
+            docs: "Greet caller",
+        }],
+        examples: [],
+        deferred: [],
+        formatting: [],
+        preview: "$lang demo preview",
+    }
+    Generation {
+        language: lang.clone(),
+        description: desc,
+        inputs: [Input { package: "demo", path: "demo.blood", hash: "blake3:$hex64" }],
+        rendered,
+        artifact: Artifact {
+            library: lib,
+            target: target.clone(),
+            identity: id,
+            files: artifact_files.clone(),
+        },
+    }
+}
+
+priv fn test_node_rendered_files(pkg_ver: str, platform: str, extra_js: str) -> Vec<bridge_core.File> {
+    let pkg_json = "{\n  \"name\": \"demo\",\n  \"version\": \"$pkg_ver\",\n  \"type\": \"module\",\n  \"main\": \"./dist/index.js\",\n  \"types\": \"./dist/index.d.ts\",\n  \"files\": [\"dist\", \"native\", \"README.md\"]\n}\n"
+    let js = "import { createRequire } from 'node:module';\nimport path from 'node:path';\nimport { fileURLToPath } from 'node:url';\nconst __dirname = path.dirname(fileURLToPath(import.meta.url));\nconst require = createRequire(import.meta.url);\nconst addon = require(path.join(__dirname, '..', 'native', '$platform', 'addon.node'));\nexport function greet() { return addon.greet(); }\n$extra_js"
+    [
+        bridge_core.File { path: "README.md", bytes: std.bytes.of_str("# demo\n") },
+        bridge_core.File { path: "dist/index.d.ts", bytes: std.bytes.of_str("export function greet(): string;\n") },
+        bridge_core.File { path: "dist/index.js", bytes: std.bytes.of_str(js) },
+        bridge_core.File { path: "package.json", bytes: std.bytes.of_str(pkg_json) },
+    ]
+}
+
+priv fn test_go_rendered_files(mod_path: str, extra_go: str) -> Vec<bridge_core.File> {
+    let go_mod = "module $mod_path\n\ngo 1.26\n"
+    let abi_h = "#ifndef BRIDGE_ABI_H\n#define BRIDGE_ABI_H\n#include <stdint.h>\n#endif\n"
+    let abi_go = "package bridgeabi\n\n/*\n#include \"bridge_abi.h\"\n*/\nimport \"C\"\n"
+    let demo_go = "package demo\n\nfunc Version() string { return \"0.2.0\" }\n$extra_go"
+    [
+        bridge_core.File { path: "README.md", bytes: std.bytes.of_str("# demo Go SDK\n") },
+        bridge_core.File { path: "demo.go", bytes: std.bytes.of_str(demo_go) },
+        bridge_core.File { path: "go.mod", bytes: std.bytes.of_str(go_mod) },
+        bridge_core.File { path: "internal/bridgeabi/abi.go", bytes: std.bytes.of_str(abi_go) },
+        bridge_core.File { path: "internal/bridgeabi/bridge_abi.h", bytes: std.bytes.of_str(abi_h) },
+    ]
+}
+
+priv fn test_copy_tree(src: str, dst: str) needs { std.sys.Fs } fails { bridge_core.Problem } {
+    std.sys.Fs.make_dir_all(dst) catch {
+        std.sys.IoError { .. } => fail stage_io(dst, "Could not create relocation dir '$dst'.")
+    }
+    let entries = std.sys.Fs.list(src) catch {
+        std.sys.IoError { .. } => fail stage_io(src, "Could not list '$src'.")
+    }
+    for e in entries {
+        let s = std.path.join(src, e.name)
+        let d = std.path.join(dst, e.name)
+        let st = std.sys.Fs.lstat(s) catch {
+            std.sys.IoError { .. } => fail stage_io(s, "Could not stat '$s'.")
+        }
+        if st.kind is .Dir {
+            test_copy_tree(s, d)?
+        } else if st.kind is .File {
+            let bytes = std.sys.Fs.read(s) catch {
+                std.sys.IoError { .. } => fail stage_io(s, "Could not read '$s'.")
+            }
+            std.sys.Fs.write(d, bytes) catch {
+                std.sys.IoError { .. } => fail stage_io(d, "Could not write '$d'.")
+            }
+        }
+    }
+}
+
+test "package_stage stages node npm tarball deterministically and runs relocated consumer offline without blood" {
+    provide { std.sys.Host } {
+        run_package_stage_node_relocation_test()
+    }
+}
+
+priv fn run_package_stage_node_relocation_test()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-node-stage-") catch {
+        _ => { dbg("tempdir failed"); assert false; return }
+    }
+    defer { let _ = try tmp.close() }
+
+    let host = host_target(tmp.path()) catch {
+        e => { dbg("host_target failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let platform = "${host.os}-${host.arch}"
+    let producer_dir = std.path.join(tmp.path(), "producer-workspace")
+    let build_dir = std.path.join(producer_dir, "addon-build")
+    assert (try std.sys.Fs.make_dir_all(build_dir)) is .Ok(_)
+
+    let addon_bytes = test_compile_minimal_napi_addon(build_dir, host) catch {
+        e => { dbg("compile addon failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let sdk_dir = std.path.join(producer_dir, "node-sdk")
+    let gen = test_make_generation(
+        "node", .Static, host, "0.2.0",
+        test_node_rendered_files("0.2.0", platform, ""),
+        [bridge_core.File { path: "native/$platform/addon.node", bytes: addon_bytes }],
+    )
+    let _ = publish_output(sdk_dir, move gen) catch {
+        e => { dbg("publish node sdk failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+
+    let stage_1 = std.path.join(tmp.path(), "stage-node-1")
+    let staged_1 = stage_package(PackageStageRequest {
+        sdk_dir: sdk_dir.clone(),
+        stage_dir: stage_1.clone(),
+        forbidden_paths: [producer_dir.clone()],
+    }) catch {
+        e => { dbg("stage node 1 failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let stage_2 = std.path.join(tmp.path(), "stage-node-2")
+    let staged_2 = stage_package(PackageStageRequest {
+        sdk_dir: sdk_dir.clone(),
+        stage_dir: stage_2.clone(),
+        forbidden_paths: [producer_dir.clone()],
+    }) catch {
+        e => { dbg("stage node 2 failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+
+    assert staged_1.inventory == staged_2.inventory
+    assert staged_1.inventory_json == staged_2.inventory_json
+    assert staged_1.inventory.target == "node"
+    assert staged_1.inventory.version == "0.2.0"
+    assert staged_1.inventory.artifacts.len() == 1
+    assert staged_1.inventory.artifacts[0].relative_path == "artifacts/demo-0.2.0.tgz"
+    assert (try verify_staged_package(stage_1)) is .Ok(_)
+
+    // Relocate ONLY the staged directory, then delete the producer workspace completely.
+    let relocated = std.path.join(tmp.path(), "relocated-node-stage")
+    assert (try test_copy_tree(stage_1, relocated)) is .Ok(_)
+    assert (try std.sys.Fs.remove_tree(producer_dir)) is .Ok(_)
+    assert (try verify_staged_package(relocated)) is .Ok(_)
+
+    let tgz_path = std.path.join(relocated, staged_1.inventory.artifacts[0].relative_path)
+    let consumer_dir = std.path.join(tmp.path(), "node-consumer")
+    let npm_cache = std.path.join(tmp.path(), "consumer-npm-cache")
+    assert (try std.sys.Fs.make_dir_all(consumer_dir)) is .Ok(_)
+    assert (try std.sys.Fs.make_dir_all(npm_cache)) is .Ok(_)
+    assert (try std.sys.write_text(
+        std.path.join(consumer_dir, "package.json"),
+        "{\"name\":\"consumer\",\"private\":true,\"type\":\"module\"}\n",
+    )) is .Ok(_)
+
+    let env = test_consumer_env_without_blood([])
+    let install_res = test_run_with_env(
+        "npm",
+        ["install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund", "--cache", npm_cache, tgz_path],
+        consumer_dir,
+        env,
+    ) catch {
+        e => { dbg("npm install failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    if !(install_res.status is .Code { code } && code == 0) {
+        dbg("npm install stderr: ${std.text.from_utf8_lossy(install_res.stderr)}")
+        assert false
+        return
+    }
+
+    let script = "import assert from 'node:assert/strict'; import fs from 'node:fs'; import path from 'node:path'; import { greet } from 'demo'; for (const d of (process.env.PATH || '').split(':').filter(Boolean)) { assert.equal(fs.existsSync(path.join(d, 'blood')), false, 'blood must not be on PATH'); } assert.equal(greet(), 'hello-from-relocated-addon');"
+    let run_res = test_run_with_env(
+        "node",
+        ["--input-type=module", "-e", script],
+        consumer_dir,
+        env,
+    ) catch {
+        e => { dbg("node consumer run failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    if !(run_res.status is .Code { code } && code == 0) {
+        dbg("node consumer stderr: ${std.text.from_utf8_lossy(run_res.stderr)}")
+        assert false
+    }
+}
+
+test "package_stage rejects invalid node packages, missing addon.node and producer path leaks" {
+    provide { std.sys.Host } {
+        run_package_stage_node_rejection_tests()
+    }
+}
+
+priv fn run_package_stage_node_rejection_tests()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-node-reject-") catch {
+        _ => { dbg("tempdir failed"); assert false; return }
+    }
+    defer { let _ = try tmp.close() }
+
+    let host = Target {
+        os: "darwin", arch: "arm64", cpu: "apple-m1", abi: "mach-o",
+        minimum_os: "15.0", runtime: "libSystem", minimum_runtime: "", backend: "Apple clang 16.0",
+    }
+    let platform = "${host.os}-${host.arch}"
+
+    // 1. package.json version disagrees with staged inventory version.
+    let sdk_ver = std.path.join(tmp.path(), "sdk-node-ver")
+    let gen_ver = test_make_generation(
+        "node", .Static, host, "0.2.0",
+        test_node_rendered_files("9.9.9", platform, ""),
+        [bridge_core.File { path: "native/$platform/addon.node", bytes: std.bytes.of_str("MOCK_ADDON") }],
+    )
+    assert (try publish_output(sdk_ver, move gen_ver)) is .Ok(_)
+    match (try stage_package(PackageStageRequest {
+        sdk_dir: sdk_ver,
+        stage_dir: std.path.join(tmp.path(), "stage-node-ver"),
+        host_override: .Some(host.clone()),
+    })) {
+        .Err(p) => assert p.diagnostics[0].code == "version_mismatch"
+        .Ok(_) => { dbg("expected version_mismatch for node"); assert false }
+    }
+
+    // 2. Missing addon.node in published Node SDK.
+    let sdk_no_addon = std.path.join(tmp.path(), "sdk-node-no-addon")
+    let gen_no_addon = test_make_generation(
+        "node", .Static, host, "0.2.0",
+        test_node_rendered_files("0.2.0", platform, ""),
+        [bridge_core.File { path: "native/$platform/other.txt", bytes: std.bytes.of_str("NOT_ADDON") }],
+    )
+    assert (try publish_output(sdk_no_addon, move gen_no_addon)) is .Ok(_)
+    match (try stage_package(PackageStageRequest {
+        sdk_dir: sdk_no_addon,
+        stage_dir: std.path.join(tmp.path(), "stage-node-no-addon"),
+        host_override: .Some(host.clone()),
+    })) {
+        .Err(p) => assert p.diagnostics[0].code == "missing_native_file"
+        .Ok(_) => { dbg("expected missing_native_file for node sdk"); assert false }
+    }
+
+    // 3. Pre-packed .tgz missing addon.node inside tarball.
+    let bad_src = std.path.join(tmp.path(), "bad-tgz-src")
+    let bad_pkg = std.path.join(bad_src, "package")
+    assert (try std.sys.Fs.make_dir_all(bad_pkg)) is .Ok(_)
+    assert (try std.sys.write_text(
+        std.path.join(bad_pkg, "package.json"),
+        "{\"name\":\"demo\",\"version\":\"0.2.0\"}\n",
+    )) is .Ok(_)
+    let bad_tgz_path = std.path.join(tmp.path(), "demo-0.2.0.tgz")
+    let tar_res = run_tool("tar", ["-czf", bad_tgz_path.clone(), "-C", bad_src, "package"], tmp.path(), []) catch {
+        e => { dbg("tar build failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    assert tar_res.status is .Code { code } && code == 0
+    let bad_tgz_bytes = std.sys.Fs.read(bad_tgz_path) catch {
+        _ => { dbg("read bad tgz failed"); assert false; return }
+    }
+    let sdk_bad_tgz = std.path.join(tmp.path(), "sdk-node-bad-tgz")
+    let gen_bad_tgz = test_make_generation(
+        "node", .Static, host, "0.2.0",
+        test_node_rendered_files("0.2.0", platform, ""),
+        [bridge_core.File { path: "demo-0.2.0.tgz", bytes: bad_tgz_bytes }],
+    )
+    assert (try publish_output(sdk_bad_tgz, move gen_bad_tgz)) is .Ok(_)
+    match (try stage_package(PackageStageRequest {
+        sdk_dir: sdk_bad_tgz,
+        stage_dir: std.path.join(tmp.path(), "stage-node-bad-tgz"),
+        host_override: .Some(host.clone()),
+    })) {
+        .Err(p) => assert p.diagnostics[0].code == "missing_native_file"
+        .Ok(_) => { dbg("expected missing_native_file inside tgz"); assert false }
+    }
+
+    // 4. Node SDK file references the build/producer directory.
+    let leak_dir = std.path.join(tmp.path(), "producer-leak-node")
+    let sdk_leak = std.path.join(leak_dir, "node-sdk")
+    let gen_leak = test_make_generation(
+        "node", .Static, host, "0.2.0",
+        test_node_rendered_files("0.2.0", platform, "// leaked: $leak_dir\n"),
+        [bridge_core.File { path: "native/$platform/addon.node", bytes: std.bytes.of_str("MOCK_ADDON") }],
+    )
+    assert (try publish_output(sdk_leak, move gen_leak)) is .Ok(_)
+    match (try stage_package(PackageStageRequest {
+        sdk_dir: sdk_leak,
+        stage_dir: std.path.join(tmp.path(), "stage-node-leak"),
+        host_override: .Some(host),
+        forbidden_paths: [leak_dir],
+    })) {
+        .Err(p) => assert p.diagnostics[0].code == "producer_path_reference"
+        .Ok(_) => { dbg("expected producer_path_reference for node"); assert false }
+    }
+}
+
+test "package_stage stages go module deterministically, verifies relocation and rejects invalid modules" {
+    provide { std.sys.Host } {
+        run_package_stage_go_tests()
+    }
+}
+
+priv fn run_package_stage_go_tests()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-go-stage-") catch {
+        _ => { dbg("tempdir failed"); assert false; return }
+    }
+    defer { let _ = try tmp.close() }
+
+    let host = Target {
+        os: "darwin", arch: "arm64", cpu: "apple-m1", abi: "mach-o",
+        minimum_os: "15.0", runtime: "libSystem", minimum_runtime: "", backend: "Apple clang 16.0",
+    }
+    let platform = "${host.os}-${host.arch}"
+    let producer_dir = std.path.join(tmp.path(), "producer-go")
+    let sdk_dir = std.path.join(producer_dir, "go-sdk")
+    let lib_path = "internal/bridgeabi/native/$platform/libbridge.a"
+    let ar_bytes = std.bytes.of_str("!<arch>\nMOCK_STATIC_ARCHIVE_BYTES")
+    let gen = test_make_generation(
+        "go", .Static, host, "0.2.0",
+        test_go_rendered_files("example.com/demo", ""),
+        [bridge_core.File { path: lib_path.clone(), bytes: ar_bytes.clone() }],
+    )
+    assert (try publish_output(sdk_dir, move gen)) is .Ok(_)
+
+    let stage_1 = std.path.join(tmp.path(), "stage-go-1")
+    let staged_1 = stage_package(PackageStageRequest {
+        sdk_dir: sdk_dir.clone(),
+        stage_dir: stage_1.clone(),
+        host_override: .Some(host.clone()),
+        forbidden_paths: [producer_dir.clone()],
+    }) catch {
+        e => { dbg("stage go 1 failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let stage_2 = std.path.join(tmp.path(), "stage-go-2")
+    let staged_2 = stage_package(PackageStageRequest {
+        sdk_dir: sdk_dir.clone(),
+        stage_dir: stage_2.clone(),
+        host_override: .Some(host.clone()),
+        forbidden_paths: [producer_dir.clone()],
+    }) catch {
+        e => { dbg("stage go 2 failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+
+    assert staged_1.inventory == staged_2.inventory
+    assert staged_1.inventory_json == staged_2.inventory_json
+    assert staged_1.inventory.target == "go"
+    assert staged_1.inventory.version == "0.2.0"
+    assert staged_1.inventory.artifacts.len() == 6
+
+    // Relocate staged Go module outside producer directory, delete producer, and re-verify.
+    let relocated = std.path.join(tmp.path(), "relocated-go-stage")
+    assert (try test_copy_tree(stage_1, relocated)) is .Ok(_)
+    assert (try std.sys.Fs.remove_tree(producer_dir)) is .Ok(_)
+    let verified = verify_staged_package(relocated) catch {
+        e => { dbg("verify relocated go failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    assert verified == staged_1.inventory
+
+    // Reject missing libbridge.a archive.
+    let sdk_no_lib = std.path.join(tmp.path(), "sdk-go-no-lib")
+    let gen_no_lib = test_make_generation(
+        "go", .Static, host, "0.2.0",
+        test_go_rendered_files("example.com/demo", ""),
+        [bridge_core.File { path: "internal/bridgeabi/native/$platform/other.txt", bytes: std.bytes.of_str("NO_LIB") }],
+    )
+    assert (try publish_output(sdk_no_lib, move gen_no_lib)) is .Ok(_)
+    match (try stage_package(PackageStageRequest {
+        sdk_dir: sdk_no_lib,
+        stage_dir: std.path.join(tmp.path(), "stage-go-no-lib"),
+        host_override: .Some(host.clone()),
+    })) {
+        .Err(p) => assert p.diagnostics[0].code == "missing_native_file"
+        .Ok(_) => { dbg("expected missing_native_file for go"); assert false }
+    }
+
+    // Reject missing go.mod.
+    let sdk_no_mod = std.path.join(tmp.path(), "sdk-go-no-mod")
+    let gen_no_mod = test_make_generation(
+        "go", .Static, host, "0.2.0",
+        [bridge_core.File { path: "demo.go", bytes: std.bytes.of_str("package demo\n") }],
+        [bridge_core.File { path: lib_path.clone(), bytes: ar_bytes.clone() }],
+    )
+    assert (try publish_output(sdk_no_mod, move gen_no_mod)) is .Ok(_)
+    match (try stage_package(PackageStageRequest {
+        sdk_dir: sdk_no_mod,
+        stage_dir: std.path.join(tmp.path(), "stage-go-no-mod"),
+        host_override: .Some(host.clone()),
+    })) {
+        .Err(p) => assert p.diagnostics[0].code == "missing_go_mod"
+        .Ok(_) => { dbg("expected missing_go_mod for go"); assert false }
+    }
+
+    // Reject go.mod major version mismatch (v2 module path with 0.2.0 version).
+    let sdk_bad_ver = std.path.join(tmp.path(), "sdk-go-bad-ver")
+    let gen_bad_ver = test_make_generation(
+        "go", .Static, host, "0.2.0",
+        test_go_rendered_files("example.com/demo/v2", ""),
+        [bridge_core.File { path: lib_path.clone(), bytes: ar_bytes.clone() }],
+    )
+    assert (try publish_output(sdk_bad_ver, move gen_bad_ver)) is .Ok(_)
+    match (try stage_package(PackageStageRequest {
+        sdk_dir: sdk_bad_ver,
+        stage_dir: std.path.join(tmp.path(), "stage-go-bad-ver"),
+        host_override: .Some(host.clone()),
+    })) {
+        .Err(p) => assert p.diagnostics[0].code == "version_mismatch"
+        .Ok(_) => { dbg("expected version_mismatch for go.mod"); assert false }
+    }
+
+    // Reject Go file referencing build/producer directory.
+    let leak_dir = std.path.join(tmp.path(), "producer-leak-go")
+    let sdk_leak = std.path.join(leak_dir, "go-sdk")
+    let gen_leak = test_make_generation(
+        "go", .Static, host, "0.2.0",
+        test_go_rendered_files("example.com/demo", "// leaked: $leak_dir\n"),
+        [bridge_core.File { path: lib_path, bytes: ar_bytes }],
+    )
+    assert (try publish_output(sdk_leak, move gen_leak)) is .Ok(_)
+    match (try stage_package(PackageStageRequest {
+        sdk_dir: sdk_leak,
+        stage_dir: std.path.join(tmp.path(), "stage-go-leak"),
+        host_override: .Some(host),
+        forbidden_paths: [leak_dir],
+    })) {
+        .Err(p) => assert p.diagnostics[0].code == "producer_path_reference"
+        .Ok(_) => { dbg("expected producer_path_reference for go"); assert false }
+    }
+}
+
+priv fn test_build_zip_with_modes(entries: Vec<(str, Vec<u8>, u32)>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let records: Vec<(str, u32, u32, u32, u32)> = []
+    for e in entries {
+        let offset = out.len().to_u32()
+        let crc = std.hash.crc32(e.1.view_of())
+        let size = e.1.len().to_u32()
+        let name = std.bytes.of_str(e.0)
+        out.push_u32_le(0x04034b50)
+        out.push_u16_le(20)
+        out.push_u16_le(0x0800)
+        out.push_u16_le(0)
+        out.push_u16_le(0)
+        out.push_u16_le(0x0021)
+        out.push_u32_le(crc)
+        out.push_u32_le(size)
+        out.push_u32_le(size)
+        out.push_u16_le(name.len().to_u16())
+        out.push_u16_le(0)
+        out.push_bytes(name.view_of())
+        out.push_bytes(e.1.view_of())
+        records.push((e.0.clone(), crc, size, offset, e.2))
+    }
+    let cd_offset = out.len().to_u32()
+    for r in records {
+        let name = std.bytes.of_str(r.0)
+        out.push_u32_le(0x02014b50)
+        out.push_u16_le(0x0314)
+        out.push_u16_le(20)
+        out.push_u16_le(0x0800)
+        out.push_u16_le(0)
+        out.push_u16_le(0)
+        out.push_u16_le(0x0021)
+        out.push_u32_le(r.1)
+        out.push_u32_le(r.2)
+        out.push_u32_le(r.2)
+        out.push_u16_le(name.len().to_u16())
+        out.push_u16_le(0)
+        out.push_u16_le(0)
+        out.push_u16_le(0)
+        out.push_u16_le(0)
+        out.push_u32_le(r.4)
+        out.push_u32_le(r.3)
+        out.push_bytes(name.view_of())
+    }
+    let cd_size = out.len().to_u32() - cd_offset
+    let count = records.len().to_u16()
+    out.push_u32_le(0x06054b50)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u16_le(count)
+    out.push_u16_le(count)
+    out.push_u32_le(cd_size)
+    out.push_u32_le(cd_offset)
+    out.push_u16_le(0)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "package_stage enforces wheel zip, tarball, symlink, atomic swap, forbidden path, and inventory checks" {
+    provide { std.sys.Host } {
+        run_package_stage_security_tests()
+    }
+}
+
+priv fn run_package_stage_security_tests()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-stage-sec-") catch {
+        _ => { dbg("tempdir failed"); assert false; return }
+    }
+    defer { let _ = try tmp.close() }
+
+    let host = Target {
+        os: "darwin", arch: "arm64", cpu: "apple-m1", abi: "mach-o",
+        minimum_os: "15.0", runtime: "libSystem", minimum_runtime: "", backend: "Apple clang 16.0",
+    }
+    let tag = test_wheel_tag(host)
+    let whl_name = "demo-0.1.0-py3-none-$tag.whl"
+
+    // 1. Reject wheel ZIP with symlink mode bits.
+    let sym_zip = test_build_zip_with_modes([
+        ("demo/__init__.py", std.bytes.of_str("x = 1\n"), 0o120777 << 16),
+        ("demo-0.1.0.dist-info/METADATA", std.bytes.of_str("Name: demo\n"), 0o100644 << 16),
+        ("demo-0.1.0.dist-info/WHEEL", std.bytes.of_str("Tag: py3-none-$tag\n"), 0o100644 << 16),
+        ("demo-0.1.0.dist-info/RECORD", std.bytes.of_str("demo-0.1.0.dist-info/RECORD,,\n"), 0o100644 << 16),
+        ("demo/_native/libdemo.dylib", std.bytes.of_str("MOCK"), 0o100644 << 16),
+    ])
+    let sdk_sym = std.path.join(tmp.path(), "sdk-whl-sym")
+    assert (try publish_output(sdk_sym, test_stage_generation(host, "0.1.0", [
+        bridge_core.File { path: whl_name.clone(), bytes: sym_zip },
+    ]))) is .Ok(_)
+    match (try stage_package(PackageStageRequest {
+        sdk_dir: sdk_sym,
+        stage_dir: std.path.join(tmp.path(), "stage-whl-sym"),
+        host_override: .Some(host.clone()),
+    })) {
+        .Err(p) => assert p.diagnostics[0].code == "invalid_wheel"
+        .Ok(_) => { dbg("expected invalid_wheel for zip symlink"); assert false }
+    }
+
+    // 2. Reject wheel ZIP with traversal entry path.
+    let trav_zip = test_build_zip_with_modes([
+        ("../evil.py", std.bytes.of_str("x = 1\n"), 0o100644 << 16),
+        ("demo-0.1.0.dist-info/METADATA", std.bytes.of_str("Name: demo\n"), 0o100644 << 16),
+        ("demo-0.1.0.dist-info/WHEEL", std.bytes.of_str("Tag: py3-none-$tag\n"), 0o100644 << 16),
+        ("demo-0.1.0.dist-info/RECORD", std.bytes.of_str("demo-0.1.0.dist-info/RECORD,,\n"), 0o100644 << 16),
+        ("demo/_native/libdemo.dylib", std.bytes.of_str("MOCK"), 0o100644 << 16),
+    ])
+    let sdk_trav = std.path.join(tmp.path(), "sdk-whl-trav")
+    assert (try publish_output(sdk_trav, test_stage_generation(host, "0.1.0", [
+        bridge_core.File { path: whl_name.clone(), bytes: trav_zip },
+    ]))) is .Ok(_)
+    match (try stage_package(PackageStageRequest {
+        sdk_dir: sdk_trav,
+        stage_dir: std.path.join(tmp.path(), "stage-whl-trav"),
+        host_override: .Some(host.clone()),
+    })) {
+        .Err(p) => assert p.diagnostics[0].code == "invalid_wheel"
+        .Ok(_) => { dbg("expected invalid_wheel for zip traversal"); assert false }
+    }
+
+    // 3. Reject wheel containing producer path leakage.
+    let leak_dir = std.path.join(tmp.path(), "py-producer-leak")
+    let leak_zip = test_build_zip_with_modes([
+        ("demo/__init__.py", std.bytes.of_str("# $leak_dir\n"), 0o100644 << 16),
+        ("demo-0.1.0.dist-info/METADATA", std.bytes.of_str("Name: demo\n"), 0o100644 << 16),
+        ("demo-0.1.0.dist-info/WHEEL", std.bytes.of_str("Tag: py3-none-$tag\n"), 0o100644 << 16),
+        ("demo-0.1.0.dist-info/RECORD", std.bytes.of_str("demo-0.1.0.dist-info/RECORD,,\n"), 0o100644 << 16),
+        ("demo/_native/libdemo.dylib", std.bytes.of_str("MOCK"), 0o100644 << 16),
+    ])
+    let sdk_py_leak = std.path.join(leak_dir, "sdk")
+    assert (try publish_output(sdk_py_leak, test_stage_generation(host, "0.1.0", [
+        bridge_core.File { path: whl_name.clone(), bytes: leak_zip },
+    ]))) is .Ok(_)
+    match (try stage_package(PackageStageRequest {
+        sdk_dir: sdk_py_leak,
+        stage_dir: std.path.join(tmp.path(), "stage-whl-leak"),
+        host_override: .Some(host.clone()),
+        forbidden_paths: [leak_dir],
+    })) {
+        .Err(p) => assert p.diagnostics[0].code == "producer_path_reference"
+        .Ok(_) => { dbg("expected producer_path_reference for wheel"); assert false }
+    }
+
+    // 4. Atomic staging replaces old versioned artifacts cleanly.
+    let stage_swap = std.path.join(tmp.path(), "stage-swap")
+    let sdk_v1 = std.path.join(tmp.path(), "sdk-v1")
+    let sdk_v2 = std.path.join(tmp.path(), "sdk-v2")
+    assert (try publish_output(sdk_v1, test_stage_generation(host, "0.1.0", [test_build_wheel("demo", "0.1.0", host, true)]))) is .Ok(_)
+    assert (try publish_output(sdk_v2, test_stage_generation(host, "0.2.0", [test_build_wheel("demo", "0.2.0", host, true)]))) is .Ok(_)
+    let s1 = stage_package(PackageStageRequest {
+        sdk_dir: sdk_v1,
+        stage_dir: stage_swap.clone(),
+        host_override: .Some(host.clone()),
+    }) catch { _ => { assert false; return } }
+    let old_art = std.path.join(stage_swap, s1.inventory.artifacts[0].relative_path)
+    assert (try std.sys.Fs.lstat(old_art)) is .Ok(_)
+
+    let s2 = stage_package(PackageStageRequest {
+        sdk_dir: sdk_v2,
+        stage_dir: stage_swap.clone(),
+        host_override: .Some(host.clone()),
+        forbidden_paths: ["out"],
+    }) catch { _ => { assert false; return } }
+    assert s2.inventory.version == "0.2.0"
+    assert (try std.sys.Fs.lstat(old_art)) is .Err(_)
+
+    // 5. Reject symlinked artifact or symlinked parent directory during verify_staged_package.
+    let art_full = std.path.join(stage_swap, s2.inventory.artifacts[0].relative_path)
+    let target_copy = std.path.join(tmp.path(), "outside.whl")
+    assert (try std.sys.Fs.copy_file(art_full, target_copy)) is .Ok(_)
+    assert (try std.sys.Fs.remove(art_full)) is .Ok(_)
+    assert (try std.sys.Fs.symlink(target_copy, art_full)) is .Ok(_)
+    match (try verify_staged_package(stage_swap)) {
+        .Err(p) => assert p.diagnostics[0].code == "invalid_package_inventory"
+        .Ok(_) => { dbg("expected invalid_package_inventory for symlink artifact"); assert false }
+    }
+
+    // 6. Reject inventory with inconsistent platform/os/arch or duplicate relative_path.
+    let bad_inv_dir = std.path.join(tmp.path(), "stage-bad-inv")
+    assert (try std.sys.Fs.make_dir_all(bad_inv_dir)) is .Ok(_)
+    let bad_inv = s2.inventory.clone()
+    bad_inv.platform = "linux-arm64"
+    assert (try std.sys.write_text(std.path.join(bad_inv_dir, PACKAGE_INVENTORY_FILE), std.json.encode(bad_inv))) is .Ok(_)
+    match (try verify_staged_package(bad_inv_dir)) {
+        .Err(p) => assert p.diagnostics[0].code == "invalid_package_inventory"
+        .Ok(_) => { dbg("expected invalid_package_inventory for mismatched platform"); assert false }
+    }
+    let dup_inv = s2.inventory.clone()
+    dup_inv.artifacts.push(dup_inv.artifacts[0].clone())
+    assert (try std.sys.write_text(std.path.join(bad_inv_dir, PACKAGE_INVENTORY_FILE), std.json.encode(dup_inv))) is .Ok(_)
+    match (try verify_staged_package(bad_inv_dir)) {
+        .Err(p) => assert p.diagnostics[0].code == "invalid_package_inventory"
+        .Ok(_) => { dbg("expected invalid_package_inventory for duplicate artifact path"); assert false }
+    }
+
+    // 7. Short relative forbidden path like "out" does not trigger false positives.
+    let platform = "${host.os}-${host.arch}"
+    let go_sdk = std.path.join(tmp.path(), "sdk-go-short-forbid")
+    let go_gen = test_make_generation(
+        "go", .Static, host, "0.2.0",
+        test_go_rendered_files("example.com/demo", "// helper output comment\n"),
+        [bridge_core.File { path: "internal/bridgeabi/native/$platform/libbridge.a", bytes: std.bytes.of_str("!<arch>\nMOCK") }],
+    )
+    assert (try publish_output(go_sdk, move go_gen)) is .Ok(_)
+    assert (try stage_package(PackageStageRequest {
+        sdk_dir: go_sdk,
+        stage_dir: std.path.join(tmp.path(), "stage-go-short-forbid"),
+        host_override: .Some(host.clone()),
+        forbidden_paths: ["out"],
+    })) is .Ok(_)
+
+    // 8. Reject Node tarball containing a symlink entry before extraction.
+    let tar_src = std.path.join(tmp.path(), "bad-tar-src")
+    let tar_pkg = std.path.join(tar_src, "package")
+    assert (try std.sys.Fs.make_dir_all(tar_pkg)) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(tar_pkg, "package.json"), "{\"name\":\"demo\",\"version\":\"0.2.0\"}\n")) is .Ok(_)
+    assert (try std.sys.Fs.symlink("/etc/hosts", std.path.join(tar_pkg, "evil_link"))) is .Ok(_)
+    let bad_tgz = std.path.join(tmp.path(), "bad-node.tgz")
+    let tar_res = run_tool("tar", ["-czf", bad_tgz.clone(), "-C", tar_src, "package"], tmp.path(), []) catch {
+        _ => { assert false; return }
+    }
+    assert tar_res.status is .Code { code } && code == 0
+    let bad_tgz_bytes = std.sys.Fs.read(bad_tgz) catch { _ => { assert false; return } }
+    let node_sdk = std.path.join(tmp.path(), "sdk-node-bad-tgz")
+    let node_gen = test_make_generation(
+        "node", .Static, host, "0.2.0",
+        test_node_rendered_files("0.2.0", platform, ""),
+        [bridge_core.File { path: "demo-0.2.0.tgz", bytes: bad_tgz_bytes }],
+    )
+    assert (try publish_output(node_sdk, move node_gen)) is .Ok(_)
+    match (try stage_package(PackageStageRequest {
+        sdk_dir: node_sdk,
+        stage_dir: std.path.join(tmp.path(), "stage-node-bad-tgz"),
+        host_override: .Some(host),
+    })) {
+        .Err(p) => assert p.diagnostics[0].code == "invalid_node_tarball"
+        .Ok(_) => { dbg("expected invalid_node_tarball for symlink in tgz"); assert false }
+    }
+}

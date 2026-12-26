@@ -1,0 +1,605 @@
+namespace bridge_build
+
+// ---------------------------------------------------------------------------
+// D01: External C consumer contract test for Bridge native ABI v1
+// Pins struct layouts (sizeof, alignment, field offsets), command tags,
+// status codes, wrong-library refusal, inline vs heap overflow replies,
+// and frame release + client close after error.
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct ContractOps {
+    add_op: u32
+    quick_op: u32
+    open_op: u32
+    echo_op: u32
+    fail_op: u32
+}
+
+priv fn contract_demo_blood() -> str {
+    r#"namespace contract_demo
+
+pub struct VaultState {
+    pub seed: i64
+}
+
+pub struct VaultError {
+    pub code: i64
+    pub detail: str
+}
+
+@derive(bridge_core.Api)
+pub fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+@derive(bridge_core.QuickApi)
+pub fn quick_double(x: i64) -> i64 {
+    x * 2
+}
+
+pub fn open_vault(seed: i64) -> VaultState {
+    VaultState { seed }
+}
+
+pub fn close_vault(move state: VaultState) {
+    let _ = state.seed
+}
+
+@derive(bridge_core.Api)
+@bridge_core.Api(open: "contract_demo.open_vault", layer: "contract_demo.VaultLayer", close: "contract_demo.close_vault")
+pub service Vault {
+    fn echo(text: str) -> str
+    fn fail_with(code: i64, detail: str) -> i64 fails { VaultError }
+}
+
+pub layer VaultLayer(state: view VaultState): Vault {
+    fn echo(text: str) -> str {
+        let out = "echo:"
+        out.push(text)
+        out
+    }
+
+    fn fail_with(code: i64, detail: str) -> i64 fails { VaultError } {
+        if code != 0 {
+            fail VaultError { code, detail: detail.clone() }
+        }
+        state.seed + 42
+    }
+}
+"#
+}
+
+priv fn copy_bridge_core_sources(dest_dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dest_dir)?
+    let entries = std.sys.Fs.list("pkg/bridge-core")?
+    for entry in entries {
+        if !entry.name.ends_with(".blood") || entry.name.ends_with("_tests.blood") { continue }
+        let src_path = std.path.join("pkg/bridge-core", entry.name)
+        let dst_path = std.path.join(dest_dir, entry.name)
+        let bytes = std.sys.Fs.read(src_path)?
+        std.sys.Fs.write(dst_path, bytes)?
+    }
+}
+
+priv fn stage_contract_workspace(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ws = "Workspace { members: [\"pkg/bridge-core\", \"pkg/contract-demo\"] }\n"
+    std.sys.write_text(std.path.join(root, "workspace.blood"), ws)?
+    copy_bridge_core_sources(std.path.join(root, "pkg/bridge-core"))?
+
+    let demo_dir = std.path.join(root, "pkg/contract-demo")
+    std.sys.Fs.make_dir_all(demo_dir)?
+    let demo_pkg = "Package {\n    name: \"contract_demo\"\n    deps: [Dep { name: \"bridge_core\" }]\n}\n"
+    std.sys.write_text(std.path.join(demo_dir, "package.blood"), demo_pkg)?
+    std.sys.write_text(std.path.join(demo_dir, "contract_demo.blood"), contract_demo_blood())?
+}
+
+priv fn c_contract_preamble(id: bridge_core.LibraryIdentity) -> str {
+    """
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "bridge.h"
+
+/* Pin v1 ABI struct sizes, alignment, and every field offset + width. */
+_Static_assert(sizeof(bridge_request_v1) == 96, "request size");
+_Static_assert(_Alignof(bridge_request_v1) == 8, "request align");
+_Static_assert(offsetof(bridge_request_v1, version) == 0, "req.version");
+_Static_assert(offsetof(bridge_request_v1, selector) == 4, "req.selector");
+_Static_assert(offsetof(bridge_request_v1, operation) == 8, "req.operation");
+_Static_assert(offsetof(bridge_request_v1, kind) == 12, "req.kind");
+_Static_assert(offsetof(bridge_request_v1, owner) == 16, "req.owner");
+_Static_assert(offsetof(bridge_request_v1, handle) == 24, "req.handle");
+_Static_assert(offsetof(bridge_request_v1, input) == 32, "req.input");
+_Static_assert(offsetof(bridge_request_v1, input_size) == 40, "req.input_size");
+_Static_assert(offsetof(bridge_request_v1, capacity) == 44, "req.capacity");
+_Static_assert(offsetof(bridge_request_v1, destination) == 48, "req.destination");
+_Static_assert(offsetof(bridge_request_v1, target) == 56, "req.target");
+_Static_assert(offsetof(bridge_request_v1, api) == 64, "req.api");
+_Static_assert(offsetof(bridge_request_v1, implementation) == 72, "req.implementation");
+_Static_assert(offsetof(bridge_request_v1, build) == 80, "req.build");
+_Static_assert(offsetof(bridge_request_v1, callback) == 88, "req.callback");
+
+_Static_assert(sizeof(bridge_reply_v1) == 64, "reply size");
+_Static_assert(_Alignof(bridge_reply_v1) == 8, "reply align");
+_Static_assert(offsetof(bridge_reply_v1, version) == 0, "rep.version");
+_Static_assert(offsetof(bridge_reply_v1, kind) == 4, "rep.kind");
+_Static_assert(offsetof(bridge_reply_v1, size) == 8, "rep.size");
+_Static_assert(offsetof(bridge_reply_v1, trap_code) == 12, "rep.trap_code");
+_Static_assert(offsetof(bridge_reply_v1, owner) == 16, "rep.owner");
+_Static_assert(offsetof(bridge_reply_v1, handle) == 24, "rep.handle");
+_Static_assert(offsetof(bridge_reply_v1, target) == 32, "rep.target");
+_Static_assert(offsetof(bridge_reply_v1, api) == 40, "rep.api");
+_Static_assert(offsetof(bridge_reply_v1, implementation) == 48, "rep.implementation");
+_Static_assert(offsetof(bridge_reply_v1, build) == 56, "rep.build");
+
+enum {
+    SEL_IDENTITY = 1, SEL_DISPATCH = 2, SEL_QUICK = 3,
+    SEL_SIZE = 4, SEL_TAKE = 5, SEL_DISCARD = 6,
+    SEL_OPEN = 7, SEL_ADMIT = 8, SEL_COMPLETE = 9,
+    SEL_CANCEL = 10, SEL_CLOSE = 11
+};
+enum {
+    ST_SUCCESS = 1, ST_DECLARED_FAILURE = 2, ST_CLOSED = 6,
+    ST_WRONG_LIBRARY = 9, ST_PROTOCOL_ERROR = 11, ST_UNSUPPORTED = 14,
+    ST_INVALID_HANDLE = 15, ST_SHORT_BUFFER = 16,
+    ST_QUEUED = 18, ST_ADMITTED = 19
+};
+enum { KIND_CLIENT = 1, KIND_CALL = 2, KIND_FRAME = 5 };
+
+static bridge_request_v1 make_req(uint32_t selector) {
+    bridge_request_v1 q;
+    memset(&q, 0, sizeof q);
+    q.version = 1;
+    q.selector = selector;
+    q.target = "${id.target}";
+    q.api = "${id.api}";
+    q.implementation = "${id.implementation}";
+    q.build = "${id.build}";
+    return q;
+}
+"""
+}
+
+priv fn c_contract_identity_fn(sym: str, id: bridge_core.LibraryIdentity) -> str {
+    """
+static int test_identity_and_refusal(void) {
+    bridge_reply_v1 r;
+    bridge_request_v1 q = make_req(SEL_IDENTITY);
+
+    /* Null reply and null request must fail with PROTOCOL_ERROR (11). */
+    if ($sym(&q, NULL) != ST_PROTOCOL_ERROR) return 10;
+    if ($sym(NULL, &r) != ST_PROTOCOL_ERROR) return 11;
+
+    /* Valid IDENTITY succeeds and returns all 4 library identities. */
+    if ($sym(&q, &r) != ST_SUCCESS) return 12;
+    if (r.version != 1) return 13;
+    if (strcmp(r.target, "${id.target}") != 0) return 14;
+    if (strcmp(r.api, "${id.api}") != 0) return 15;
+    if (strcmp(r.implementation, "${id.implementation}") != 0) return 16;
+    if (strcmp(r.build, "${id.build}") != 0) return 17;
+
+    /* Unexpected non-zero field on IDENTITY -> PROTOCOL_ERROR (11). */
+    q.operation = 1;
+    if ($sym(&q, &r) != ST_PROTOCOL_ERROR) return 18;
+
+    /* Unknown selector -> UNSUPPORTED (14). */
+    q = make_req(999);
+    if ($sym(&q, &r) != ST_UNSUPPORTED) return 19;
+
+    /* Wrong-library refusal for version and each of the 4 identity fields. */
+    q = make_req(SEL_IDENTITY);
+    q.version = 2;
+    if ($sym(&q, &r) != ST_WRONG_LIBRARY) return 20;
+    if (strcmp(r.build, "${id.build}") != 0) return 21;
+
+    q = make_req(SEL_IDENTITY);
+    q.target = "wrong-target";
+    if ($sym(&q, &r) != ST_WRONG_LIBRARY) return 22;
+
+    q = make_req(SEL_IDENTITY);
+    q.api = "0000000000000000000000000000000000000000000000000000000000000000";
+    if ($sym(&q, &r) != ST_WRONG_LIBRARY) return 23;
+
+    q = make_req(SEL_IDENTITY);
+    q.implementation = "0000000000000000000000000000000000000000000000000000000000000000";
+    if ($sym(&q, &r) != ST_WRONG_LIBRARY) return 24;
+
+    q = make_req(SEL_IDENTITY);
+    q.build = "0000000000000000000000000000000000000000000000000000000000000000";
+    if ($sym(&q, &r) != ST_WRONG_LIBRARY) return 25;
+
+    q = make_req(SEL_IDENTITY);
+    q.build = NULL;
+    if ($sym(&q, &r) != ST_WRONG_LIBRARY) return 26;
+
+    return 0;
+}
+"""
+}
+
+priv fn c_contract_dispatch_and_overflow_fn(sym: str, ops: ContractOps) -> str {
+    """
+static int test_dispatch_quick_and_overflow(uint64_t client_owner, uint64_t client_handle) {
+    bridge_reply_v1 r;
+    bridge_request_v1 q;
+
+    /* DISPATCH (2) inline reply on standalone add(19, 23) == 42. */
+    uint8_t add_in[16];
+    int64_t a = 19, b = 23, sum = 0;
+    memcpy(add_in, &a, 8);
+    memcpy(add_in + 8, &b, 8);
+    uint8_t inline_buf[256];
+    q = make_req(SEL_DISPATCH);
+    q.operation = ${ops.add_op};
+    q.input = add_in;
+    q.input_size = 16;
+    q.destination = inline_buf;
+    q.capacity = sizeof inline_buf;
+    if ($sym(&q, &r) != ST_SUCCESS) return 30;
+    if (r.kind != 0 || r.handle != 0 || r.size != 8) return 31;
+    memcpy(&sum, inline_buf, 8);
+    if (sum != 42) return 32;
+
+    /* QUICK (3) inline reply on quick_double(21) == 42. */
+    int64_t x = 21, dbl = 0;
+    q = make_req(SEL_QUICK);
+    q.operation = ${ops.quick_op};
+    q.input = (const uint8_t *)&x;
+    q.input_size = 8;
+    q.destination = inline_buf;
+    q.capacity = sizeof inline_buf;
+    if ($sym(&q, &r) != ST_SUCCESS) return 33;
+    if (r.kind != 0 || r.handle != 0 || r.size != 8) return 34;
+    memcpy(&dbl, inline_buf, 8);
+    if (dbl != 42) return 35;
+
+    /* Mismatched destination/capacity -> PROTOCOL_ERROR (11). */
+    q.destination = inline_buf;
+    q.capacity = 0;
+    if ($sym(&q, &r) != ST_PROTOCOL_ERROR) return 36;
+    q.destination = NULL;
+    q.capacity = 16;
+    if ($sym(&q, &r) != ST_PROTOCOL_ERROR) return 37;
+
+    /* Inline reply on client method Vault.echo("short") fits inside 256B buffer. */
+    uint8_t short_in[4 + 5];
+    uint32_t slen = 5;
+    memcpy(short_in, &slen, 4);
+    memcpy(short_in + 4, "short", 5);
+    q = make_req(SEL_DISPATCH);
+    q.operation = ${ops.echo_op};
+    q.kind = KIND_CLIENT;
+    q.owner = client_owner;
+    q.handle = client_handle;
+    q.input = short_in;
+    q.input_size = sizeof short_in;
+    q.destination = inline_buf;
+    q.capacity = sizeof inline_buf;
+    if ($sym(&q, &r) != ST_SUCCESS) return 38;
+    if (r.kind != 0 || r.handle != 0 || r.size != 14) return 39;
+    uint32_t out_len = 0;
+    memcpy(&out_len, inline_buf, 4);
+    if (out_len != 10 || memcmp(inline_buf + 4, "echo:short", 10) != 0) return 40;
+
+    /* Overflow (> 4096B inline buffer): Vault.echo(5000 'A's) allocates heap FRAME (5). */
+    enum { BIG_LEN = 5000, INLINE_CAP = 4096 };
+    uint8_t *big_in = malloc(4 + BIG_LEN);
+    uint8_t *big_inline = malloc(INLINE_CAP);
+    if (!big_in || !big_inline) return 41;
+    uint32_t blen = BIG_LEN;
+    memcpy(big_in, &blen, 4);
+    memset(big_in + 4, 'A', BIG_LEN);
+
+    q = make_req(SEL_DISPATCH);
+    q.operation = ${ops.echo_op};
+    q.kind = KIND_CLIENT;
+    q.owner = client_owner;
+    q.handle = client_handle;
+    q.input = big_in;
+    q.input_size = 4 + BIG_LEN;
+    q.destination = big_inline;
+    q.capacity = INLINE_CAP;
+    if ($sym(&q, &r) != ST_SUCCESS) return 42;
+    uint32_t expected_total = 4 + 5 + BIG_LEN;
+    if (r.kind != KIND_FRAME || r.handle == 0 || r.size != expected_total) return 43;
+    uint64_t frame_owner = r.owner;
+    uint64_t frame_handle = r.handle;
+
+    /* SIZE (4) reports frame size without consuming handle. */
+    q = make_req(SEL_SIZE);
+    q.kind = KIND_FRAME;
+    q.owner = frame_owner;
+    q.handle = frame_handle;
+    if ($sym(&q, &r) != ST_SUCCESS || r.size != expected_total) return 44;
+
+    /* Short TAKE (5) returns SHORT_BUFFER (16) and keeps frame live. */
+    q = make_req(SEL_TAKE);
+    q.kind = KIND_FRAME;
+    q.owner = frame_owner;
+    q.handle = frame_handle;
+    q.destination = big_inline;
+    q.capacity = 64;
+    if ($sym(&q, &r) != ST_SHORT_BUFFER || r.size != expected_total) return 45;
+
+    /* Full TAKE (5) copies complete payload and consumes handle. */
+    uint8_t *big_out = malloc(expected_total);
+    if (!big_out) return 46;
+    q.destination = big_out;
+    q.capacity = expected_total;
+    if ($sym(&q, &r) != ST_SUCCESS || r.size != expected_total) return 47;
+    memcpy(&out_len, big_out, 4);
+    if (out_len != 5 + BIG_LEN || memcmp(big_out + 4, "echo:", 5) != 0) return 48;
+    if (big_out[9] != 'A' || big_out[expected_total - 1] != 'A') return 49;
+
+    /* Consumed frame handle must now fail with INVALID_HANDLE (15). */
+    q = make_req(SEL_SIZE);
+    q.kind = KIND_FRAME;
+    q.owner = frame_owner;
+    q.handle = frame_handle;
+    if ($sym(&q, &r) != ST_INVALID_HANDLE) return 50;
+
+    free(big_out);
+    free(big_inline);
+    free(big_in);
+    return 0;
+}
+"""
+}
+
+priv fn c_contract_error_and_cleanup_fn(sym: str, ops: ContractOps) -> str {
+    """
+static int test_error_release_and_close(uint64_t client_owner, uint64_t client_handle) {
+    bridge_reply_v1 r;
+    bridge_request_v1 q;
+
+    /* Build a DECLARED_FAILURE payload larger than a 32-byte inline buffer. */
+    uint8_t fail_in[8 + 4 + 128];
+    int64_t err_code = 7;
+    uint32_t dlen = 128;
+    memcpy(fail_in, &err_code, 8);
+    memcpy(fail_in + 8, &dlen, 4);
+    memset(fail_in + 12, 'E', 128);
+
+    uint8_t tiny_buf[32];
+    q = make_req(SEL_DISPATCH);
+    q.operation = ${ops.fail_op};
+    q.kind = KIND_CLIENT;
+    q.owner = client_owner;
+    q.handle = client_handle;
+    q.input = fail_in;
+    q.input_size = sizeof fail_in;
+    q.destination = tiny_buf;
+    q.capacity = sizeof tiny_buf;
+    if ($sym(&q, &r) != ST_DECLARED_FAILURE) return 60;
+    if (r.kind != KIND_FRAME || r.handle == 0 || r.size <= sizeof tiny_buf) return 61;
+    uint64_t err_owner = r.owner;
+    uint64_t err_handle = r.handle;
+
+    /* Release the error frame via DISCARD (6); second DISCARD -> INVALID_HANDLE (15). */
+    q = make_req(SEL_DISCARD);
+    q.kind = KIND_FRAME;
+    q.owner = err_owner;
+    q.handle = err_handle;
+    if ($sym(&q, &r) != ST_SUCCESS) return 62;
+    if ($sym(&q, &r) != ST_INVALID_HANDLE) return 63;
+
+    /* ADMIT (8) + COMPLETE (9) on a failing call releases Call handle and yields error Frame. */
+    q = make_req(SEL_ADMIT);
+    q.operation = ${ops.fail_op};
+    q.kind = KIND_CLIENT;
+    q.owner = client_owner;
+    q.handle = client_handle;
+    q.input = fail_in;
+    q.input_size = sizeof fail_in;
+    uint32_t admit_st = $sym(&q, &r);
+    if (admit_st != ST_ADMITTED && admit_st != ST_QUEUED) return 64;
+    if (r.kind != KIND_CALL || r.handle == 0) return 65;
+    uint64_t call_owner = r.owner;
+    uint64_t call_handle = r.handle;
+
+    q = make_req(SEL_COMPLETE);
+    q.kind = KIND_CALL;
+    q.owner = call_owner;
+    q.handle = call_handle;
+    if ($sym(&q, &r) != ST_DECLARED_FAILURE) return 66;
+    if (r.kind != KIND_FRAME || r.handle == 0) return 67;
+    err_owner = r.owner;
+    err_handle = r.handle;
+
+    /* Call handle is already released; re-completing returns INVALID_HANDLE (15). */
+    if ($sym(&q, &r) != ST_INVALID_HANDLE) return 68;
+
+    /* Discard the error frame returned by COMPLETE. */
+    q = make_req(SEL_DISCARD);
+    q.kind = KIND_FRAME;
+    q.owner = err_owner;
+    q.handle = err_handle;
+    if ($sym(&q, &r) != ST_SUCCESS) return 69;
+
+    /* CLOSE (11) the client AFTER errors to verify ownership and cleanup under failure. */
+    q = make_req(SEL_CLOSE);
+    q.kind = KIND_CLIENT;
+    q.owner = client_owner;
+    q.handle = client_handle;
+    if ($sym(&q, &r) != ST_SUCCESS) return 70;
+
+    /* Calling the closed client must fail with CLOSED (6). */
+    q = make_req(SEL_DISPATCH);
+    q.operation = ${ops.fail_op};
+    q.kind = KIND_CLIENT;
+    q.owner = client_owner;
+    q.handle = client_handle;
+    q.input = fail_in;
+    q.input_size = sizeof fail_in;
+    if ($sym(&q, &r) != ST_CLOSED) return 71;
+
+    /* Repeating CLOSE (11) returns the shared idempotent SUCCESS (1). */
+    q = make_req(SEL_CLOSE);
+    q.kind = KIND_CLIENT;
+    q.owner = client_owner;
+    q.handle = client_handle;
+    if ($sym(&q, &r) != ST_SUCCESS) return 72;
+
+    /* Closing a fabricated handle must fail with INVALID_HANDLE (15). */
+    q.handle = 0xdeadbeefULL;
+    if ($sym(&q, &r) != ST_INVALID_HANDLE) return 73;
+
+    return 0;
+}
+"""
+}
+
+priv fn c_contract_main_fn(sym: str, open_op: u32) -> str {
+    """
+int main(void) {
+    int rc = test_identity_and_refusal();
+    if (rc != 0) return rc;
+
+    /* OPEN (7) stateful Vault client. */
+    int64_t seed = 100;
+    bridge_reply_v1 r;
+    bridge_request_v1 q = make_req(SEL_OPEN);
+    q.operation = $open_op;
+    q.input = (const uint8_t *)&seed;
+    q.input_size = 8;
+    if ($sym(&q, &r) != ST_SUCCESS) return 28;
+    if (r.kind != KIND_CLIENT || r.handle == 0 || r.owner == 0) return 29;
+    uint64_t client_owner = r.owner;
+    uint64_t client_handle = r.handle;
+
+    rc = test_dispatch_quick_and_overflow(client_owner, client_handle);
+    if (rc != 0) return rc;
+
+    rc = test_error_release_and_close(client_owner, client_handle);
+    if (rc != 0) return rc;
+
+    printf("native_abi_v1_contract_ok\\n");
+    return 0;
+}
+"""
+}
+
+priv fn c_contract_consumer_source(built: BuiltLibrary, ops: ContractOps) -> str {
+    let out = c_contract_preamble(built.interface.identity)
+    out.push(c_contract_identity_fn(built.symbol, built.interface.identity))
+    out.push(c_contract_dispatch_and_overflow_fn(built.symbol, ops))
+    out.push(c_contract_error_and_cleanup_fn(built.symbol, ops))
+    out.push(c_contract_main_fn(built.symbol, ops.open_op))
+    out
+}
+
+priv fn resolve_contract_ops(d: bridge_core.Description) -> ContractOps {
+    let open_op: u32 = 0
+    for c in d.clients {
+        if c.origin == "contract_demo.Vault" {
+            open_op = c.open.dispatch
+        }
+    }
+    ContractOps {
+        add_op: find_dispatch_id(d, "contract_demo.add"),
+        quick_op: find_dispatch_id(d, "contract_demo.quick_double"),
+        open_op,
+        echo_op: find_dispatch_id(d, "contract_demo.Vault.echo"),
+        fail_op: find_dispatch_id(d, "contract_demo.Vault.fail_with"),
+    }
+}
+
+priv fn compile_and_run_c_contract(run_dir: str, built: BuiltLibrary, ops: ContractOps)
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    std.sys.Fs.make_dir_all(run_dir) catch { _ => { assert false; return } }
+    let lib_path = std.path.join(run_dir, built.filename)
+    std.sys.Fs.write(lib_path, built.bytes) catch { _ => { assert false; return } }
+    std.sys.write_text(std.path.join(run_dir, "bridge.h"), built.header) catch { _ => { assert false; return } }
+    let src = c_contract_consumer_source(built, ops)
+    std.sys.write_text(std.path.join(run_dir, "contract_consumer.c"), src) catch { _ => { assert false; return } }
+
+    let cc = run_tool("cc", [
+        "-std=c11", "-Wall", "-Wextra", "-O2",
+        "contract_consumer.c", built.filename.clone(),
+        "-Wl,-rpath,.", "-o", "contract_consumer",
+    ], run_dir, []) catch {
+        e => {
+            dbg("cc compile failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    if !(cc.status is .Code { code } && code == 0) {
+        let err_text = std.text.from_utf8_slice(cc.stderr.view_of()) catch {
+            std.Malformed { .. } => "<non-utf8>"
+        }
+        dbg("cc compile stderr: $err_text")
+        assert false
+        return
+    }
+
+    let exec = run_tool(std.path.join(run_dir, "contract_consumer"), [], run_dir, []) catch {
+        e => {
+            dbg("contract_consumer exec failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    let out_text = std.text.from_utf8_slice(exec.stdout.view_of()) catch {
+        _ => { assert false; return }
+    }
+    if !(exec.status is .Code { code } && code == 0) {
+        dbg("contract_consumer failed: status=${std.text.show(exec.status)} stdout=$out_text")
+        assert false
+        return
+    }
+    assert out_text.contains("native_abi_v1_contract_ok")
+}
+
+priv fn run_native_abi_contract_test()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-native-contract") catch {
+        _ => { assert false; return }
+    }
+    defer { let _ = try tmp.close() }
+    let root = tmp.path()
+
+    stage_contract_workspace(root) catch {
+        _ => { assert false; return }
+    }
+
+    let req = CliRequest {
+        action: .Generate,
+        project_dir: root.clone(),
+        package: .Some("contract_demo"),
+    }
+    let project = open_project(req) catch {
+        e => {
+            dbg("open_project failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer project.close()
+
+    let desc = project.description()
+    let ops = resolve_contract_ops(desc)
+    assert ops.add_op > 0 && ops.quick_op > 0 && ops.open_op > 0
+    assert ops.echo_op > 0 && ops.fail_op > 0
+
+    let shared = build_library(project, desc, .Shared) catch {
+        e => {
+            dbg("build_library failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert shared.kind == .Shared
+    assert !shared.bytes.is_empty()
+
+    compile_and_run_c_contract(std.path.join(root, "c_contract"), shared, ops)
+}
+
+test "native abi v1 contract verified by external C consumer" {
+    provide { std.sys.Host } {
+        run_native_abi_contract_test()
+    }
+}

@@ -1,0 +1,1075 @@
+namespace bridge_build
+
+// ---------------------------------------------------------------------------
+// Zero-Unsafe Blood binding emitter (Part A):
+// Wire runtime, Shape validation runtime, type decoders/encoders (including
+// optional ArrowBatch handle u64 IDs), error encoding, function dispatch,
+// and top-level `native_exports` entrypoint.
+// ---------------------------------------------------------------------------
+
+priv fn native_unsupported(origin: str) -> bridge_core.Problem {
+    bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: "native_unsupported",
+        location: origin.clone(),
+        message: "This native emitter supports public functions, clients, callbacks, streams, Shape models, Arrow batches and declared failures.",
+        fix: "Select supported exports with bridge_core.select or bridge.toml, then regenerate.",
+    })
+}
+
+priv fn qualify_path(origin: str) -> str {
+    std.text.join(["r#$part" for part in origin.split(".")], ".")
+}
+
+priv fn scalar_width(ty: str) -> Option<u32> {
+    match ty {
+        "()" => .Some(0)
+        "bool" | "u8" | "i8" => .Some(1)
+        "u16" | "i16" => .Some(2)
+        "u32" | "i32" | "f32" => .Some(4)
+        "u64" | "i64" | "f64" => .Some(8)
+        _ => .None
+    }
+}
+
+priv fn is_builtin(ty: str) -> bool {
+    ty == "str" || scalar_width(ty).is_some()
+}
+
+priv fn value_by_origin(d: bridge_core.Description, origin: str) -> Option<bridge_core.Value> {
+    bridge_core.find_value(d, origin)
+}
+
+priv fn type_index(d: bridge_core.Description, ty: str) -> u64 fails { bridge_core.Problem } {
+    for i in 0..d.values.len() {
+        if d.values[i].origin == ty { return i }
+    }
+    fail native_unsupported(ty)
+}
+
+priv fn blood_type(d: bridge_core.Description, ty: str) -> str fails { bridge_core.Problem } {
+    if is_builtin(ty) { return ty.clone() }
+    let .Some(v) = value_by_origin(d, ty) else { fail native_unsupported(ty) }
+    match v.kind {
+        .Bytes => "Vec<u8>"
+        .Timestamp => "std.time.Timestamp"
+        .Duration => "std.time.Duration"
+        .List => "Vec<${blood_type(d, v.args[0])?}>"
+        .Option => "Option<${blood_type(d, v.args[0])?}>"
+        .Patch => "std.FieldPatch<${blood_type(d, v.args[0])?}>"
+        .Result => "Result<${blood_type(d, v.args[0])?}, ${blood_type(d, v.args[1])?}>"
+        .Map => "Map<str, ${blood_type(d, v.args[1])?}>"
+        .Record | .Enum | .ArrowBatch => qualify_path(v.origin)
+    }
+}
+
+priv fn collect_reachable(d: bridge_core.Description, ty: str, mut out: Vec<str>)
+        fails { bridge_core.Problem } {
+    if is_builtin(ty) || out.contains(ty) { return }
+    let .Some(v) = value_by_origin(d, ty) else { fail native_unsupported(ty) }
+    out.push(ty.clone())
+    match v.kind {
+        .List | .Option | .Patch => {
+            if v.args.is_empty() { fail native_unsupported(ty) }
+            collect_reachable(d, v.args[0], mut out)?
+        }
+        .Map => {
+            if v.args.len() < 2 { fail native_unsupported(ty) }
+            collect_reachable(d, v.args[1], mut out)?
+        }
+        .Result => {
+            if v.args.len() < 2 { fail native_unsupported(ty) }
+            collect_reachable(d, v.args[0], mut out)?
+            collect_reachable(d, v.args[1], mut out)?
+        }
+        .Record => {
+            for f in v.fields { collect_reachable(d, f.ty, mut out)? }
+        }
+        .Enum => {
+            for variant in v.variants {
+                for f in variant.fields { collect_reachable(d, f.ty, mut out)? }
+            }
+        }
+        .Bytes | .Timestamp | .Duration | .ArrowBatch => ()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shape model detection
+// ---------------------------------------------------------------------------
+
+priv fn shape_models_of(d: bridge_core.Description) -> Vec<str> {
+    let models: Vec<str> = []
+    for s in d.sources {
+        if s.shape && !models.contains(s.origin) {
+            models.push(s.origin.clone())
+        }
+    }
+    models
+}
+
+priv fn type_contains_shape(d: bridge_core.Description, ty: str, models: Vec<str>,
+        mut seen: Vec<str>) -> bool {
+    if models.contains(ty) { return true }
+    if seen.contains(ty) { return false }
+    seen.push(ty.clone())
+    let .Some(v) = value_by_origin(d, ty) else { return false }
+    match v.kind {
+        .List | .Option | .Patch => {
+            if v.args.is_empty() { false } else { type_contains_shape(d, v.args[0], models, mut seen) }
+        }
+        .Map => {
+            if v.args.len() < 2 { false } else { type_contains_shape(d, v.args[1], models, mut seen) }
+        }
+        .Result => {
+            if v.args.len() < 2 { false }
+            else {
+                type_contains_shape(d, v.args[0], models, mut seen)
+                || type_contains_shape(d, v.args[1], models, mut seen)
+            }
+        }
+        .Record => {
+            for f in v.fields {
+                if type_contains_shape(d, f.ty, models, mut seen) { return true }
+            }
+            false
+        }
+        .Enum => {
+            for variant in v.variants {
+                for f in variant.fields {
+                    if type_contains_shape(d, f.ty, models, mut seen) { return true }
+                }
+            }
+            false
+        }
+        .Bytes | .Timestamp | .Duration | .ArrowBatch => false
+    }
+}
+
+priv fn op_uses_shape(d: bridge_core.Description, op: bridge_core.Operation,
+        models: Vec<str>) -> bool {
+    if models.is_empty() { return false }
+    for field in op.params {
+        let seen: Vec<str> = []
+        if type_contains_shape(d, field.ty, models, mut seen) { return true }
+    }
+    false
+}
+
+priv fn callback_result_has_shape(d: bridge_core.Description, op: bridge_core.Operation,
+        models: Vec<str>) -> bool {
+    if models.is_empty() { return false }
+    let seen: Vec<str> = []
+    type_contains_shape(d, op.result, models, mut seen)
+}
+
+priv fn uses_shape(d: bridge_core.Description) -> bool {
+    let models = shape_models_of(d)
+    if models.is_empty() { return false }
+    for entry in d.entries {
+        for op in entry.operations {
+            if op_uses_shape(d, op, models) { return true }
+        }
+    }
+    for client in d.clients {
+        if op_uses_shape(d, client.open, models) { return true }
+    }
+    for cb in d.callbacks {
+        for op in cb.operations {
+            if callback_result_has_shape(d, op, models) { return true }
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Wire codec expression & statement emitters
+// ---------------------------------------------------------------------------
+
+priv fn decode_expr(d: bridge_core.Description, ty: str, depth: str, has_shape: bool,
+        run_val: str, prefix: str) -> str fails { bridge_core.Problem } {
+    match ty {
+        "()" => return "w.read_unit($depth)?"
+        "bool" => return "w.read_bool($depth)?"
+        "u8" => return "w.read_u8($depth)?"
+        "i8" => return "w.read_i8($depth)?"
+        "u16" => return "w.read_u16($depth)?"
+        "i16" => return "w.read_i16($depth)?"
+        "u32" => return "w.read_u32($depth)?"
+        "i32" => return "w.read_i32($depth)?"
+        "u64" => return "w.read_u64($depth)?"
+        "i64" => return "w.read_i64($depth)?"
+        "f32" => return "w.read_f32($depth)?"
+        "f64" => return "w.read_f64($depth)?"
+        "str" => return "w.read_str($depth)?"
+        _ => ()
+    }
+    let idx = type_index(d, ty)?
+    let v = d.values[idx]
+    match v.kind {
+        .Bytes => "w.read_bytes($depth)?"
+        .Timestamp => "std.time.Timestamp { ns: w.read_i64($depth)? }"
+        .Duration => "std.time.Duration { ns: w.read_i64($depth)? }"
+        .ArrowBatch => "dec_$idx(mut w, $depth)?"
+        _ => {
+            if has_shape {
+                "dec_$idx(mut w, $depth, $run_val, $prefix, mut acc)?"
+            } else {
+                "dec_$idx(mut w, $depth)?"
+            }
+        }
+    }
+}
+
+priv fn encode_stmt(d: bridge_core.Description, ty: str, expr: str, depth: str)
+        -> str fails { bridge_core.Problem } {
+    match ty {
+        "()" => return "w.write_unit($depth)?"
+        "bool" => return "w.write_bool($expr, $depth)?"
+        "u8" => return "w.write_u8($expr, $depth)?"
+        "i8" => return "w.write_i8($expr, $depth)?"
+        "u16" => return "w.write_u16($expr, $depth)?"
+        "i16" => return "w.write_i16($expr, $depth)?"
+        "u32" => return "w.write_u32($expr, $depth)?"
+        "i32" => return "w.write_i32($expr, $depth)?"
+        "u64" => return "w.write_u64($expr, $depth)?"
+        "i64" => return "w.write_i64($expr, $depth)?"
+        "f32" => return "w.write_f32($expr, $depth)?"
+        "f64" => return "w.write_f64($expr, $depth)?"
+        "str" => return "w.write_str($expr, $depth)?"
+        _ => ()
+    }
+    let idx = type_index(d, ty)?
+    let v = d.values[idx]
+    match v.kind {
+        .Bytes => "w.write_bytes($expr.view_of(), $depth)?"
+        .Timestamp => "w.write_i64($expr.ns, $depth)?"
+        .Duration => "w.write_i64($expr.ns, $depth)?"
+        _ => "enc_$idx(mut w, $expr, $depth)?"
+    }
+}
+
+priv fn emit_construct_branch(mut out: str, indent: str, ctor: str,
+        fields: Vec<bridge_core.Field>, branch_ids: Vec<u64>, pos: u64,
+        chosen: Vec<u64>, positional: bool) {
+    if pos == branch_ids.len() {
+        if positional {
+            let args: Vec<str> = ["move f_$i" for i in 0..fields.len()]
+            out.push("$indent$ctor(${std.text.join(args, ", ")})\n")
+            return
+        }
+        let items: Vec<str> = []
+        for i in 0..fields.len() {
+            let f = fields[i]
+            if f.fallback is .Required {
+                items.push("${f.name}: move f_$i")
+            } else if chosen.contains(i) {
+                items.push("${f.name}: move s_$i")
+            }
+        }
+        out.push("$indent$ctor { ${std.text.join(items, ", ")} }\n")
+        return
+    }
+    let idx = branch_ids[pos]
+    let next_chosen = chosen.clone()
+    next_chosen.push(idx)
+    out.push("${indent}if f_$idx is .Some(s_$idx) {\n")
+    emit_construct_branch(mut out, "$indent    ", ctor, fields, branch_ids, pos + 1, next_chosen, positional)
+    out.push("$indent} else {\n")
+    emit_construct_branch(mut out, "$indent    ", ctor, fields, branch_ids, pos + 1, chosen, positional)
+    out.push("$indent}\n")
+}
+
+priv fn emit_field_decodes(mut out: str, d: bridge_core.Description,
+        fields: Vec<bridge_core.Field>, indent: str, has_shape: bool,
+        child_run_val: str, models: Vec<str>, mut opt_shape_indices: Vec<u64>)
+        fails { bridge_core.Problem } {
+    for i in 0..fields.len() {
+        let f = fields[i]
+        let seen: Vec<str> = []
+        let field_has_shape = has_shape && type_contains_shape(d, f.ty, models, mut seen)
+        let f_prefix = if field_has_shape {
+            out.push("${indent}let p_$i = val_push_key(prefix, ${std.json.encode(f.name)})\n")
+            "p_$i"
+        } else { "prefix" }
+        let dec = decode_expr(d, f.ty, "depth + 1", field_has_shape, child_run_val, f_prefix)?
+        let bty = blood_type(d, f.ty)?
+        if f.fallback is .Required {
+            if field_has_shape {
+                out.push("${indent}let opt_f_$i = $dec\n")
+                opt_shape_indices.push(i)
+            } else {
+                out.push("${indent}let f_$i = $dec\n")
+            }
+        } else {
+            out.push("${indent}let pres_$i = w.read_tag()?\n")
+            if field_has_shape {
+                out.push("${indent}let opt_f_$i: Option<Option<$bty>> = if pres_$i == 1 {\n")
+                out.push("$indent    let inner = $dec\n")
+                out.push("$indent    if inner is .Some(v) { .Some(.Some(move v)) } else { .None }\n")
+                out.push("$indent} else { .Some(.None) }\n")
+                opt_shape_indices.push(i)
+            } else {
+                out.push("${indent}let f_$i: Option<$bty> = if pres_$i == 1 { .Some($dec) } else { .None }\n")
+            }
+        }
+    }
+}
+
+priv fn emit_construct_with_defaults(mut out: str, indent: str, ctor: str,
+        fields: Vec<bridge_core.Field>, positional: bool, is_record: bool)
+        fails { bridge_core.Problem } {
+    let computed_ids: Vec<u64> = []
+    let literal_ids: Vec<u64> = []
+    for i in 0..fields.len() {
+        match fields[i].fallback {
+            .Required => ()
+            .Computed => computed_ids.push(i)
+            .Literal { .. } => literal_ids.push(i)
+        }
+    }
+    if positional && (!computed_ids.is_empty() || !literal_ids.is_empty()) {
+        fail native_unsupported(ctor)
+    }
+    if is_record {
+        if computed_ids.len() > 6 { fail native_unsupported(ctor) }
+        out.push("${indent}let built = ")
+        if computed_ids.is_empty() {
+            let items: Vec<str> = [
+                "${fields[i].name}: move f_$i" for i in 0..fields.len()
+                if fields[i].fallback is .Required
+            ]
+            out.push("$ctor { ${std.text.join(items, ", ")} }\n")
+        } else {
+            out.push("{\n")
+            emit_construct_branch(mut out, "$indent    ", ctor, fields, computed_ids, 0, [], false)
+            out.push("$indent}\n")
+        }
+        for i in literal_ids {
+            out.push("${indent}if f_$i is .Some(v_$i) { built.${fields[i].name} = move v_$i }\n")
+        }
+        return
+    }
+    let all_def: Vec<u64> = []
+    for i in computed_ids { all_def.push(i) }
+    for i in literal_ids { all_def.push(i) }
+    if all_def.len() > 6 { fail native_unsupported(ctor) }
+    out.push("${indent}let built = ")
+    if all_def.is_empty() {
+        if fields.is_empty() {
+            out.push("$ctor\n")
+        } else if positional {
+            let args: Vec<str> = ["move f_$i" for i in 0..fields.len()]
+            out.push("$ctor(${std.text.join(args, ", ")})\n")
+        } else {
+            let items: Vec<str> = ["${fields[i].name}: move f_$i" for i in 0..fields.len()]
+            out.push("$ctor { ${std.text.join(items, ", ")} }\n")
+        }
+    } else {
+        out.push("{\n")
+        emit_construct_branch(mut out, "$indent    ", ctor, fields, all_def, 0, [], false)
+        out.push("$indent}\n")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-kind decoder & encoder emitters (split for low cognitive complexity)
+// ---------------------------------------------------------------------------
+
+priv fn emit_shape_json_branch(mut out: str, bty: str) {
+    out.push("    if run_val {\n")
+    out.push("        let fmt = w.read_tag()?\n")
+    out.push("        if fmt == 1 {\n")
+    out.push("            let raw = w.read_str(depth)?\n")
+    out.push("            let parsed = try shape.parse<$bty>(raw)\n")
+    out.push("            match parsed {\n")
+    out.push("                .Ok(v) => return .Some(move v)\n")
+    out.push("                .Err(e) => {\n")
+    out.push("                    acc.merge(prefix, e)\n")
+    out.push("                    return .None\n")
+    out.push("                }\n")
+    out.push("            }\n")
+    out.push("        }\n")
+    out.push("    }\n")
+}
+
+priv fn emit_shape_validate_tail(mut out: str, is_shape: bool, has_shape: bool) {
+    if is_shape {
+        out.push("    if run_val {\n")
+        out.push("        let checked = try shape.validate_with(built, shape.Limits.default())\n")
+        out.push("        if checked is .Err(e) {\n")
+        out.push("            acc.merge(prefix, e)\n")
+        out.push("            return .None\n")
+        out.push("        }\n")
+        out.push("    }\n")
+        out.push("    .Some(move built)\n")
+    } else if has_shape {
+        out.push("    .Some(move built)\n")
+    } else {
+        out.push("    move built\n")
+    }
+}
+
+priv fn emit_decoder_list(mut out: str, d: bridge_core.Description, elem_ty: str,
+        has_shape: bool) fails { bridge_core.Problem } {
+    let elem_bty = blood_type(d, elem_ty)?
+    out.push("    w.node(depth)?\n")
+    out.push("    let count = w.read_len()?\n")
+    out.push("    w.check_count(count, 1)?\n")
+    out.push("    let cap = std.num.min(count, std.num.min(w.reader.remaining(), 4096))\n")
+    out.push("    let items: Vec<$elem_bty> = Vec.with_capacity(cap)\n")
+    if has_shape { out.push("    let ok = true\n") }
+    out.push("    for i in 0..count {\n")
+    if has_shape {
+        out.push("        let p = val_push_index(prefix, i)\n")
+        let dec = decode_expr(d, elem_ty, "depth + 1", true, "run_val", "p")?
+        out.push("        let item = $dec\n")
+        out.push("        if item is .Some(v) { items.push(move v) } else { ok = false }\n")
+    } else {
+        let dec = decode_expr(d, elem_ty, "depth + 1", false, "false", "\"\"")?
+        out.push("        items.push($dec)\n")
+    }
+    out.push("    }\n")
+    if has_shape { out.push("    if ok { .Some(move items) } else { .None }\n") }
+    else { out.push("    move items\n") }
+}
+
+priv fn emit_decoder_result(mut out: str, d: bridge_core.Description, ok_ty: str, err_ty: str,
+        has_shape: bool, models: Vec<str>) fails { bridge_core.Problem } {
+    let seen_ok: Vec<str> = []
+    let ok_shape = has_shape && type_contains_shape(d, ok_ty, models, mut seen_ok)
+    let seen_err: Vec<str> = []
+    let err_shape = has_shape && type_contains_shape(d, err_ty, models, mut seen_err)
+    out.push("    w.node(depth)?\n")
+    out.push("    if w.read_tag()? == 0 {\n")
+    let dec_ok = decode_expr(d, ok_ty, "depth + 1", ok_shape, "run_val", "prefix")?
+    if ok_shape {
+        out.push("        if $dec_ok is .Some(v) { .Some(.Ok(move v)) } else { .None }\n")
+    } else if has_shape {
+        out.push("        .Some(.Ok($dec_ok))\n")
+    } else {
+        out.push("        .Ok($dec_ok)\n")
+    }
+    out.push("    } else {\n")
+    let dec_err = decode_expr(d, err_ty, "depth + 1", err_shape, "run_val", "prefix")?
+    if err_shape {
+        out.push("        if $dec_err is .Some(v) { .Some(.Err(move v)) } else { .None }\n")
+    } else if has_shape {
+        out.push("        .Some(.Err($dec_err))\n")
+    } else {
+        out.push("        .Err($dec_err)\n")
+    }
+    out.push("    }\n")
+}
+
+priv fn emit_decoder_map(mut out: str, d: bridge_core.Description, val_ty: str,
+        has_shape: bool) fails { bridge_core.Problem } {
+    let val_bty = blood_type(d, val_ty)?
+    out.push("    w.node(depth)?\n")
+    out.push("    let count = w.read_len()?\n")
+    out.push("    w.check_count(count, 2)?\n")
+    out.push("    let cap = std.num.min(count, std.num.min(w.reader.remaining(), 4096))\n")
+    if has_shape {
+        out.push("    let entries: Vec<WireShapeEntry<$val_bty>> = Vec.with_capacity(cap)\n")
+        out.push("    let ok = true\n")
+    } else {
+        out.push("    let entries: Vec<WireEntry<$val_bty>> = Vec.with_capacity(cap)\n")
+    }
+    out.push("    let sorted = true\n")
+    out.push("    let prev = \"\"\n")
+    out.push("    let has_prev = false\n")
+    out.push("    for _ in 0..count {\n")
+    out.push("        let k = w.read_str(depth + 1)?\n")
+    out.push("        if has_prev {\n")
+    out.push("            let ord = std.text.cmp(prev, k)\n")
+    out.push("            if ord is .Equal { fail WireErr { code: 4 } }\n")
+    out.push("            if ord is .Greater { sorted = false }\n")
+    out.push("        }\n")
+    out.push("        prev = k.clone()\n")
+    out.push("        has_prev = true\n")
+    if has_shape {
+        out.push("        let p = val_push_key(prefix, k)\n")
+        out.push("        let entry_acc = ValAcc {}\n")
+        let dec = decode_expr(d, val_ty, "depth + 1", true, "run_val", "p")?
+        let dec_local = dec.replace(", mut acc)", ", mut entry_acc)")
+        out.push("        let val = $dec_local\n")
+        out.push("        if val.is_none() { ok = false }\n")
+        out.push("        entries.push(WireShapeEntry { key: move k, value: move val, acc: move entry_acc })\n")
+    } else {
+        let dec = decode_expr(d, val_ty, "depth + 1", false, "false", "\"\"")?
+        out.push("        let v = $dec\n")
+        out.push("        entries.push(WireEntry { key: move k, value: move v })\n")
+    }
+    out.push("    }\n")
+    out.push("    if !sorted {\n")
+    out.push("        entries.sort_by { a, b => std.text.cmp(a.key, b.key) }\n")
+    out.push("        for i in 1..entries.len() {\n")
+    out.push("            if entries[i - 1].key == entries[i].key { fail WireErr { code: 4 } }\n")
+    out.push("        }\n")
+    out.push("    }\n")
+    if has_shape {
+        out.push("    if !ok {\n")
+        out.push("        for e in entries { acc.merge_acc(e.acc) }\n")
+        out.push("        return .None\n")
+        out.push("    }\n")
+        out.push("    let out_map: Map<str, $val_bty> = Map.new()\n")
+        out.push("    for e in move entries {\n")
+        out.push("        if e.value is .Some(v) { out_map.insert(move e.key, move v) }\n")
+        out.push("    }\n")
+        out.push("    .Some(move out_map)\n")
+    } else {
+        out.push("    let out_map: Map<str, $val_bty> = Map.new()\n")
+        out.push("    for e in move entries { out_map.insert(move e.key, move e.value) }\n")
+        out.push("    move out_map\n")
+    }
+}
+
+priv fn emit_decoder(mut out: str, d: bridge_core.Description, idx: u64, models: Vec<str>,
+        arrow_flag: bool) fails { bridge_core.Problem } {
+    let v = d.values[idx]
+    if v.kind is .Bytes || v.kind is .Timestamp || v.kind is .Duration { return }
+    let bty = blood_type(d, v.origin)?
+    let arrow_needs = if arrow_flag { " needs { Arrow }" } else { "" }
+    if v.kind is .ArrowBatch {
+        out.push("priv fn dec_$idx(mut w: WireIn, depth: u64) -> $bty$arrow_needs fails { WireErr } {\n")
+        out.push("    let id = w.read_u64(depth)?\n")
+        out.push("    $bty { schema_ptr: Arrow.schema_ptr(id), array_ptr: Arrow.array_ptr(id) }\n")
+        out.push("}\n\n")
+        return
+    }
+    let seen: Vec<str> = []
+    let has_shape = type_contains_shape(d, v.origin, models, mut seen)
+    let is_shape = models.contains(v.origin)
+    let ret_ty = if has_shape { "Option<$bty>" } else { bty.clone() }
+    let extra_params = if has_shape { ", run_val: bool, prefix: str, mut acc: ValAcc" } else { "" }
+    out.push("priv fn dec_$idx(mut w: WireIn, depth: u64$extra_params) -> $ret_ty$arrow_needs fails { WireErr } {\n")
+    match v.kind {
+        .List => emit_decoder_list(mut out, d, v.args[0], has_shape)?
+        .Option => {
+            out.push("    w.node(depth)?\n")
+            out.push("    if w.read_tag()? == 0 { return ${if has_shape { ".Some(.None)" } else { ".None" }} }\n")
+            let dec = decode_expr(d, v.args[0], "depth + 1", has_shape, "run_val", "prefix")?
+            if has_shape { out.push("    if $dec is .Some(v) { .Some(.Some(move v)) } else { .None }\n") }
+            else { out.push("    .Some($dec)\n") }
+        }
+        .Patch => {
+            out.push("    w.node(depth)?\n")
+            out.push("    if w.read_tag()? == 0 { return ${if has_shape { ".Some(.Unchanged)" } else { ".Unchanged" }} }\n")
+            out.push("    if w.read_tag()? == 0 { return ${if has_shape { ".Some(.Clear)" } else { ".Clear" }} }\n")
+            let dec = decode_expr(d, v.args[0], "depth + 1", has_shape, "run_val", "prefix")?
+            if has_shape { out.push("    if $dec is .Some(v) { .Some(.Set { value: move v }) } else { .None }\n") }
+            else { out.push("    .Set { value: $dec }\n") }
+        }
+        .Result => emit_decoder_result(mut out, d, v.args[0], v.args[1], has_shape, models)?
+        .Map => emit_decoder_map(mut out, d, v.args[1], has_shape)?
+        .Record => {
+            if is_shape { emit_shape_json_branch(mut out, bty) }
+            out.push("    w.node(depth)?\n")
+            let opt_shape: Vec<u64> = []
+            let child_run = if is_shape { "false" } else { "run_val" }
+            emit_field_decodes(mut out, d, v.fields, "    ", has_shape, child_run, models, mut opt_shape)?
+            for i in opt_shape { out.push("    let .Some(f_$i) = opt_f_$i else { return .None }\n") }
+            emit_construct_with_defaults(mut out, "    ", bty, v.fields, false, true)?
+            emit_shape_validate_tail(mut out, is_shape, has_shape)
+        }
+        .Enum => {
+            if is_shape { emit_shape_json_branch(mut out, bty) }
+            out.push("    w.node(depth)?\n")
+            out.push("    let variant = w.read_variant(${v.variants.len()})?\n")
+            let child_run = if is_shape { "false" } else { "run_val" }
+            out.push("    let built: $bty = match variant {\n")
+            for vi in 0..v.variants.len() {
+                let vr = v.variants[vi]
+                out.push("        $vi => {\n")
+                let opt_shape: Vec<u64> = []
+                emit_field_decodes(mut out, d, vr.fields, "            ", has_shape, child_run, models, mut opt_shape)?
+                for i in opt_shape { out.push("            let .Some(f_$i) = opt_f_$i else { return .None }\n") }
+                emit_construct_with_defaults(mut out, "            ", "$bty.${vr.name}", vr.fields, vr.positional, false)?
+                out.push("            move built\n")
+                out.push("        }\n")
+            }
+            out.push("        _ => fail WireErr { code: 4 }\n")
+            out.push("    }\n")
+            emit_shape_validate_tail(mut out, is_shape, has_shape)
+        }
+        .Bytes | .Timestamp | .Duration | .ArrowBatch => ()
+    }
+    out.push("}\n\n")
+}
+
+priv fn emit_encoder_enum(mut out: str, d: bridge_core.Description,
+        variants: Vec<bridge_core.Variant>) fails { bridge_core.Problem } {
+    out.push("    w.node(depth)?\n")
+    out.push("    match val {\n")
+    for vi in 0..variants.len() {
+        let vr = variants[vi]
+        let pat = if vr.fields.is_empty() {
+            ".${vr.name}"
+        } else if vr.positional {
+            let names: Vec<str> = ["f_$i" for i in 0..vr.fields.len()]
+            ".${vr.name}(${std.text.join(names, ", ")})"
+        } else {
+            let binds: Vec<str> = ["${vr.fields[i].name}: f_$i" for i in 0..vr.fields.len()]
+            ".${vr.name} { ${std.text.join(binds, ", ")} }"
+        }
+        out.push("        $pat => {\n")
+        out.push("            w.raw_u32($vi)?\n")
+        for i in 0..vr.fields.len() {
+            out.push("            ${encode_stmt(d, vr.fields[i].ty, "f_$i", "depth + 1")?}\n")
+        }
+        out.push("        }\n")
+    }
+    out.push("    }\n")
+}
+
+priv fn emit_encoder(mut out: str, d: bridge_core.Description, idx: u64,
+        arrow_flag: bool) fails { bridge_core.Problem } {
+    let v = d.values[idx]
+    if v.kind is .Bytes || v.kind is .Timestamp || v.kind is .Duration { return }
+    let bty = blood_type(d, v.origin)?
+    let arrow_needs = if arrow_flag { " needs { Arrow }" } else { "" }
+    out.push("priv fn enc_$idx(mut w: WireOut, val: $bty, depth: u64)$arrow_needs fails { WireErr } {\n")
+    match v.kind {
+        .ArrowBatch => {
+            out.push("    let id = Arrow.register(val.schema_ptr, val.array_ptr)\n")
+            out.push("    if id == 0 { fail WireErr { code: 17 } }\n")
+            out.push("    w.write_u64(id, depth)?\n")
+        }
+        .List => {
+            out.push("    w.node(depth)?\n")
+            out.push("    w.check_count(val.len(), 1)?\n")
+            out.push("    w.raw_u32(val.len().to_u32())?\n")
+            out.push("    for item in val {\n")
+            out.push("        ${encode_stmt(d, v.args[0], "item", "depth + 1")?}\n")
+            out.push("    }\n")
+        }
+        .Option => {
+            out.push("    w.node(depth)?\n")
+            out.push("    if val is .Some(inner) {\n")
+            out.push("        w.raw_u8(1)?\n")
+            out.push("        ${encode_stmt(d, v.args[0], "inner", "depth + 1")?}\n")
+            out.push("    } else {\n")
+            out.push("        w.raw_u8(0)?\n")
+            out.push("    }\n")
+        }
+        .Patch => {
+            out.push("    w.node(depth)?\n")
+            out.push("    match val {\n")
+            out.push("        .Unchanged => w.raw_u8(0)?\n")
+            out.push("        .Clear => {\n")
+            out.push("            w.raw_u8(1)?\n")
+            out.push("            w.raw_u8(0)?\n")
+            out.push("        }\n")
+            out.push("        .Set { value } => {\n")
+            out.push("            w.raw_u8(1)?\n")
+            out.push("            w.raw_u8(1)?\n")
+            out.push("            ${encode_stmt(d, v.args[0], "value", "depth + 1")?}\n")
+            out.push("        }\n")
+            out.push("    }\n")
+        }
+        .Result => {
+            out.push("    w.node(depth)?\n")
+            out.push("    match val {\n")
+            out.push("        .Ok(inner) => {\n")
+            out.push("            w.raw_u8(0)?\n")
+            out.push("            ${encode_stmt(d, v.args[0], "inner", "depth + 1")?}\n")
+            out.push("        }\n")
+            out.push("        .Err(inner) => {\n")
+            out.push("            w.raw_u8(1)?\n")
+            out.push("            ${encode_stmt(d, v.args[1], "inner", "depth + 1")?}\n")
+            out.push("        }\n")
+            out.push("    }\n")
+        }
+        .Map => {
+            out.push("    w.node(depth)?\n")
+            out.push("    w.check_count(val.len(), 2)?\n")
+            out.push("    let keys: Vec<str> = Vec.with_capacity(val.len())\n")
+            out.push("    for k in val.keys_view() { keys.push(k.clone()) }\n")
+            out.push("    keys.sort_by { a, b => std.text.cmp(a, b) }\n")
+            out.push("    w.raw_u32(keys.len().to_u32())?\n")
+            out.push("    for k in keys {\n")
+            out.push("        w.write_str(k, depth + 1)?\n")
+            out.push("        let .Some(item) = val.get_view(k) else { fail WireErr { code: 11 } }\n")
+            out.push("        ${encode_stmt(d, v.args[1], "item", "depth + 1")?}\n")
+            out.push("    }\n")
+        }
+        .Record => {
+            out.push("    w.node(depth)?\n")
+            for f in v.fields {
+                out.push("    ${encode_stmt(d, f.ty, "val.${f.name}", "depth + 1")?}\n")
+            }
+        }
+        .Enum => emit_encoder_enum(mut out, d, v.variants)?
+        .Bytes | .Timestamp | .Duration => ()
+    }
+    out.push("}\n\n")
+}
+
+// ---------------------------------------------------------------------------
+// Shared failure catch-arm emitter (used by calls, opens, methods & streams)
+// ---------------------------------------------------------------------------
+
+priv fn emit_failure_catch_arms(mut out: str, d: bridge_core.Description,
+        failures: Vec<str>, indent: str, multi_fail: bool, wrap_try: bool)
+        fails { bridge_core.Problem } {
+    for fi in 0..failures.len() {
+        let err_ty = failures[fi]
+        let .Some(v) = value_by_origin(d, err_ty) else { fail native_unsupported(err_ty) }
+        let q = qualify_path(v.origin)
+        match v.kind {
+            .Record => {
+                let binds: Vec<str> = ["${v.fields[i].name}: ef_$i" for i in 0..v.fields.len()]
+                out.push("$indent$q { ${std.text.join(binds, ", ")} } => {\n")
+                out.push("$indent    failed = true\n")
+                let bi = if wrap_try {
+                    out.push("$indent    let eenc = try {\n")
+                    "$indent        "
+                } else { "$indent    " }
+                if multi_fail { out.push("${bi}w.raw_u32($fi)?\n") }
+                out.push("${bi}w.node(1)?\n")
+                for i in 0..v.fields.len() {
+                    out.push("$bi${encode_stmt(d, v.fields[i].ty, "ef_$i", "2")?}\n")
+                }
+                if wrap_try {
+                    out.push("$indent    }\n")
+                    out.push("$indent    if eenc is .Err(we) { enc_err = we.code }\n")
+                }
+                out.push("$indent}\n")
+            }
+            .Enum => {
+                for vi in 0..v.variants.len() {
+                    let vr = v.variants[vi]
+                    let pat = if vr.fields.is_empty() {
+                        "$q.${vr.name}"
+                    } else if vr.positional {
+                        let names: Vec<str> = ["ef_$i" for i in 0..vr.fields.len()]
+                        "$q.${vr.name}(${std.text.join(names, ", ")})"
+                    } else {
+                        let binds: Vec<str> = ["${vr.fields[i].name}: ef_$i" for i in 0..vr.fields.len()]
+                        "$q.${vr.name} { ${std.text.join(binds, ", ")} }"
+                    }
+                    out.push("$indent$pat => {\n")
+                    out.push("$indent    failed = true\n")
+                    let bi = if wrap_try {
+                        out.push("$indent    let eenc = try {\n")
+                        "$indent        "
+                    } else { "$indent    " }
+                    if multi_fail { out.push("${bi}w.raw_u32($fi)?\n") }
+                    out.push("${bi}w.node(1)?\n")
+                    out.push("${bi}w.raw_u32($vi)?\n")
+                    for i in 0..vr.fields.len() {
+                        out.push("$bi${encode_stmt(d, vr.fields[i].ty, "ef_$i", "2")?}\n")
+                    }
+                    if wrap_try {
+                        out.push("$indent    }\n")
+                        out.push("$indent    if eenc is .Err(we) { enc_err = we.code }\n")
+                    }
+                    out.push("$indent}\n")
+                }
+            }
+            _ => fail native_unsupported(err_ty)
+        }
+    }
+}
+
+priv fn emit_invoke_and_encode(mut out: str, d: bridge_core.Description,
+        op: bridge_core.Operation, symbol: str, args: Vec<str>) fails { bridge_core.Problem } {
+    let call_expr = "$symbol(${std.text.join(args, ", ")})"
+    if op.failures.is_empty() {
+        let result = if op.result == "()" { "_" } else { "result" }
+        out.push("    let $result = $call_expr\n")
+        if is_builtin(op.result) {
+            out.push("    ${encode_fast_result(op)?}\n")
+            return
+        }
+        out.push("    let w = WireOut.new()\n")
+        out.push("    let enc = try { ${encode_stmt(d, op.result, "result", "1")?} }\n")
+        out.push("    if enc is .Err(e) { return e.code }\n")
+        out.push("    Return.frame(channel, w.buf.view_of())\n")
+        return
+    }
+    if op.failures.len() == 1 {
+        let err_ty = op.failures[0]
+        out.push("    let outcome = try $call_expr\n")
+        out.push("    match outcome {\n")
+        out.push("        .Ok(result) => {\n")
+        if op.result == "()" { out.push("            let _ = result\n") }
+        if is_builtin(op.result) {
+            out.push("            ${encode_fast_result(op)?}\n")
+        } else {
+            out.push("            let w = WireOut.new()\n")
+            out.push("            let enc = try { ${encode_stmt(d, op.result, "result", "1")?} }\n")
+            out.push("            if enc is .Err(e) { return e.code }\n")
+            out.push("            Return.frame(channel, w.buf.view_of())\n")
+        }
+        out.push("        }\n")
+        out.push("        .Err(err) => {\n")
+        out.push("            let w = WireOut.new()\n")
+        out.push("            let enc = try { ${encode_stmt(d, err_ty, "err", "1")?} }\n")
+        out.push("            if enc is .Err(e) { return e.code }\n")
+        out.push("            let send = Return.frame(channel, w.buf.view_of())\n")
+        out.push("            if send != 1 { return send }\n")
+        out.push("            2\n")
+        out.push("        }\n")
+        out.push("    }\n")
+        return
+    }
+    out.push("    let w = WireOut.new()\n")
+    out.push("    let failed = false\n")
+    if is_builtin(op.result) {
+        out.push("    let ok_send: u32 = 1\n")
+    }
+    out.push("    let enc = try {\n")
+    out.push("        try {\n")
+    let result = if op.result == "()" { "_" } else { "result" }
+    out.push("            let $result = $call_expr?\n")
+    if is_builtin(op.result) {
+        out.push("            ok_send = ${encode_fast_result(op)?}\n")
+    } else {
+        out.push("            ${encode_stmt(d, op.result, "result", "1")?}\n")
+    }
+    out.push("        } catch {\n")
+    emit_failure_catch_arms(mut out, d, op.failures, "            ", true, false)?
+    out.push("            WireErr { code } => fail WireErr { code }\n")
+    out.push("        }\n")
+    out.push("    }\n")
+    out.push("    if enc is .Err(e) { return e.code }\n")
+    if is_builtin(op.result) {
+        out.push("    if !failed { return ok_send }\n")
+    }
+    out.push("    let send = Return.frame(channel, w.buf.view_of())\n")
+    out.push("    if send != 1 { return send }\n")
+    out.push("    if failed { 2 } else { 1 }\n")
+}
+
+// ---------------------------------------------------------------------------
+// Fast & general standalone function dispatch emitters
+// ---------------------------------------------------------------------------
+
+priv fn is_fast_operation(op: bridge_core.Operation) -> bool {
+    if !op.failures.is_empty() || !op.services.is_empty() || !op.callbacks.is_empty()
+            || !(op.delivery is .Single) {
+        return false
+    }
+    if !is_builtin(op.result) { return false }
+    for f in op.params {
+        if !(f.fallback is .Required) || !f.refinement.is_empty() || !is_builtin(f.ty) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn decode_fast_argument(mut out: str, origin: str, field: bridge_core.Field,
+        name: str) fails { bridge_core.Problem } {
+    let ty = field.ty
+    if ty == "str" {
+        out.push("    let .Some(n_$name) = cursor.u32_le() else { return 4 }\n")
+        out.push("    let .Some(raw_$name) = cursor.take(n_$name.to_u64()) else { return 4 }\n")
+        out.push("    let $name = std.text.from_utf8_slice(raw_$name) catch { std.Malformed { .. } => return 4 }\n")
+        return
+    }
+    let .Some(width) = scalar_width(ty) else { fail native_unsupported(origin) }
+    if width == 0 {
+        out.push("    let $name = ()\n")
+        return
+    }
+    if ty == "f32" || ty == "f64" {
+        out.push("    let .Some(raw_$name) = cursor.u${width * 8}_le() else { return 4 }\n")
+        out.push("    let $name = std.$ty.from_bits(raw_$name)\n")
+        return
+    }
+    let read = if width == 1 { ty.clone() } else { "${ty}_le" }
+    out.push("    let .Some($name) = cursor.$read() else { return 4 }\n")
+}
+
+priv fn encode_fast_result(op: bridge_core.Operation) -> str fails { bridge_core.Problem } {
+    let ty = op.result
+    if ty == "str" { return "Return.text(channel, result)" }
+    let .Some(width) = scalar_width(ty) else { fail native_unsupported(op.origin) }
+    let bits = match ty {
+        "()" => "0"
+        "bool" => "if result { 1 } else { 0 }"
+        "f32" => "result.to_bits().to_u64()"
+        "f64" => "result.to_bits()"
+        "u64" => "result"
+        _ => "result.to_u64()"
+    }
+    "Return.scalar(channel, $bits, $width)"
+}
+
+priv fn native_fast_call(op: bridge_core.Operation, quick: bool) -> str fails { bridge_core.Problem } {
+    let selector: u32 = if quick { 3 } else { 2 }
+    let body = "priv fn call_${op.dispatch}(selector: u32, channel: u64, input: [u8]) -> u32 needs { Return } {\n"
+    body.push("    if selector != $selector { return 11 }\n")
+    body.push("    let cursor = std.bytes.Reader.new(input)\n")
+    let args: Vec<str> = []
+    for i in 0..op.params.len() {
+        let field = op.params[i]
+        let name = "arg_$i"
+        decode_fast_argument(mut body, op.origin, field, name)?
+        args.push(if field.mode == .Move { "move $name" } else { name.clone() })
+    }
+    body.push("    if !cursor.is_empty() { return 4 }\n")
+    let symbol = qualify_path(op.origin)
+    let result = if op.result == "()" { "_" } else { "result" }
+    body.push("    let $result = $symbol(${std.text.join(args, ", ")})\n")
+    body.push("    ${encode_fast_result(op)?}\n}\n\n")
+    body
+}
+
+priv fn native_general_call(d: bridge_core.Description, op: bridge_core.Operation, quick: bool,
+        models: Vec<str>, arrow_flag: bool) -> str fails { bridge_core.Problem } {
+    if !op.callbacks.is_empty() || !(op.delivery is .Single) {
+        fail native_unsupported(op.origin)
+    }
+    if quick && !op.services.is_empty() {
+        fail native_unsupported(op.origin)
+    }
+    let selector: u32 = if quick { 3 } else { 2 }
+    let base: Vec<str> = ["Return"]
+    if arrow_flag { base.push("Arrow") }
+    let fn_needs = needs_clause(base, op.services)
+    let body = "priv fn call_${op.dispatch}(selector: u32, channel: u64, input: [u8]) -> u32$fn_needs {\n"
+    body.push("    if selector != $selector { return 11 }\n")
+    let args = emit_decode_params(mut body, d, op, models)?
+    let symbol = qualify_path(op.origin)
+    emit_invoke_and_encode(mut body, d, op, symbol, args)?
+    body.push("}\n\n")
+    body
+}
+
+// ---------------------------------------------------------------------------
+// Top-level Blood binding source generator (`entry.blood`)
+// ---------------------------------------------------------------------------
+
+priv fn emit_extern_services(mut out: str, prefix: str, clients_flag: bool, tasks_flag: bool,
+        callbacks_flag: bool, streams_flag: bool, arrow_flag: bool) {
+    out.push("extern service Return {\n")
+    out.push("    fn scalar(channel: u64, bits: u64, width: u32) -> u32 = \"${prefix}scalar\"\n")
+    out.push("    fn text(channel: u64, bytes: [u8]) -> u32 = \"${prefix}text\"\n")
+    out.push("    fn frame(channel: u64, bytes: [u8]) -> u32 = \"${prefix}frame\"\n")
+    if clients_flag {
+        out.push("    fn client(channel: u64, box_id: u64) -> u32 = \"${prefix}client\"\n")
+    }
+    if tasks_flag {
+        out.push("    fn pair(channel: u64, a: u64, b: u64) -> u32 = \"${prefix}pair\"\n")
+    }
+    if callbacks_flag {
+        out.push("    fn host_error(channel: u64, call_id: u64, token: u64) -> u32 = \"${prefix}host_error\"\n")
+    }
+    out.push("}\n\n")
+    if callbacks_flag {
+        out.push("shareable extern service Callback {\n")
+        out.push("    fn invoke(call_id: u64, op: u32, is_per_call: u32, optional: u32, req: [u8]) -> u64 = \"${prefix}cb_invoke\"\n")
+        out.push("    fn status(cb_id: u64) -> u32 = \"${prefix}cb_status\"\n")
+        out.push("    fn token(cb_id: u64) -> u64 = \"${prefix}cb_token\"\n")
+        out.push("    fn reply_size(cb_id: u64) -> u32 = \"${prefix}cb_reply_size\"\n")
+        out.push("    fn take_reply(cb_id: u64, mut dst: [u8]) -> u32 = \"${prefix}cb_take_reply\"\n")
+        out.push("    fn finish(cb_id: u64) = \"${prefix}cb_finish\"\n")
+        out.push("    fn validation_error(call_id: u64, bytes: [u8]) -> u64 = \"${prefix}cb_val_err\"\n")
+        out.push("    fn protocol_error(call_id: u64) -> u64 = \"${prefix}cb_proto_err\"\n")
+        out.push("}\n\n")
+    }
+    if streams_flag {
+        out.push("shareable extern service Stream {\n")
+        out.push("    fn emit(stream_id: u64, bytes: [u8]) -> u32 = \"${prefix}stream_emit\"\n")
+        out.push("    fn emit_fail(stream_id: u64, code: u32) = \"${prefix}stream_emit_fail\"\n")
+        out.push("}\n\n")
+    }
+    if arrow_flag {
+        out.push("shareable extern service Arrow {\n")
+        out.push("    fn register(schema_ptr: u64, array_ptr: u64) -> u64 = \"${prefix}arrow_register\"\n")
+        out.push("    fn schema_ptr(handle_id: u64) -> u64 = \"${prefix}arrow_schema_ptr\"\n")
+        out.push("    fn array_ptr(handle_id: u64) -> u64 = \"${prefix}arrow_array_ptr\"\n")
+        out.push("}\n\n")
+    }
+}
+
+priv struct CodecPlan {
+    any_general: bool
+    dec_types: Vec<str> = []
+    enc_types: Vec<str> = []
+}
+
+priv fn collect_codec_plan(d: bridge_core.Description, clients_flag: bool, tasks_flag: bool,
+        callbacks_flag: bool, streams_flag: bool, arrow_flag: bool)
+        -> CodecPlan fails { bridge_core.Problem } {
+    let plan = CodecPlan {
+        any_general: clients_flag || tasks_flag || callbacks_flag || streams_flag || arrow_flag,
+    }
+    for entry in d.entries {
+        if entry.kind != .Function && entry.kind != .Quick && entry.kind != .Client {
+            fail native_unsupported(entry.origin)
+        }
+        if entry.kind == .Client {
+            if entry.client.is_none() || client_index_for(d, entry.origin).is_none() {
+                fail native_unsupported(entry.origin)
+            }
+        }
+        for op in entry.operations {
+            if entry.kind == .Client || !is_fast_operation(op) {
+                plan.any_general = true
+                for f in op.params { collect_reachable(d, f.ty, mut plan.dec_types)? }
+                collect_reachable(d, op.result, mut plan.enc_types)?
+                if op.delivery is .Stream { item, .. } {
+                    collect_reachable(d, item, mut plan.enc_types)?
+                }
+                for err_ty in op.failures { collect_reachable(d, err_ty, mut plan.enc_types)? }
+            }
+        }
+    }
+    for client in d.clients {
+        for f in client.open.params { collect_reachable(d, f.ty, mut plan.dec_types)? }
+        for err_ty in client.open.failures { collect_reachable(d, err_ty, mut plan.enc_types)? }
+        if client.close is .Some(close_op) {
+            for err_ty in close_op.failures { collect_reachable(d, err_ty, mut plan.enc_types)? }
+        }
+    }
+    for cb in d.callbacks {
+        for op in cb.operations {
+            for f in op.params { collect_reachable(d, f.ty, mut plan.enc_types)? }
+            collect_reachable(d, op.result, mut plan.dec_types)?
+            for err_ty in op.failures { collect_reachable(d, err_ty, mut plan.dec_types)? }
+        }
+    }
+    plan
+}
+
+/// Generate the complete zero-`std.Unsafe` Blood binding source (`entry.blood`).
+pub fn native_exports(d: bridge_core.Description, prefix: str, package: str)
+        -> str fails { bridge_core.Problem } {
+    let clients_flag = has_clients(d)
+    let tasks_flag = has_tasks(d)
+    let callbacks_flag = has_callbacks(d)
+    let streams_flag = has_streams(d)
+    let arrow_flag = bridge_core.uses_arrow(d)
+    let sinks = stream_sinks(d)
+    let out = "namespace $package\n\n"
+    emit_extern_services(mut out, prefix, clients_flag, tasks_flag, callbacks_flag, streams_flag, arrow_flag)
+    let plan = collect_codec_plan(d, clients_flag, tasks_flag, callbacks_flag, streams_flag, arrow_flag)?
+    let models = shape_models_of(d)
+    if plan.any_general {
+        out.push(WIRE_RUNTIME)
+        out.push("\n")
+        if uses_shape(d) {
+            out.push(SHAPE_VALIDATION_RUNTIME)
+            out.push("\n")
+        }
+        for ty in plan.dec_types {
+            emit_decoder(mut out, d, type_index(d, ty)?, models, arrow_flag)?
+        }
+        for ty in plan.enc_types {
+            emit_encoder(mut out, d, type_index(d, ty)?, arrow_flag)?
+        }
+    }
+    if tasks_flag { emit_cancel_runtime(mut out, prefix) }
+    for cbi in 0..d.callbacks.len() {
+        emit_callback_layer(mut out, d, cbi, d.callbacks[cbi], models, arrow_flag)?
+    }
+    for si in 0..sinks.len() {
+        emit_sink_layer(mut out, d, si, sinks[si], arrow_flag)?
+    }
+    emit_all_entry_dispatchers(mut out, d, prefix, sinks, models, clients_flag, tasks_flag,
+        callbacks_flag, streams_flag, arrow_flag)?
+    out
+}

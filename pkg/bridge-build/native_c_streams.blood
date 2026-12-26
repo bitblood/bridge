@@ -1,0 +1,914 @@
+namespace bridge_build
+
+// ---------------------------------------------------------------------------
+// Backpressured live stream runtime (8 live slots, 1-credit demand/commit)
+// ---------------------------------------------------------------------------
+
+priv const STREAMS_C: str = r#"
+#if HAS_STREAMS
+
+static bridge_stream *find_stream_locked(uint64_t id) {
+    if (!id) return NULL;
+    bridge_stream *s = stream_table[id % BUCKETS];
+    while (s && s->id != id) s = s->hash_next;
+    return s;
+}
+
+static void stream_table_insert_locked(bridge_stream *s) {
+    bridge_stream **head = &stream_table[s->id % BUCKETS];
+    s->hash_next = *head;
+    *head = s;
+}
+
+static void stream_table_remove_locked(bridge_stream *s) {
+    if (!s->id) return;
+    bridge_stream **link = &stream_table[s->id % BUCKETS];
+    while (*link && *link != s) link = &(*link)->hash_next;
+    if (*link == s) *link = s->hash_next;
+    s->hash_next = NULL;
+}
+
+static void client_link_stream_locked(bridge_client *client, bridge_stream *s) {
+    if (!client) return;
+    s->c_prev = NULL;
+    s->c_next = client->streams_head;
+    if (client->streams_head) client->streams_head->c_prev = s;
+    client->streams_head = s;
+}
+
+static void client_unlink_stream_locked(bridge_client *client, bridge_stream *s) {
+    if (!client) return;
+    if (s->c_prev) s->c_prev->c_next = s->c_next;
+    else if (client->streams_head == s) client->streams_head = s->c_next;
+    if (s->c_next) s->c_next->c_prev = s->c_prev;
+    s->c_prev = NULL;
+    s->c_next = NULL;
+}
+
+static void maybe_free_stream_locked(bridge_stream *s) {
+    if (!s->released || !s->producer_done || s->read_pending || s->call.cancel_in_flight > 0) {
+        return;
+    }
+    if (s->offered_frame) {
+        free(s->offered_frame);
+        s->offered_frame = NULL;
+    }
+    if (s->terminal_frame) {
+        free(s->terminal_frame);
+        s->terminal_frame = NULL;
+    }
+    free_snapshot(&s->call);
+    pthread_cond_destroy(&s->call.cond);
+    pthread_cond_destroy(&s->cond);
+    free(s);
+}
+
+static size_t stop_client_streams_locked(bridge_client *client, bridge_stream *skip_stream,
+                                         uint32_t reason,
+                                         bridge_call **targets, uint64_t *boxes, size_t max_boxes,
+                                         bridge_callback **cbs, size_t max_cbs, size_t *cb_count_out,
+                                         uint64_t *drop_fids, size_t max_drops, size_t *drop_count_out) {
+    size_t n = 0;
+    size_t cbn = 0;
+    size_t dn = 0;
+    bridge_stream *cur = client->streams_head;
+    while (cur) {
+        bridge_stream *next = cur->c_next;
+        if (cur == skip_stream) { cur = next; continue; }
+        cur->stop_requested = 1;
+        cur->call.cancel_requested = 1;
+        if (!cur->has_terminal) {
+            cur->has_terminal = 1;
+            cur->terminal_status = reason;
+        }
+        if (cur->handoff == HANDOFF_OFFERED) {
+            if (cur->offered_frame) {
+                free(cur->offered_frame);
+                cur->offered_frame = NULL;
+            }
+            if (cur->offered_frame_id && drop_fids && dn < max_drops) {
+                drop_fids[dn++] = cur->offered_frame_id;
+            }
+            cur->offered_frame_id = 0;
+            cur->offered_frame_size = 0;
+            cur->handoff = HANDOFF_IDLE;
+        }
+        if (cbs && cbn < max_cbs) {
+            cbn += collect_call_cb_cancels_locked(&cur->call, cbs + cbn, max_cbs - cbn);
+        }
+#if HAS_TASKS
+        if (cur->call.host_cancel_box && !cur->call.cancel_fired && n < max_boxes) {
+            cur->call.cancel_fired = 1;
+            cur->call.cancel_in_flight++;
+            targets[n] = &cur->call;
+            boxes[n] = cur->call.host_cancel_box;
+            n++;
+        }
+#else
+        (void)targets; (void)boxes; (void)max_boxes;
+#endif
+        pthread_cond_broadcast(&cur->cond);
+        cur = next;
+    }
+    if (cb_count_out) *cb_count_out = cbn;
+    if (drop_count_out) *drop_count_out = dn;
+    return n;
+}
+
+static uint32_t deliver_stream_terminal_locked(bridge_stream *s, bridge_reply_v1 *r) {
+    s->terminal_delivered = 1;
+    uint32_t st = s->terminal_status ? s->terminal_status : STREAM_END;
+    if (st == DECLARED_FAILURE || st == VALIDATION_FAILURE) {
+        frame *f = s->terminal_frame;
+        s->terminal_frame = NULL;
+        if (!f) return PROTOCOL_ERROR;
+        uint32_t acq = acquire(f, r);
+        return acq == SUCCESS ? st : acq;
+    }
+    if (st == HOST_ERROR) {
+        uint64_t tok = s->terminal_host_err_token;
+        s->terminal_host_err_token = 0;
+        if (!tok) return PROTOCOL_ERROR;
+        r->kind = KIND_HOST_ERROR;
+        r->owner = OWNER;
+        r->handle = tok;
+        return HOST_ERROR;
+    }
+    if (st == TRAP) {
+        r->trap_code = s->terminal_trap_code;
+        return TRAP;
+    }
+    return st;
+}
+
+uint32_t STREAM_EMIT(uint64_t stream_id, const uint8_t *bytes, size_t size) {
+    if (!bytes && size) return PROTOCOL_ERROR;
+    pthread_mutex_lock(&sched_lock);
+    bridge_stream *s = find_stream_locked(stream_id);
+    if (!s || !s->active_invocation || s->stop_requested || s->has_terminal) {
+        pthread_mutex_unlock(&sched_lock);
+        return STREAM_STOPPED;
+    }
+    if (s->emit_in_flight) {
+        s->stop_requested = 1;
+        s->call.cancel_requested = 1;
+        if (!s->has_terminal) {
+            s->has_terminal = 1;
+            s->terminal_status = PROTOCOL_ERROR;
+        }
+        uint64_t drop_fid = 0;
+        if (s->handoff == HANDOFF_OFFERED) {
+            if (s->offered_frame) { free(s->offered_frame); s->offered_frame = NULL; }
+            drop_fid = s->offered_frame_id;
+            s->offered_frame_id = 0;
+            s->offered_frame_size = 0;
+            s->handoff = HANDOFF_IDLE;
+        }
+        pthread_cond_broadcast(&s->cond);
+        pthread_mutex_unlock(&sched_lock);
+        if (drop_fid) discard_frame_by_id(drop_fid);
+        return STREAM_STOPPED;
+    }
+    if (size > FRAME_LIMIT) {
+        s->stop_requested = 1;
+        s->call.cancel_requested = 1;
+        if (!s->has_terminal) {
+            s->has_terminal = 1;
+            s->terminal_status = TOO_LARGE;
+        }
+        pthread_cond_broadcast(&s->cond);
+        pthread_mutex_unlock(&sched_lock);
+        return STREAM_STOPPED;
+    }
+
+    s->emit_in_flight = 1;
+    while (s->handoff != HANDOFF_DEMANDED && !s->stop_requested && !s->has_terminal) {
+        pthread_cond_wait(&s->cond, &sched_lock);
+    }
+    if (s->stop_requested || s->has_terminal || s->handoff != HANDOFF_DEMANDED) {
+        s->emit_in_flight = 0;
+        pthread_cond_broadcast(&s->cond);
+        pthread_mutex_unlock(&sched_lock);
+        return STREAM_STOPPED;
+    }
+    pthread_mutex_unlock(&sched_lock);
+
+    frame *f = malloc(sizeof *f + size);
+    if (!f) {
+        pthread_mutex_lock(&sched_lock);
+        s->stop_requested = 1;
+        s->call.cancel_requested = 1;
+        if (!s->has_terminal) {
+            s->has_terminal = 1;
+            s->terminal_status = ALLOCATION_FAILED;
+        }
+        s->emit_in_flight = 0;
+        pthread_cond_broadcast(&s->cond);
+        pthread_mutex_unlock(&sched_lock);
+        return STREAM_STOPPED;
+    }
+    f->next = NULL;
+    f->id = 0;
+    f->size = (uint32_t)size;
+    if (size) memcpy(f->bytes, bytes, size);
+
+    pthread_mutex_lock(&sched_lock);
+    if (s->stop_requested || s->has_terminal || s->handoff != HANDOFF_DEMANDED) {
+        free(f);
+        s->emit_in_flight = 0;
+        pthread_cond_broadcast(&s->cond);
+        pthread_mutex_unlock(&sched_lock);
+        return STREAM_STOPPED;
+    }
+    uint64_t target_commit = s->committed_count + 1;
+    s->offered_frame = f;
+    s->handoff = HANDOFF_OFFERED;
+    pthread_cond_broadcast(&s->cond);
+
+    while (s->handoff == HANDOFF_OFFERED && !s->stop_requested && !s->has_terminal) {
+        pthread_cond_wait(&s->cond, &sched_lock);
+    }
+    int committed = (s->committed_count >= target_commit);
+    s->emit_in_flight = 0;
+    pthread_cond_broadcast(&s->cond);
+    pthread_mutex_unlock(&sched_lock);
+    return committed ? SUCCESS : STREAM_STOPPED;
+}
+
+void STREAM_EMIT_FAIL(uint64_t stream_id, uint32_t code) {
+    pthread_mutex_lock(&sched_lock);
+    bridge_stream *s = find_stream_locked(stream_id);
+    if (s && s->active_invocation) {
+        s->stop_requested = 1;
+        s->call.cancel_requested = 1;
+        if (!s->has_terminal) {
+            s->has_terminal = 1;
+            s->terminal_status = code ? code : PROTOCOL_ERROR;
+        }
+        pthread_cond_broadcast(&s->cond);
+    }
+    pthread_mutex_unlock(&sched_lock);
+}
+
+static void *stream_producer_main(void *arg) {
+    bridge_stream *s = (bridge_stream *)arg;
+    const op_info_t *op = s->call.op;
+    bridge_client *client = s->client;
+    call_channel_t cch = { { NULL, NULL, 0, 0, 0 }, 0 };
+    uint32_t status = PROTOCOL_ERROR;
+    int32_t trap = 0;
+    uint64_t call_cancel_box = 0;
+    uint64_t host_cancel_box = 0;
+    uint64_t call_box = 0;
+    int cancel_box_consumed = 0;
+    int entered = 0;
+
+    if (rt_enter() != 0) {
+        status = PROTOCOL_ERROR;
+        goto drain;
+    }
+    entered = 1;
+
+#if HAS_TASKS
+    if (op->uses_tasks) {
+        pair_channel_t pch = {0, 0};
+        uint32_t cst = CANCEL_NEW((uintptr_t)&pch);
+        int32_t ctrap = LAST_TRAP();
+        if (ctrap > 0) rt_detach_after_trap();
+        if (cst != SUCCESS || ctrap || !pch.a || !pch.b) {
+            status = (cst == ALLOCATION_FAILED) ? ALLOCATION_FAILED : PROTOCOL_ERROR;
+            goto leave_runtime;
+        }
+        call_cancel_box = pch.a;
+        host_cancel_box = pch.b;
+        int fire_now = 0;
+        pthread_mutex_lock(&sched_lock);
+        s->call.host_cancel_box = host_cancel_box;
+        if (s->call.cancel_requested && !s->call.cancel_fired) {
+            s->call.cancel_fired = 1;
+            fire_now = 1;
+        }
+        pthread_mutex_unlock(&sched_lock);
+        if (fire_now) CANCEL_FIRE(host_cancel_box);
+    }
+#endif
+
+    pthread_mutex_lock(&sched_lock);
+    int early_stop = (s->stop_requested || s->has_terminal || client->state != CLIENT_OPEN);
+    pthread_mutex_unlock(&sched_lock);
+    if (early_stop) {
+        status = STREAM_STOPPED;
+        goto drop_cancel;
+    }
+
+    pthread_mutex_lock(&client->borrow_lock);
+    call_box = CLONE_CLIENT(client->client_idx, client->owner_box);
+    trap = LAST_TRAP();
+    pthread_mutex_unlock(&client->borrow_lock);
+    if (trap > 0) {
+        status = TRAP;
+        goto drop_cancel;
+    }
+    if (!call_box) {
+        status = INVALID_HANDLE;
+        goto drop_cancel;
+    }
+
+    cancel_box_consumed = 1;
+    status = RUN_STREAM(op->dispatch, s->call.id, s->id, call_box, call_cancel_box,
+                        (uintptr_t)&cch, s->call.snapshot, s->call.snapshot_size);
+    trap = LAST_TRAP();
+
+drop_cancel:
+    pthread_mutex_lock(&sched_lock);
+    s->active_invocation = 0;
+    pthread_mutex_unlock(&sched_lock);
+
+#if HAS_TASKS
+    if (call_cancel_box && !cancel_box_consumed) {
+        CANCEL_DROP(call_cancel_box);
+        if (LAST_TRAP() > 0) rt_detach_after_trap();
+    }
+    if (host_cancel_box) {
+        pthread_mutex_lock(&sched_lock);
+        s->call.host_cancel_box = 0;
+        while (s->call.cancel_in_flight > 0) {
+            pthread_cond_wait(&s->call.cond, &sched_lock);
+        }
+        pthread_mutex_unlock(&sched_lock);
+        CANCEL_DROP(host_cancel_box);
+        if (LAST_TRAP() > 0) rt_detach_after_trap();
+    }
+leave_runtime:
+#else
+    (void)call_cancel_box; (void)host_cancel_box; (void)cancel_box_consumed;
+#endif
+    if (trap > 0) rt_detach_after_trap();
+    if (entered) rt_leave();
+
+drain:
+    free_snapshot(&s->call);
+
+    bridge_call *stop_targets[64];
+    uint64_t stop_boxes[64];
+    bridge_callback *stop_cbs[64];
+    uint64_t drop_fids[16];
+    size_t stop_count = 0;
+    size_t stop_cb_count = 0;
+    size_t drop_count = 0;
+
+    pthread_mutex_lock(&sched_lock);
+    s->active_invocation = 0;
+    while (s->call.cancel_in_flight > 0) {
+        pthread_cond_wait(&s->call.cond, &sched_lock);
+    }
+
+    int is_trap = (status == TRAP && trap > 0);
+    if (is_trap && client) {
+        client->state = CLIENT_RETIRED;
+        if (!client->close_trap_code) client->close_trap_code = (uint32_t)trap;
+        size_t cn = stop_client_calls_locked(client, &s->call, CRASHED,
+                                             stop_targets, stop_boxes, 64,
+                                             stop_cbs, 64, &stop_cb_count);
+        size_t scb = 0;
+        size_t sn = stop_client_streams_locked(client, s, CRASHED,
+                                               stop_targets + cn, stop_boxes + cn, 64 - cn,
+                                               stop_cbs + stop_cb_count, 64 - stop_cb_count, &scb,
+                                               drop_fids, 16, &drop_count);
+        stop_count = cn + sn;
+        stop_cb_count += scb;
+    }
+
+    if (!s->has_terminal && !s->stopped_by_dispose) {
+        if (status == SUCCESS && !trap) {
+            s->terminal_status = STREAM_END;
+        } else if (status == STREAM_STOPPED && !trap) {
+            s->terminal_status = s->stop_requested ? STREAM_END : PROTOCOL_ERROR;
+        } else if ((status == DECLARED_FAILURE || status == VALIDATION_FAILURE) && !trap && cch.sink.overflow) {
+            s->terminal_status = status;
+            s->terminal_frame = cch.sink.overflow;
+            cch.sink.overflow = NULL;
+        } else if (status == HOST_ERROR && !trap && cch.host_err_token && !cch.sink.written) {
+            s->terminal_status = HOST_ERROR;
+            s->terminal_host_err_token = cch.host_err_token;
+        } else if (is_trap) {
+            s->terminal_status = TRAP;
+            s->terminal_trap_code = (uint32_t)trap;
+        } else if (!trap && (status == ARGUMENT_ERROR || status == TOO_LARGE ||
+                             status == ALLOCATION_FAILED || status == PROTOCOL_ERROR ||
+                             status == INVALID_HANDLE || status == CANCELLED ||
+                             status == CLOSED || status == CRASHED)) {
+            s->terminal_status = status;
+        } else {
+            s->terminal_status = PROTOCOL_ERROR;
+        }
+        s->has_terminal = 1;
+    }
+    free_sink(&cch.sink);
+
+    s->producer_done = 1;
+    s->call.state = CALL_DONE;
+    call_table_remove_locked(&s->call);
+    client_unlink_call_locked(client, &s->call);
+    client_unlink_stream_locked(client, s);
+    if (live_used > 0) live_used--;
+    if (client) {
+        if (client->active_calls > 0) client->active_calls--;
+        if (client->active_calls == 0) pthread_cond_broadcast(&client->drain_cond);
+    }
+    expire_call_host_errors_locked(s->call.id);
+    pthread_cond_broadcast(&s->cond);
+    maybe_free_stream_locked(s);
+    pthread_mutex_unlock(&sched_lock);
+
+    for (size_t i = 0; i < drop_count; i++) discard_frame_by_id(drop_fids[i]);
+    if (stop_cb_count) {
+        finish_cb_cancels(stop_cbs, stop_cb_count);
+        if (client) drain_client_cb_cancels(client, NULL);
+    }
+    if (stop_count) finish_cancel_fires(stop_targets, stop_boxes, stop_count);
+    return NULL;
+}
+
+static uint32_t handle_stream_start(const bridge_request_v1 *q, bridge_reply_v1 *r) {
+    if (q->destination) return PROTOCOL_ERROR;
+    bridge_callback *parent_cb = tls_cb_top;
+    if (parent_cb || q->capacity > 0) return REENTRANT;
+    if (q->input_size > FRAME_LIMIT) return TOO_LARGE;
+    if (!q->input && q->input_size) return ARGUMENT_ERROR;
+    if (q->kind != KIND_CLIENT || q->owner != OWNER || !q->handle) return INVALID_HANDLE;
+
+    const op_info_t *op = find_op(q->operation);
+    if (!op || op->kind != OP_STREAM) return UNSUPPORTED;
+    uint32_t cb_chk = check_op_callback(op, q->callback);
+    if (cb_chk != SUCCESS) return cb_chk;
+
+    uint8_t *snap = NULL;
+    if (q->input_size > 0) {
+        snap = malloc(q->input_size);
+        if (!snap) return ALLOCATION_FAILED;
+        memcpy(snap, q->input, q->input_size);
+    }
+
+    pthread_mutex_lock(&sched_lock);
+    bridge_client *client = find_client_locked(q->handle);
+    if (!client || client->client_idx != op->client_idx) {
+        pthread_mutex_unlock(&sched_lock);
+        free(snap);
+        return INVALID_HANDLE;
+    }
+    if (client->state == CLIENT_RETIRED) {
+        pthread_mutex_unlock(&sched_lock);
+        free(snap);
+        return CRASHED;
+    }
+    if (client->state != CLIENT_OPEN) {
+        pthread_mutex_unlock(&sched_lock);
+        free(snap);
+        return CLOSED;
+    }
+    if (live_used >= LIVE_LIMIT) {
+        pthread_mutex_unlock(&sched_lock);
+        free(snap);
+        return BUSY;
+    }
+    if (stream_serial == UINT64_MAX || call_serial == UINT64_MAX) {
+        pthread_mutex_unlock(&sched_lock);
+        free(snap);
+        return ALLOCATION_FAILED;
+    }
+    bridge_stream *s = calloc(1, sizeof *s);
+    if (!s) {
+        pthread_mutex_unlock(&sched_lock);
+        free(snap);
+        return ALLOCATION_FAILED;
+    }
+    s->id = ++stream_serial;
+    s->client = client;
+    s->active_invocation = 1;
+    s->call.id = ++call_serial;
+    s->call.op = op;
+    s->call.client = client;
+    s->call.call_cb = q->callback;
+    s->call.is_stream = 1;
+    s->call.state = CALL_RUNNING;
+    s->call.snapshot = snap;
+    s->call.snapshot_size = q->input_size;
+    pthread_cond_init(&s->call.cond, NULL);
+    s->call.cond_inited = 1;
+    pthread_cond_init(&s->cond, NULL);
+
+    live_used++;
+    client->active_calls++;
+    call_table_insert_locked(&s->call);
+    client_link_call_locked(client, &s->call);
+    stream_table_insert_locked(s);
+    client_link_stream_locked(client, s);
+
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attr, 8u * 1024u * 1024u);
+    pthread_t th;
+    int rc = pthread_create(&th, &attr, stream_producer_main, s);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        live_used--;
+        client->active_calls--;
+        if (client->active_calls == 0) pthread_cond_broadcast(&client->drain_cond);
+        call_table_remove_locked(&s->call);
+        client_unlink_call_locked(client, &s->call);
+        stream_table_remove_locked(s);
+        client_unlink_stream_locked(client, s);
+        free_snapshot(&s->call);
+        pthread_cond_destroy(&s->call.cond);
+        pthread_cond_destroy(&s->cond);
+        free(s);
+        pthread_mutex_unlock(&sched_lock);
+        return ALLOCATION_FAILED;
+    }
+
+    r->kind = KIND_STREAM;
+    r->owner = OWNER;
+    r->handle = s->id;
+    pthread_mutex_unlock(&sched_lock);
+    return SUCCESS;
+}
+
+static uint32_t handle_stream_demand(const bridge_request_v1 *q, bridge_reply_v1 *r) {
+    if (q->operation || q->input || q->input_size || q->destination) return PROTOCOL_ERROR;
+    if (tls_cb_top || q->capacity > 0) return REENTRANT;
+    if (q->kind != KIND_STREAM || q->owner != OWNER || !q->handle) return INVALID_HANDLE;
+
+    pthread_mutex_lock(&sched_lock);
+    bridge_stream *s = find_stream_locked(q->handle);
+    if (!s || s->released) {
+        pthread_mutex_unlock(&sched_lock);
+        return INVALID_HANDLE;
+    }
+    if (s->read_pending || s->handoff == HANDOFF_OFFERED) {
+        pthread_mutex_unlock(&sched_lock);
+        return REENTRANT;
+    }
+    if (s->terminal_delivered) {
+        pthread_mutex_unlock(&sched_lock);
+        return STREAM_END;
+    }
+    if (s->stopped_by_dispose) {
+        s->terminal_delivered = 1;
+        pthread_mutex_unlock(&sched_lock);
+        return STREAM_END;
+    }
+    if (s->has_terminal) {
+        uint32_t out = deliver_stream_terminal_locked(s, r);
+        pthread_mutex_unlock(&sched_lock);
+        return out;
+    }
+
+    s->read_pending = 1;
+    s->handoff = HANDOFF_DEMANDED;
+    pthread_cond_broadcast(&s->cond);
+
+    while (s->handoff == HANDOFF_DEMANDED && !s->has_terminal && !s->stopped_by_dispose) {
+        pthread_cond_wait(&s->cond, &sched_lock);
+    }
+
+    s->read_pending = 0;
+    if (s->stopped_by_dispose) {
+        if (s->offered_frame) { free(s->offered_frame); s->offered_frame = NULL; }
+        s->handoff = HANDOFF_IDLE;
+        s->terminal_delivered = 1;
+        pthread_cond_broadcast(&s->cond);
+        maybe_free_stream_locked(s);
+        pthread_mutex_unlock(&sched_lock);
+        return STREAM_END;
+    }
+    if (s->handoff == HANDOFF_OFFERED && s->offered_frame && !s->stop_requested) {
+        frame *f = s->offered_frame;
+        s->offered_frame = NULL;
+        uint32_t acq = acquire(f, r);
+        if (acq != SUCCESS) {
+            s->handoff = HANDOFF_IDLE;
+            s->stop_requested = 1;
+            s->call.cancel_requested = 1;
+            if (!s->has_terminal) {
+                s->has_terminal = 1;
+                s->terminal_status = acq;
+            }
+            s->terminal_delivered = 1;
+            pthread_cond_broadcast(&s->cond);
+            maybe_free_stream_locked(s);
+            pthread_mutex_unlock(&sched_lock);
+            return acq;
+        }
+        s->offered_frame_id = r->handle;
+        s->offered_frame_size = r->size;
+        pthread_mutex_unlock(&sched_lock);
+        return STREAM_ITEM_OUT;
+    }
+
+    if (s->offered_frame) { free(s->offered_frame); s->offered_frame = NULL; }
+    s->handoff = HANDOFF_IDLE;
+    pthread_cond_broadcast(&s->cond);
+    uint32_t out = s->has_terminal ? deliver_stream_terminal_locked(s, r) : STREAM_END;
+    maybe_free_stream_locked(s);
+    pthread_mutex_unlock(&sched_lock);
+    return out;
+}
+
+static uint32_t handle_stream_item(const bridge_request_v1 *q, bridge_reply_v1 *r) {
+    if (q->operation || q->input || q->input_size || q->destination) return PROTOCOL_ERROR;
+    if (tls_cb_top || q->capacity > 0) return REENTRANT;
+    if (q->kind != KIND_STREAM || q->owner != OWNER || !q->handle) return INVALID_HANDLE;
+
+    pthread_mutex_lock(&sched_lock);
+    bridge_stream *s = find_stream_locked(q->handle);
+    if (!s || s->released) {
+        pthread_mutex_unlock(&sched_lock);
+        return INVALID_HANDLE;
+    }
+    if (s->handoff == HANDOFF_OFFERED && s->offered_frame_id && !s->stop_requested) {
+        r->kind = FRAME;
+        r->owner = OWNER;
+        r->handle = s->offered_frame_id;
+        r->size = s->offered_frame_size;
+        pthread_mutex_unlock(&sched_lock);
+        return STREAM_ITEM_OUT;
+    }
+    if (s->terminal_delivered) {
+        pthread_mutex_unlock(&sched_lock);
+        return STREAM_END;
+    }
+    pthread_mutex_unlock(&sched_lock);
+    return PENDING;
+}
+
+static uint32_t handle_stream_commit(const bridge_request_v1 *q, bridge_reply_v1 *r) {
+    if (q->operation || q->input || q->input_size || q->destination || q->capacity)
+        return PROTOCOL_ERROR;
+    if (q->kind != KIND_STREAM || q->owner != OWNER || !q->handle) return INVALID_HANDLE;
+
+    pthread_mutex_lock(&sched_lock);
+    bridge_stream *s = find_stream_locked(q->handle);
+    if (!s || s->released) {
+        pthread_mutex_unlock(&sched_lock);
+        return INVALID_HANDLE;
+    }
+    if (s->handoff != HANDOFF_OFFERED) {
+        if (s->stopped_by_dispose) {
+            s->terminal_delivered = 1;
+            pthread_mutex_unlock(&sched_lock);
+            return STREAM_END;
+        }
+        if (s->has_terminal && !s->terminal_delivered) {
+            uint32_t out = deliver_stream_terminal_locked(s, r);
+            pthread_mutex_unlock(&sched_lock);
+            return out;
+        }
+        if (s->terminal_delivered) {
+            pthread_mutex_unlock(&sched_lock);
+            return STREAM_END;
+        }
+        pthread_mutex_unlock(&sched_lock);
+        return PROTOCOL_ERROR;
+    }
+    if (s->stop_requested || s->stopped_by_dispose) {
+        uint64_t drop_fid = s->offered_frame_id;
+        s->offered_frame_id = 0;
+        s->offered_frame_size = 0;
+        if (s->offered_frame) { free(s->offered_frame); s->offered_frame = NULL; }
+        s->handoff = HANDOFF_IDLE;
+        pthread_cond_broadcast(&s->cond);
+        uint32_t out = s->stopped_by_dispose ? STREAM_END : deliver_stream_terminal_locked(s, r);
+        if (s->stopped_by_dispose) s->terminal_delivered = 1;
+        pthread_mutex_unlock(&sched_lock);
+        if (drop_fid) discard_frame_by_id(drop_fid);
+        return out;
+    }
+
+    s->handoff = HANDOFF_IDLE;
+    s->offered_frame_id = 0;
+    s->offered_frame_size = 0;
+    s->committed_count++;
+    pthread_cond_broadcast(&s->cond);
+    pthread_mutex_unlock(&sched_lock);
+    return SUCCESS;
+}
+
+static uint32_t handle_stream_terminal(const bridge_request_v1 *q, bridge_reply_v1 *r) {
+    if (q->operation || q->input || q->input_size || q->destination || q->capacity)
+        return PROTOCOL_ERROR;
+    if (q->kind != KIND_STREAM || q->owner != OWNER || !q->handle) return INVALID_HANDLE;
+
+    pthread_mutex_lock(&sched_lock);
+    bridge_stream *s = find_stream_locked(q->handle);
+    if (!s || s->released) {
+        pthread_mutex_unlock(&sched_lock);
+        return INVALID_HANDLE;
+    }
+    if (s->terminal_delivered) {
+        pthread_mutex_unlock(&sched_lock);
+        return STREAM_END;
+    }
+    if (s->stopped_by_dispose) {
+        s->terminal_delivered = 1;
+        pthread_mutex_unlock(&sched_lock);
+        return STREAM_END;
+    }
+    if (!s->has_terminal) {
+        pthread_mutex_unlock(&sched_lock);
+        return PENDING;
+    }
+    uint32_t out = deliver_stream_terminal_locked(s, r);
+    pthread_mutex_unlock(&sched_lock);
+    return out;
+}
+
+static uint32_t handle_stream_stop(const bridge_request_v1 *q) {
+    if (q->input || q->input_size || q->destination || q->capacity) return PROTOCOL_ERROR;
+    if (q->kind != KIND_STREAM || q->owner != OWNER || !q->handle) return INVALID_HANDLE;
+    int is_dispose = (q->operation == 0 || q->operation == STREAM_STOPPED);
+    int is_cancel = (q->operation == CANCELLED);
+    if (!is_dispose && !is_cancel) return PROTOCOL_ERROR;
+
+    uint64_t drop_fid = 0;
+    uint64_t hbox = 0;
+    bridge_call *target = NULL;
+    bridge_callback *cbs[64];
+    size_t cb_count = 0;
+
+    pthread_mutex_lock(&sched_lock);
+    bridge_stream *s = find_stream_locked(q->handle);
+    if (!s || s->released) {
+        pthread_mutex_unlock(&sched_lock);
+        return INVALID_HANDLE;
+    }
+    s->stop_requested = 1;
+    s->call.cancel_requested = 1;
+    if (s->handoff == HANDOFF_OFFERED) {
+        if (s->offered_frame) { free(s->offered_frame); s->offered_frame = NULL; }
+        drop_fid = s->offered_frame_id;
+        s->offered_frame_id = 0;
+        s->offered_frame_size = 0;
+        s->handoff = HANDOFF_IDLE;
+    }
+    if (is_dispose) {
+        s->stopped_by_dispose = 1;
+        if (s->terminal_frame) { free(s->terminal_frame); s->terminal_frame = NULL; }
+        s->terminal_host_err_token = 0;
+        s->terminal_trap_code = 0;
+        s->has_terminal = 1;
+        s->terminal_status = STREAM_END;
+        if (!s->read_pending) s->terminal_delivered = 1;
+    } else if (!s->has_terminal) {
+        s->has_terminal = 1;
+        s->terminal_status = CANCELLED;
+    }
+    int need_async = 0;
+    if (!s->producer_done) {
+        s->call.cancel_in_flight++;
+        need_async = 1;
+        cb_count = collect_call_cb_cancels_locked(&s->call, cbs, 64);
+#if HAS_TASKS
+        if (s->call.host_cancel_box && !s->call.cancel_fired) {
+            s->call.cancel_fired = 1;
+            s->call.cancel_in_flight++;
+            hbox = s->call.host_cancel_box;
+            target = &s->call;
+        }
+#endif
+    }
+    pthread_cond_broadcast(&s->cond);
+    pthread_mutex_unlock(&sched_lock);
+
+    if (drop_fid) discard_frame_by_id(drop_fid);
+    if (need_async) {
+        while (cb_count > 0) {
+            finish_cb_cancels(cbs, cb_count);
+            pthread_mutex_lock(&sched_lock);
+            cb_count = collect_call_cb_cancels_locked(&s->call, cbs, 64);
+            pthread_mutex_unlock(&sched_lock);
+        }
+        pthread_mutex_lock(&sched_lock);
+        s->call.cancel_in_flight--;
+        if (s->call.cancel_in_flight == 0) pthread_cond_broadcast(&s->call.cond);
+        maybe_free_stream_locked(s);
+        pthread_mutex_unlock(&sched_lock);
+        if (hbox) finish_cancel_fires(&target, &hbox, 1);
+    }
+    return SUCCESS;
+}
+
+static uint32_t handle_stream_release(const bridge_request_v1 *q) {
+    if (q->operation || q->input || q->input_size || q->destination || q->capacity)
+        return PROTOCOL_ERROR;
+    if (q->kind != KIND_STREAM || q->owner != OWNER || !q->handle) return INVALID_HANDLE;
+
+    uint64_t drop_fid = 0;
+    uint64_t hbox = 0;
+    bridge_call *target = NULL;
+    bridge_callback *cbs[64];
+    size_t cb_count = 0;
+
+    pthread_mutex_lock(&sched_lock);
+    bridge_stream *s = find_stream_locked(q->handle);
+    if (!s || s->released) {
+        pthread_mutex_unlock(&sched_lock);
+        return INVALID_HANDLE;
+    }
+    s->released = 1;
+    stream_table_remove_locked(s);
+    s->stop_requested = 1;
+    s->stopped_by_dispose = 1;
+    s->call.cancel_requested = 1;
+    if (s->handoff == HANDOFF_OFFERED) {
+        if (s->offered_frame) { free(s->offered_frame); s->offered_frame = NULL; }
+        drop_fid = s->offered_frame_id;
+        s->offered_frame_id = 0;
+        s->offered_frame_size = 0;
+        s->handoff = HANDOFF_IDLE;
+    }
+    if (s->terminal_frame) { free(s->terminal_frame); s->terminal_frame = NULL; }
+    s->terminal_host_err_token = 0;
+    s->terminal_trap_code = 0;
+    s->has_terminal = 1;
+    s->terminal_status = STREAM_END;
+    s->terminal_delivered = 1;
+
+    int need_async = 0;
+    if (!s->producer_done) {
+        s->call.cancel_in_flight++;
+        need_async = 1;
+        cb_count = collect_call_cb_cancels_locked(&s->call, cbs, 64);
+#if HAS_TASKS
+        if (s->call.host_cancel_box && !s->call.cancel_fired) {
+            s->call.cancel_fired = 1;
+            s->call.cancel_in_flight++;
+            hbox = s->call.host_cancel_box;
+            target = &s->call;
+        }
+#endif
+    }
+    pthread_cond_broadcast(&s->cond);
+    if (!need_async) {
+        maybe_free_stream_locked(s);
+    }
+    pthread_mutex_unlock(&sched_lock);
+
+    if (drop_fid) discard_frame_by_id(drop_fid);
+    if (need_async) {
+        while (cb_count > 0) {
+            finish_cb_cancels(cbs, cb_count);
+            pthread_mutex_lock(&sched_lock);
+            cb_count = collect_call_cb_cancels_locked(&s->call, cbs, 64);
+            pthread_mutex_unlock(&sched_lock);
+        }
+        pthread_mutex_lock(&sched_lock);
+        s->call.cancel_in_flight--;
+        if (s->call.cancel_in_flight == 0) pthread_cond_broadcast(&s->call.cond);
+        maybe_free_stream_locked(s);
+        pthread_mutex_unlock(&sched_lock);
+        if (hbox) finish_cancel_fires(&target, &hbox, 1);
+    }
+    return SUCCESS;
+}
+
+#else
+
+static size_t stop_client_streams_locked(bridge_client *client, bridge_stream *skip_stream,
+                                         uint32_t reason,
+                                         bridge_call **targets, uint64_t *boxes, size_t max_boxes,
+                                         bridge_callback **cbs, size_t max_cbs, size_t *cb_count_out,
+                                         uint64_t *drop_fids, size_t max_drops, size_t *drop_count_out) {
+    (void)client; (void)skip_stream; (void)reason;
+    (void)targets; (void)boxes; (void)max_boxes;
+    (void)cbs; (void)max_cbs; (void)drop_fids; (void)max_drops;
+    if (cb_count_out) *cb_count_out = 0;
+    if (drop_count_out) *drop_count_out = 0;
+    return 0;
+}
+
+static uint32_t handle_stream_start(const bridge_request_v1 *q, bridge_reply_v1 *r) {
+    (void)q; (void)r; return UNSUPPORTED;
+}
+static uint32_t handle_stream_demand(const bridge_request_v1 *q, bridge_reply_v1 *r) {
+    (void)q; (void)r; return UNSUPPORTED;
+}
+static uint32_t handle_stream_item(const bridge_request_v1 *q, bridge_reply_v1 *r) {
+    (void)q; (void)r; return UNSUPPORTED;
+}
+static uint32_t handle_stream_commit(const bridge_request_v1 *q, bridge_reply_v1 *r) {
+    (void)q; (void)r; return UNSUPPORTED;
+}
+static uint32_t handle_stream_terminal(const bridge_request_v1 *q, bridge_reply_v1 *r) {
+    (void)q; (void)r; return UNSUPPORTED;
+}
+static uint32_t handle_stream_stop(const bridge_request_v1 *q) {
+    (void)q; return UNSUPPORTED;
+}
+static uint32_t handle_stream_release(const bridge_request_v1 *q) {
+    (void)q; return UNSUPPORTED;
+}
+
+#endif
+"#

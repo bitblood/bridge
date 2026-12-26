@@ -1,0 +1,293 @@
+namespace bridge_build
+
+// ---------------------------------------------------------------------------
+// Automatic Shape enrichment (zero bridge_core dependency in author package!)
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct ProbeValidationDto {
+    field: str = ""
+    rule: str = ""
+    arguments: Vec<str> = []
+    aliases: Vec<str> = []
+    deferred: bool = false
+}
+
+@derive(std.Json)
+priv struct ProbeSourceDto {
+    origin: str = ""
+    doc: str = ""
+    validation: Vec<ProbeValidationDto> = []
+    shape: bool = false
+    computed_default: Option<str> = .None
+}
+
+/// Detect public records/enums in the exported API that implement `shape.Describe`.
+priv fn described_shape_models(parts: Vec<bridge_core.Fragment>, info: bridge_core.PackageInfo,
+        catalog: Vec<Symbol>) -> Vec<str> {
+    let names: Vec<str> = []
+    for part in parts {
+        for v in part.values {
+            if v.kind is .Record || v.kind is .Enum { names.push(v.origin.clone()) }
+        }
+    }
+    for v in info.values {
+        if v.kind is .Record || v.kind is .Enum { names.push(v.origin.clone()) }
+    }
+    let models: Vec<str> = []
+    for s in catalog {
+        if s.kind != "impl" || s.visibility != "pub" || !s.sig.contains("Describe") { continue }
+        let sig = s.sig.replace("r#", "")
+        if !sig.starts_with("impl shape.Describe for ")
+            && !(sig.starts_with("impl Describe for ") && symbol_namespace(s.name) == "shape") { continue }
+        let words = sig.split(" ")
+        let target = words.pop() ?? ""
+        let name = if target.contains(".") { target.clone() } else { "${symbol_namespace(s.name)}.$target" }
+        if names.contains(name) && info.public_origins.contains(name) && !models.contains(name) {
+            models.push(name)
+        }
+    }
+    models.sort()
+    models
+}
+
+priv fn merge_shape_source(mut sources: Vec<bridge_core.Source>, move fact: bridge_core.Source) {
+    for s in mut sources {
+        if s.origin == fact.origin {
+            if s.doc.is_empty() { s.doc = move fact.doc }
+            s.shape = fact.shape
+            s.validation = move fact.validation
+            if fact.computed_default.is_some() { s.computed_default = move fact.computed_default }
+            return
+        }
+    }
+    sources.push(move fact)
+}
+
+/// Decode JSON emitted by the self-contained Shape probe and merge all
+/// `bridge_core.Validation` and `bridge_core.Source` facts into `sources`.
+pub fn merge_shape_probe_json(json_text: str, models: Vec<str>, mut sources: Vec<bridge_core.Source>)
+        fails { bridge_core.Problem } {
+    let groups = decode_output<Vec<Vec<ProbeSourceDto>>>(json_text, "shape")?
+    for model in models {
+        let found = for group in groups {
+            if group.is_empty() || group[0].origin != model || !group[0].shape { continue }
+            for dto in group {
+                let validations: Vec<bridge_core.Validation> = []
+                for v in dto.validation {
+                    validations.push(bridge_core.Validation {
+                        field: v.field.clone(),
+                        rule: v.rule.clone(),
+                        arguments: v.arguments.clone(),
+                        aliases: v.aliases.clone(),
+                        deferred: v.deferred,
+                    })
+                }
+                let src = bridge_core.Source {
+                    origin: dto.origin.clone(),
+                    doc: dto.doc.clone(),
+                    validation: validations,
+                    shape: dto.shape,
+                    computed_default: dto.computed_default.clone(),
+                }
+                merge_shape_source(mut sources, move src)
+            }
+            break true
+        } else { false }
+        if !found {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "shape_description",
+                location: model.clone(),
+                message: "Shape did not describe this model.",
+                fix: "Check the model and its defaults with shape.describe and retry.",
+            })
+        }
+    }
+}
+
+/// Run the self-contained Shape probe inside the isolated workspace copy when
+/// any exported struct/enum implements `shape.Describe`. Requires NO
+/// `bridge_core` dependency in the author's `package.blood`!
+priv fn shape_facts(t: Tools, member: str, parts: Vec<bridge_core.Fragment>,
+        catalog: Vec<Symbol>, mut info: bridge_core.PackageInfo)
+        needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let models = described_shape_models(parts, info, catalog)
+    if models.is_empty() { return }
+    let scope = "${info.name}.bridge_shape_probe"
+    let text = run_probe(t, member, scope, build_shape_probe_source(models), ["bridge_shape_read()"])?
+    merge_shape_probe_json(text[0], models, mut info.sources)?
+}
+
+/// Generate a completely self-contained Blood probe module that depends ONLY on
+/// `std` and `shape` (never on `bridge_core`).
+pub fn build_shape_probe_source(models: Vec<str>) -> str {
+    let code = r#"
+priv struct BridgeShapeModels {}
+
+impl shape.Describe for BridgeShapeModels {
+    fn describe_ref(mut g: shape.GraphBuilder) -> shape.TypeRef {
+"#
+    for i in 0..models.len() {
+        let binding = if i == 0 { "first" } else { "_" }
+        let path = models[i].replace(".", ".r#")
+        code.push("        let $binding = shape.Describe.describe_ref<r#$path>(mut g)\n")
+    }
+    code.push("        first\n    }\n}\n")
+    code.push(SHAPE_PROBE_READER)
+    code
+}
+
+priv const SHAPE_PROBE_READER: str = r#"
+@derive(std.Json)
+priv struct BridgeShapeValidation {
+    field: str = ""
+    rule: str = ""
+    arguments: Vec<str> = []
+    aliases: Vec<str> = []
+    deferred: bool = false
+}
+
+@derive(std.Json)
+priv struct BridgeShapeSource {
+    origin: str = ""
+    doc: str = ""
+    validation: Vec<BridgeShapeValidation> = []
+    shape: bool = false
+    computed_default: Option<str> = .None
+}
+
+priv fn bridge_shape_rule(mut s: BridgeShapeSource, field: str, name: str, move args: Vec<str>) {
+    s.validation.push(BridgeShapeValidation {
+        field: field.clone(),
+        rule: name.clone(),
+        arguments: args,
+    })
+}
+
+priv fn bridge_shape_constraints(mut s: BridgeShapeSource, field: str, c: shape.Constraints, prefix: str) {
+    if c.min is .Some(n) { bridge_shape_rule(mut s, field, "${prefix}min", [n.clone()]) }
+    if c.gt is .Some(n) { bridge_shape_rule(mut s, field, "${prefix}gt", [n.clone()]) }
+    if c.max is .Some(n) { bridge_shape_rule(mut s, field, "${prefix}max", [n.clone()]) }
+    if c.lt is .Some(n) { bridge_shape_rule(mut s, field, "${prefix}lt", [n.clone()]) }
+    if c.multiple_of is .Some(n) { bridge_shape_rule(mut s, field, "${prefix}multiple_of", [n.clone()]) }
+    if c.min_len is .Some(n) { bridge_shape_rule(mut s, field, "${prefix}min_len", ["$n"]) }
+    if c.max_len is .Some(n) { bridge_shape_rule(mut s, field, "${prefix}max_len", ["$n"]) }
+    if c.starts_with is .Some(a) { bridge_shape_rule(mut s, field, "${prefix}starts_with", [a.clone()]) }
+    if c.ends_with is .Some(a) { bridge_shape_rule(mut s, field, "${prefix}ends_with", [a.clone()]) }
+    if c.min_items is .Some(n) { bridge_shape_rule(mut s, field, "${prefix}min_items", ["$n"]) }
+    if c.max_items is .Some(n) { bridge_shape_rule(mut s, field, "${prefix}max_items", ["$n"]) }
+    if c.unique_items {
+        s.validation.push(BridgeShapeValidation {
+            field: field.clone(),
+            rule: "${prefix}unique_items",
+            deferred: !c.unique_items_schema,
+        })
+    }
+    if c.items is .Some(each) {
+        bridge_shape_constraints(mut s, field, each.view(), "${prefix}items.")
+    }
+}
+
+priv fn bridge_shape_metadata(mut s: BridgeShapeSource, field: str, m: shape.Metadata) {
+    if m.description is .Some(doc) { s.doc = doc.clone() }
+    if m.deprecated { bridge_shape_rule(mut s, field, "deprecated", []) }
+    if m.read_only { bridge_shape_rule(mut s, field, "read_only", []) }
+    if m.write_only { bridge_shape_rule(mut s, field, "write_only", []) }
+}
+
+priv fn bridge_shape_field(parent: str, f: shape.FieldSchema) -> BridgeShapeSource {
+    let s = BridgeShapeSource { origin: "$parent.${f.name}" }
+    let aliases: Vec<str> = []
+    if f.alias is .Some(a) { aliases.push(a.clone()) }
+    s.validation.push(BridgeShapeValidation {
+        field: f.name.clone(),
+        rule: "wire_name",
+        arguments: [f.wire_name.clone()],
+        aliases,
+    })
+    let presence = match f.presence {
+        .Required => "required"
+        .Optional => "optional"
+        .Patch => "patch"
+        .Defaulted => "defaulted"
+        .OmitEmpty => "omit_empty"
+    }
+    bridge_shape_rule(mut s, f.name, "presence", [presence])
+    if f.ty is .Nullable { .. } { bridge_shape_rule(mut s, f.name, "nullable", []) }
+    if f.omit_empty { bridge_shape_rule(mut s, f.name, "omit_empty", []) }
+    match f.default_value {
+        .Literal { value } => bridge_shape_rule(mut s, f.name, "default", [std.json.encode(value)])
+        .Computed => bridge_shape_rule(mut s, f.name, "computed_default", [])
+        .None => ()
+    }
+    if f.missing_value is .Some(v) { s.computed_default = .Some(std.json.encode(v)) }
+    bridge_shape_constraints(mut s, f.name, f.constraints, "")
+    if f.has_field_check {
+        s.validation.push(BridgeShapeValidation {
+            field: f.name.clone(),
+            rule: "field_check",
+            deferred: true,
+        })
+    }
+    bridge_shape_metadata(mut s, f.name, f.metadata)
+    s
+}
+
+priv fn bridge_shape_is_builtin_format(fmt: str) -> bool {
+    match fmt {
+        "email" | "uuid" | "uri" | "date" | "date-time" | "ipv4" | "ipv6" | "hostname" => true
+        _ => false
+    }
+}
+
+priv fn bridge_shape_model(model: shape.TypeSchema) -> Vec<BridgeShapeSource> {
+    let id = model.id
+    let top = BridgeShapeSource { origin: id.clone(), shape: true }
+    bridge_shape_metadata(mut top, "", model.metadata)
+    if model.has_model_check {
+        top.validation.push(BridgeShapeValidation {
+            field: "",
+            rule: "model_check",
+            deferred: true,
+        })
+    }
+    let out: Vec<BridgeShapeSource> = [top]
+    match model.kind {
+        .Record { fields, deny_unknown_fields } => {
+            if deny_unknown_fields { bridge_shape_rule(mut out[0], "", "deny_unknown_fields", []) }
+            for f in fields { out.push(bridge_shape_field(id, f)) }
+        }
+        .Value { format, constraints, .. } => {
+            bridge_shape_rule(mut out[0], "", "transparent", [])
+            if format is .Some(fmt) {
+                out[0].validation.push(BridgeShapeValidation {
+                    field: "",
+                    rule: "format",
+                    arguments: [fmt.clone()],
+                    deferred: !bridge_shape_is_builtin_format(fmt),
+                })
+            }
+            bridge_shape_constraints(mut out[0], "", constraints, "")
+        }
+        .Enum { variants, tag, deny_unknown_fields } => {
+            if deny_unknown_fields { bridge_shape_rule(mut out[0], "", "deny_unknown_fields", []) }
+            if tag is .Some(key) { bridge_shape_rule(mut out[0], "", "tag", [key.clone()]) }
+            for v in variants {
+                let origin = "$id.${v.name}"
+                let variant = BridgeShapeSource { origin: origin.clone() }
+                bridge_shape_rule(mut variant, v.name, "wire_name", [v.wire_name.clone()])
+                bridge_shape_metadata(mut variant, v.name, v.metadata)
+                out.push(move variant)
+                for f in v.fields { out.push(bridge_shape_field(origin, f)) }
+            }
+        }
+    }
+    out
+}
+
+priv fn bridge_shape_read() -> str {
+    let d = shape.describe<BridgeShapeModels>() catch { shape.Error { .. } => return "[]" }
+    let groups: Vec<Vec<BridgeShapeSource>> = [bridge_shape_model(model) for model in d.defs()]
+    std.json.encode(groups)
+}
+"#

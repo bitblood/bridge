@@ -1,0 +1,1317 @@
+namespace bridge_build
+
+// ---------------------------------------------------------------------------
+// Local package staging & deterministic SHA-256 inventory (D02)
+// ---------------------------------------------------------------------------
+
+pub const PACKAGE_INVENTORY_FILE: str = "package-inventory.json"
+priv const PACKAGE_INVENTORY_LIMIT: u64 = 16 * 1024 * 1024
+priv const MAX_ZIP_ENTRIES: u64 = 4096
+priv const MAX_TARBALL_ENTRIES: u64 = 4096
+priv const MAX_TARBALL_UNCOMPRESSED_BYTES: u64 = 256 * 1024 * 1024
+priv const MAX_STAGED_ARTIFACT_BYTES: u64 = 256 * 1024 * 1024
+
+/// One staged distribution artifact recorded in a local package inventory.
+@derive(std.Json, std.Eq)
+pub struct StagedArtifact {
+    pub target: str
+    pub package: str
+    pub version: str
+    pub platform: str
+    pub os: str
+    pub arch: str
+    pub relative_path: str
+    pub bytes: u64
+    pub checksum_algorithm: str = "sha256"
+    pub checksum: str
+}
+
+/// Deterministic local package inventory written to `<stage_dir>/package-inventory.json`.
+@derive(std.Json, std.Eq)
+pub struct PackageInventory {
+    pub schema_version: u32 = 1
+    pub target: str
+    pub package: str
+    pub version: str
+    pub platform: str
+    pub os: str
+    pub arch: str
+    pub identity: bridge_core.LibraryIdentity
+    pub artifacts: Vec<StagedArtifact>
+}
+
+/// Parameters for staging a published SDK into a local distribution directory.
+pub struct PackageStageRequest {
+    pub sdk_dir: str
+    pub stage_dir: str
+    pub expected: Option<Generation> = .None
+    pub host_override: Option<Target> = .None
+    pub forbidden_paths: Vec<str> = []
+}
+
+/// Result of staging a generated SDK's distribution artifact(s) into `stage_dir`.
+@derive(std.Json, std.Eq)
+pub struct StagedPackage {
+    pub stage_dir: str
+    pub inventory_path: str
+    pub inventory_json: str
+    pub inventory: PackageInventory
+}
+
+priv struct StagedBytes {
+    artifact: StagedArtifact
+    bytes: Vec<u8>
+}
+
+priv struct ZipEntryInfo {
+    path: str
+    size: u64
+}
+
+/// Compute lowercase hexadecimal SHA-256 checksum for `data`.
+pub fn sha256_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+/// Render a deterministic JSON encoding of `PackageInventory`.
+pub fn render_package_inventory_json(inv: PackageInventory) -> str {
+    let normalized = inv.clone()
+    normalized.artifacts.sort_by { a, b => std.text.cmp(a.relative_path, b.relative_path) }
+    std.json.encode(normalized)
+}
+
+/// Decode a `PackageInventory` from JSON text.
+pub fn parse_package_inventory_json(text: str) -> PackageInventory fails { bridge_core.Problem } {
+    std.json.decode<PackageInventory>(text) catch {
+        std.json.Bad { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_package_inventory",
+            location: PACKAGE_INVENTORY_FILE,
+            message: "The package inventory JSON is malformed.",
+            fix: "Rerun package staging to regenerate package-inventory.json.",
+        })
+    }
+}
+
+priv fn stage_io(location: str, message: str) -> bridge_core.Problem {
+    bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: "package_stage_io",
+        location: location.clone(),
+        message: message.clone(),
+        fix: "Check directory permissions and available disk space, then retry.",
+    })
+}
+
+priv fn check_stage_dir(sdk_dir: str, stage_dir: str) -> str fails { bridge_core.Problem } {
+    if stage_dir.is_empty() || stage_dir.contains("\\") || stage_dir.contains("\0") {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "unsafe_stage_dir",
+            location: stage_dir.clone(),
+            message: "Choose a direct staging directory path without backslashes or NUL bytes.",
+            fix: "Pass a clean output directory for package staging.",
+        })
+    }
+    let norm = std.path.normalize(stage_dir)
+    if norm.is_empty() || norm == "." || norm == ".." || norm.starts_with("../") {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "unsafe_stage_dir",
+            location: stage_dir.clone(),
+            message: "Staging directory cannot traverse parent directories.",
+            fix: "Pass a direct staging directory path.",
+        })
+    }
+    let dest = make_destination(sdk_dir)?
+    let sdk_norm = std.path.normalize(dest.root)
+    let state_norm = std.path.normalize(dest.state)
+    if norm == sdk_norm || norm.starts_with("$sdk_norm/") || sdk_norm.starts_with("$norm/")
+            || norm == state_norm || norm.starts_with("$state_norm/") {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "unsafe_stage_dir",
+            location: stage_dir.clone(),
+            message: "Staging directory must be separate from the generated SDK directory.",
+            fix: "Choose a staging directory outside the published SDK path.",
+        })
+    }
+    norm
+}
+
+priv fn resolve_stage_host(req: PackageStageRequest) -> Target
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    if req.host_override is .Some(target) {
+        return target.clone()
+    }
+    host_target("")?
+}
+
+priv fn find_host_target_record(inv: Inventory, host: Target) -> TargetRecord
+        fails { bridge_core.Problem } {
+    let platform = "${host.os}-${host.arch}"
+    let available: Vec<str> = []
+    for rec in inv.targets {
+        available.push(rec.identity.target.clone())
+        if rec.identity.target == platform
+                && rec.target.os == host.os && rec.target.arch == host.arch {
+            return rec.clone()
+        }
+    }
+    let found = if available.is_empty() { "none" } else { std.text.join(available, ", ") }
+    fail bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: "target_mismatch",
+        location: platform,
+        message: "Host target '$platform' does not match the generated SDK target(s): $found.",
+        fix: "Regenerate the SDK on '$platform' before staging packages.",
+    })
+}
+
+priv fn u16_le(data: [u8], at: u64) -> u64 {
+    data[at].to_u64() | (data[at + 1].to_u64() << 8)
+}
+
+priv fn u32_le(data: [u8], at: u64) -> u64 {
+    data[at].to_u64()
+        | (data[at + 1].to_u64() << 8)
+        | (data[at + 2].to_u64() << 16)
+        | (data[at + 3].to_u64() << 24)
+}
+
+priv fn find_zip_eocd(data: [u8]) -> Option<u64> {
+    if data.len() < 22 { return .None }
+    let min_pos: u64 = if data.len() > 65557 { data.len() - 65557 } else { 0 }
+    let pos = data.len() - 22
+    loop {
+        if u32_le(data, pos) == 0x06054b50 {
+            return .Some(pos)
+        }
+        if pos == min_pos { return .None }
+        pos -= 1
+    }
+}
+
+priv fn read_zip_entries(data: [u8], location: str) -> Vec<ZipEntryInfo>
+        fails { bridge_core.Problem } {
+    let .Some(eocd) = find_zip_eocd(data) else {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_wheel",
+            location: location.clone(),
+            message: "Wheel archive '$location' is missing a valid ZIP end-of-central-directory record.",
+            fix: "Regenerate the Python SDK wheel and retry staging.",
+        })
+    }
+    let count = u16_le(data, eocd + 10)
+    if count > MAX_ZIP_ENTRIES {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_wheel",
+            location: location.clone(),
+            message: "Wheel archive '$location' exceeds the maximum allowed entry count ($MAX_ZIP_ENTRIES).",
+            fix: "Regenerate the Python SDK wheel with fewer archive entries.",
+        })
+    }
+    let cd_size = u32_le(data, eocd + 12)
+    let cd_offset = u32_le(data, eocd + 16)
+    let cd_end = cd_offset + cd_size
+    if cd_offset > eocd || cd_end > eocd {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_wheel",
+            location: location.clone(),
+            message: "Wheel archive '$location' has an invalid ZIP central directory.",
+            fix: "Regenerate the Python SDK wheel and retry staging.",
+        })
+    }
+    let entries: Vec<ZipEntryInfo> = []
+    let pos = cd_offset
+    for _ in 0..count {
+        if pos + 46 > cd_end || u32_le(data, pos) != 0x02014b50 {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "invalid_wheel",
+                location: location.clone(),
+                message: "Wheel archive '$location' contains a malformed ZIP central directory entry.",
+                fix: "Regenerate the Python SDK wheel and retry staging.",
+            })
+        }
+        let uncomp = u32_le(data, pos + 24)
+        let name_len = u16_le(data, pos + 28)
+        let extra_len = u16_le(data, pos + 30)
+        let comment_len = u16_le(data, pos + 32)
+        let ext_attr = u32_le(data, pos + 38)
+        let next_pos = pos + 46 + name_len + extra_len + comment_len
+        if next_pos > cd_end {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "invalid_wheel",
+                location: location.clone(),
+                message: "Wheel archive '$location' entry extends past the central directory.",
+                fix: "Regenerate the Python SDK wheel and retry staging.",
+            })
+        }
+        if ((ext_attr >> 16) & 0o170000) == 0o120000 {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "invalid_wheel",
+                location: location.clone(),
+                message: "Wheel archive '$location' contains a symlink entry.",
+                fix: "Repack the Python SDK wheel without symlinks.",
+            })
+        }
+        let name = std.text.from_utf8_slice(data[pos + 46..pos + 46 + name_len]) catch {
+            _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "invalid_wheel",
+                location: location.clone(),
+                message: "Wheel archive '$location' contains a non-UTF-8 entry name.",
+                fix: "Regenerate the Python SDK wheel and retry staging.",
+            })
+        }
+        let check_name = if name.ends_with("/") { name[..name.len() - 1].clone() } else { name.clone() }
+        if (try checked_rel_path(check_name)) is .Err(_) {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "invalid_wheel",
+                location: location.clone(),
+                message: "Wheel archive '$location' contains an unsafe entry path '$name'.",
+                fix: "Repack the Python SDK wheel with safe relative entry paths.",
+            })
+        }
+        entries.push(ZipEntryInfo { path: name, size: uncomp })
+        pos = next_pos
+    }
+    entries
+}
+
+priv fn wheel_tag_matches_host(tag: str, host: Target) -> bool {
+    if host.os == "darwin" && host.arch == "arm64" {
+        return tag.starts_with("macosx_") && tag.ends_with("_arm64")
+    }
+    if host.os == "linux" && host.arch == "arm64" {
+        return (tag.starts_with("manylinux") || tag.starts_with("linux_"))
+            && tag.ends_with("_aarch64")
+    }
+    if host.os == "linux" && host.arch == "x86_64" {
+        return (tag.starts_with("manylinux") || tag.starts_with("linux_"))
+            && tag.ends_with("_x86_64")
+    }
+    false
+}
+
+priv fn verify_python_wheel(path: str, data: [u8], host: Target) fails { bridge_core.Problem } {
+    let name = std.path.file_name(path) ?? path
+    let .Ok(stem) = try name.strip_suffix(".whl") else {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "missing_artifact",
+            location: path.clone(),
+            message: "Expected a Python wheel (.whl) artifact, found '$path'.",
+            fix: "Regenerate the Python SDK and retry staging.",
+        })
+    }
+    let parts = stem.split("-")
+    if parts.len() < 5 {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_wheel",
+            location: path.clone(),
+            message: "Wheel filename '$name' does not follow PEP 427 naming.",
+            fix: "Regenerate the Python SDK and retry staging.",
+        })
+    }
+    let tag = parts[parts.len() - 1]
+    if !wheel_tag_matches_host(tag, host) {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "target_mismatch",
+            location: path.clone(),
+            message: "Wheel platform tag '$tag' in '$name' does not match host '${host.os}-${host.arch}'.",
+            fix: "Regenerate the Python wheel on '${host.os}-${host.arch}' before staging.",
+        })
+    }
+    let entries = read_zip_entries(data, path)?
+    let native_ext = if host.os == "darwin" { ".dylib" } else { ".so" }
+    let has_metadata = false
+    let has_wheel = false
+    let has_record = false
+    let has_native = false
+    for e in entries {
+        if e.path.ends_with(".dist-info/METADATA") && e.size > 0 { has_metadata = true }
+        if e.path.ends_with(".dist-info/WHEEL") && e.size > 0 { has_wheel = true }
+        if e.path.ends_with(".dist-info/RECORD") && e.size > 0 { has_record = true }
+        if e.path.ends_with(native_ext) && e.size > 0 { has_native = true }
+    }
+    if !has_metadata || !has_wheel || !has_record {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_wheel",
+            location: path.clone(),
+            message: "Wheel archive '$name' is missing required .dist-info metadata files.",
+            fix: "Regenerate the Python SDK wheel and retry staging.",
+        })
+    }
+    if !has_native {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "missing_native_file",
+            location: path.clone(),
+            message: "Wheel archive '$name' does not contain a native '$native_ext' library for '${host.os}-${host.arch}'.",
+            fix: "Compile the native library and regenerate the Python wheel on '${host.os}-${host.arch}'.",
+        })
+    }
+}
+
+priv fn make_staged_bytes(inv: Inventory, host: Target, relative_path: str, move bytes: Vec<u8>)
+        -> StagedBytes fails { bridge_core.Problem } {
+    let _ = checked_rel_path(relative_path)?
+    let platform = "${host.os}-${host.arch}"
+    StagedBytes {
+        artifact: StagedArtifact {
+            target: inv.language.clone(),
+            package: inv.description.package.clone(),
+            version: inv.description.version.clone(),
+            platform,
+            os: host.os.clone(),
+            arch: host.arch.clone(),
+            relative_path: relative_path.clone(),
+            bytes: bytes.len(),
+            checksum_algorithm: "sha256",
+            checksum: sha256_hex(bytes.view_of()),
+        },
+        bytes,
+    }
+}
+
+priv fn read_verified_sdk_file(reader: Reader, f: FileRecord, missing_code: str)
+        -> Vec<u8> needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let _ = checked_rel_path(f.path)?
+    let full = std.path.join(reader.path, f.path)
+    let bytes = std.sys.Fs.read(full) catch {
+        std.sys.IoError { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: missing_code.clone(),
+            location: f.path.clone(),
+            message: "Recorded SDK file '${f.path}' is missing from the published SDK.",
+            fix: "Regenerate the SDK and retry staging.",
+        })
+    }
+    if bytes.is_empty() || bytes.len() != f.size || digest_bytes(bytes.view_of()) != f.hash {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "edited_file",
+            location: f.path.clone(),
+            message: "SDK file '${f.path}' does not match the published SDK inventory.",
+            fix: "Regenerate the SDK and retry staging.",
+        })
+    }
+    bytes
+}
+
+priv fn is_significant_forbidden_path(norm: str) -> bool {
+    if norm.is_empty() || norm == "/" || norm == "." { return false }
+    norm.starts_with("/") || norm.contains("/")
+}
+
+priv fn push_unique_path(mut out: Vec<str>, path: str) {
+    let norm = std.path.normalize(path)
+    if !is_significant_forbidden_path(norm) { return }
+    if !out.contains(norm) { out.push(norm) }
+}
+
+priv fn collect_forbidden_paths(req: PackageStageRequest, reader: Reader) -> Vec<str>
+        needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let candidates: Vec<str> = [req.sdk_dir.clone(), reader.path.clone()]
+    for extra in req.forbidden_paths {
+        candidates.push(extra.clone())
+    }
+    for cand in candidates {
+        push_unique_path(mut out, cand)
+        if (try std.sys.Fs.resolve(cand)) is .Ok(resolved) {
+            push_unique_path(mut out, resolved)
+        }
+    }
+    out
+}
+
+priv fn bytes_contains(haystack: [u8], needle: [u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() { return false }
+    let limit = haystack.len() - needle.len()
+    let first = needle[0]
+    let i: u64 = 0
+    while i <= limit {
+        if haystack[i] == first {
+            let matched = true
+            let j: u64 = 1
+            while j < needle.len() {
+                if haystack[i + j] != needle[j] {
+                    matched = false
+                    break
+                }
+                j += 1
+            }
+            if matched { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn check_no_producer_paths(location: str, data: [u8], forbidden: Vec<str>)
+        fails { bridge_core.Problem } {
+    for path in forbidden {
+        let needle = std.bytes.of_str(path)
+        if bytes_contains(data, needle.view_of()) {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "producer_path_reference",
+                location: location.clone(),
+                message: "Staged file '$location' references build or producer directory '$path'.",
+                fix: "Remove build-directory paths from generated SDK files before staging.",
+            })
+        }
+    }
+}
+
+priv fn make_stage_scratch(stage_dir: str, prefix: str) -> str
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let parent = std.path.parent(stage_dir) ?? "."
+    std.sys.Fs.make_dir_all(parent) catch {
+        std.sys.IoError { .. } => fail stage_io(parent, "Could not create parent directory '$parent'.")
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed(parent)
+    let dir = std.path.join(parent, ".$prefix-$pid-$nonce")
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => fail stage_io(dir, "Could not create staging scratch directory '$dir'.")
+    }
+    dir
+}
+
+priv fn parse_node_manifest(data: [u8], location: str, err_code: str) -> (str, str)
+        fails { bridge_core.Problem } {
+    let cur = std.json.Cursor.new(data)
+    let name = cur.field("name").as_str() catch {
+        _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: err_code.clone(),
+            location: location.clone(),
+            message: "Node manifest '$location' is missing a valid string \"name\" field.",
+            fix: "Regenerate the Node SDK package.json and retry staging.",
+        })
+    }
+    let version = cur.field("version").as_str() catch {
+        _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: err_code.clone(),
+            location: location.clone(),
+            message: "Node manifest '$location' is missing a valid string \"version\" field.",
+            fix: "Regenerate the Node SDK package.json and retry staging.",
+        })
+    }
+    if name.trim().is_empty() || version.trim().is_empty() {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: err_code.clone(),
+            location: location.clone(),
+            message: "Node manifest '$location' has an empty package name or version.",
+            fix: "Regenerate the Node SDK package.json and retry staging.",
+        })
+    }
+    (name, version)
+}
+
+priv fn check_node_version(location: str, actual: str, expected: str) fails { bridge_core.Problem } {
+    if actual != expected {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "version_mismatch",
+            location: location.clone(),
+            message: "Node package.json version '$actual' disagrees with staged inventory version '$expected'.",
+            fix: "Regenerate the Node SDK so package.json matches the package version.",
+        })
+    }
+}
+
+priv fn walk_extracted_files(root: str, prefix: str, mut out: Vec<str>)
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let dir = if prefix.is_empty() { root } else { std.path.join(root, prefix) }
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => fail stage_io(dir, "Could not list extracted tarball directory '$dir'.")
+    }
+    entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    for entry in entries {
+        let rel = if prefix.is_empty() { entry.name.clone() } else { "$prefix/${entry.name}" }
+        let full = std.path.join(root, rel)
+        let st = std.sys.Fs.lstat(full) catch {
+            std.sys.IoError { .. } => fail stage_io(full, "Could not inspect extracted entry '$rel'.")
+        }
+        if st.kind is .Dir {
+            walk_extracted_files(root, rel, mut out)?
+        } else if st.kind is .File {
+            out.push(rel)
+        } else {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "invalid_node_tarball",
+                location: rel,
+                message: "Node tarball contains a non-regular entry (such as a symlink).",
+                fix: "Repack the Node SDK without symlinks or special files.",
+            })
+        }
+    }
+}
+
+priv fn split_ws_tokens(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let in_tok = false
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        let is_ws = b == 32 || b == 9 || b == 13
+        if is_ws {
+            if in_tok {
+                out.push(line[start..i].clone())
+                in_tok = false
+            }
+        } else if !in_tok {
+            start = i
+            in_tok = true
+        }
+    }
+    if in_tok { out.push(line[start..].clone()) }
+    out
+}
+
+priv fn invalid_tarball(tgz_name: str, msg: str) -> bridge_core.Problem {
+    bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: "invalid_node_tarball",
+        location: tgz_name.clone(),
+        message: msg.clone(),
+        fix: "Repack the Node SDK cleanly without symlinks, special files, or unsafe paths.",
+    })
+}
+
+priv fn check_tar_entry_path(tgz_name: str, raw_path: str) fails { bridge_core.Problem } {
+    if raw_path.is_empty() || raw_path.starts_with("/") || raw_path.contains("\\") || raw_path.contains("\0") {
+        fail invalid_tarball(tgz_name, "Node tarball '$tgz_name' contains an unsafe entry path '$raw_path'.")
+    }
+    let cleaned = raw_path.clone()
+    while cleaned.starts_with("./") {
+        cleaned = cleaned[2..].clone()
+    }
+    if cleaned.ends_with("/") {
+        cleaned = cleaned[..cleaned.len() - 1].clone()
+    }
+    if cleaned.is_empty() || cleaned == "." {
+        if raw_path == "." || raw_path == "./" { return }
+        fail invalid_tarball(tgz_name, "Node tarball '$tgz_name' contains an unsafe entry path '$raw_path'.")
+    }
+    if (try checked_rel_path(cleaned)) is .Err(_) {
+        fail invalid_tarball(tgz_name, "Node tarball '$tgz_name' contains an unsafe entry path '$raw_path'.")
+    }
+}
+
+priv fn parse_tar_listing_entry_size(tgz_name: str, line: str) -> u64 fails { bridge_core.Problem } {
+    let first = line.byte(0)
+    if !(first == 45 || first == 100) {
+        fail invalid_tarball(tgz_name, "Node tarball '$tgz_name' contains a symlink, hardlink, or special entry.")
+    }
+    let toks = split_ws_tokens(line)
+    let size_tok = if toks.len() >= 5 && toks[1].contains("/") {
+        toks[2]
+    } else if toks.len() >= 8 {
+        toks[4]
+    } else {
+        fail invalid_tarball(tgz_name, "Node tarball '$tgz_name' produced an unrecognized tar listing.")
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(size_tok)
+    let .Some(sz) = parsed else {
+        fail invalid_tarball(tgz_name, "Node tarball '$tgz_name' contains an invalid entry size '$size_tok'.")
+    }
+    sz
+}
+
+priv fn inspect_node_tarball_entries(tgz_name: str, scratch: str)
+        needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let list_res = run_tool("tar", ["-tzf", "inspect.tgz"], scratch, [])?
+    if !(list_res.status is .Code { code } && code == 0) {
+        fail invalid_tarball(tgz_name, "Node tarball '$tgz_name' could not be listed cleanly.")
+    }
+    let verbose_res = run_tool("tar", ["-tvzf", "inspect.tgz"], scratch, [])?
+    if !(verbose_res.status is .Code { code } && code == 0) {
+        fail invalid_tarball(tgz_name, "Node tarball '$tgz_name' metadata could not be inspected cleanly.")
+    }
+    let names_txt = std.text.from_utf8_slice(list_res.stdout.view_of()) catch {
+        _ => fail invalid_tarball(tgz_name, "Node tarball '$tgz_name' contains non-UTF-8 entry paths.")
+    }
+    let verbose_txt = std.text.from_utf8_slice(verbose_res.stdout.view_of()) catch {
+        _ => fail invalid_tarball(tgz_name, "Node tarball '$tgz_name' metadata is not valid UTF-8.")
+    }
+    let entry_count: u64 = 0
+    for raw_line in names_txt.lines() {
+        if raw_line.is_empty() { continue }
+        entry_count += 1
+        if entry_count > MAX_TARBALL_ENTRIES {
+            fail invalid_tarball(tgz_name, "Node tarball '$tgz_name' exceeds the maximum entry count ($MAX_TARBALL_ENTRIES).")
+        }
+        check_tar_entry_path(tgz_name, raw_line)?
+    }
+    let verbose_count: u64 = 0
+    let total_bytes: u64 = 0
+    for raw_line in verbose_txt.lines() {
+        if raw_line.is_empty() { continue }
+        verbose_count += 1
+        let sz = parse_tar_listing_entry_size(tgz_name, raw_line)?
+        if sz > MAX_TARBALL_UNCOMPRESSED_BYTES || total_bytes > MAX_TARBALL_UNCOMPRESSED_BYTES - sz {
+            fail invalid_tarball(tgz_name, "Node tarball '$tgz_name' exceeds the uncompressed byte budget.")
+        }
+        total_bytes += sz
+    }
+    if entry_count == 0 || entry_count != verbose_count {
+        fail invalid_tarball(tgz_name, "Node tarball '$tgz_name' has an inconsistent or empty entry table.")
+    }
+}
+
+priv fn verify_node_tarball(tgz_name: str, tgz_bytes: [u8], inv: Inventory, host: Target,
+        forbidden: Vec<str>, scratch: str)
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    if !tool_available("tar") {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "missing_tool",
+            location: "tar",
+            message: "The `tar` tool is required to inspect staged Node npm tarballs.",
+            fix: "Install `tar` on PATH and retry package staging.",
+        })
+    }
+    let tgz_path = std.path.join(scratch, "inspect.tgz")
+    let unpacked = std.path.join(scratch, "unpacked")
+    if (try std.sys.Fs.lstat(unpacked)) is .Ok(_) {
+        std.sys.Fs.remove_tree(unpacked) catch {
+            std.sys.IoError { .. } => fail stage_io(unpacked, "Could not clean tarball inspection directory.")
+        }
+    }
+    std.sys.Fs.make_dir_all(unpacked) catch {
+        std.sys.IoError { .. } => fail stage_io(unpacked, "Could not create tarball inspection directory.")
+    }
+    write_atomic_bytes(tgz_path, tgz_bytes)?
+    inspect_node_tarball_entries(tgz_name, scratch)?
+    let res = run_tool("tar", ["-xzf", "inspect.tgz", "-C", "unpacked"], scratch, [])?
+    if !(res.status is .Code { code } && code == 0) {
+        fail invalid_tarball(tgz_name, "Node tarball '$tgz_name' could not be extracted cleanly.")
+    }
+    let rel_files: Vec<str> = []
+    walk_extracted_files(unpacked, "", mut rel_files)?
+    let expected_addon = "package/native/${host.os}-${host.arch}/addon.node"
+    let has_pkg_json = false
+    let has_addon = false
+    let remaining_budget = MAX_TARBALL_UNCOMPRESSED_BYTES
+    for rel in rel_files {
+        let full = std.path.join(unpacked, rel)
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(full, remaining_budget) catch {
+            std.sys.IoError { .. } => fail invalid_tarball(tgz_name, "Could not safely read extracted tarball entry '$rel'.")
+        }
+        remaining_budget -= bytes.len()
+        check_no_producer_paths("$tgz_name:$rel", bytes.view_of(), forbidden)?
+        if rel == "package/package.json" {
+            let (_, ver) = parse_node_manifest(bytes.view_of(), "$tgz_name:$rel", "invalid_node_tarball")?
+            check_node_version("$tgz_name:$rel", ver, inv.description.version)?
+            has_pkg_json = true
+        }
+        if rel == expected_addon && !bytes.is_empty() {
+            has_addon = true
+        }
+    }
+    if !has_pkg_json {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_node_tarball",
+            location: tgz_name.clone(),
+            message: "Node tarball '$tgz_name' is missing package/package.json.",
+            fix: "Pack the Node SDK with `npm pack` from the published SDK directory.",
+        })
+    }
+    if !has_addon {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "missing_native_file",
+            location: tgz_name.clone(),
+            message: "Node tarball does not contain non-empty '$expected_addon'.",
+            fix: "Ensure `native` is included in package.json `files` and addon.node is compiled for '${host.os}-${host.arch}'.",
+        })
+    }
+}
+
+priv fn pack_node_sdk_tgz(reader: Reader, scratch: str) -> (str, Vec<u8>)
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    if !tool_available("npm") {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "missing_tool",
+            location: "npm",
+            message: "The `npm` CLI is required to pack the Node SDK tarball.",
+            fix: "Install Node.js/npm on PATH and retry package staging.",
+        })
+    }
+    let out_dir = std.path.join(scratch, "npm-out")
+    let cache_dir = std.path.join(scratch, "npm-cache")
+    std.sys.Fs.make_dir_all(out_dir) catch {
+        std.sys.IoError { .. } => fail stage_io(out_dir, "Could not create npm pack output directory.")
+    }
+    std.sys.Fs.make_dir_all(cache_dir) catch {
+        std.sys.IoError { .. } => fail stage_io(cache_dir, "Could not create npm pack cache directory.")
+    }
+    let sdk_abs = std.sys.Fs.resolve(reader.path) catch {
+        std.sys.IoError { .. } => reader.path.clone()
+    }
+    let res = run_tool(
+        "npm",
+        ["pack", "--ignore-scripts", "--cache", cache_dir, "--pack-destination", out_dir.clone(), "--", sdk_abs],
+        scratch,
+        [],
+    )?
+    if !(res.status is .Code { code } && code == 0) {
+        let err_txt = std.text.from_utf8_lossy(res.stderr).trim()
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_node_tarball",
+            location: "npm pack",
+            message: "Failed to pack Node SDK tarball with `npm pack`: $err_txt",
+            fix: "Verify package.json and SDK files, then retry staging.",
+        })
+    }
+    let entries = std.sys.Fs.list(out_dir) catch {
+        std.sys.IoError { .. } => fail stage_io(out_dir, "Could not list npm pack output directory.")
+    }
+    entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    for entry in entries {
+        if entry.name.ends_with(".tgz") {
+            let full = std.path.join(out_dir, entry.name)
+            let bytes = std.sys.Fs.read(full) catch {
+                std.sys.IoError { .. } => fail stage_io(full, "Could not read packed tarball '${entry.name}'.")
+            }
+            return (entry.name.clone(), bytes)
+        }
+    }
+    fail bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: "invalid_node_tarball",
+        location: "npm pack",
+        message: "`npm pack` succeeded but did not produce a .tgz tarball.",
+        fix: "Verify package.json and retry package staging.",
+    })
+}
+
+priv fn collect_node_artifacts(reader: Reader, host: Target, stage_dir: str, forbidden: Vec<str>)
+        -> Vec<StagedBytes>
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let inv = reader.inventory
+    let platform = "${host.os}-${host.arch}"
+    let scratch = make_stage_scratch(stage_dir, "bridge-node-stage")?
+    defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+
+    // Case 1: Pre-packed .tgz recorded in the SDK target artifacts.
+    let prepacked: Vec<StagedBytes> = []
+    for f in inv.files {
+        if f.target == platform && f.path.ends_with(".tgz") {
+            let bytes = read_verified_sdk_file(reader, f, "missing_artifact")?
+            let tgz_name = std.path.file_name(f.path) ?? f.path
+            verify_node_tarball(tgz_name, bytes.view_of(), inv, host, forbidden, scratch)?
+            prepacked.push(make_staged_bytes(inv, host, "artifacts/${f.path}", move bytes)?)
+        }
+    }
+    if !prepacked.is_empty() {
+        return prepacked
+    }
+
+    // Case 2: Standard published Node SDK directory -> verify package.json & addon.node, then npm pack.
+    let expected_addon = "native/$platform/addon.node"
+    let has_pkg_json = false
+    let has_addon = false
+    for f in inv.files {
+        if f.target.is_empty() && f.path == "package.json" {
+            let bytes = read_verified_sdk_file(reader, f, "invalid_node_package")?
+            let (_, ver) = parse_node_manifest(bytes.view_of(), f.path, "invalid_node_package")?
+            check_node_version(f.path, ver, inv.description.version)?
+            has_pkg_json = true
+        }
+        if f.target == platform && f.path == expected_addon {
+            let _ = read_verified_sdk_file(reader, f, "missing_native_file")?
+            has_addon = true
+        }
+    }
+    if !has_pkg_json {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_node_package",
+            location: "package.json",
+            message: "Published Node SDK is missing package.json.",
+            fix: "Regenerate the Node SDK before staging.",
+        })
+    }
+    if !has_addon {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "missing_native_file",
+            location: expected_addon.clone(),
+            message: "Published Node SDK is missing native addon '$expected_addon'.",
+            fix: "Compile the Node N-API addon on '$platform' and regenerate the Node SDK.",
+        })
+    }
+    let (tgz_name, tgz_bytes) = pack_node_sdk_tgz(reader, scratch)?
+    verify_node_tarball(tgz_name, tgz_bytes.view_of(), inv, host, forbidden, scratch)?
+    [make_staged_bytes(inv, host, "artifacts/$tgz_name", move tgz_bytes)?]
+}
+
+priv fn extract_major_version(ver: str) -> Option<u64> {
+    let trimmed = ver.trim()
+    let end: u64 = 0
+    while end < trimmed.len() {
+        let b = trimmed.byte(end)
+        if b < 48 || b > 57 { break }
+        end += 1
+    }
+    if end == 0 { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(trimmed[..end])
+    parsed
+}
+
+priv fn extract_go_mod_major_suffix(module_path: str) -> Option<u64> {
+    let parts = module_path.split("/")
+    if parts.is_empty() { return .None }
+    let last = parts[parts.len() - 1]
+    if last.len() < 2 || !last.starts_with("v") { return .None }
+    let num_part = last[1..]
+    if num_part.starts_with("0") { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(num_part)
+    match parsed {
+        .Some(n) if n >= 2 => .Some(n)
+        _ => .None
+    }
+}
+
+priv fn valid_go_toolchain_ver(s: str) -> bool {
+    if s.is_empty() || s.starts_with(".") || s.ends_with(".") || !s.contains(".") { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !((b >= 48 && b <= 57) || b == 46) { return false }
+    }
+    true
+}
+
+priv fn verify_go_mod(text: str, expected_version: str) fails { bridge_core.Problem } {
+    let module_path = ""
+    let go_ver = ""
+    for raw_line in text.lines() {
+        let line = match (try raw_line.find("//")) {
+            .Ok(idx) => raw_line[..idx].trim()
+            .Err(_) => raw_line.trim()
+        }
+        if line.is_empty() { continue }
+        if line.starts_with("module ") {
+            module_path = line[7..].trim()
+        } else if line.starts_with("go ") {
+            go_ver = line[3..].trim()
+        }
+    }
+    if module_path.is_empty() || module_path.contains(" ") || module_path.contains("\t")
+            || module_path.starts_with("/") || module_path.ends_with("/") || module_path.contains("..") {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_go_mod",
+            location: "go.mod",
+            message: "go.mod is missing a valid `module` path directive.",
+            fix: "Regenerate the Go SDK with a valid module path in bridge.toml.",
+        })
+    }
+    if !valid_go_toolchain_ver(go_ver) {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_go_mod",
+            location: "go.mod",
+            message: "go.mod is missing a valid `go <version>` directive.",
+            fix: "Regenerate the Go SDK so go.mod specifies a valid Go version (e.g. `go 1.26`).",
+        })
+    }
+    if extract_major_version(expected_version) is .Some(maj) {
+        let mod_maj = extract_go_mod_major_suffix(module_path)
+        if maj >= 2 {
+            if !(mod_maj is .Some(n) && n == maj) {
+                fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                    code: "version_mismatch",
+                    location: "go.mod",
+                    message: "go.mod module path '$module_path' must end with '/v$maj' for version '$expected_version'.",
+                    fix: "Align the Go module path major suffix with package version '$expected_version'.",
+                })
+            }
+        } else if mod_maj is .Some(n) {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "version_mismatch",
+                location: "go.mod",
+                message: "go.mod module path '$module_path' declares '/v$n' which disagrees with version '$expected_version'.",
+                fix: "Remove the '/v$n' suffix or bump the package version to $n.0.0.",
+            })
+        }
+    }
+}
+
+priv fn collect_go_artifacts(reader: Reader, host: Target, forbidden: Vec<str>) -> Vec<StagedBytes>
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let inv = reader.inventory
+    let platform = "${host.os}-${host.arch}"
+    let staged: Vec<StagedBytes> = []
+    let has_go_mod = false
+    let has_go_source = false
+    let has_static_lib = false
+
+    for f in inv.files {
+        if !f.target.is_empty() && f.target != platform { continue }
+        let missing_code = if f.path == "go.mod" { "missing_go_mod" } else { "missing_native_file" }
+        let bytes = read_verified_sdk_file(reader, f, missing_code)?
+        check_no_producer_paths(f.path, bytes.view_of(), forbidden)?
+        if f.path == "go.mod" {
+            let text = std.text.from_utf8_slice(bytes.view_of()) catch {
+                _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                    code: "invalid_go_mod",
+                    location: "go.mod",
+                    message: "go.mod is not valid UTF-8.",
+                    fix: "Regenerate the Go SDK and retry staging.",
+                })
+            }
+            verify_go_mod(text, inv.description.version)?
+            has_go_mod = true
+        }
+        if f.path.ends_with(".go") { has_go_source = true }
+        if f.target == platform && (f.path == "libbridge.a" || f.path.ends_with("/libbridge.a")) {
+            has_static_lib = true
+        }
+        staged.push(make_staged_bytes(inv, host, "artifacts/${f.path}", move bytes)?)
+    }
+    if !has_go_mod {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "missing_go_mod",
+            location: "go.mod",
+            message: "Go module SDK is missing required go.mod file.",
+            fix: "Regenerate the Go SDK before staging.",
+        })
+    }
+    if !has_go_source {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_go_module",
+            location: platform,
+            message: "Go module SDK does not contain any .go source files.",
+            fix: "Regenerate the Go SDK before staging.",
+        })
+    }
+    if !has_static_lib {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "missing_native_file",
+            location: platform,
+            message: "Go module SDK is missing static archive libbridge.a for '$platform'.",
+            fix: "Compile static libbridge.a on '$platform' and regenerate the Go SDK.",
+        })
+    }
+    staged
+}
+
+priv fn collect_python_artifacts(reader: Reader, host: Target, forbidden: Vec<str>) -> Vec<StagedBytes>
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let inv = reader.inventory
+    let platform = "${host.os}-${host.arch}"
+    let staged: Vec<StagedBytes> = []
+    for f in inv.files {
+        if f.target != platform || !f.path.ends_with(".whl") { continue }
+        let bytes = read_verified_sdk_file(reader, f, "missing_native_file")?
+        verify_python_wheel(f.path, bytes.view_of(), host)?
+        check_no_producer_paths(f.path, bytes.view_of(), forbidden)?
+        staged.push(make_staged_bytes(inv, host, "artifacts/${f.path}", move bytes)?)
+    }
+    staged
+}
+
+priv fn collect_generic_target_artifacts(reader: Reader, host: Target, forbidden: Vec<str>)
+        -> Vec<StagedBytes> needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let inv = reader.inventory
+    let platform = "${host.os}-${host.arch}"
+    let staged: Vec<StagedBytes> = []
+    for f in inv.files {
+        if f.target != platform { continue }
+        let bytes = read_verified_sdk_file(reader, f, "missing_native_file")?
+        check_no_producer_paths(f.path, bytes.view_of(), forbidden)?
+        staged.push(make_staged_bytes(inv, host, "artifacts/${f.path}", move bytes)?)
+    }
+    staged
+}
+
+priv fn collect_target_artifacts(reader: Reader, host: Target, stage_dir: str, forbidden: Vec<str>)
+        -> Vec<StagedBytes>
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let inv = reader.inventory
+    let platform = "${host.os}-${host.arch}"
+    let staged = match inv.language {
+        "python" => collect_python_artifacts(reader, host, forbidden)?
+        "node" => collect_node_artifacts(reader, host, stage_dir, forbidden)?
+        "go" => collect_go_artifacts(reader, host, forbidden)?
+        _ => collect_generic_target_artifacts(reader, host, forbidden)?
+    }
+    if staged.is_empty() {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "missing_artifact",
+            location: platform,
+            message: "No distributable '${inv.language}' package artifact found for target '$platform'.",
+            fix: "Run bridge generate for target '${inv.language}' on '$platform' before staging.",
+        })
+    }
+    staged.sort_by { a, b => std.text.cmp(a.artifact.relative_path, b.artifact.relative_path) }
+    staged
+}
+
+priv fn write_atomic_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch {
+            std.sys.IoError { .. } => fail stage_io(parent, "Could not create staging directory '$parent'.")
+        }
+    }
+    let file = std.sys.AtomicFile.create(path, 0o644) catch {
+        std.sys.IoError { .. } => fail stage_io(path, "Could not create staged file '$path'.")
+    }
+    file.write_all(data) catch {
+        std.sys.IoError { .. } => {
+            file.abort()
+            fail stage_io(path, "Could not write staged file '$path'.")
+        }
+    }
+    file.commit() catch {
+        std.sys.IoError { .. } => fail stage_io(path, "Could not commit staged file '$path'.")
+    }
+}
+
+priv fn replace_stage_dir_atomic(tmp_stage: str, stage_dir: str)
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let exists = match (try std.sys.Fs.lstat(stage_dir)) {
+        .Ok(st) => {
+            if !(st.kind is .Dir) {
+                fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                    code: "unsafe_stage_dir",
+                    location: stage_dir.clone(),
+                    message: "Staging path '$stage_dir' exists and is not a regular directory.",
+                    fix: "Remove the symlink or file at '$stage_dir' and retry staging.",
+                })
+            }
+            true
+        }
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => false
+        .Err(_) => fail stage_io(stage_dir, "Could not inspect staging directory '$stage_dir'.")
+    }
+    if !exists {
+        std.sys.Fs.rename(tmp_stage, stage_dir) catch {
+            std.sys.IoError { .. } => fail stage_io(stage_dir, "Could not move staged package into '$stage_dir'.")
+        }
+        return
+    }
+    let parent = std.path.parent(stage_dir) ?? "."
+    let (pid, nonce) = std.sys.Fs.temp_seed(parent)
+    let backup = std.path.join(parent, ".bridge-stage-old-$pid-$nonce")
+    std.sys.Fs.rename(stage_dir, backup) catch {
+        std.sys.IoError { .. } => fail stage_io(stage_dir, "Could not rotate existing staging directory '$stage_dir'.")
+    }
+    if (try std.sys.Fs.rename(tmp_stage, stage_dir)) is .Err(_) {
+        std.sys.Fs.rename(backup, stage_dir) catch {
+            std.sys.IoError { .. } => fail stage_io(stage_dir, "Could not replace or restore staging directory '$stage_dir'.")
+        }
+        fail stage_io(stage_dir, "Could not replace staging directory '$stage_dir'.")
+    }
+    std.sys.Fs.remove_tree(backup) catch {
+        std.sys.IoError { .. } => fail stage_io(backup, "Could not remove rotated staging backup '$backup'.")
+    }
+}
+
+/// Stage a published SDK's host-matching distribution artifacts into `req.stage_dir`
+/// and write a deterministic SHA-256 `package-inventory.json`, leaving `req.sdk_dir`
+/// completely untouched.
+pub fn stage_package(req: PackageStageRequest) -> StagedPackage
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let stage_dir = check_stage_dir(req.sdk_dir, req.stage_dir)?
+    let reader = pin(req.sdk_dir)?
+    defer reader.release()
+
+    if req.expected is .Some(expected_gen) {
+        let rep = compare(reader, expected_gen, false)?
+        if rep.status != 0 {
+            fail bridge_core.Problem { diagnostics: rep.diagnostics }
+        }
+    }
+
+    let host = resolve_stage_host(req)?
+    let target_rec = find_host_target_record(reader.inventory, host)?
+    let forbidden = collect_forbidden_paths(req, reader)
+    let staged_files = collect_target_artifacts(reader, host, stage_dir, forbidden)?
+
+    let artifacts = [item.artifact.clone() for item in staged_files]
+    let inventory = PackageInventory {
+        schema_version: 1,
+        target: reader.inventory.language.clone(),
+        package: reader.inventory.description.package.clone(),
+        version: reader.inventory.description.version.clone(),
+        platform: target_rec.identity.target.clone(),
+        os: host.os.clone(),
+        arch: host.arch.clone(),
+        identity: target_rec.identity.clone(),
+        artifacts,
+    }
+    let inventory_json = render_package_inventory_json(inventory)
+
+    let tmp_stage = make_stage_scratch(stage_dir, "bridge-stage-tmp")?
+    let committed = false
+    defer {
+        if !committed { let _ = try std.sys.Fs.remove_tree(tmp_stage) }
+    }
+    for item in staged_files {
+        let dest = std.path.join(tmp_stage, item.artifact.relative_path)
+        write_atomic_bytes(dest, item.bytes.view_of())?
+    }
+    let tmp_inv = std.path.join(tmp_stage, PACKAGE_INVENTORY_FILE)
+    write_atomic_bytes(tmp_inv, std.bytes.of_str(inventory_json).view_of())?
+    replace_stage_dir_atomic(tmp_stage, stage_dir)?
+    committed = true
+
+    let inventory_path = std.path.join(stage_dir, PACKAGE_INVENTORY_FILE)
+    StagedPackage {
+        stage_dir,
+        inventory_path,
+        inventory_json,
+        inventory,
+    }
+}
+
+priv fn check_no_symlink_parents(root: str, rel_path: str)
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let root_st = std.sys.Fs.lstat(root) catch {
+        std.sys.IoError { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "missing_artifact",
+            location: rel_path.clone(),
+            message: "Staging directory '$root' is missing or unreadable.",
+            fix: "Rerun package staging to restore all artifacts.",
+        })
+    }
+    if !(root_st.kind is .Dir) {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_package_inventory",
+            location: rel_path.clone(),
+            message: "Staging directory '$root' must be a regular directory, not a symlink.",
+            fix: "Stage packages into a regular directory.",
+        })
+    }
+    let parts = rel_path.split("/")
+    if parts.len() <= 1 { return }
+    let cur = root.clone()
+    for i in 0..(parts.len() - 1) {
+        cur = std.path.join(cur, parts[i])
+        let st = std.sys.Fs.lstat(cur) catch {
+            std.sys.IoError { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "missing_artifact",
+                location: rel_path.clone(),
+                message: "Staged artifact parent directory for '$rel_path' is missing.",
+                fix: "Rerun package staging to restore all artifacts.",
+            })
+        }
+        if !(st.kind is .Dir) {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "invalid_package_inventory",
+                location: rel_path.clone(),
+                message: "Staged artifact '$rel_path' traverses a symlink or non-directory parent.",
+                fix: "Remove symlinks from the staging directory and rerun package staging.",
+            })
+        }
+    }
+}
+
+priv fn validate_staged_artifact(stage_dir: str, inv: PackageInventory, item: StagedArtifact)
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let _ = checked_rel_path(item.relative_path)?
+    if item.target != inv.target || item.package != inv.package || item.version != inv.version
+            || item.platform != inv.platform || item.os != inv.os || item.arch != inv.arch {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_package_inventory",
+            location: item.relative_path.clone(),
+            message: "Staged artifact metadata disagrees with top-level package inventory.",
+            fix: "Rerun package staging to regenerate package-inventory.json.",
+        })
+    }
+    if item.checksum_algorithm != "sha256" || !valid_hex64(item.checksum)
+            || item.bytes == 0 || item.bytes > MAX_STAGED_ARTIFACT_BYTES {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_package_inventory",
+            location: item.relative_path.clone(),
+            message: "Staged artifact '${item.relative_path}' has an invalid size or SHA-256 checksum.",
+            fix: "Rerun package staging to regenerate package-inventory.json.",
+        })
+    }
+    check_no_symlink_parents(stage_dir, item.relative_path)?
+    let full = std.path.join(stage_dir, item.relative_path)
+    let st = std.sys.Fs.lstat(full) catch {
+        std.sys.IoError { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "missing_artifact",
+            location: item.relative_path.clone(),
+            message: "Staged artifact '${item.relative_path}' is missing on disk.",
+            fix: "Rerun package staging to restore all artifacts.",
+        })
+    }
+    if !(st.kind is .File) {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_package_inventory",
+            location: item.relative_path.clone(),
+            message: "Staged artifact '${item.relative_path}' is a symlink or non-regular file.",
+            fix: "Remove symlinks and rerun package staging.",
+        })
+    }
+    if st.len != item.bytes {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "checksum_mismatch",
+            location: item.relative_path.clone(),
+            message: "Staged artifact '${item.relative_path}' failed byte-size verification.",
+            fix: "Rerun package staging from an untampered SDK.",
+        })
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(full, item.bytes) catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "missing_artifact",
+            location: item.relative_path.clone(),
+            message: "Staged artifact '${item.relative_path}' is missing on disk.",
+            fix: "Rerun package staging to restore all artifacts.",
+        })
+        std.sys.IoError { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "checksum_mismatch",
+            location: item.relative_path.clone(),
+            message: "Staged artifact '${item.relative_path}' could not be read within its recorded size.",
+            fix: "Rerun package staging from an untampered SDK.",
+        })
+    }
+    if bytes.len() != item.bytes || sha256_hex(bytes.view_of()) != item.checksum {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "checksum_mismatch",
+            location: item.relative_path.clone(),
+            message: "Staged artifact '${item.relative_path}' failed SHA-256 or byte-size verification.",
+            fix: "Rerun package staging from an untampered SDK.",
+        })
+    }
+}
+
+/// Verify a staged directory's `package-inventory.json` and every artifact's
+/// byte size and SHA-256 checksum on disk.
+pub fn verify_staged_package(stage_dir: str) -> PackageInventory
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let inv_path = std.path.join(stage_dir, PACKAGE_INVENTORY_FILE)
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(inv_path, PACKAGE_INVENTORY_LIMIT) catch {
+        std.sys.IoError { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "missing_package_inventory",
+            location: inv_path.clone(),
+            message: "Package inventory '$inv_path' is missing or unreadable.",
+            fix: "Run package staging before verifying.",
+        })
+    }
+    let text = raw.to_str() catch {
+        _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_package_inventory",
+            location: inv_path.clone(),
+            message: "Package inventory '$inv_path' is not valid UTF-8.",
+            fix: "Rerun package staging.",
+        })
+    }
+    let inv = parse_package_inventory_json(text)?
+    if inv.schema_version != 1 || inv.target.is_empty() || inv.package.is_empty()
+            || inv.version.is_empty() || inv.platform.is_empty()
+            || inv.os.is_empty() || inv.arch.is_empty()
+            || inv.platform != "${inv.os}-${inv.arch}"
+            || inv.identity.target != inv.platform
+            || inv.artifacts.is_empty() {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_package_inventory",
+            location: inv_path,
+            message: "Package inventory has missing or inconsistent header fields or artifacts.",
+            fix: "Rerun package staging.",
+        })
+    }
+    let seen_paths = Set.new<str>()
+    for item in inv.artifacts {
+        if !seen_paths.insert(item.relative_path.clone()) {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "invalid_package_inventory",
+                location: item.relative_path.clone(),
+                message: "Package inventory contains duplicate artifact path '${item.relative_path}'.",
+                fix: "Rerun package staging to regenerate package-inventory.json.",
+            })
+        }
+    }
+    for item in inv.artifacts {
+        validate_staged_artifact(stage_dir, inv, item)?
+    }
+    inv
+}

@@ -1,0 +1,1237 @@
+namespace bridge_build
+
+// ---------------------------------------------------------------------------
+// Output publication, inventory verification, staleness check, API diff & reports
+// ---------------------------------------------------------------------------
+
+/// One target's selected public graph and final, formatted sources.
+pub struct Generation {
+    pub language: str
+    pub description: bridge_core.Description
+    pub inputs: Vec<Input>
+    pub rendered: bridge_core.Rendered
+    pub artifact: Artifact
+    pub surface: str = ""
+}
+
+@derive(std.Json, std.Eq)
+pub struct FileRecord {
+    pub path: str
+    pub hash: str
+    pub size: u64
+    pub target: str
+}
+
+@derive(std.Json)
+pub struct TargetRecord {
+    pub library: Library
+    pub target: Target
+    pub identity: bridge_core.LibraryIdentity
+}
+
+@derive(std.Json)
+pub struct Inventory {
+    pub version: u32
+    pub language: str
+    pub description: bridge_core.Description
+    pub inputs: Vec<Input>
+    pub surface: str
+    pub signatures: Vec<bridge_core.Signature>
+    pub examples: Vec<bridge_core.Example>
+    pub deferred: Vec<bridge_core.DeferredRule>
+    pub formatting: Vec<bridge_core.Formatting>
+    pub preview: str
+    pub files: Vec<FileRecord>
+    pub targets: Vec<TargetRecord>
+}
+
+/// Summary returned by `publish_output()`.
+@derive(std.Json)
+pub struct PublishedOutput {
+    pub root: str
+    pub generation_key: str
+    pub inventory: Inventory
+}
+
+/// Keep this handle alive until the last read by an installer or loader.
+pub linear struct Reader {
+    pub path: str
+    pub inventory: Inventory
+    priv fd: std.os.Fd
+    priv root: str
+    priv key: str
+}
+
+/// Result of `check_output()` with explicit exit code (`0` clean, `1` stale, `2` error).
+@derive(std.Json)
+pub struct CheckResult {
+    pub status: u8
+    pub stale: bool
+    pub report: Report
+}
+
+@derive(std.Json, std.Eq)
+pub struct Change {
+    pub origin: str
+    pub kind: str
+    pub before: Option<str> = .None
+    pub after: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct Report {
+    pub version: u32 = 1
+    pub command: Option<str> = .None
+    pub language: Option<str> = .None
+    pub package: Option<str> = .None
+    pub status: u8 = 0
+    pub output: Option<str> = .None
+    pub preview: Option<str> = .None
+    pub diagnostics: Vec<bridge_core.Diagnostic> = []
+    pub changes: Vec<Change> = []
+}
+
+priv const SDK_FILES: u64 = 4096
+priv const INVENTORY_LIMIT: u64 = 64 * 1024 * 1024
+
+priv fn output_issue(code: str, message: str) -> bridge_core.Problem {
+    bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: code.clone(),
+        location: "--out",
+        message: message.clone(),
+        fix: "Keep any edits and run generate --out bridge-clean in a new directory.",
+    })
+}
+
+priv fn output_io() -> bridge_core.Problem {
+    output_issue("output_io", "Could not access the SDK. Check permissions and available space.")
+}
+
+priv fn invalid_inventory() -> bridge_core.Problem {
+    output_issue("invalid_inventory", "The SDK inventory is missing, inconsistent or edited.")
+}
+
+priv fn file_limit() -> bridge_core.Problem {
+    output_issue("file_limit", "An SDK may contain at most 4,096 generated files including native artifacts.")
+}
+
+priv fn digest_bytes(data: [u8]) -> str {
+    std.enc.hex_32(std.hash.blake3(data))
+}
+
+priv fn make_file_record(file: bridge_core.File, target: str) -> FileRecord {
+    FileRecord {
+        path: file.path.clone(),
+        hash: digest_bytes(file.bytes),
+        size: file.bytes.len(),
+        target: target.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Safe path validation & case-folding collision detection
+// ---------------------------------------------------------------------------
+
+priv struct ComparedPath {
+    path: str
+    folded: str
+}
+
+priv fn folded_path(path: str) -> str {
+    let folded = ""
+    for ch in path.chars() { std.text.push_char(mut folded, std.text.fold_char(ch)) }
+    folded
+}
+
+priv fn invalid_path_problem() -> bridge_core.Problem {
+    output_issue("invalid_path", "An SDK file needs a relative path without traversal, links or escapes.")
+}
+
+priv fn checked_rel_path(path: str) -> ComparedPath fails { bridge_core.Problem } {
+    if path.is_empty() || path.contains("\\") || path.contains(":") { fail invalid_path_problem() }
+    for ch in path.chars() {
+        if ch < 32 || ch == 127 { fail invalid_path_problem() }
+    }
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." { fail invalid_path_problem() }
+    }
+    let folded = folded_path(path)
+    for escape in ["%2e", "%2f", "%5c", "%25", "%00"] {
+        if folded.contains(escape) { fail invalid_path_problem() }
+    }
+    folded.push("/")
+    ComparedPath { path: path.clone(), folded }
+}
+
+priv fn path_collision() -> bridge_core.Problem {
+    output_issue("name_collision", "Two SDK paths overlap or spell a shared directory differently.")
+}
+
+priv fn check_output_paths(files: Vec<FileRecord>) fails { bridge_core.Problem } {
+    let paths: Vec<ComparedPath> = []
+    for f in files { paths.push(checked_rel_path(f.path)?) }
+    paths.sort_by { a, b => std.text.cmp(a.folded, b.folded) }
+    for i in 1..paths.len() {
+        let a = paths[i - 1]
+        let b = paths[i]
+        if b.folded.starts_with(a.folded) { fail path_collision() }
+        let left = a.path.split("/")
+        let right = b.path.split("/")
+        for j in 0..std.num.min(left.len(), right.len()) {
+            if left[j] != right[j] {
+                if std.text.eq_fold(left[j], right[j]) { fail path_collision() }
+                break
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inventory snapshots & validation
+// ---------------------------------------------------------------------------
+
+priv fn snapshot(g: Generation) -> Inventory fails { bridge_core.Problem } {
+    if g.rendered.files.len() > SDK_FILES || g.artifact.files.len() > SDK_FILES - g.rendered.files.len() {
+        fail file_limit()
+    }
+    bridge_core.check(g.description, bridge_core.versions())?
+    let files = [make_file_record(f, "") for f in g.rendered.files]
+    for f in g.artifact.files { files.push(make_file_record(f, g.artifact.identity.target)) }
+    files.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    let inputs = g.inputs.clone()
+    inputs.sort_by { a, b =>
+        if a.package == b.package { std.text.cmp(a.path, b.path) }
+        else { std.text.cmp(a.package, b.package) }
+    }
+    let signatures = g.rendered.signatures.clone()
+    signatures.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
+    let description = g.description.clone()
+    for source in mut description.sources { source.computed_default = .None }
+    Inventory {
+        version: 1,
+        language: g.language.clone(),
+        description,
+        inputs,
+        surface: g.surface.clone(),
+        signatures,
+        examples: g.rendered.examples.clone(),
+        deferred: g.rendered.deferred.clone(),
+        formatting: g.rendered.formatting.clone(),
+        preview: g.rendered.preview.clone(),
+        files,
+        targets: [TargetRecord {
+            library: g.artifact.library,
+            target: g.artifact.target.clone(),
+            identity: g.artifact.identity.clone(),
+        }],
+    }
+}
+
+priv fn valid_hex64(hash: str) -> bool {
+    hash.len() == 64 && std.enc.is_lower_hex(hash)
+}
+
+priv fn verified_target_record(t: TargetRecord) -> bool {
+    let id = t.identity
+    let target = t.target
+    (id.target == "linux-arm64" || id.target == "linux-x86_64" || id.target == "darwin-arm64")
+        && id.target == "${target.os}-${target.arch}" && !target.os.is_empty() && !target.arch.is_empty()
+        && valid_hex64(id.api) && valid_hex64(id.implementation) && valid_hex64(id.build)
+}
+
+priv fn validate_inventory(inv: Inventory, with_artifacts: bool) fails { bridge_core.Problem } {
+    if inv.version != 1 || inv.targets.is_empty() || inv.language.is_empty()
+            || inv.description.package.is_empty() {
+        fail invalid_inventory()
+    }
+    if inv.files.len() > SDK_FILES { fail file_limit() }
+    check_output_paths(inv.files)?
+    let labels: Vec<str> = []
+    for target in inv.targets {
+        let id = target.identity
+        if !verified_target_record(target) || labels.contains(id.target)
+            || id.api != inv.targets[0].identity.api
+            || id.implementation != inv.targets[0].identity.implementation {
+            fail invalid_inventory()
+        }
+        labels.push(id.target.clone())
+        if with_artifacts {
+            let present = for f in inv.files {
+                if f.target == id.target && f.size > 0 { break true }
+            } else { false }
+            if !present { fail output_issue("missing_artifact", "A verified target artifact is required.") }
+        }
+    }
+    let last = ""
+    for f in inv.files {
+        if (!f.target.is_empty() && !labels.contains(f.target)) || !valid_hex64(f.hash)
+            || !(std.text.cmp(last, f.path) is .Less) {
+            fail invalid_inventory()
+        }
+        last = f.path.clone()
+    }
+}
+
+priv fn portable_files(inv: Inventory) -> Vec<FileRecord> {
+    [file.clone() for file in inv.files if file.target.is_empty()]
+}
+
+priv fn compatible_sdk(a: Inventory, b: Inventory) -> bool {
+    a.language == b.language && a.inputs == b.inputs && a.surface == b.surface
+        && a.description == b.description && a.preview == b.preview
+        && std.json.encode(a.signatures) == std.json.encode(b.signatures)
+        && std.json.encode(a.examples) == std.json.encode(b.examples)
+        && std.json.encode(a.deferred) == std.json.encode(b.deferred)
+        && std.json.encode(a.formatting) == std.json.encode(b.formatting)
+        && portable_files(a) == portable_files(b)
+}
+
+priv fn accumulate_targets(mut next: Inventory, old: Inventory) fails { bridge_core.Problem } {
+    let id = next.targets[0].identity.clone()
+    let retained = [t.identity.target.clone() for t in old.targets if t.identity.target != id.target]
+    if retained.is_empty() { return }
+    if !compatible_sdk(next, old) || old.targets[0].identity.api != id.api
+        || old.targets[0].identity.implementation != id.implementation {
+        let previous = std.text.join(retained, ", ")
+        fail output_issue("incompatible_targets",
+            "The API, implementation or host surface for ${id.target} differs from $previous.")
+    }
+    for t in old.targets {
+        if t.identity.target != id.target { next.targets.push(t.clone()) }
+    }
+    for f in old.files {
+        if !f.target.is_empty() && f.target != id.target {
+            if next.files.len() >= SDK_FILES { fail file_limit() }
+            next.files.push(f.clone())
+        }
+    }
+    next.targets.sort_by { a, b => std.text.cmp(a.identity.target, b.identity.target) }
+    next.files.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    validate_inventory(next, true)?
+}
+
+// ---------------------------------------------------------------------------
+// Destination, pinning, verification, publication & recovery
+// ---------------------------------------------------------------------------
+
+priv struct Destination {
+    root: str
+    state: str
+    base: str
+}
+
+priv fn make_destination(root: str) -> Destination fails { bridge_core.Problem } {
+    let name = std.path.file_name(root) ?? ""
+    if name.is_empty() || name == "." || name == ".." || root != std.path.normalize(root)
+        || root.contains("\\") || root.contains("\0") || root.starts_with("../") {
+        fail output_issue("unsafe_output", "Choose a direct SDK destination without traversal or aliases.")
+    }
+    let base = ".$name.bridge"
+    let parent = std.path.parent(root) ?? "."
+    Destination { root: root.clone(), state: std.path.join(parent, base), base }
+}
+
+priv fn check_directory(path: str) needs { std.sys.Fs } fails { bridge_core.Problem, std.sys.IoError } {
+    if !(std.sys.Fs.lstat(path)?.kind is .Dir) {
+        fail output_issue("unsafe_output", "A directory in the output path is a link or another file.")
+    }
+}
+
+priv fn check_parent(d: Destination) needs { std.sys.Fs } fails { bridge_core.Problem, std.sys.IoError } {
+    let parent = std.path.parent(d.root) ?? ""
+    let path = if std.path.is_abs(parent) { parent.clone() }
+        else { std.path.normalize(std.path.join(std.sys.Fs.resolve(".")?, parent)) }
+    let resolved = std.sys.Fs.resolve(path)?
+    if resolved != path {
+        let temp = path == "/tmp" || path.starts_with("/tmp/") || path == "/var" || path.starts_with("/var/")
+        if !temp || resolved != "/private$path" {
+            fail output_issue("unsafe_output", "A parent directory redirects the SDK destination.")
+        }
+    }
+    if !std.sys.Fs.exists(path)? { return }
+    check_directory(path)?
+    let name = std.path.file_name(d.root) ?? ""
+    for entry in std.sys.Fs.list(path)? {
+        if (entry.name != name && std.text.eq_fold(entry.name, name))
+            || (entry.name != d.base && std.text.eq_fold(entry.name, d.base)) {
+            fail path_collision()
+        }
+    }
+}
+
+priv fn valid_gen_key(key: str) -> bool {
+    key.len() == 128 && std.enc.is_lower_hex(key)
+}
+
+priv fn current_generation_key(d: Destination) -> str
+        needs { std.sys.Fs } fails { bridge_core.Problem, std.sys.IoError } {
+    let st = std.sys.Fs.lstat(d.root) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return ""
+        e => fail e
+    }
+    if !(st.kind is .Symlink) {
+        fail output_issue("unowned_output", "The destination does not belong to Bridge.")
+    }
+    let link = std.sys.Fs.read_link(d.root)?
+    let parts = link.split("/")
+    if parts.len() != 3 || parts[0] != d.base || !valid_gen_key(parts[1]) || parts[2] != "files" {
+        fail output_issue("unsafe_output", "The SDK link does not identify a local generation.")
+    }
+    check_directory(d.state)?
+    parts[1].clone()
+}
+
+priv fn read_inventory_file(dir: str, key: str) -> Inventory
+        needs { std.sys.Fs } fails { bridge_core.Problem, std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("$dir/inventory.json", INVENTORY_LIMIT)?
+    if !key.ends_with(digest_bytes(bytes)) { fail invalid_inventory() }
+    let inv = std.json.decode_bytes<Inventory>(bytes) catch {
+        std.json.Bad { .. } => fail invalid_inventory()
+    }
+    validate_inventory(inv, true)?
+    inv
+}
+
+priv fn verify_recorded_file(path: str, expected: FileRecord, mut scratch: std.bytes.Bytes) -> str
+        needs { std.sys.Fs } fails { bridge_core.Problem, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if !(st.kind is .File) || st.len != expected.size {
+        fail output_issue("edited_file", "An SDK file differs from its recorded bytes.")
+    }
+    let h = std.hash.Blake3.new()
+    let remaining = expected.size
+    while remaining > 0 {
+        scratch.clear()
+        let n = std.sys.Fs.read_some_max(fd, mut scratch, std.num.min(remaining, 65536))?
+        if n == 0 { fail output_issue("edited_file", "An SDK file differs from its recorded bytes.") }
+        h.update(scratch)
+        remaining -= n
+    }
+    if std.enc.hex_32(h.finish()) != expected.hash || std.sys.Fs.stat_fd(fd)? != st {
+        fail output_issue("edited_file", "An SDK file differs from its recorded bytes.")
+    }
+    let .Some(id) = st.file_id() else { fail invalid_inventory() }
+    "${id.dev}/${id.high}/${id.low}"
+}
+
+priv fn verified_paths(dir: str, inv: Inventory, complete: bool) -> Vec<str>
+        needs { std.sys.Fs } fails { bridge_core.Problem, std.sys.IoError } {
+    let top = std.sys.Fs.list_lossless(dir)?
+    if !top.invalid.is_empty() { fail output_issue("unknown_file", "The SDK contains an unrecorded entry.") }
+    for item in top.entries {
+        if item.name != "inventory.json" && item.name != "files" {
+            fail output_issue("unknown_file", "The SDK contains an unrecorded entry.")
+        }
+    }
+    let paths: Vec<str> = []
+    let root = "$dir/files"
+    if !complete && !std.sys.Fs.exists(root)? { return paths }
+    check_directory(root)?
+    let pending: Vec<str> = [""]
+    let ids: Vec<str> = []
+    let scratch = std.bytes.Bytes.new()
+    while !pending.is_empty() {
+        let rel = pending.pop() ?? ""
+        verify_subdir(root, rel, inv, mut pending, mut ids, mut paths, mut scratch)?
+    }
+    if complete && ids.len() != inv.files.len() {
+        fail output_issue("missing_file", "An SDK source or target artifact is missing.")
+    }
+    ids.sort()
+    for i in 1..ids.len() {
+        if ids[i] == ids[i - 1] { fail output_issue("unsafe_output", "Two SDK entries are hard links.") }
+    }
+    paths
+}
+
+priv fn verify_subdir(root: str, rel: str, inv: Inventory, mut pending: Vec<str>,
+        mut ids: Vec<str>, mut paths: Vec<str>, mut scratch: std.bytes.Bytes)
+        needs { std.sys.Fs } fails { bridge_core.Problem, std.sys.IoError } {
+    let folder = std.path.join(root, rel)
+    let listing = std.sys.Fs.list_lossless(folder)?
+    if !listing.invalid.is_empty() { fail output_issue("unknown_file", "The SDK contains an unrecorded entry.") }
+    for item in listing.entries {
+        let path = std.path.join(rel, item.name)
+        let full = std.path.join(root, path)
+        match item.kind {
+            .Symlink | .Other => fail output_issue("unsafe_output", "An SDK entry is a link or a special file.")
+            .Dir => {
+                let prefix = "$path/"
+                let index = std.slice.partition_point(inv.files, { f => std.text.cmp(f.path, prefix) is .Less })
+                let .Some(first) = inv.files.get_view(index) else {
+                    fail output_issue("unknown_file", "The SDK contains an unrecorded directory.")
+                }
+                if !first.path.starts_with(prefix) {
+                    fail output_issue("unknown_file", "The SDK contains an unrecorded directory.")
+                }
+                pending.push(path.clone())
+            }
+            .File => {
+                let index = std.slice.binary_search_by(inv.files, { f => std.text.cmp(f.path, path) }) catch {
+                    NotFound { .. } => fail output_issue("unknown_file", "The SDK contains an unrecorded file.")
+                }
+                ids.push(verify_recorded_file(full, inv.files[index], mut scratch)?)
+            }
+        }
+        paths.push(full)
+    }
+}
+
+priv fn verified_generation(dir: str, key: str) -> Inventory
+        needs { std.sys.Fs } fails { bridge_core.Problem, std.sys.IoError } {
+    check_directory(dir)?
+    let inv = read_inventory_file(dir, key)?
+    let _ = verified_paths(dir, inv, true)?
+    inv
+}
+
+priv fn stage_output_file(dir: str, f: bridge_core.File) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$dir/files/${f.path}"
+    let parent = std.path.parent(path) ?? ""
+    let parent_dir = if parent.is_empty() { dir } else { parent }
+    std.sys.Fs.make_dir_all(parent_dir)?
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, f.bytes)?
+}
+
+priv fn write_generation_dir(dir: str, rendered: bridge_core.Rendered, artifact: Artifact, encoded: str)
+        needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    std.sys.write_text("$dir/.staging", "")?
+    std.sys.write_text("$dir/inventory.json", encoded)?
+    std.sys.Fs.create_dir("$dir/files")?
+    for f in rendered.files { stage_output_file(dir, f)? }
+    for f in artifact.files { stage_output_file(dir, f)? }
+}
+
+priv fn publish_locked(d: Destination, g: Generation, inv: Inventory) -> PublishedOutput
+        needs { std.sys.Fs } fails { bridge_core.Problem, std.sys.IoError } {
+    let old = current_generation_key(d)?
+    let next = inv.clone()
+    if !old.is_empty() {
+        let previous = verified_generation("${d.state}/$old", old)?
+        accumulate_targets(mut next, previous)?
+    }
+    let encoded = std.json.encode(next)
+    if encoded.len() > INVENTORY_LIMIT { fail invalid_inventory() }
+    let (pid, nonce) = std.sys.Fs.temp_seed(d.root)
+    let key = "${digest_bytes("$pid/$nonce")}${digest_bytes(encoded)}"
+    let dir = "${d.state}/$key"
+    let staged = false
+    let pending = "${d.state}/next-$key"
+    let switched = false
+    errdefer {
+        if !switched {
+            let _ = remove_quiet(pending)
+            if staged { let _ = try_remove_staging(dir) }
+        }
+    }
+    staged = true
+    write_generation_dir(dir, g.rendered, g.artifact, encoded)?
+    for file in next.files {
+        if !file.target.is_empty() && file.target != g.artifact.identity.target {
+            let path = "$dir/files/${file.path}"
+            let parent = std.path.parent(path) ?? ""
+            let parent_dir = if parent.is_empty() { dir } else { parent }
+            std.sys.Fs.make_dir_all(parent_dir)?
+            let _ = std.sys.Fs.copy_file("${d.state}/$old/files/${file.path}", path)?
+        }
+    }
+    std.sys.Fs.remove("$dir/.staging")?
+    let verified = verified_generation(dir, key)?
+    let link = "${d.base}/$key/files"
+    if old.is_empty() {
+        std.sys.Fs.symlink(link, d.root)?
+        switched = true
+    } else {
+        std.sys.Fs.symlink(link, pending)?
+        std.sys.Fs.rename(pending, d.root)?
+        switched = true
+    }
+    let _ = try_sweep_state(d)
+    PublishedOutput { root: d.root.clone(), generation_key: key, inventory: verified }
+}
+
+priv fn acquire_writer_lock(state_dir: str) -> std.os.Fd
+        needs { std.sys.Fs } fails { bridge_core.Problem, std.sys.IoError } {
+    let writer = std.sys.Fs.open(state_dir, .ReadNonBlockNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move writer)
+    std.sys.Fs.lock(writer, .ExclusiveNonBlocking) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail output_issue("writer_conflict",
+            "Another writer is publishing to this SDK.")
+        e => fail e
+    }
+    writer
+}
+
+priv fn publish_at(d: Destination, g: Generation, inv: Inventory) -> PublishedOutput
+        needs { std.sys.Fs } fails { bridge_core.Problem, std.sys.IoError } {
+    check_parent(d)?
+    let _ = current_generation_key(d)?
+    let state_exists = match (try std.sys.Fs.lstat(d.state)) {
+        .Ok(st) => {
+            if !(st.kind is .Dir) {
+                fail output_issue("unsafe_output", "A directory in the output path is a link or another file.")
+            }
+            true
+        }
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => false
+        .Err(e) => fail e
+    }
+    if !state_exists { std.sys.Fs.make_dir_all(d.state)? }
+    let locked = false
+    errdefer {
+        if !state_exists && locked { let _ = remove_quiet(d.state) }
+    }
+    check_directory(d.state)?
+    let writer = acquire_writer_lock(d.state)?
+    defer std.sys.Fs.close_quiet(move writer)
+    locked = true
+    publish_locked(d, g, inv)?
+}
+
+/// Atomically publish one language's SDK with BLAKE3 inventory verification.
+pub fn publish_output(root: str, move generation: Generation) -> PublishedOutput
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let d = make_destination(root)?
+    let inv = snapshot(generation)?
+    validate_inventory(inv, true)?
+    publish_at(d, generation, inv) catch {
+        std.sys.IoError { .. } => fail output_io()
+        bridge_core.Problem { diagnostics } => fail bridge_core.Problem { diagnostics }
+    }
+}
+
+/// Convenience wrapper returning the stable published destination path.
+pub fn publish(root: str, move generation: Generation) -> str
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let out = publish_output(root, move generation)?
+    out.root
+}
+
+/// Acquire a shared kernel lock pinning the current immutable SDK generation.
+pub fn pin(root: str) -> Reader needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let d = make_destination(root)?
+    pin_current(d) catch {
+        std.sys.IoError { .. } => fail output_io()
+        bridge_core.Problem { diagnostics } => fail bridge_core.Problem { diagnostics }
+    }
+}
+
+priv fn pin_current(d: Destination) -> Reader
+        needs { std.sys.Fs } fails { bridge_core.Problem, std.sys.IoError } {
+    check_parent(d)?
+    loop {
+        let key = current_generation_key(d)?
+        if key.is_empty() {
+            fail output_issue("missing_output", "No SDK has been generated at this destination.")
+        }
+        let reader = try { read_pinned(d, key)? } catch {
+            std.sys.IoError { .. } => {
+                if current_generation_key(d)? != key { continue }
+                fail invalid_inventory()
+            }
+            bridge_core.Problem { diagnostics } => {
+                if current_generation_key(d)? != key { continue }
+                fail bridge_core.Problem { diagnostics }
+            }
+        }
+        return reader
+    }
+}
+
+priv fn read_pinned(d: Destination, key: str) -> Reader
+        needs { std.sys.Fs } fails { bridge_core.Problem, std.sys.IoError } {
+    let dir = "${d.state}/$key"
+    check_directory(dir)?
+    let fd = std.sys.Fs.open("$dir/inventory.json", .ReadNonBlockNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    if !(std.sys.Fs.stat_fd(fd)?.kind is .File) { fail invalid_inventory() }
+    std.sys.Fs.lock(fd, .Shared)?
+    let inventory = verified_generation(dir, key)?
+    let path = "$dir/files"
+    check_directory(path)?
+    Reader { path, inventory, fd, root: d.root.clone(), key: key.clone() }
+}
+
+pub fn Reader.release(move r: Reader) needs { std.sys.Fs } {
+    let Reader { fd, root, key, .. } = move r
+    std.sys.Fs.close_quiet(move fd)
+    let d = make_destination(root) catch { bridge_core.Problem { .. } => return }
+    let _ = try_reclaim(d, key)
+}
+
+priv fn rewrite_arg(arg: str, root: str, pinned: str) -> str {
+    if arg == root { return pinned.clone() }
+    let prefix = "$root/"
+    if arg.starts_with(prefix) { return "$pinned/${arg[prefix.len()..]}" }
+    arg.clone()
+}
+
+pub fn Reader.run(r: Reader, cmd: std.sys.Command) -> std.sys.BytesOutput
+        needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let rewritten = cmd.clone()
+    rewritten.cwd = rewrite_arg(cmd.cwd, r.root, r.path)
+    rewritten.args = [rewrite_arg(arg, r.root, r.path) for arg in cmd.args]
+    run(rewritten)?
+}
+
+pub fn run_pinned(root: str, cmd: std.sys.Command) -> std.sys.BytesOutput
+        needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let reader = pin(root)?
+    defer reader.release()
+    reader.run(cmd)?
+}
+
+/// Reclaim abandoned staging directories and unpinned retired generations.
+pub fn recover(root: str) needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let d = make_destination(root)?
+    recover_at(d) catch {
+        std.sys.IoError { .. } => fail output_io()
+        bridge_core.Problem { diagnostics } => fail bridge_core.Problem { diagnostics }
+    }
+}
+
+priv fn recover_at(d: Destination) needs { std.sys.Fs } fails { bridge_core.Problem, std.sys.IoError } {
+    check_parent(d)?
+    let st = std.sys.Fs.lstat(d.state) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return
+        e => fail e
+    }
+    if !(st.kind is .Dir) {
+        fail output_issue("unsafe_output", "A directory in the output path is a link or another file.")
+    }
+    let writer = acquire_writer_lock(d.state)?
+    defer std.sys.Fs.close_quiet(move writer)
+    sweep_state(d)?
+}
+
+priv fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn remove_staging_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(dir)?
+    if !(st.kind is .Dir) { return }
+    let pending: Vec<str> = [dir.clone()]
+    let dirs: Vec<str> = [dir.clone()]
+    while !pending.is_empty() {
+        let folder = pending.pop() ?? ""
+        let listing = std.sys.Fs.list_lossless(folder)?
+        if !listing.invalid.is_empty() { return }
+        for item in listing.entries {
+            let full = std.path.join(folder, item.name)
+            match item.kind {
+                .Dir => {
+                    pending.push(full.clone())
+                    dirs.push(full)
+                }
+                _ => std.sys.Fs.remove(full)?
+            }
+        }
+    }
+    while !dirs.is_empty() {
+        if (try dirs.pop()) is .Ok(path) { std.sys.Fs.remove(path)? }
+    }
+}
+
+priv fn try_remove_staging(dir: str) -> bool needs { std.sys.Fs } {
+    remove_staging_dir(dir) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn try_sweep_state(d: Destination) -> bool needs { std.sys.Fs } {
+    sweep_state(d) catch {
+        std.sys.IoError { .. } => return false
+        bridge_core.Problem { .. } => return false
+    }
+    true
+}
+
+priv fn try_reclaim(d: Destination, key: str) -> bool needs { std.sys.Fs } {
+    reclaim_generation(d, key) catch {
+        std.sys.IoError { .. } => return false
+        bridge_core.Problem { .. } => return false
+    }
+    true
+}
+
+priv fn sweep_state(d: Destination) needs { std.sys.Fs } fails { bridge_core.Problem, std.sys.IoError } {
+    let active = current_generation_key(d)?
+    let listing = std.sys.Fs.list_lossless(d.state)?
+    for item in listing.entries {
+        let name = item.name
+        if name.starts_with("next-") && name.len() == 133 && valid_gen_key(name[5..]) && (item.kind is .Symlink) {
+            let _ = remove_quiet("${d.state}/$name")
+        } else if valid_gen_key(name) && name != active && (item.kind is .Dir) {
+            let dir = "${d.state}/$name"
+            let staging = std.sys.Fs.exists("$dir/.staging") catch { std.sys.IoError { .. } => false }
+            let has_inv = std.sys.Fs.exists("$dir/inventory.json") catch { std.sys.IoError { .. } => true }
+            if staging || !has_inv { let _ = try_remove_staging(dir) }
+            else { let _ = try_reclaim(d, name) }
+        }
+    }
+}
+
+priv fn reclaim_generation(d: Destination, key: str)
+        needs { std.sys.Fs } fails { bridge_core.Problem, std.sys.IoError } {
+    if current_generation_key(d)? == key { return }
+    let dir = "${d.state}/$key"
+    check_directory(dir)?
+    let fd = std.sys.Fs.open("$dir/inventory.json", .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    let inv = read_inventory_file(dir, key)?
+    let paths = verified_paths(dir, inv, false)?
+    while !paths.is_empty() {
+        if (try paths.pop()) is .Ok(path) { std.sys.Fs.remove(path)? }
+    }
+    if std.sys.Fs.exists("$dir/files")? { std.sys.Fs.remove("$dir/files")? }
+    std.sys.Fs.remove("$dir/inventory.json")?
+    std.sys.Fs.remove(dir)?
+}
+
+// ---------------------------------------------------------------------------
+// Staleness checking & semantic API diff
+// ---------------------------------------------------------------------------
+
+pub fn expected_artifact(identity: bridge_core.LibraryIdentity, kind: Library) -> Artifact {
+    let parts = identity.target.split("-")
+    Artifact {
+        library: kind,
+        identity: identity.clone(),
+        files: [],
+        target: Target {
+            os: parts.get_cloned(0) ?? "",
+            arch: parts.get_cloned(1) ?? "",
+            cpu: "",
+            abi: "",
+            minimum_os: "",
+            runtime: "",
+            minimum_runtime: "",
+            backend: "",
+        },
+    }
+}
+
+priv fn matches_target_requirements(actual: TargetRecord, expected: TargetRecord) -> bool {
+    let a = actual.target
+    let e = expected.target
+    actual.library == expected.library
+        && std.json.encode(actual.identity) == std.json.encode(expected.identity)
+        && e.os == a.os && e.arch == a.arch
+        && (e.cpu.is_empty() || e.cpu == a.cpu)
+        && (e.abi.is_empty() || e.abi == a.abi)
+        && (e.minimum_os.is_empty() || e.minimum_os == a.minimum_os)
+        && (e.runtime.is_empty() || e.runtime == a.runtime)
+        && (e.minimum_runtime.is_empty() || e.minimum_runtime == a.minimum_runtime)
+        && (e.backend.is_empty() || e.backend == a.backend)
+}
+
+priv fn target_matches(actual: Inventory, expected: Inventory) -> bool {
+    let want = expected.targets[0]
+    for target in actual.targets {
+        if target.identity.target == want.identity.target {
+            if !matches_target_requirements(target, want) { return false }
+            let supplied = [f.clone() for f in expected.files if f.target == want.identity.target]
+            if supplied.is_empty() { return true }
+            return supplied == [f.clone() for f in actual.files if f.target == want.identity.target]
+        }
+    }
+    false
+}
+
+priv fn compare_snapshot(r: Reader, expected: Inventory, api_diff: bool) -> Report
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let dir = std.path.parent(r.path) ?? ""
+    let actual = verified_generation(dir, r.key) catch {
+        std.sys.IoError { .. } => fail output_io()
+        bridge_core.Problem { diagnostics } => return Report.failure(
+            "check", expected.language, expected.description.package,
+            bridge_core.Problem { diagnostics })
+    }
+    let result = Report {
+        command: .Some("check"),
+        language: .Some(expected.language.clone()),
+        package: .Some(expected.description.package.clone()),
+        output: .Some(r.root.clone()),
+    }
+    let label = expected.targets[0].identity.target
+    if !target_matches(actual, expected) || !compatible_sdk(actual, expected) {
+        let present = for target in actual.targets {
+            if label == target.identity.target { break true }
+        } else { false }
+        let code = if present { "stale_output" } else { "missing_target" }
+        let reason = if present { "The generated SDK differs from the selected inputs, sources or target." }
+            else { "The SDK has no artifact for $label." }
+        result.diagnostics.push(bridge_core.Diagnostic {
+            code,
+            location: "--out",
+            message: reason,
+            fix: "Run generate for $label and repeat check.",
+        })
+        result.status = 1
+    }
+    if api_diff { result.changes = public_changes(actual, expected) }
+    result
+}
+
+/// Compare the published SDK against `expected` through an existing pin.
+pub fn compare(r: Reader, expected: Generation, api_diff: bool) -> Report
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let next = snapshot(expected)?
+    validate_inventory(next, false)?
+    compare_snapshot(r, next, api_diff)?
+}
+
+/// Check staleness and optional semantic API diff for a published SDK.
+/// Status codes: `0` up-to-date, `1` stale/missing baseline, `2` error.
+pub fn check_output(root: str, expected: Generation, api_diff: bool) -> CheckResult
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let next = snapshot(expected)?
+    validate_inventory(next, false)?
+    let reader = pin(root) catch {
+        problem => {
+            let rep = if api_diff && !problem.diagnostics.is_empty()
+                    && problem.diagnostics[0].code == "missing_output" {
+                Report.failure("check", next.language, next.description.package,
+                    output_issue("missing_baseline", "No SDK baseline is available for comparison."))
+            } else {
+                Report.failure("check", next.language, next.description.package, problem)
+            }
+            return CheckResult { status: rep.status, stale: rep.status == 1, report: rep }
+        }
+    }
+    defer reader.release()
+    let rep = compare_snapshot(reader, next, api_diff)?
+    CheckResult { status: rep.status, stale: rep.status == 1, report: rep }
+}
+
+// Semantic API diff across signatures, wire representation, deferred rules & docs
+
+priv struct PublicItem {
+    origin: str
+    name: str = ""
+    signature: str = ""
+    wire: str = ""
+    docs: str = ""
+}
+
+priv fn append_field_docs(mut fields: Vec<bridge_core.Field>, mut docs: str) {
+    for f in mut fields {
+        if !f.doc.is_empty() {
+            docs.push("\n${f.name}  ${f.doc}")
+            f.doc = ""
+        }
+    }
+}
+
+priv fn operation_public_item(operation: bridge_core.Operation) -> PublicItem {
+    let op = operation.clone()
+    let docs = op.doc.clone()
+    op.doc = ""
+    op.dispatch = 0
+    append_field_docs(mut op.params, mut docs)
+    PublicItem { origin: op.origin.clone(), wire: std.json.encode(op), docs }
+}
+
+priv fn declaration_public_items(mut parts: Vec<PublicItem>, entries: Vec<bridge_core.Declaration>) {
+    for entry in entries {
+        let wire = std.json.encode(entry.kind)
+        if entry.client is .Some(binding) { wire.push(std.json.encode(binding.callbacks)) }
+        parts.push(PublicItem { origin: entry.origin.clone(), wire, docs: entry.doc.clone() })
+        for op in entry.operations { parts.push(operation_public_item(op)) }
+    }
+}
+
+priv fn value_public_item(value: bridge_core.Value) -> PublicItem {
+    let v = value.clone()
+    let docs = v.doc.clone()
+    v.doc = ""
+    append_field_docs(mut v.fields, mut docs)
+    for variant in mut v.variants {
+        if !variant.doc.is_empty() {
+            docs.push("\n${variant.name}  ${variant.doc}")
+            variant.doc = ""
+        }
+        append_field_docs(mut variant.fields, mut docs)
+    }
+    PublicItem { origin: v.origin.clone(), wire: std.json.encode(v), docs }
+}
+
+priv fn collect_public_items(inv: Inventory) -> Vec<PublicItem> {
+    let parts: Vec<PublicItem> = []
+    let d = inv.description
+    for sig in inv.signatures {
+        parts.push(PublicItem {
+            origin: sig.origin.clone(),
+            name: sig.name.clone(),
+            signature: sig.signature.clone(),
+            docs: sig.docs.clone(),
+        })
+    }
+    declaration_public_items(mut parts, d.entries)
+    declaration_public_items(mut parts, d.callbacks)
+    for v in d.values { parts.push(value_public_item(v)) }
+    for c in d.clients {
+        let open = c.open.clone()
+        open.origin = c.origin.clone()
+        open.result = c.origin.clone()
+        parts.push(operation_public_item(open))
+        if c.close is .Some(cleanup) {
+            let cl = cleanup.clone()
+            cl.origin = c.origin.clone()
+            cl.params.clear()
+            parts.push(operation_public_item(cl))
+        }
+    }
+    for source in d.sources {
+        let wire = if source.shape || !source.validation.is_empty() {
+            "shape=${source.shape} ${std.json.encode(source.validation)}"
+        } else { "" }
+        if !wire.is_empty() || !source.doc.is_empty() {
+            parts.push(PublicItem { origin: source.origin.clone(), wire, docs: source.doc.clone() })
+        }
+    }
+    for def in inv.deferred {
+        parts.push(PublicItem { origin: def.origin.clone(), wire: "deferred ${def.rule}" })
+    }
+    if !d.capabilities.is_empty() {
+        let caps = d.capabilities.clone()
+        caps.sort()
+        parts.push(PublicItem { origin: d.package.clone(), wire: "capabilities ${std.json.encode(caps)}" })
+    }
+    merge_public_items(mut parts)
+}
+
+priv fn merge_public_items(mut parts: Vec<PublicItem>) -> Vec<PublicItem> {
+    parts.sort_by { a, b =>
+        if a.origin != b.origin { std.text.cmp(a.origin, b.origin) }
+        else if a.wire != b.wire { std.text.cmp(a.wire, b.wire) }
+        else { std.text.cmp(a.signature, b.signature) }
+    }
+    let result: Vec<PublicItem> = []
+    let i: u64 = 0
+    while i < parts.len() {
+        let item = PublicItem { origin: parts[i].origin.clone() }
+        while i < parts.len() && item.origin == parts[i].origin {
+            let part = parts[i]
+            if !part.name.is_empty() { item.name.push(part.name) }
+            if !part.signature.is_empty() { append_detail(mut item.signature, part.signature) }
+            if !part.wire.is_empty() { append_detail(mut item.wire, part.wire) }
+            if !part.docs.is_empty() { append_detail(mut item.docs, part.docs) }
+            i += 1
+        }
+        result.push(item)
+    }
+    result
+}
+
+priv fn append_detail(mut text: str, detail: str) {
+    if !text.is_empty() { text.push("  ") }
+    text.push(detail)
+}
+
+priv fn display_item(item: PublicItem, wire: bool) -> str {
+    let text = item.signature.clone()
+    if !item.name.is_empty() && !text.contains(item.name) { text = "${item.name}  $text" }
+    if (wire || text.is_empty()) && !item.wire.is_empty() { append_detail(mut text, item.wire) }
+    text
+}
+
+priv fn is_docs_only(item: PublicItem) -> bool {
+    item.name.is_empty() && item.signature.is_empty() && item.wire.is_empty()
+}
+
+priv fn diff_both_sides(mut changes: Vec<Change>, old: PublicItem, new: PublicItem) {
+    let wire = old.wire != new.wire
+    if old.name != new.name || old.signature != new.signature || wire {
+        changes.push(Change {
+            origin: old.origin.clone(),
+            kind: if old.name != new.name { "renamed" } else { "changed" },
+            before: .Some(display_item(old, wire)),
+            after: .Some(display_item(new, wire)),
+        })
+    }
+    if old.docs != new.docs {
+        changes.push(Change {
+            origin: old.origin.clone(),
+            kind: "documentation",
+            before: optional_text(old.docs),
+            after: optional_text(new.docs),
+        })
+    }
+}
+
+priv fn public_changes(actual: Inventory, expected: Inventory) -> Vec<Change> {
+    let before = collect_public_items(actual)
+    let after = collect_public_items(expected)
+    let changes: Vec<Change> = []
+    let a: u64 = 0
+    let b: u64 = 0
+    while a < before.len() || b < after.len() {
+        let order: Ordering = if a == before.len() { .Greater }
+            else if b == after.len() { .Less }
+            else { std.text.cmp(before[a].origin, after[b].origin) }
+        match order {
+            .Less => {
+                if is_docs_only(before[a]) {
+                    changes.push(Change {
+                        origin: before[a].origin.clone(),
+                        kind: "documentation",
+                        before: optional_text(before[a].docs),
+                    })
+                } else {
+                    changes.push(Change {
+                        origin: before[a].origin.clone(),
+                        kind: "removed",
+                        before: .Some(display_item(before[a], true)),
+                    })
+                }
+                a += 1
+            }
+            .Greater => {
+                if is_docs_only(after[b]) {
+                    changes.push(Change {
+                        origin: after[b].origin.clone(),
+                        kind: "documentation",
+                        after: optional_text(after[b].docs),
+                    })
+                } else {
+                    changes.push(Change {
+                        origin: after[b].origin.clone(),
+                        kind: "added",
+                        after: .Some(display_item(after[b], true)),
+                    })
+                }
+                b += 1
+            }
+            .Equal => {
+                diff_both_sides(mut changes, before[a], after[b])
+                a += 1
+                b += 1
+            }
+        }
+    }
+    changes
+}
+
+// ---------------------------------------------------------------------------
+// Reports & preview rendering
+// ---------------------------------------------------------------------------
+
+priv fn optional_text(value: str) -> Option<str> {
+    if value.is_empty() { .None } else { .Some(value.clone()) }
+}
+
+priv fn stale_code(code: str) -> bool {
+    match code {
+        "missing_output" | "missing_baseline" | "missing_file" | "edited_file"
+            | "unknown_file" | "invalid_inventory" | "stale_output" | "missing_target" => true
+        _ => false
+    }
+}
+
+pub fn Report.failure(command: str, language: str, package: str, problem: bridge_core.Problem) -> Report {
+    let stale = command == "check" && !problem.diagnostics.is_empty()
+    for d in problem.diagnostics {
+        if !stale_code(d.code) { stale = false }
+    }
+    Report {
+        command: optional_text(command),
+        language: optional_text(language),
+        package: optional_text(package),
+        status: if stale { 1 } else { 2 },
+        diagnostics: problem.diagnostics.clone(),
+    }
+}
+
+priv fn normalize_report(result: Report) -> Report {
+    let response = result.clone()
+    response.version = 1
+    response.diagnostics.sort_by { a, b =>
+        if a.location != b.location { std.text.cmp(a.location, b.location) }
+        else if a.code != b.code { std.text.cmp(a.code, b.code) }
+        else if a.message != b.message { std.text.cmp(a.message, b.message) }
+        else { std.text.cmp(a.fix, b.fix) }
+    }
+    response.changes.sort_by { a, b =>
+        if a.origin != b.origin { std.text.cmp(a.origin, b.origin) }
+        else { std.text.cmp(a.kind, b.kind) }
+    }
+    response
+}
+
+/// Render a deterministic single-document JSON report.
+pub fn render_report_json(result: Report) -> str {
+    std.json.encode(normalize_report(result))
+}
+
+/// Render a concise human-readable report.
+pub fn render_report_human(result: Report) -> str {
+    let response = normalize_report(result)
+    let lines: Vec<str> = []
+    if response.output is .Some(path) { lines.push(path.clone()) }
+    if response.preview is .Some(text) { lines.push(text.clone()) }
+    for d in response.diagnostics {
+        lines.push("${d.location} [${d.code}] ${d.message} ${d.fix}")
+    }
+    for change in response.changes {
+        let before = change.before.clone() ?? "(absent)"
+        let after = change.after.clone() ?? "(absent)"
+        lines.push("${change.origin} (${change.kind}) $before -> $after")
+    }
+    if lines.is_empty() && response.status == 0 { lines.push("OK") }
+    std.text.join(lines, "\n")
+}
+
+/// Render either JSON or human report according to `json`.
+pub fn report(result: Report, json: bool) -> str {
+    if json { render_report_json(result) } else { render_report_human(result) }
+}
+
+/// Build a preview report combining renderer output with project capabilities and errors.
+pub fn preview(p: Project, files: bridge_core.Rendered) -> Report {
+    let lines: Vec<str> = []
+    if !files.preview.is_empty() { lines.push(files.preview.clone()) }
+    let details: Vec<str> = []
+    let visible: Vec<str> = []
+    for sig in files.signatures {
+        visible.push(sig.origin.clone())
+        details.push("${sig.origin} as ${sig.name}  ${sig.signature}")
+    }
+    visible.sort()
+    for example in files.examples { details.push("${example.origin}  ${example.code}") }
+    for rule in files.deferred { details.push("${rule.origin}  checked in Blood  ${rule.rule}") }
+    for entry in p.description.entries {
+        for op in entry.operations {
+            if (try visible.binary_search(op.origin)) is .Err(_) { continue }
+            for failure in op.failures { details.push("${op.origin}  error $failure") }
+            if op.delivery is .Stream { item, .. } {
+                details.push("${op.origin}  stream of $item, close the reader on early exit")
+            }
+        }
+    }
+    for client in p.description.clients {
+        if (try visible.binary_search(client.origin)) is .Err(_) { continue }
+        for failure in client.open.failures { details.push("${client.origin}  error $failure") }
+        if client.close is .Some(cleanup) {
+            for failure in cleanup.failures { details.push("${client.origin}  error $failure") }
+        }
+    }
+    details.sort()
+    for detail in details { lines.push(detail.clone()) }
+    let caps = p.description.capabilities.clone()
+    caps.sort()
+    let required = if caps.is_empty() { "none" } else { std.text.join(caps, ", ") }
+    lines.push("Required capabilities  $required")
+    Report {
+        command: .Some("preview"),
+        package: .Some(p.package.clone()),
+        preview: .Some(std.text.join(lines, "\n")),
+    }
+}

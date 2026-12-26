@@ -1,0 +1,398 @@
+namespace bridge_build
+
+// ---------------------------------------------------------------------------
+// Wire & Shape validation Blood runtimes (zero std.Unsafe, Blood 0.0.23)
+// ---------------------------------------------------------------------------
+
+priv const WIRE_RUNTIME: str = r#"
+priv const BRIDGE_MAX_BYTES: u64 = 16_777_216
+priv const BRIDGE_MAX_DEPTH: u64 = 128
+priv const BRIDGE_MAX_NODES: u64 = 1_048_576
+
+priv struct WireErr { code: u32 }
+
+priv struct WireEntry<T> {
+    key: str
+    value: T
+}
+
+priv struct WireIn {
+    reader: std.bytes.Reader
+    nodes: u64 = 0
+}
+
+priv fn WireIn.new(input: [u8]) -> WireIn {
+    WireIn { reader: std.bytes.Reader.new(input), nodes: 0 }
+}
+
+priv fn WireIn.node(mut w: WireIn, depth: u64) fails { WireErr } {
+    if depth > BRIDGE_MAX_DEPTH || w.nodes >= BRIDGE_MAX_NODES { fail WireErr { code: 8 } }
+    w.nodes += 1
+}
+
+priv fn WireIn.check_count(w: WireIn, count: u64, per_item: u64) fails { WireErr } {
+    let rem = BRIDGE_MAX_NODES - w.nodes
+    if count > rem / per_item { fail WireErr { code: 8 } }
+}
+
+priv fn WireIn.read_tag(mut w: WireIn) -> u8 fails { WireErr } {
+    let .Some(b) = w.reader.u8() else { fail WireErr { code: 4 } }
+    if b != 0 && b != 1 { fail WireErr { code: 4 } }
+    b
+}
+
+priv fn WireIn.read_len(mut w: WireIn) -> u64 fails { WireErr } {
+    let .Some(n) = w.reader.u32_le() else { fail WireErr { code: 4 } }
+    n.to_u64()
+}
+
+priv fn WireIn.read_variant(mut w: WireIn, limit: u32) -> u32 fails { WireErr } {
+    let .Some(idx) = w.reader.u32_le() else { fail WireErr { code: 4 } }
+    if idx >= limit { fail WireErr { code: 4 } }
+    idx
+}
+
+priv fn WireIn.read_unit(mut w: WireIn, depth: u64) fails { WireErr } {
+    w.node(depth)?
+}
+
+priv fn WireIn.read_bool(mut w: WireIn, depth: u64) -> bool fails { WireErr } {
+    w.node(depth)?
+    w.read_tag()? == 1
+}
+
+priv fn WireIn.read_u8(mut w: WireIn, depth: u64) -> u8 fails { WireErr } {
+    w.node(depth)?
+    let .Some(v) = w.reader.u8() else { fail WireErr { code: 4 } }
+    v
+}
+
+priv fn WireIn.read_i8(mut w: WireIn, depth: u64) -> i8 fails { WireErr } {
+    w.node(depth)?
+    let .Some(v) = w.reader.i8() else { fail WireErr { code: 4 } }
+    v
+}
+
+priv fn WireIn.read_u16(mut w: WireIn, depth: u64) -> u16 fails { WireErr } {
+    w.node(depth)?
+    let .Some(v) = w.reader.u16_le() else { fail WireErr { code: 4 } }
+    v
+}
+
+priv fn WireIn.read_i16(mut w: WireIn, depth: u64) -> i16 fails { WireErr } {
+    w.node(depth)?
+    let .Some(v) = w.reader.i16_le() else { fail WireErr { code: 4 } }
+    v
+}
+
+priv fn WireIn.read_u32(mut w: WireIn, depth: u64) -> u32 fails { WireErr } {
+    w.node(depth)?
+    let .Some(v) = w.reader.u32_le() else { fail WireErr { code: 4 } }
+    v
+}
+
+priv fn WireIn.read_i32(mut w: WireIn, depth: u64) -> i32 fails { WireErr } {
+    w.node(depth)?
+    let .Some(v) = w.reader.i32_le() else { fail WireErr { code: 4 } }
+    v
+}
+
+priv fn WireIn.read_u64(mut w: WireIn, depth: u64) -> u64 fails { WireErr } {
+    w.node(depth)?
+    let .Some(v) = w.reader.u64_le() else { fail WireErr { code: 4 } }
+    v
+}
+
+priv fn WireIn.read_i64(mut w: WireIn, depth: u64) -> i64 fails { WireErr } {
+    w.node(depth)?
+    let .Some(v) = w.reader.i64_le() else { fail WireErr { code: 4 } }
+    v
+}
+
+priv fn WireIn.read_f32(mut w: WireIn, depth: u64) -> f32 fails { WireErr } {
+    w.node(depth)?
+    let .Some(bits) = w.reader.u32_le() else { fail WireErr { code: 4 } }
+    std.f32.from_bits(bits)
+}
+
+priv fn WireIn.read_f64(mut w: WireIn, depth: u64) -> f64 fails { WireErr } {
+    w.node(depth)?
+    let .Some(bits) = w.reader.u64_le() else { fail WireErr { code: 4 } }
+    std.f64.from_bits(bits)
+}
+
+priv fn WireIn.read_str(mut w: WireIn, depth: u64) -> str fails { WireErr } {
+    w.node(depth)?
+    let n = w.read_len()?
+    let .Some(raw) = w.reader.take(n) else { fail WireErr { code: 4 } }
+    std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => fail WireErr { code: 4 } }
+}
+
+priv fn WireIn.read_bytes(mut w: WireIn, depth: u64) -> Vec<u8> fails { WireErr } {
+    w.node(depth)?
+    let n = w.read_len()?
+    let .Some(raw) = w.reader.take(n) else { fail WireErr { code: 4 } }
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    for b in raw { out.push(b) }
+    move out
+}
+
+priv fn WireIn.finish(w: WireIn) fails { WireErr } {
+    if !w.reader.is_empty() { fail WireErr { code: 4 } }
+}
+
+priv struct WireOut {
+    buf: std.bytes.Bytes
+    nodes: u64 = 0
+}
+
+priv fn WireOut.new() -> WireOut {
+    WireOut { buf: std.bytes.Bytes.new(), nodes: 0 }
+}
+
+priv fn WireOut.node(mut w: WireOut, depth: u64) fails { WireErr } {
+    if depth > BRIDGE_MAX_DEPTH || w.nodes >= BRIDGE_MAX_NODES { fail WireErr { code: 8 } }
+    w.nodes += 1
+}
+
+priv fn WireOut.check_count(w: WireOut, count: u64, per_item: u64) fails { WireErr } {
+    let rem = BRIDGE_MAX_NODES - w.nodes
+    if count > rem / per_item { fail WireErr { code: 8 } }
+}
+
+priv fn WireOut.reserve(w: WireOut, add: u64) fails { WireErr } {
+    if add > BRIDGE_MAX_BYTES || w.buf.len() > BRIDGE_MAX_BYTES - add {
+        fail WireErr { code: 8 }
+    }
+}
+
+priv fn WireOut.raw_u8(mut w: WireOut, v: u8) fails { WireErr } {
+    w.reserve(1)?
+    w.buf.push_byte(v)
+}
+
+priv fn WireOut.raw_u32(mut w: WireOut, v: u32) fails { WireErr } {
+    w.reserve(4)?
+    w.buf.push_u32_le(v)
+}
+
+priv fn WireOut.write_unit(mut w: WireOut, depth: u64) fails { WireErr } {
+    w.node(depth)?
+}
+
+priv fn WireOut.write_bool(mut w: WireOut, v: bool, depth: u64) fails { WireErr } {
+    w.node(depth)?
+    w.raw_u8(if v { 1 } else { 0 })?
+}
+
+priv fn WireOut.write_u8(mut w: WireOut, v: u8, depth: u64) fails { WireErr } {
+    w.node(depth)?
+    w.raw_u8(v)?
+}
+
+priv fn WireOut.write_i8(mut w: WireOut, v: i8, depth: u64) fails { WireErr } {
+    w.node(depth)?
+    w.raw_u8(v.to_u8())?
+}
+
+priv fn WireOut.write_u16(mut w: WireOut, v: u16, depth: u64) fails { WireErr } {
+    w.node(depth)?
+    w.reserve(2)?
+    w.buf.push_u16_le(v)
+}
+
+priv fn WireOut.write_i16(mut w: WireOut, v: i16, depth: u64) fails { WireErr } {
+    w.node(depth)?
+    w.reserve(2)?
+    w.buf.push_u16_le(v.to_u16())
+}
+
+priv fn WireOut.write_u32(mut w: WireOut, v: u32, depth: u64) fails { WireErr } {
+    w.node(depth)?
+    w.raw_u32(v)?
+}
+
+priv fn WireOut.write_i32(mut w: WireOut, v: i32, depth: u64) fails { WireErr } {
+    w.node(depth)?
+    w.raw_u32(v.to_u32())?
+}
+
+priv fn WireOut.write_u64(mut w: WireOut, v: u64, depth: u64) fails { WireErr } {
+    w.node(depth)?
+    w.reserve(8)?
+    w.buf.push_u64_le(v)
+}
+
+priv fn WireOut.write_i64(mut w: WireOut, v: i64, depth: u64) fails { WireErr } {
+    w.node(depth)?
+    w.reserve(8)?
+    w.buf.push_u64_le(v.to_u64())
+}
+
+priv fn WireOut.write_f32(mut w: WireOut, v: f32, depth: u64) fails { WireErr } {
+    w.node(depth)?
+    w.raw_u32(v.to_bits())?
+}
+
+priv fn WireOut.write_f64(mut w: WireOut, v: f64, depth: u64) fails { WireErr } {
+    w.node(depth)?
+    w.reserve(8)?
+    w.buf.push_u64_le(v.to_bits())
+}
+
+priv fn WireOut.write_str(mut w: WireOut, s: str, depth: u64) fails { WireErr } {
+    w.node(depth)?
+    let n = s.len()
+    if n > BRIDGE_MAX_BYTES - 4 { fail WireErr { code: 8 } }
+    w.reserve(4 + n)?
+    w.buf.push_u32_le(n.to_u32())
+    w.buf.push_str(s)
+}
+
+priv fn WireOut.write_bytes(mut w: WireOut, xs: [u8], depth: u64) fails { WireErr } {
+    w.node(depth)?
+    let n = xs.len()
+    if n > BRIDGE_MAX_BYTES - 4 { fail WireErr { code: 8 } }
+    w.reserve(4 + n)?
+    w.buf.push_u32_le(n.to_u32())
+    w.buf.push_bytes(xs)
+}
+"#
+
+priv const SHAPE_VALIDATION_RUNTIME: str = r#"
+priv struct WireShapeEntry<T> {
+    key: str
+    value: Option<T>
+    acc: ValAcc
+}
+
+priv struct ValAcc {
+    issues: Vec<shape.Issue> = []
+    truncated: bool = false
+}
+
+priv fn ValAcc.has_error(acc: ValAcc) -> bool {
+    !acc.issues.is_empty() || acc.truncated
+}
+
+priv fn ValAcc.merge(mut acc: ValAcc, prefix: str, err: shape.Error) {
+    if err.truncated { acc.truncated = true }
+    for issue in err.issues {
+        if acc.issues.len() >= 64 {
+            acc.truncated = true
+            return
+        }
+        let path = if prefix.is_empty() { issue.path.clone() } else { "$prefix${issue.path}" }
+        acc.issues.push(shape.Issue {
+            path: move path,
+            code: issue.code,
+            message: issue.message.clone(),
+            at: issue.at,
+            field: issue.field.clone(),
+        })
+    }
+}
+
+priv fn ValAcc.merge_acc(mut acc: ValAcc, other: ValAcc) {
+    if other.truncated { acc.truncated = true }
+    for issue in other.issues {
+        if acc.issues.len() >= 64 {
+            acc.truncated = true
+            return
+        }
+        acc.issues.push(issue.clone())
+    }
+}
+
+priv fn val_push_key(prefix: str, key: str) -> str {
+    let extra: u64 = 0
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        if c == 0x7e || c == 0x2f { extra += 1 }
+    }
+    let b = std.bytes.Bytes.with_capacity(prefix.len() + key.len() + extra + 1)
+    b.push_str(prefix)
+    b.push_byte(0x2f)
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        if c == 0x7e {
+            b.push_byte(0x7e)
+            b.push_byte(0x30)
+        } else if c == 0x2f {
+            b.push_byte(0x7e)
+            b.push_byte(0x31)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() catch { std.Malformed { .. } => "$prefix/$key" }
+}
+
+priv fn val_push_index(prefix: str, idx: u64) -> str {
+    "$prefix/$idx"
+}
+
+priv fn issue_code_name(code: shape.IssueCode) -> str {
+    match code {
+        .Decode => "decode"
+        .Missing => "missing"
+        .Min => "min"
+        .Gt => "gt"
+        .Max => "max"
+        .Lt => "lt"
+        .MultipleOf => "multiple_of"
+        .Finite => "finite"
+        .MinLen => "min_len"
+        .MaxLen => "max_len"
+        .StartsWith => "starts_with"
+        .EndsWith => "ends_with"
+        .MinItems => "min_items"
+        .MaxItems => "max_items"
+        .UniqueItems => "unique_items"
+        .Format => "format"
+        .Custom => "custom"
+        .InvalidLimits => "invalid_limits"
+        .LimitExceeded => "limit_exceeded"
+        .UnsupportedProfile => "unsupported_profile"
+    }
+}
+
+priv fn encode_validation_error(acc: ValAcc) -> std.bytes.Bytes fails { WireErr } {
+    let out = WireOut.new()
+    out.node(1)?
+    out.raw_u32(acc.issues.len().to_u32())?
+    for issue in acc.issues {
+        out.node(2)?
+        out.write_str(issue.path, 3)?
+        out.write_str(issue_code_name(issue.code), 3)?
+        out.write_str(issue.message, 3)?
+        out.node(3)?
+        if issue.at is .Some(at) {
+            out.raw_u8(1)?
+            out.write_u64(at, 4)?
+        } else {
+            out.raw_u8(0)?
+        }
+        out.node(3)?
+        if issue.field is .Some(f) {
+            out.raw_u8(1)?
+            out.write_str(f, 4)?
+        } else {
+            out.raw_u8(0)?
+        }
+    }
+    out.write_bool(acc.truncated, 2)?
+    move out.buf
+}
+
+priv fn send_validation_error(channel: u64, acc: ValAcc) -> u32 needs { Return } {
+    let encoded = try encode_validation_error(acc)
+    let .Ok(buf) = encoded else {
+        if encoded is .Err(e) { return e.code }
+        return 11
+    }
+    let send = Return.frame(channel, buf.view_of())
+    if send != 1 { return send }
+    3
+}
+"#

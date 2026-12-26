@@ -1,0 +1,530 @@
+namespace bridge_build
+
+// ---------------------------------------------------------------------------
+// Multi-host distribution rehearsal & inventory combiner (D04)
+// ---------------------------------------------------------------------------
+
+pub const DISTRIBUTION_REPORT_FILE: str = "distribution-dry-run.json"
+pub const PLATFORM_DARWIN_ARM64: str = "darwin-arm64"
+pub const PLATFORM_LINUX_ARM64: str = "linux-arm64"
+pub const PLATFORM_LINUX_X86_64: str = "linux-x86_64"
+
+/// The three baseline distribution platforms: macOS arm64 and glibc Linux arm64 / x86-64.
+pub fn default_distribution_platforms() -> Vec<str> {
+    [PLATFORM_DARWIN_ARM64, PLATFORM_LINUX_ARM64, PLATFORM_LINUX_X86_64]
+}
+
+/// Record of a native consumer verification executed on the target host.
+@derive(std.Json, std.Eq)
+pub struct ConsumerVerification {
+    pub target: str
+    pub platform: str
+    pub host_os: str
+    pub host_arch: str
+    pub runtime: str
+    pub command: str
+    pub passed: bool
+    pub summary: str
+}
+
+/// One host's staged package directory paired with its native consumer verification.
+pub struct HostSubmission {
+    pub stage_dir: str
+    pub consumer: ConsumerVerification
+}
+
+/// Parameters for rehearsing a multi-host distribution locally (dry-run only; never publishes).
+pub struct RehearsalRequest {
+    pub package: str = ""
+    pub version: str = ""
+    pub required_platforms: Vec<str> = []
+    pub strict_platforms: bool = false
+    pub submissions: Vec<HostSubmission>
+}
+
+/// One verified `(target, platform)` entry in the combined distribution dry-run report.
+@derive(std.Json, std.Eq)
+pub struct VerifiedHostEntry {
+    pub target: str
+    pub platform: str
+    pub inventory: PackageInventory
+    pub consumer: ConsumerVerification
+}
+
+/// One missing `(target, platform)` pair explicitly marked as unverified (never fabricated).
+@derive(std.Json, std.Eq)
+pub struct UnverifiedPlatform {
+    pub target: str
+    pub platform: str
+    pub status: str = "unverified"
+    pub reason: str
+}
+
+/// Per-`(target, platform)` matrix cell in the dry-run report.
+@derive(std.Json, std.Eq)
+pub struct PlatformStatus {
+    pub target: str
+    pub platform: str
+    pub status: str
+    pub artifact_count: u64
+    pub consumer_verified: bool
+}
+
+/// Deterministic dry-run report combining verified multi-host package inventories.
+/// Publishing is intentionally separate (`dry_run == true`, `publish_performed == false`).
+@derive(std.Json, std.Eq)
+pub struct DistributionReport {
+    pub schema_version: u32 = 1
+    pub dry_run: bool = true
+    pub publish_performed: bool = false
+    pub package: str
+    pub version: str
+    pub complete: bool
+    pub required_platforms: Vec<str>
+    pub targets: Vec<str>
+    pub entries: Vec<VerifiedHostEntry>
+    pub unverified_platforms: Vec<UnverifiedPlatform>
+    pub platform_matrix: Vec<PlatformStatus>
+}
+
+priv fn is_supported_platform(platform: str) -> bool {
+    platform == PLATFORM_DARWIN_ARM64
+        || platform == PLATFORM_LINUX_ARM64
+        || platform == PLATFORM_LINUX_X86_64
+}
+
+priv fn compare_entries(a: VerifiedHostEntry, b: VerifiedHostEntry) -> Ordering {
+    let ord = std.text.cmp(a.target, b.target)
+    if ord is .Equal { std.text.cmp(a.platform, b.platform) } else { ord }
+}
+
+priv fn compare_unverified(a: UnverifiedPlatform, b: UnverifiedPlatform) -> Ordering {
+    let ord = std.text.cmp(a.target, b.target)
+    if ord is .Equal { std.text.cmp(a.platform, b.platform) } else { ord }
+}
+
+priv fn compare_platform_status(a: PlatformStatus, b: PlatformStatus) -> Ordering {
+    let ord = std.text.cmp(a.target, b.target)
+    if ord is .Equal { std.text.cmp(a.platform, b.platform) } else { ord }
+}
+
+priv fn resolve_required_platforms(requested: Vec<str>) -> Vec<str> fails { bridge_core.Problem } {
+    let source = if requested.is_empty() { default_distribution_platforms() } else { requested.clone() }
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    for plat in source {
+        if !is_supported_platform(plat) {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "unsupported_platform",
+                location: plat.clone(),
+                message: "Platform '$plat' is not a supported distribution target.",
+                fix: "Use darwin-arm64, linux-arm64, or linux-x86_64.",
+            })
+        }
+        if !seen.insert(plat.clone()) {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "duplicate_platform",
+                location: plat.clone(),
+                message: "Required platform '$plat' was listed more than once.",
+                fix: "List each required distribution platform only once.",
+            })
+        }
+        out.push(plat.clone())
+    }
+    out.sort_by { a, b => std.text.cmp(a, b) }
+    out
+}
+
+priv fn validate_consumer(inv: PackageInventory, consumer: ConsumerVerification)
+        fails { bridge_core.Problem } {
+    if consumer.target != inv.target || consumer.platform != inv.platform
+            || consumer.host_os != inv.os || consumer.host_arch != inv.arch {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "consumer_mismatch",
+            location: "${inv.target}/${inv.platform}",
+            message: "Consumer verification record (${consumer.target}/${consumer.platform}) does not match staged inventory (${inv.target}/${inv.platform}).",
+            fix: "Pair each staged directory with the native consumer result from the same target and platform.",
+        })
+    }
+    if consumer.runtime.trim().is_empty() || consumer.command.trim().is_empty()
+            || consumer.summary.trim().is_empty() {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_consumer_verification",
+            location: "${inv.target}/${inv.platform}",
+            message: "Consumer verification for '${inv.target}' on '${inv.platform}' is missing runtime, command, or summary details.",
+            fix: "Record the native host runtime, command, and result summary from the consumer check.",
+        })
+    }
+    if !consumer.passed {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "consumer_verification_failed",
+            location: "${inv.target}/${inv.platform}",
+            message: "Native consumer verification failed for '${inv.target}' on '${inv.platform}': ${consumer.summary}",
+            fix: "Fix the native consumer failure on '${inv.platform}' and re-run verification before combining.",
+        })
+    }
+}
+
+priv fn verify_submission(sub: HostSubmission) -> VerifiedHostEntry
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let inv = verify_staged_package(sub.stage_dir)?
+    if !is_supported_platform(inv.platform) {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "unsupported_platform",
+            location: inv.platform.clone(),
+            message: "Staged inventory claims unsupported platform '${inv.platform}'.",
+            fix: "Stage packages on darwin-arm64, linux-arm64, or linux-x86_64.",
+        })
+    }
+    validate_consumer(inv, sub.consumer)?
+    inv.artifacts.sort_by { a, b => std.text.cmp(a.relative_path, b.relative_path) }
+    VerifiedHostEntry {
+        target: inv.target.clone(),
+        platform: inv.platform.clone(),
+        inventory: inv,
+        consumer: sub.consumer.clone(),
+    }
+}
+
+priv fn check_submission_consistency(
+    entry: VerifiedHostEntry,
+    mut expected_pkg: str,
+    mut expected_ver: str,
+    mut seen_identities: Set<str>,
+    mut seen_target_apis: Map<str, str>,
+) fails { bridge_core.Problem } {
+    let inv = entry.inventory
+    if expected_pkg.is_empty() {
+        expected_pkg = inv.package.clone()
+    } else if inv.package != expected_pkg {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "package_mismatch",
+            location: "${inv.target}/${inv.platform}",
+            message: "Staged package '${inv.package}' on '${inv.platform}' does not match expected package '$expected_pkg'.",
+            fix: "Combine inventories from the same package only.",
+        })
+    }
+    if expected_ver.is_empty() {
+        expected_ver = inv.version.clone()
+    } else if inv.version != expected_ver {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "version_mismatch",
+            location: "${inv.target}/${inv.platform}",
+            message: "Staged version '${inv.version}' for '${inv.target}' on '${inv.platform}' disagrees with expected version '$expected_ver'.",
+            fix: "Rebuild and restage all host packages at version '$expected_ver'.",
+        })
+    }
+    if seen_target_apis.lookup(inv.target) is .Some(expected_api) {
+        if inv.identity.api != expected_api {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "api_mismatch",
+                location: "${inv.target}/${inv.platform}",
+                message: "Staged API hash '${inv.identity.api}' for '${inv.target}' on '${inv.platform}' disagrees with '$expected_api'.",
+                fix: "Rebuild and restage all platforms for '${inv.target}' from the same API description.",
+            })
+        }
+    } else {
+        seen_target_apis.insert(inv.target.clone(), inv.identity.api.clone())
+    }
+    let identity_key = "${inv.target}:${inv.platform}"
+    if !seen_identities.insert(identity_key) {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "duplicate_target_identity",
+            location: "${inv.target}/${inv.platform}",
+            message: "Duplicate staged inventory for target '${inv.target}' on platform '${inv.platform}'.",
+            fix: "Provide at most one staged inventory per (target, platform) identity.",
+        })
+    }
+}
+
+priv fn find_entry(entries: Vec<VerifiedHostEntry>, target: str, platform: str)
+        -> Option<VerifiedHostEntry> {
+    for e in entries {
+        if e.target == target && e.platform == platform {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+priv fn build_platform_status(
+    targets: Vec<str>,
+    required_platforms: Vec<str>,
+    entries: Vec<VerifiedHostEntry>,
+) -> (Vec<UnverifiedPlatform>, Vec<PlatformStatus>) {
+    let unverified: Vec<UnverifiedPlatform> = []
+    let matrix: Vec<PlatformStatus> = []
+    let covered = Set.new<str>()
+
+    for target in targets {
+        for plat in required_platforms {
+            let key = "$target:$plat"
+            let _ = covered.insert(key)
+            if find_entry(entries, target, plat) is .Some(found) {
+                matrix.push(PlatformStatus {
+                    target: target.clone(),
+                    platform: plat.clone(),
+                    status: "verified",
+                    artifact_count: found.inventory.artifacts.len(),
+                    consumer_verified: true,
+                })
+            } else {
+                unverified.push(UnverifiedPlatform {
+                    target: target.clone(),
+                    platform: plat.clone(),
+                    status: "unverified",
+                    reason: "No verified staged inventory and native consumer result provided for $target on $plat.",
+                })
+                matrix.push(PlatformStatus {
+                    target: target.clone(),
+                    platform: plat.clone(),
+                    status: "unverified",
+                    artifact_count: 0,
+                    consumer_verified: false,
+                })
+            }
+        }
+    }
+
+    for e in entries {
+        let key = "${e.target}:${e.platform}"
+        if !covered.contains(key) {
+            matrix.push(PlatformStatus {
+                target: e.target.clone(),
+                platform: e.platform.clone(),
+                status: "verified",
+                artifact_count: e.inventory.artifacts.len(),
+                consumer_verified: true,
+            })
+        }
+    }
+
+    unverified.sort_by { a, b => compare_unverified(a, b) }
+    matrix.sort_by { a, b => compare_platform_status(a, b) }
+    (unverified, matrix)
+}
+
+priv fn fail_missing_platforms(unverified: Vec<UnverifiedPlatform>) fails { bridge_core.Problem } {
+    let labels: Vec<str> = []
+    for item in unverified {
+        labels.push("${item.target}/${item.platform}")
+    }
+    let joined = std.text.join(labels, ", ")
+    fail bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: "missing_platform",
+        location: joined.clone(),
+        message: "Required distribution platform(s) are missing verified inventories: $joined.",
+        fix: "Stage and verify native consumer runs on each missing platform, or run with strict_platforms=false to inspect the unverified dry-run report.",
+    })
+}
+
+priv fn empty_rehearsal_report(req: RehearsalRequest, required_platforms: Vec<str>)
+        -> DistributionReport fails { bridge_core.Problem } {
+    let unverified: Vec<UnverifiedPlatform> = []
+    let matrix: Vec<PlatformStatus> = []
+    for plat in required_platforms {
+        unverified.push(UnverifiedPlatform {
+            target: "*",
+            platform: plat.clone(),
+            status: "unverified",
+            reason: "No verified staged inventory and native consumer result provided for $plat.",
+        })
+        matrix.push(PlatformStatus {
+            target: "*",
+            platform: plat.clone(),
+            status: "unverified",
+            artifact_count: 0,
+            consumer_verified: false,
+        })
+    }
+    if req.strict_platforms {
+        fail_missing_platforms(unverified)?
+    }
+    if req.package.trim().is_empty() || req.version.trim().is_empty() {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "empty_rehearsal",
+            location: "submissions",
+            message: "No host submissions were provided and package/version metadata is empty.",
+            fix: "Provide at least one staged host submission or set package and version for an unverified dry-run report.",
+        })
+    }
+    DistributionReport {
+        schema_version: 1,
+        dry_run: true,
+        publish_performed: false,
+        package: req.package.clone(),
+        version: req.version.clone(),
+        complete: false,
+        required_platforms: required_platforms.clone(),
+        targets: [],
+        entries: [],
+        unverified_platforms: unverified,
+        platform_matrix: matrix,
+    }
+}
+
+/// Rehearse combining multi-host staged package inventories locally.
+/// Verifies every staged package on disk (`verify_staged_package`) and every
+/// paired native `ConsumerVerification`. Produces a deterministic dry-run report
+/// and never performs any registry upload or publish action.
+pub fn rehearse_distribution(req: RehearsalRequest) -> DistributionReport
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let required_platforms = resolve_required_platforms(req.required_platforms)?
+    if req.submissions.is_empty() {
+        return empty_rehearsal_report(req, required_platforms)?
+    }
+
+    let expected_pkg = req.package.clone()
+    let expected_ver = req.version.clone()
+    let seen_identities = Set.new<str>()
+    let seen_target_apis: Map<str, str> = Map.new()
+    let target_set = Set.new<str>()
+    let targets: Vec<str> = []
+    let entries: Vec<VerifiedHostEntry> = []
+
+    for sub in req.submissions {
+        let entry = verify_submission(sub)?
+        check_submission_consistency(
+            entry,
+            mut expected_pkg,
+            mut expected_ver,
+            mut seen_identities,
+            mut seen_target_apis,
+        )?
+        if target_set.insert(entry.target.clone()) {
+            targets.push(entry.target.clone())
+        }
+        entries.push(entry)
+    }
+
+    targets.sort_by { a, b => std.text.cmp(a, b) }
+    entries.sort_by { a, b => compare_entries(a, b) }
+    let (unverified, matrix) = build_platform_status(targets, required_platforms, entries)
+    if req.strict_platforms && !unverified.is_empty() {
+        fail_missing_platforms(unverified)?
+    }
+
+    DistributionReport {
+        schema_version: 1,
+        dry_run: true,
+        publish_performed: false,
+        package: expected_pkg,
+        version: expected_ver,
+        complete: unverified.is_empty() && !entries.is_empty(),
+        required_platforms: required_platforms.clone(),
+        targets,
+        entries,
+        unverified_platforms: unverified,
+        platform_matrix: matrix,
+    }
+}
+
+priv fn normalize_distribution_report(report: DistributionReport) -> DistributionReport {
+    let out = report.clone()
+    out.required_platforms.sort_by { a, b => std.text.cmp(a, b) }
+    out.targets.sort_by { a, b => std.text.cmp(a, b) }
+    for entry in mut out.entries {
+        entry.inventory.artifacts.sort_by { a, b => std.text.cmp(a.relative_path, b.relative_path) }
+    }
+    out.entries.sort_by { a, b => compare_entries(a, b) }
+    out.unverified_platforms.sort_by { a, b => compare_unverified(a, b) }
+    out.platform_matrix.sort_by { a, b => compare_platform_status(a, b) }
+    out
+}
+
+/// Render a deterministic JSON encoding of `DistributionReport`.
+pub fn render_distribution_report_json(report: DistributionReport) -> str {
+    std.json.encode(normalize_distribution_report(report))
+}
+
+/// Decode a `DistributionReport` from JSON text.
+pub fn parse_distribution_report_json(text: str) -> DistributionReport fails { bridge_core.Problem } {
+    std.json.decode<DistributionReport>(text) catch {
+        std.json.Bad { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_distribution_report",
+            location: DISTRIBUTION_REPORT_FILE,
+            message: "The distribution dry-run report JSON is malformed.",
+            fix: "Re-run distribution rehearsal to regenerate the dry-run report.",
+        })
+    }
+}
+
+/// Render a deterministic human-readable dry-run report.
+pub fn render_distribution_report_human(report: DistributionReport) -> str {
+    let norm = normalize_distribution_report(report)
+    let lines: Vec<str> = [
+        "Distribution Dry-Run Report (dry_run: true, publish_performed: false)",
+        "Package: ${norm.package} ${norm.version}",
+    ]
+    let status_line = if norm.complete {
+        "Status: complete (all required platforms verified)"
+    } else {
+        "Status: incomplete (${norm.unverified_platforms.len()} unverified platform slot(s))"
+    }
+    lines.push(status_line)
+    lines.push("Required platforms: ${std.text.join(norm.required_platforms, ", ")}")
+    lines.push("Verified entries (${norm.entries.len()}):")
+    if norm.entries.is_empty() {
+        lines.push("  (none)")
+    } else {
+        for e in norm.entries {
+            lines.push("  - [verified] ${e.target}/${e.platform} (${e.inventory.artifacts.len()} artifact(s))")
+            lines.push("    consumer: ${e.consumer.runtime} | ${e.consumer.command} | ${e.consumer.summary}")
+            for art in e.inventory.artifacts {
+                lines.push("    artifact: ${art.relative_path} (${art.bytes} bytes, sha256:${art.checksum})")
+            }
+        }
+    }
+    lines.push("Unverified platforms (${norm.unverified_platforms.len()}):")
+    if norm.unverified_platforms.is_empty() {
+        lines.push("  (none)")
+    } else {
+        for u in norm.unverified_platforms {
+            lines.push("  - [unverified] ${u.target}/${u.platform}: ${u.reason}")
+        }
+    }
+    lines.push("Dry-run only: no registry upload or publish action was performed.")
+    "${std.text.join(lines, "\n")}\n"
+}
+
+priv fn check_report_dir(report_dir: str) -> str fails { bridge_core.Problem } {
+    if report_dir.is_empty() || report_dir.contains("\\") || report_dir.contains("\0") {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "unsafe_report_dir",
+            location: report_dir.clone(),
+            message: "Choose a direct report directory path without backslashes or NUL bytes.",
+            fix: "Pass a clean output directory for the distribution report.",
+        })
+    }
+    for part in report_dir.split("/") {
+        if part == ".." {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "unsafe_report_dir",
+                location: report_dir.clone(),
+                message: "Report directory cannot traverse parent directories.",
+                fix: "Pass a direct report directory path without '..' segments.",
+            })
+        }
+    }
+    let norm = std.path.normalize(report_dir)
+    if norm.is_empty() || norm == ".." || norm.starts_with("../") {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "unsafe_report_dir",
+            location: report_dir.clone(),
+            message: "Report directory cannot traverse parent directories.",
+            fix: "Pass a direct report directory path.",
+        })
+    }
+    norm
+}
+
+/// Write `distribution-dry-run.json` atomically to `report_dir` without touching
+/// any staged package directories or performing any publish action.
+pub fn write_distribution_report(report_dir: str, report: DistributionReport) -> str
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let dir = check_report_dir(report_dir)?
+    let json = render_distribution_report_json(report)
+    let path = std.path.join(dir, DISTRIBUTION_REPORT_FILE)
+    write_atomic_bytes(path, std.bytes.of_str(json).view_of())?
+    path
+}

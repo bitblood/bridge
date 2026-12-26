@@ -1,0 +1,1250 @@
+namespace bridge_build
+
+// ---------------------------------------------------------------------------
+// Bidirectional callback runtime, HostError token table, close-cycle DFS
+// detection, and core scheduler admission / execution state machine (C11)
+// ---------------------------------------------------------------------------
+
+priv const CALLBACKS_C: str = r#"
+static pthread_once_t rt_key_once = PTHREAD_ONCE_INIT;
+static pthread_key_t rt_exit_key;
+static _Thread_local int tls_rt_attached = 0;
+static _Thread_local bridge_callback *tls_cb_top = NULL;
+
+static void rt_thread_destructor(void *v) {
+    (void)v;
+    LEAVE();
+}
+
+static void rt_child_reset(void) {
+    tls_rt_attached = 0;
+}
+
+static void rt_key_init(void) {
+    pthread_key_create(&rt_exit_key, rt_thread_destructor);
+    pthread_atfork(NULL, NULL, rt_child_reset);
+}
+
+static inline int rt_enter(void) {
+    if (__builtin_expect(tls_rt_attached, 1)) return 0;
+    pthread_once(&rt_key_once, rt_key_init);
+    if (ENTER() != 0) return -1;
+    pthread_setspecific(rt_exit_key, (void *)(uintptr_t)1);
+    tls_rt_attached = 1;
+    return 0;
+}
+
+static inline void rt_leave(void) {
+}
+
+static void rt_detach_after_trap(void) {
+    if (tls_rt_attached && !tls_cb_top) {
+        LEAVE();
+        pthread_setspecific(rt_exit_key, NULL);
+        tls_rt_attached = 0;
+    }
+}
+
+typedef enum {
+    HOST_ERR_UNPLANNED = 1,
+    HOST_ERR_VALIDATION = 2,
+    HOST_ERR_PROTOCOL = 3,
+    HOST_ERR_STOPPED = 4,
+} host_err_kind_t;
+
+typedef struct host_error_entry {
+    struct host_error_entry *hash_next;
+    uint64_t token;
+    uint64_t call_id;
+    host_err_kind_t kind;
+    int consumed;
+    uint8_t *val_bytes;
+    uint32_t val_size;
+} host_error_entry;
+
+typedef struct wait_edge {
+    struct wait_edge *next;
+    bridge_client *from;
+    bridge_client *to;
+} wait_edge;
+
+static bridge_callback *callback_table[BUCKETS];
+static uint64_t callback_serial;
+static host_error_entry *host_error_table[BUCKETS];
+static uint64_t host_error_serial;
+static uint32_t host_error_live;
+static wait_edge *wait_edges_head;
+
+#define CB_NOOP_HANDLE UINT64_MAX
+
+static bridge_callback *find_callback_locked(uint64_t id) {
+    if (!id || id == CB_NOOP_HANDLE) return NULL;
+    bridge_callback *cb = callback_table[id % BUCKETS];
+    while (cb && cb->id != id) cb = cb->hash_next;
+    return cb;
+}
+
+static void callback_table_insert_locked(bridge_callback *cb) {
+    bridge_callback **head = &callback_table[cb->id % BUCKETS];
+    cb->hash_next = *head;
+    *head = cb;
+}
+
+static void callback_table_remove_locked(bridge_callback *cb) {
+    bridge_callback **link = &callback_table[cb->id % BUCKETS];
+    while (*link && *link != cb) link = &(*link)->hash_next;
+    if (*link == cb) *link = cb->hash_next;
+    cb->hash_next = NULL;
+}
+
+static void call_link_cb_locked(bridge_call *call, bridge_callback *cb) {
+    cb->call_prev = NULL;
+    cb->call_next = call->active_cbs_head;
+    if (call->active_cbs_head) call->active_cbs_head->call_prev = cb;
+    call->active_cbs_head = cb;
+}
+
+static void call_unlink_cb_locked(bridge_call *call, bridge_callback *cb) {
+    if (cb->call_prev) cb->call_prev->call_next = cb->call_next;
+    else if (call->active_cbs_head == cb) call->active_cbs_head = cb->call_next;
+    if (cb->call_next) cb->call_next->call_prev = cb->call_prev;
+    cb->call_prev = NULL;
+    cb->call_next = NULL;
+}
+
+static uint64_t mint_host_error_locked(uint64_t call_id, host_err_kind_t kind,
+                                       uint8_t *val_bytes, uint32_t val_size) {
+    if (host_error_serial == UINT64_MAX) return 0;
+    host_error_entry *e = calloc(1, sizeof *e);
+    if (!e) return 0;
+    e->token = ++host_error_serial;
+    e->call_id = call_id;
+    e->kind = kind;
+    e->val_bytes = val_bytes;
+    e->val_size = val_size;
+    host_error_entry **head = &host_error_table[e->token % BUCKETS];
+    e->hash_next = *head;
+    *head = e;
+    host_error_live++;
+    return e->token;
+}
+
+static host_error_entry *find_host_error_locked(uint64_t token) {
+    if (!token) return NULL;
+    host_error_entry *e = host_error_table[token % BUCKETS];
+    while (e && e->token != token) e = e->hash_next;
+    return e;
+}
+
+static void expire_call_host_errors_locked(uint64_t call_id) {
+    if (!call_id || host_error_live == 0) return;
+    for (size_t i = 0; i < BUCKETS; i++) {
+        host_error_entry **link = &host_error_table[i];
+        while (*link) {
+            host_error_entry *e = *link;
+            if (e->call_id == call_id) {
+                *link = e->hash_next;
+                if (host_error_live > 0) host_error_live--;
+                if (e->val_bytes) free(e->val_bytes);
+                free(e);
+            } else {
+                link = &e->hash_next;
+            }
+        }
+    }
+}
+
+static void fire_cb_cancel(bridge_callback *cb) {
+    bridge_request_v1 req = {
+        .version = BRIDGE_VERSION,
+        .selector = CALLBACK_CANCEL,
+        .operation = cb->op_dispatch,
+        .kind = KIND_CALLBACK,
+        .owner = OWNER,
+        .handle = cb->id,
+        .capacity = cb->is_per_call ? 1u : 0u,
+        .destination = (uint8_t *)(uintptr_t)(cb->is_per_call ? cb->call_id : cb->client_id),
+        .target = TARGET,
+        .api = API,
+        .implementation = IMPLEMENTATION,
+        .build = BUILD,
+    };
+    bridge_reply_v1 rep = {0};
+    if (cb->fn) (void)cb->fn(&req, &rep);
+}
+
+static size_t collect_call_cb_cancels_locked(bridge_call *call, bridge_callback **out, size_t cap) {
+    size_t n = 0;
+    bridge_callback *cb = call->active_cbs_head;
+    while (cb && n < cap) {
+        if (cb->in_host && !cb->cancel_sent) {
+            cb->cancel_sent = 1;
+            cb->cancel_in_flight++;
+            out[n++] = cb;
+        }
+        cb = cb->call_next;
+    }
+    return n;
+}
+
+static size_t collect_client_cb_cancels_locked(bridge_client *client, bridge_call *skip_call,
+                                               bridge_callback **out, size_t cap) {
+    size_t n = 0;
+    bridge_call *cur = client->calls_head;
+    while (cur && n < cap) {
+        if (cur != skip_call && cur->state == CALL_RUNNING) {
+            n += collect_call_cb_cancels_locked(cur, out + n, cap - n);
+        }
+        cur = cur->c_next;
+    }
+    return n;
+}
+
+static void finish_cb_cancels(bridge_callback **cbs, size_t n) {
+    if (!n) return;
+    for (size_t i = 0; i < n; i++) fire_cb_cancel(cbs[i]);
+    pthread_mutex_lock(&sched_lock);
+    for (size_t i = 0; i < n; i++) {
+        cbs[i]->cancel_in_flight--;
+        if (cbs[i]->cancel_in_flight == 0) pthread_cond_broadcast(&cbs[i]->cond);
+    }
+    pthread_mutex_unlock(&sched_lock);
+}
+
+static void drain_client_cb_cancels(bridge_client *client, bridge_call *skip_call) {
+    for (;;) {
+        bridge_callback *cbs[64];
+        pthread_mutex_lock(&sched_lock);
+        size_t n = collect_client_cb_cancels_locked(client, skip_call, cbs, 64);
+        pthread_mutex_unlock(&sched_lock);
+        if (!n) break;
+        finish_cb_cancels(cbs, n);
+    }
+}
+
+static int client_reaches_any_locked(bridge_client *start, bridge_client **ancestors, size_t anc_n) {
+    bridge_client *stack[64];
+    bridge_client *visited[64];
+    size_t sp = 0, vn = 0;
+    stack[sp++] = start;
+    visited[vn++] = start;
+    while (sp > 0) {
+        bridge_client *cur = stack[--sp];
+        for (size_t i = 0; i < anc_n; i++) {
+            if (cur == ancestors[i]) return 1;
+        }
+        for (wait_edge *e = wait_edges_head; e; e = e->next) {
+            if (e->from != cur) continue;
+            int seen = 0;
+            for (size_t j = 0; j < vn; j++) {
+                if (visited[j] == e->to) { seen = 1; break; }
+            }
+            if (!seen) {
+                if (vn >= 64 || sp >= 64) return 1;
+                visited[vn++] = e->to;
+                stack[sp++] = e->to;
+            }
+        }
+    }
+    return 0;
+}
+
+static void remove_wait_edge_locked(wait_edge *edge) {
+    wait_edge **link = &wait_edges_head;
+    while (*link && *link != edge) link = &(*link)->next;
+    if (*link == edge) *link = edge->next;
+    edge->next = NULL;
+}
+
+static uint32_t handle_callback_complete(const bridge_request_v1 *q, bridge_reply_v1 *r) {
+    if (q->destination || q->capacity) return PROTOCOL_ERROR;
+    if (q->kind != KIND_CALLBACK || q->owner != OWNER || !q->handle) return INVALID_HANDLE;
+    if (q->input_size > FRAME_LIMIT) return TOO_LARGE;
+    if (!q->input && q->input_size) return ARGUMENT_ERROR;
+
+    uint8_t *buf = NULL;
+    if (q->input_size > 0) {
+        buf = malloc(q->input_size);
+        if (!buf) return ALLOCATION_FAILED;
+        memcpy(buf, q->input, q->input_size);
+    }
+
+    pthread_mutex_lock(&sched_lock);
+    bridge_callback *cb = find_callback_locked(q->handle);
+    if (!cb || !cb->in_host || cb->completed) {
+        pthread_mutex_unlock(&sched_lock);
+        free(buf);
+        return INVALID_HANDLE;
+    }
+    switch (q->operation) {
+        case SUCCESS:
+        case DECLARED_FAILURE:
+            cb->status = q->operation;
+            cb->resp_bytes = buf;
+            cb->resp_size = q->input_size;
+            cb->completed = 1;
+            pthread_cond_broadcast(&cb->cond);
+            pthread_mutex_unlock(&sched_lock);
+            return SUCCESS;
+        case HOST_ERROR: {
+            if (q->input_size != 0) {
+                pthread_mutex_unlock(&sched_lock);
+                free(buf);
+                return PROTOCOL_ERROR;
+            }
+            uint64_t tok = mint_host_error_locked(cb->call_id, HOST_ERR_UNPLANNED, NULL, 0);
+            if (!tok) {
+                pthread_mutex_unlock(&sched_lock);
+                return ALLOCATION_FAILED;
+            }
+            cb->status = HOST_ERROR;
+            cb->host_error_token = tok;
+            cb->completed = 1;
+            pthread_cond_broadcast(&cb->cond);
+            r->kind = KIND_HOST_ERROR;
+            r->owner = OWNER;
+            r->handle = tok;
+            pthread_mutex_unlock(&sched_lock);
+            return SUCCESS;
+        }
+        case CANCELLED:
+        case TOO_LARGE:
+        case PROTOCOL_ERROR:
+            cb->status = q->operation;
+            cb->completed = 1;
+            pthread_cond_broadcast(&cb->cond);
+            pthread_mutex_unlock(&sched_lock);
+            free(buf);
+            return SUCCESS;
+        default:
+            pthread_mutex_unlock(&sched_lock);
+            free(buf);
+            return PROTOCOL_ERROR;
+    }
+}
+
+#if HAS_CALLBACKS
+uint32_t SEND_HOST_ERROR(uint64_t channel, uint64_t call_id, uint64_t token) {
+    call_channel_t *cch = (call_channel_t *)(uintptr_t)channel;
+    if (!cch) return PROTOCOL_ERROR;
+    pthread_mutex_lock(&sched_lock);
+    host_error_entry *e = find_host_error_locked(token);
+    if (!e || e->call_id != call_id || e->consumed) {
+        pthread_mutex_unlock(&sched_lock);
+        return INVALID_HANDLE;
+    }
+    e->consumed = 1;
+    host_err_kind_t kind = e->kind;
+    uint8_t *vbytes = e->val_bytes;
+    uint32_t vsize = e->val_size;
+    e->val_bytes = NULL;
+    e->val_size = 0;
+    pthread_mutex_unlock(&sched_lock);
+
+    if (kind == HOST_ERR_UNPLANNED) {
+        cch->host_err_token = token;
+        return HOST_ERROR;
+    }
+    if (kind == HOST_ERR_VALIDATION) {
+        uint32_t pub = publish((uint64_t)(uintptr_t)&cch->sink, vbytes, vsize, 0);
+        if (vbytes) free(vbytes);
+        return pub == SUCCESS ? VALIDATION_FAILURE : pub;
+    }
+    if (vbytes) free(vbytes);
+    if (kind == HOST_ERR_STOPPED) return CANCELLED;
+    return PROTOCOL_ERROR;
+}
+
+uint64_t CB_VAL_ERR(uint64_t call_id, const uint8_t *bytes, size_t size) {
+    if ((!bytes && size) || size > FRAME_LIMIT) return 0;
+    uint8_t *copy = NULL;
+    if (size > 0) {
+        copy = malloc(size);
+        if (!copy) return 0;
+        memcpy(copy, bytes, size);
+    }
+    pthread_mutex_lock(&sched_lock);
+    uint64_t tok = mint_host_error_locked(call_id, HOST_ERR_VALIDATION, copy, (uint32_t)size);
+    pthread_mutex_unlock(&sched_lock);
+    if (!tok && copy) free(copy);
+    return tok;
+}
+
+uint64_t CB_PROTO_ERR(uint64_t call_id) {
+    pthread_mutex_lock(&sched_lock);
+    uint64_t tok = mint_host_error_locked(call_id, HOST_ERR_PROTOCOL, NULL, 0);
+    pthread_mutex_unlock(&sched_lock);
+    return tok;
+}
+
+uint64_t CB_INVOKE(uint64_t call_id, uint32_t op_dispatch, uint32_t is_per_call,
+                   uint32_t optional, const uint8_t *req_ptr, size_t req_size) {
+    if (req_size > FRAME_LIMIT) return 0;
+    pthread_mutex_lock(&sched_lock);
+    bridge_call *call = find_call_locked(call_id);
+    if (!call || !call->client) {
+        pthread_mutex_unlock(&sched_lock);
+        return 0;
+    }
+    bridge_callback_v1 fn = is_per_call ? call->call_cb : call->client->client_cb;
+    if (!fn) {
+        if (is_per_call && optional) {
+            pthread_mutex_unlock(&sched_lock);
+            return CB_NOOP_HANDLE;
+        }
+        pthread_mutex_unlock(&sched_lock);
+        return 0;
+    }
+    if (callback_serial >= UINT64_MAX - 1) {
+        pthread_mutex_unlock(&sched_lock);
+        return 0;
+    }
+    bridge_callback *cb = calloc(1, sizeof *cb);
+    if (!cb) {
+        pthread_mutex_unlock(&sched_lock);
+        return 0;
+    }
+    cb->id = ++callback_serial;
+    cb->call = call;
+    cb->client = call->client;
+    cb->call_id = call->id;
+    cb->client_id = call->client->id;
+    cb->parent_cb = call->parent_cb;
+    cb->op_dispatch = op_dispatch;
+    cb->depth = call->depth + 1;
+    cb->is_per_call = (int)is_per_call;
+    cb->fn = fn;
+    pthread_cond_init(&cb->cond, NULL);
+    callback_table_insert_locked(cb);
+
+    if (call->cancel_requested || call->client->state != CLIENT_OPEN) {
+        cb->completed = 1;
+        cb->status = call->client->state == CLIENT_RETIRED ? CRASHED
+                   : (call->client->state != CLIENT_OPEN ? CLOSED : CANCELLED);
+        cb->host_error_token = mint_host_error_locked(call->id, HOST_ERR_STOPPED, NULL, 0);
+        pthread_mutex_unlock(&sched_lock);
+        return cb->id;
+    }
+
+    cb->in_host = 1;
+    call_link_cb_locked(call, cb);
+    pthread_mutex_unlock(&sched_lock);
+
+    cb->tls_prev = tls_cb_top;
+    tls_cb_top = cb;
+    bridge_request_v1 cb_req = {
+        .version = BRIDGE_VERSION,
+        .selector = CALLBACK,
+        .operation = op_dispatch,
+        .kind = KIND_CALLBACK,
+        .owner = OWNER,
+        .handle = cb->id,
+        .input = req_ptr,
+        .input_size = (uint32_t)req_size,
+        .capacity = is_per_call ? 1u : 0u,
+        .destination = (uint8_t *)(uintptr_t)(is_per_call ? cb->call_id : cb->client_id),
+        .target = TARGET,
+        .api = API,
+        .implementation = IMPLEMENTATION,
+        .build = BUILD,
+    };
+    bridge_reply_v1 cb_rep = {0};
+    uint32_t st = fn(&cb_req, &cb_rep);
+    tls_cb_top = cb->tls_prev;
+    cb->tls_prev = NULL;
+
+    pthread_mutex_lock(&sched_lock);
+    if (!cb->completed) {
+        if (st == PENDING) {
+            if (call->cancel_requested && !cb->cancel_sent) {
+                cb->cancel_sent = 1;
+                cb->cancel_in_flight++;
+                pthread_mutex_unlock(&sched_lock);
+                fire_cb_cancel(cb);
+                pthread_mutex_lock(&sched_lock);
+                cb->cancel_in_flight--;
+                if (cb->cancel_in_flight == 0) pthread_cond_broadcast(&cb->cond);
+            }
+            while (!cb->completed) {
+                pthread_cond_wait(&cb->cond, &sched_lock);
+            }
+        } else if (st == SUCCESS) {
+            cb->status = SUCCESS;
+            cb->resp_size = 0;
+            cb->completed = 1;
+        } else if (st == CANCELLED) {
+            cb->status = CANCELLED;
+            cb->completed = 1;
+        } else if (st == HOST_ERROR) {
+            cb->status = HOST_ERROR;
+            cb->host_error_token = mint_host_error_locked(cb->call_id, HOST_ERR_UNPLANNED, NULL, 0);
+            cb->completed = 1;
+        } else {
+            cb->status = PROTOCOL_ERROR;
+            cb->completed = 1;
+        }
+    }
+    while (cb->cancel_in_flight > 0) {
+        pthread_cond_wait(&cb->cond, &sched_lock);
+    }
+    cb->in_host = 0;
+    call_unlink_cb_locked(call, cb);
+    if (cb->status != SUCCESS && cb->status != DECLARED_FAILURE && cb->status != HOST_ERROR) {
+        if (!cb->host_error_token) {
+            host_err_kind_t hk = (cb->status == CANCELLED || cb->status == CLOSED || cb->status == CRASHED)
+                               ? HOST_ERR_STOPPED : HOST_ERR_PROTOCOL;
+            cb->host_error_token = mint_host_error_locked(cb->call_id, hk, NULL, 0);
+        }
+    }
+    pthread_mutex_unlock(&sched_lock);
+    return cb->id;
+}
+
+uint32_t CB_STATUS(uint64_t cb_id) {
+    if (cb_id == CB_NOOP_HANDLE) return SUCCESS;
+    pthread_mutex_lock(&sched_lock);
+    bridge_callback *cb = find_callback_locked(cb_id);
+    uint32_t st = cb ? cb->status : PROTOCOL_ERROR;
+    pthread_mutex_unlock(&sched_lock);
+    return st;
+}
+
+uint64_t CB_TOKEN(uint64_t cb_id) {
+    if (cb_id == CB_NOOP_HANDLE) return 0;
+    pthread_mutex_lock(&sched_lock);
+    bridge_callback *cb = find_callback_locked(cb_id);
+    uint64_t tok = cb ? cb->host_error_token : 0;
+    pthread_mutex_unlock(&sched_lock);
+    return tok;
+}
+
+uint32_t CB_REPLY_SIZE(uint64_t cb_id) {
+    if (cb_id == CB_NOOP_HANDLE) return 0;
+    pthread_mutex_lock(&sched_lock);
+    bridge_callback *cb = find_callback_locked(cb_id);
+    uint32_t sz = cb ? cb->resp_size : 0;
+    pthread_mutex_unlock(&sched_lock);
+    return sz;
+}
+
+uint32_t CB_TAKE_REPLY(uint64_t cb_id, uint8_t *dst, size_t dst_len) {
+    if (cb_id == CB_NOOP_HANDLE) return SUCCESS;
+    pthread_mutex_lock(&sched_lock);
+    bridge_callback *cb = find_callback_locked(cb_id);
+    if (!cb || dst_len < cb->resp_size || (!dst && cb->resp_size)) {
+        pthread_mutex_unlock(&sched_lock);
+        return PROTOCOL_ERROR;
+    }
+    if (cb->resp_size && cb->resp_bytes) {
+        memcpy(dst, cb->resp_bytes, cb->resp_size);
+    }
+    pthread_mutex_unlock(&sched_lock);
+    return SUCCESS;
+}
+
+void CB_FINISH(uint64_t cb_id) {
+    if (cb_id == CB_NOOP_HANDLE) return;
+    pthread_mutex_lock(&sched_lock);
+    bridge_callback *cb = find_callback_locked(cb_id);
+    if (!cb) {
+        pthread_mutex_unlock(&sched_lock);
+        return;
+    }
+    callback_table_remove_locked(cb);
+    uint8_t *rb = cb->resp_bytes;
+    cb->resp_bytes = NULL;
+    pthread_mutex_unlock(&sched_lock);
+    if (rb) free(rb);
+    pthread_cond_destroy(&cb->cond);
+    free(cb);
+}
+#endif
+"#
+
+// ---------------------------------------------------------------------------
+// Scheduler core: FIFO queues, pool admission, execute_call, admit, complete
+// ---------------------------------------------------------------------------
+
+priv const SCHEDULER_CORE: str = r#"
+static void call_table_insert_locked(bridge_call *call) {
+    bridge_call **head = &call_table[call->id % BUCKETS];
+    call->hash_next = *head;
+    *head = call;
+}
+
+static void call_table_remove_locked(bridge_call *call) {
+    if (!call->id) return;
+    bridge_call **link = &call_table[call->id % BUCKETS];
+    while (*link && *link != call) link = &(*link)->hash_next;
+    if (*link == call) *link = call->hash_next;
+    call->hash_next = NULL;
+}
+
+static void client_link_call_locked(bridge_client *client, bridge_call *call) {
+    if (!client) return;
+    call->c_prev = NULL;
+    call->c_next = client->calls_head;
+    if (client->calls_head) client->calls_head->c_prev = call;
+    client->calls_head = call;
+}
+
+static void client_unlink_call_locked(bridge_client *client, bridge_call *call) {
+    if (!client) return;
+    if (call->c_prev) call->c_prev->c_next = call->c_next;
+    else if (client->calls_head == call) client->calls_head = call->c_next;
+    if (call->c_next) call->c_next->c_prev = call->c_prev;
+    call->c_prev = NULL;
+    call->c_next = NULL;
+}
+
+static void queue_push_locked(int pool, bridge_call *call) {
+    call->q_prev = q_tail[pool];
+    call->q_next = NULL;
+    if (q_tail[pool]) q_tail[pool]->q_next = call;
+    else q_head[pool] = call;
+    q_tail[pool] = call;
+    call->in_queue = 1;
+    waiting_calls++;
+    waiting_bytes += call->snapshot_size;
+    atomic_fetch_add_explicit(&pool_state[pool], (uint64_t)1u << 32, memory_order_acq_rel);
+}
+
+static void queue_unlink_locked(bridge_call *call) {
+    if (!call->in_queue) return;
+    int pool = call->pool;
+    if (call->q_prev) call->q_prev->q_next = call->q_next;
+    else q_head[pool] = call->q_next;
+    if (call->q_next) call->q_next->q_prev = call->q_prev;
+    else q_tail[pool] = call->q_prev;
+    call->q_prev = NULL;
+    call->q_next = NULL;
+    call->in_queue = 0;
+    waiting_calls--;
+    waiting_bytes -= call->snapshot_size;
+    atomic_fetch_sub_explicit(&pool_state[pool], (uint64_t)1u << 32, memory_order_acq_rel);
+}
+
+static void free_snapshot(bridge_call *call) {
+    if (call->snapshot) {
+        free(call->snapshot);
+        call->snapshot = NULL;
+    }
+    call->snapshot_size = 0;
+}
+
+static void destroy_call_locked(bridge_call *call) {
+    call_table_remove_locked(call);
+    if (call->client) client_unlink_call_locked(call->client, call);
+    free_snapshot(call);
+    if (call->cond_inited) {
+        pthread_cond_destroy(&call->cond);
+        call->cond_inited = 0;
+    }
+    if (call->heap_owned) free(call);
+}
+
+static uint32_t pool_limit(int pool) {
+    return pool == POOL_NESTED ? NESTED_LIMIT : ORDINARY_LIMIT;
+}
+
+static int try_admit_locked(int pool) {
+    uint32_t limit = pool_limit(pool);
+    uint64_t st = atomic_load_explicit(&pool_state[pool], memory_order_acquire);
+    for (;;) {
+        if (POOL_WAITERS(st) != 0 || POOL_USED(st) >= limit) return 0;
+        if (atomic_compare_exchange_weak_explicit(
+                &pool_state[pool], &st, st + 1u,
+                memory_order_acq_rel, memory_order_acquire)) {
+            return 1;
+        }
+    }
+}
+
+static void enqueue_or_admit_locked(int pool, bridge_call *call) {
+    queue_push_locked(pool, call);
+    uint32_t limit = pool_limit(pool);
+    uint64_t st = atomic_load_explicit(&pool_state[pool], memory_order_acquire);
+    while (q_head[pool] != NULL && POOL_USED(st) < limit) {
+        if (atomic_compare_exchange_weak_explicit(
+                &pool_state[pool], &st, st + 1u,
+                memory_order_acq_rel, memory_order_acquire)) {
+            bridge_call *next = q_head[pool];
+            queue_unlink_locked(next);
+            next->state = CALL_ADMITTED;
+            next->has_slot = 1;
+            if (next != call && next->cond_inited) pthread_cond_broadcast(&next->cond);
+            st = atomic_load_explicit(&pool_state[pool], memory_order_acquire);
+        }
+    }
+}
+
+static void release_slot_and_promote_locked(int pool) {
+    bridge_call *next = q_head[pool];
+    if (next) {
+        queue_unlink_locked(next);
+        next->state = CALL_ADMITTED;
+        next->has_slot = 1;
+        if (next->cond_inited) pthread_cond_broadcast(&next->cond);
+    } else {
+        uint64_t st = atomic_load_explicit(&pool_state[pool], memory_order_acquire);
+        for (;;) {
+            if (POOL_USED(st) == 0) break;
+            if (atomic_compare_exchange_weak_explicit(
+                    &pool_state[pool], &st, st - 1u,
+                    memory_order_acq_rel, memory_order_acquire)) {
+                break;
+            }
+        }
+    }
+}
+
+static inline int try_fast_acquire_ordinary(void) {
+    uint64_t st = atomic_load_explicit(&pool_state[POOL_ORDINARY], memory_order_acquire);
+    for (;;) {
+        if (POOL_WAITERS(st) != 0 || POOL_USED(st) >= ORDINARY_LIMIT) return 0;
+        if (atomic_compare_exchange_weak_explicit(
+                &pool_state[POOL_ORDINARY], &st, st + 1u,
+                memory_order_acq_rel, memory_order_acquire)) {
+            return 1;
+        }
+    }
+}
+
+static inline void fast_release_ordinary(void) {
+    uint64_t st = atomic_load_explicit(&pool_state[POOL_ORDINARY], memory_order_acquire);
+    for (;;) {
+        if (POOL_WAITERS(st) != 0) {
+            pthread_mutex_lock(&sched_lock);
+            release_slot_and_promote_locked(POOL_ORDINARY);
+            pthread_mutex_unlock(&sched_lock);
+            return;
+        }
+        if (atomic_compare_exchange_weak_explicit(
+                &pool_state[POOL_ORDINARY], &st, st - 1u,
+                memory_order_acq_rel, memory_order_acquire)) {
+            return;
+        }
+    }
+}
+
+#if HAS_TASKS
+static void fire_cancel_box(uint64_t hbox) {
+    if (!hbox) return;
+    if (rt_enter() == 0) {
+        CANCEL_FIRE(hbox);
+        rt_leave();
+    }
+}
+#endif
+
+static size_t stop_client_calls_locked(bridge_client *client, bridge_call *skip_call, uint32_t reason,
+                                       bridge_call **targets, uint64_t *boxes, size_t max_boxes,
+                                       bridge_callback **cbs, size_t max_cbs, size_t *cb_count_out) {
+    size_t n = 0;
+    size_t cbn = 0;
+    bridge_call *cur = client->calls_head;
+    while (cur) {
+        bridge_call *next = cur->c_next;
+        if (cur == skip_call || cur->is_stream) { cur = next; continue; }
+        if (cur->state == CALL_QUEUED) {
+            queue_unlink_locked(cur);
+            free_snapshot(cur);
+            cur->state = CALL_DONE;
+            if (!cur->resolved) {
+                cur->outcome = reason;
+                cur->resolved = 1;
+            }
+            pthread_cond_broadcast(&cur->cond);
+        } else if (cur->state == CALL_ADMITTED) {
+            free_snapshot(cur);
+            if (cur->has_slot) {
+                cur->has_slot = 0;
+                release_slot_and_promote_locked(cur->pool);
+            }
+            cur->state = CALL_DONE;
+            if (!cur->resolved) {
+                cur->outcome = reason;
+                cur->resolved = 1;
+            }
+            pthread_cond_broadcast(&cur->cond);
+        } else if (cur->state == CALL_RUNNING) {
+            if (!cur->resolved) {
+                cur->outcome = reason;
+                cur->resolved = 1;
+            }
+            cur->cancel_requested = 1;
+            if (cbs && cbn < max_cbs) {
+                cbn += collect_call_cb_cancels_locked(cur, cbs + cbn, max_cbs - cbn);
+            }
+#if HAS_TASKS
+            if (cur->host_cancel_box && !cur->cancel_fired && n < max_boxes) {
+                cur->cancel_fired = 1;
+                cur->cancel_in_flight++;
+                targets[n] = cur;
+                boxes[n] = cur->host_cancel_box;
+                n++;
+            }
+#else
+            (void)targets; (void)boxes; (void)max_boxes;
+#endif
+            pthread_cond_broadcast(&cur->cond);
+        }
+        cur = next;
+    }
+    if (cb_count_out) *cb_count_out = cbn;
+    return n;
+}
+
+static void finish_cancel_fires(bridge_call **targets, uint64_t *boxes, size_t n) {
+#if HAS_TASKS
+    if (!n) return;
+    for (size_t i = 0; i < n; i++) fire_cancel_box(boxes[i]);
+    pthread_mutex_lock(&sched_lock);
+    for (size_t i = 0; i < n; i++) {
+        targets[i]->cancel_in_flight--;
+        if (targets[i]->cancel_in_flight == 0) pthread_cond_broadcast(&targets[i]->cond);
+    }
+    pthread_mutex_unlock(&sched_lock);
+#else
+    (void)targets; (void)boxes; (void)n;
+#endif
+}
+
+#if HAS_CLIENTS
+static bridge_client *publish_client_locked(uint32_t client_idx, uint64_t owner_box,
+                                            bridge_callback_v1 client_cb) {
+    if (client_serial == UINT64_MAX) return NULL;
+    bridge_client *c = calloc(1, sizeof *c);
+    if (!c) return NULL;
+    c->id = ++client_serial;
+    c->client_idx = client_idx;
+    c->owner_box = owner_box;
+    c->client_cb = client_cb;
+    c->state = CLIENT_OPEN;
+    pthread_cond_init(&c->drain_cond, NULL);
+    pthread_cond_init(&c->close_cond, NULL);
+    pthread_mutex_init(&c->borrow_lock, NULL);
+    bridge_client **head = &client_table[c->id % BUCKETS];
+    c->hash_next = *head;
+    *head = c;
+    return c;
+}
+
+static void close_unclaimed_open(uint32_t client_idx, uint64_t owner_box) {
+    if (!owner_box) return;
+    if (rt_enter() != 0) return;
+    reply_sink_t discard = { NULL, NULL, 0, 0, 0 };
+    (void)CLOSE_CLIENT(client_idx, owner_box, (uintptr_t)&discard);
+    if (LAST_TRAP() > 0) rt_detach_after_trap();
+    rt_leave();
+    free_sink(&discard);
+}
+#endif
+
+static uint32_t execute_call(bridge_call *call, const uint8_t *in_ptr, uint32_t in_size,
+                             uint8_t *inline_dst, uint32_t inline_cap, bridge_reply_v1 *r) {
+    const op_info_t *op = call->op;
+    bridge_client *client = call->client;
+    call_channel_t cch = { { NULL, inline_dst, inline_cap, 0, 0 }, 0 };
+    uint64_t opened_box = 0;
+    uint32_t status = PROTOCOL_ERROR;
+    int32_t trap = 0;
+    uint64_t call_cancel_box = 0;
+    uint64_t host_cancel_box = 0;
+    uint64_t call_box = 0;
+    int cancel_box_consumed = 0;
+    int entered = 0;
+
+    if (rt_enter() != 0) {
+        status = PROTOCOL_ERROR;
+        goto drain;
+    }
+    entered = 1;
+
+#if HAS_TASKS
+    if (op->uses_tasks) {
+        pair_channel_t pch = {0, 0};
+        uint32_t cst = CANCEL_NEW((uintptr_t)&pch);
+        int32_t ctrap = LAST_TRAP();
+        if (ctrap > 0) rt_detach_after_trap();
+        if (cst != SUCCESS || ctrap || !pch.a || !pch.b) {
+            status = (cst == ALLOCATION_FAILED) ? ALLOCATION_FAILED : PROTOCOL_ERROR;
+            goto leave_runtime;
+        }
+        call_cancel_box = pch.a;
+        host_cancel_box = pch.b;
+        int fire_now = 0;
+        pthread_mutex_lock(&sched_lock);
+        call->host_cancel_box = host_cancel_box;
+        if (call->cancel_requested && !call->cancel_fired) {
+            call->cancel_fired = 1;
+            fire_now = 1;
+        }
+        pthread_mutex_unlock(&sched_lock);
+        if (fire_now) CANCEL_FIRE(host_cancel_box);
+    }
+#endif
+
+#if HAS_CLIENTS
+    if (op->kind == OP_METHOD || op->kind == OP_PAGE) {
+        pthread_mutex_lock(&client->borrow_lock);
+        call_box = CLONE_CLIENT(client->client_idx, client->owner_box);
+        trap = LAST_TRAP();
+        pthread_mutex_unlock(&client->borrow_lock);
+        if (trap > 0) {
+            status = TRAP;
+            goto drop_cancel;
+        }
+        if (!call_box) {
+            status = INVALID_HANDLE;
+            goto drop_cancel;
+        }
+        cancel_box_consumed = 1;
+        status = RUN_CLIENT(op->dispatch, call->id, call_box, call_cancel_box, (uintptr_t)&cch, in_ptr, in_size);
+        trap = LAST_TRAP();
+    } else if (op->kind == OP_OPEN) {
+        open_channel_t och = { { NULL, inline_dst, inline_cap, 0, 0 }, 0 };
+        cancel_box_consumed = 1;
+        status = OPEN_CLIENT(op->dispatch, call_cancel_box, (uintptr_t)&och, in_ptr, in_size);
+        trap = LAST_TRAP();
+        cch.sink = och.sink;
+        opened_box = och.box_id;
+    } else
+#endif
+    {
+#if HAS_TASKS
+        if (op->uses_tasks) {
+            cancel_box_consumed = 1;
+            status = RUN_TASKS(op->dispatch, call_cancel_box, (uintptr_t)&cch.sink, in_ptr, in_size);
+            trap = LAST_TRAP();
+        } else
+#endif
+        {
+            status = RUN(DISPATCH, op->dispatch, (uintptr_t)&cch.sink, in_ptr, in_size);
+            trap = LAST_TRAP();
+        }
+    }
+
+#if HAS_TASKS
+drop_cancel:
+    if (call_cancel_box && !cancel_box_consumed) {
+        CANCEL_DROP(call_cancel_box);
+        if (LAST_TRAP() > 0) rt_detach_after_trap();
+    }
+    if (host_cancel_box) {
+        pthread_mutex_lock(&sched_lock);
+        call->host_cancel_box = 0;
+        while (call->cancel_in_flight > 0) {
+            pthread_cond_wait(&call->cond, &sched_lock);
+        }
+        pthread_mutex_unlock(&sched_lock);
+        CANCEL_DROP(host_cancel_box);
+        if (LAST_TRAP() > 0) rt_detach_after_trap();
+    }
+leave_runtime:
+#else
+    (void)call_cancel_box; (void)host_cancel_box; (void)call_box; (void)cancel_box_consumed;
+#if HAS_CLIENTS
+drop_cancel:
+#endif
+#endif
+    if (trap > 0) rt_detach_after_trap();
+    if (entered) rt_leave();
+
+drain:
+    free_snapshot(call);
+
+    bridge_call *stop_targets[64];
+    uint64_t stop_boxes[64];
+    bridge_callback *stop_cbs[64];
+    uint64_t drop_fids[16];
+    size_t stop_count = 0;
+    size_t stop_cb_count = 0;
+    size_t drop_count = 0;
+    uint64_t unclaimed_box = 0;
+    int already_resolved = 0;
+    uint32_t final_outcome = status;
+    bridge_client *published = NULL;
+
+    pthread_mutex_lock(&sched_lock);
+    while (call->cancel_in_flight > 0) {
+        pthread_cond_wait(&call->cond, &sched_lock);
+    }
+
+    int is_trap = (status == TRAP && trap > 0);
+    already_resolved = call->resolved;
+    if (is_trap && client) {
+        client->state = CLIENT_RETIRED;
+        if (!client->close_trap_code) client->close_trap_code = (uint32_t)trap;
+        size_t cn = stop_client_calls_locked(client, call, CRASHED, stop_targets, stop_boxes, 64,
+                                             stop_cbs, 64, &stop_cb_count);
+        size_t scb = 0;
+        size_t sn = stop_client_streams_locked(client, NULL, CRASHED,
+                                               stop_targets + cn, stop_boxes + cn, 64 - cn,
+                                               stop_cbs + stop_cb_count, 64 - stop_cb_count, &scb,
+                                               drop_fids, 16, &drop_count);
+        stop_count = cn + sn;
+        stop_cb_count += scb;
+    }
+
+    if (already_resolved) {
+        final_outcome = call->outcome;
+        free_sink(&cch.sink);
+        if (op->kind == OP_OPEN && status == SUCCESS && !trap && opened_box) {
+            unclaimed_box = opened_box;
+            opened_box = 0;
+        }
+    } else {
+        call->resolved = 1;
+        call->outcome = status;
+#if HAS_CLIENTS
+        if (op->kind == OP_OPEN && status == SUCCESS && !trap && opened_box) {
+            published = publish_client_locked(op->client_idx, opened_box, call->client_cb);
+            if (!published) {
+                unclaimed_box = opened_box;
+                opened_box = 0;
+                final_outcome = ALLOCATION_FAILED;
+            }
+        }
+#endif
+    }
+
+    call->state = CALL_DONE;
+    if (call->has_slot) {
+        call->has_slot = 0;
+        release_slot_and_promote_locked(call->pool);
+    }
+    if (client) {
+        if (client->active_calls > 0) client->active_calls--;
+        if (client->active_calls == 0) pthread_cond_broadcast(&client->drain_cond);
+    }
+    expire_call_host_errors_locked(call->id);
+    destroy_call_locked(call);
+    pthread_mutex_unlock(&sched_lock);
+
+    for (size_t i = 0; i < drop_count; i++) discard_frame_by_id(drop_fids[i]);
+    if (stop_cb_count) {
+        finish_cb_cancels(stop_cbs, stop_cb_count);
+        if (client) drain_client_cb_cancels(client, NULL);
+    }
+    if (stop_count) finish_cancel_fires(stop_targets, stop_boxes, stop_count);
+#if HAS_CLIENTS
+    if (unclaimed_box) close_unclaimed_open(op->client_idx, unclaimed_box);
+#else
+    (void)unclaimed_box;
+#endif
+
+    if (already_resolved) return final_outcome;
+
+#if HAS_CLIENTS
+    if (op->kind == OP_OPEN && status == SUCCESS && !trap && published) {
+        r->kind = KIND_CLIENT;
+        r->owner = OWNER;
+        r->handle = published->id;
+        return SUCCESS;
+    }
+    if (op->kind == OP_OPEN && final_outcome == ALLOCATION_FAILED) {
+        return ALLOCATION_FAILED;
+    }
+#endif
+    if (status == HOST_ERROR && !trap && cch.host_err_token && !cch.sink.written) {
+        r->kind = KIND_HOST_ERROR;
+        r->owner = OWNER;
+        r->handle = cch.host_err_token;
+        return HOST_ERROR;
+    }
+    if ((status == SUCCESS || status == DECLARED_FAILURE || status == VALIDATION_FAILURE) && !trap && cch.sink.written) {
+        return finish_sink(&cch.sink, status, r);
+    }
+    if (cch.sink.written) {
+        free_sink(&cch.sink);
+        return PROTOCOL_ERROR;
+    }
+    if (is_trap) {
+        r->trap_code = (uint32_t)trap;
+        return TRAP;
+    }
+    if (trap) return PROTOCOL_ERROR;
+    switch (status) {
+        case ARGUMENT_ERROR: case TOO_LARGE: case UNSUPPORTED:
+        case ALLOCATION_FAILED: case PROTOCOL_ERROR: case INVALID_HANDLE:
+        case CANCELLED: case CLOSED: case CRASHED:
+            return status;
+        default: return PROTOCOL_ERROR;
+    }
+}
+
+static uint32_t check_op_callback(const op_info_t *op, bridge_callback_v1 cb) {
+    if (op->kind == OP_OPEN) {
+        if (op->has_client_cb && !cb) return ARGUMENT_ERROR;
+        if (!op->has_client_cb && cb) return UNSUPPORTED;
+        return SUCCESS;
+    }
+    if (op->kind == OP_METHOD || op->kind == OP_STREAM) {
+        if (op->has_call_cb && !op->call_cb_opt && !cb) return ARGUMENT_ERROR;
+        if (!op->has_call_cb && cb) return UNSUPPORTED;
+        return SUCCESS;
+    }
+    if (cb) return UNSUPPORTED;
+    return SUCCESS;
+}
+
+static uint32_t handle_admit(const bridge_request_v1 *q, bridge_reply_v1 *r) {
+    if (q->destination) return PROTOCOL_ERROR;
+    bridge_callback *parent_cb = tls_cb_top;
+    uint32_t eff_depth = q->capacity;
+    if (parent_cb && parent_cb->depth > eff_depth) eff_depth = parent_cb->depth;
+    if (eff_depth > 1) return REENTRANT;
+    if (q->input_size > FRAME_LIMIT) return TOO_LARGE;
+    if (!q->input && q->input_size) return ARGUMENT_ERROR;
+    const op_info_t *op = find_op(q->operation);
+    if (!op || op->kind == OP_QUICK || op->kind == OP_STREAM) return UNSUPPORTED;
+    uint32_t cb_chk = check_op_callback(op, q->callback);
+    if (cb_chk != SUCCESS) return cb_chk;
+    int is_client_op = (op->kind == OP_METHOD || op->kind == OP_PAGE);
+    if (is_client_op) {
+        if (q->kind != KIND_CLIENT || q->owner != OWNER || !q->handle) return INVALID_HANDLE;
+    } else {
+        if (q->kind || q->owner || q->handle) return PROTOCOL_ERROR;
+    }
+
+    uint8_t *snap = NULL;
+    if (q->input_size > 0) {
+        snap = malloc(q->input_size);
+        if (!snap) return ALLOCATION_FAILED;
+        memcpy(snap, q->input, q->input_size);
+    }
+
+    int pool = eff_depth == 1 ? POOL_NESTED : POOL_ORDINARY;
+    pthread_mutex_lock(&sched_lock);
+    bridge_client *client = NULL;
+    if (is_client_op) {
+        client = find_client_locked(q->handle);
+        if (!client || client->client_idx != op->client_idx) {
+            pthread_mutex_unlock(&sched_lock);
+            free(snap);
+            return INVALID_HANDLE;
+        }
+        if (client->state == CLIENT_RETIRED) {
+            pthread_mutex_unlock(&sched_lock);
+            free(snap);
+            return CRASHED;
+        }
+        if (client->state != CLIENT_OPEN) {
+            pthread_mutex_unlock(&sched_lock);
+            free(snap);
+            return CLOSED;
+        }
+    }
+
+    uint64_t pst = atomic_load_explicit(&pool_state[pool], memory_order_acquire);
+    int maybe_admit = (POOL_WAITERS(pst) == 0 && POOL_USED(pst) < pool_limit(pool));
+    if (!maybe_admit) {
+        if (waiting_calls >= WAITING_CALLS_LIMIT ||
+            (uint64_t)q->input_size > WAITING_BYTES_LIMIT - waiting_bytes) {
+            pthread_mutex_unlock(&sched_lock);
+            free(snap);
+            return BUSY;
+        }
+    }
+
+    if (call_serial == UINT64_MAX) {
+        pthread_mutex_unlock(&sched_lock);
+        free(snap);
+        return ALLOCATION_FAILED;
+    }
+    bridge_call *call = calloc(1, sizeof *call);
+    if (!call) {
+        pthread_mutex_unlock(&sched_lock);
+        free(snap);
+        return ALLOCATION_FAILED;
+    }
+    call->id = ++call_serial;
+    call->op = op;
+    call->client = client;
+    call->parent_cb = parent_cb;
+    call->depth = eff_depth;
+    if (op->kind == OP_OPEN) call->client_cb = q->callback;
+    else if (op->kind == OP_METHOD) call->call_cb = q->callback;
+    call->pool = pool;
+    call->heap_owned = 1;
+    call->snapshot = snap;
+    call->snapshot_size = q->input_size;
+    pthread_cond_init(&call->cond, NULL);
+    call->cond_inited = 1;
+    call_table_insert_locked(call);
+    if (client) client_link_call_locked(client, call);
+
+    uint32_t ret_status;
+    if (try_admit_locked(pool)) {
+        call->has_slot = 1;
+        call->state = CALL_ADMITTED;
+        ret_status = ADMITTED;
+    } else if (waiting_calls >= WAITING_CALLS_LIMIT ||
+               (uint64_t)q->input_size > WAITING_BYTES_LIMIT - waiting_bytes) {
+        destroy_call_locked(call);
+        pthread_mutex_unlock(&sched_lock);
+        return BUSY;
+    } else {
+        call->state = CALL_QUEUED;
+        enqueue_or_admit_locked(pool, call);
+        ret_status = (call->state == CALL_ADMITTED) ? ADMITTED : QUEUED;
+    }
+    r->kind = KIND_CALL;
+    r->owner = OWNER;
+    r->handle = call->id;
+    pthread_mutex_unlock(&sched_lock);
+    return ret_status;
+}
+
+static uint32_t handle_complete(const bridge_request_v1 *q, bridge_reply_v1 *r) {
+#if !HAS_CLIENTS
+    if (!q->operation && !q->kind && !q->owner && !q->handle && !q->input && !q->input_size && !q->destination && !q->capacity)
+        return UNSUPPORTED;
+#endif
+    if (q->operation || q->input || q->input_size)
+        return PROTOCOL_ERROR;
+    if ((!q->destination) != (!q->capacity))
+        return PROTOCOL_ERROR;
+    if (q->kind != KIND_CALL || q->owner != OWNER || !q->handle)
+        return INVALID_HANDLE;
+
+    pthread_mutex_lock(&sched_lock);
+    bridge_call *call = find_call_locked(q->handle);
+    if (!call || call->complete_started) {
+        pthread_mutex_unlock(&sched_lock);
+        return INVALID_HANDLE;
+    }
+    call->complete_started = 1;
+    while (call->state == CALL_QUEUED) {
+        pthread_cond_wait(&call->cond, &sched_lock);
+    }
+    if (call->resolved || call->state == CALL_DONE) {
+        uint32_t out = call->outcome ? call->outcome : CANCELLED;
+        if (call->has_slot) {
+            call->has_slot = 0;
+            release_slot_and_promote_locked(call->pool);
+        }
+        destroy_call_locked(call);
+        pthread_mutex_unlock(&sched_lock);
+        return out;
+    }
+    if (call->client && call->client->state != CLIENT_OPEN) {
+        uint32_t out = call->client->state == CLIENT_RETIRED ? CRASHED : CLOSED;
+        if (call->has_slot) {
+            call->has_slot = 0;
+            release_slot_and_promote_locked(call->pool);
+        }
+        destroy_call_locked(call);
+        pthread_mutex_unlock(&sched_lock);
+        return out;
+    }
+    call->state = CALL_RUNNING;
+    if (call->client) call->client->active_calls++;
+    const uint8_t *in_ptr = call->snapshot;
+    uint32_t in_size = call->snapshot_size;
+    pthread_mutex_unlock(&sched_lock);
+
+    return execute_call(call, in_ptr, in_size, q->destination, q->capacity, r);
+}
+"#

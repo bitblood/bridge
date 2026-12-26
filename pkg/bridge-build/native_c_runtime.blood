@@ -1,0 +1,792 @@
+namespace bridge_build
+
+// ---------------------------------------------------------------------------
+// C11 native binding runtime: ops table, frame handle store, optional
+// Arrow C Data Interface zero-copy batch table, scheduler types & INVOKE
+// ---------------------------------------------------------------------------
+
+priv fn emit_ops_index(dispatches: Vec<u32>) -> str {
+    if dispatches.is_empty() || dispatches.len() > 32767 { return "" }
+    let max_d: u32 = 0
+    for d in dispatches {
+        if d > max_d { max_d = d }
+    }
+    if max_d > 65535 { return "" }
+    let items: Vec<str> = Vec.filled(max_d.to_u64() + 1, "-1")
+    for i in 0..dispatches.len() {
+        items[dispatches[i].to_u64()] = "$i"
+    }
+    "#define OPS_MAX_DISPATCH ${max_d}u\nstatic const int16_t OPS_INDEX[OPS_MAX_DISPATCH + 1] = { ${std.text.join(items, ", ")} };\n"
+}
+
+priv fn emit_ops_table(d: bridge_core.Description) -> str {
+    let rows: Vec<str> = []
+    let dispatches: Vec<u32> = []
+    for entry in d.entries {
+        if entry.kind == .Client {
+            let ci = client_index_for(d, entry.origin) ?? 0
+            for op in entry.operations {
+                let k: u32 = match op.delivery {
+                    .Page { .. } => 4
+                    .Stream { .. } => 5
+                    .Single => 3
+                }
+                let ut: u32 = if op.uses_tasks { 1 } else { 0 }
+                let hccb: u32 = if !op.callbacks.is_empty() { 1 } else { 0 }
+                let opt: u32 = if op.optional { 1 } else { 0 }
+                rows.push("    { ${op.dispatch}u, $k, $ut, 0, $hccb, $opt, ${ci}u },")
+                dispatches.push(op.dispatch)
+            }
+        } else {
+            let k: u32 = if entry.kind == .Quick { 1 } else { 0 }
+            for op in entry.operations {
+                let ut: u32 = if op.uses_tasks { 1 } else { 0 }
+                rows.push("    { ${op.dispatch}u, $k, $ut, 0, 0, 0, 0u },")
+                dispatches.push(op.dispatch)
+            }
+        }
+    }
+    for ci in 0..d.clients.len() {
+        let open_op = d.clients[ci].open
+        let ut: u32 = if open_op.uses_tasks { 1 } else { 0 }
+        let binding = client_binding_for(d, d.clients[ci].origin)
+        let has_client_cb: u32 = if binding is .Some(b) && !b.callbacks.is_empty() { 1 } else { 0 }
+        rows.push("    { ${open_op.dispatch}u, 2, $ut, $has_client_cb, 0, 0, ${ci}u },")
+        dispatches.push(open_op.dispatch)
+    }
+    let out = "typedef struct {\n    uint32_t dispatch;\n    uint8_t kind;\n    uint8_t uses_tasks;\n    uint8_t has_client_cb;\n    uint8_t has_call_cb;\n    uint8_t call_cb_opt;\n    uint16_t client_idx;\n} op_info_t;\n\n"
+    if rows.is_empty() {
+        out.push("static const op_info_t OPS[1] = { { 0u, 0, 0, 0, 0, 0, 0u } };\n")
+        out.push("#define OPS_COUNT 0u\n")
+    } else {
+        out.push("static const op_info_t OPS[] = {\n")
+        out.push(std.text.join(rows, "\n"))
+        out.push("\n};\n#define OPS_COUNT (sizeof OPS / sizeof OPS[0])\n")
+        out.push(emit_ops_index(dispatches))
+    }
+    out
+}
+
+priv fn push_feature_macros(mut source: str, prefix: str, clients: bool, tasks: bool,
+        callbacks: bool, streams: bool, arrow: bool) {
+    if clients {
+        for pair in [
+            ("SEND_CLIENT", "client"), ("OPEN_CLIENT", "open_client"),
+            ("CLONE_CLIENT", "clone_client"), ("RUN_CLIENT", "run_client"),
+            ("CLOSE_CLIENT", "close_client"),
+        ] {
+            source.push("#define ${pair.0} ${prefix}${pair.1}\n")
+        }
+    }
+    if tasks {
+        for pair in [
+            ("SEND_PAIR", "pair"), ("CANCEL_NEW", "cancel_new"),
+            ("CANCEL_FIRE", "cancel_fire"), ("CANCEL_DROP", "cancel_drop"),
+            ("RUN_TASKS", "run_tasks"),
+        ] {
+            source.push("#define ${pair.0} ${prefix}${pair.1}\n")
+        }
+    }
+    if callbacks {
+        for pair in [
+            ("SEND_HOST_ERROR", "host_error"), ("CB_INVOKE", "cb_invoke"),
+            ("CB_STATUS", "cb_status"), ("CB_TOKEN", "cb_token"),
+            ("CB_REPLY_SIZE", "cb_reply_size"), ("CB_TAKE_REPLY", "cb_take_reply"),
+            ("CB_FINISH", "cb_finish"), ("CB_VAL_ERR", "cb_val_err"),
+            ("CB_PROTO_ERR", "cb_proto_err"),
+        ] {
+            source.push("#define ${pair.0} ${prefix}${pair.1}\n")
+        }
+    }
+    if streams {
+        for pair in [
+            ("RUN_STREAM", "run_stream"), ("STREAM_EMIT", "stream_emit"),
+            ("STREAM_EMIT_FAIL", "stream_emit_fail"),
+        ] {
+            source.push("#define ${pair.0} ${prefix}${pair.1}\n")
+        }
+    }
+    if arrow {
+        source.push("#define ARROW_REGISTER ${prefix}arrow_register\n")
+        source.push("#define ARROW_SCHEMA_PTR ${prefix}arrow_schema_ptr\n")
+        source.push("#define ARROW_ARRAY_PTR ${prefix}arrow_array_ptr\n")
+    }
+}
+
+/// Generate the complete C11 `binding.c` translation unit for a native library.
+/// Emits zero Arrow C Data Interface code when `bridge_core.uses_arrow(d)` is false.
+pub fn invoke_source(d: bridge_core.Description, abi: bridge_core.Interface, rt: str) -> str {
+    let clients = has_clients(d)
+    let tasks = has_tasks(d)
+    let callbacks = has_callbacks(d)
+    let streams = has_streams(d)
+    let arrow = bridge_core.uses_arrow(d)
+    let source = "#if !defined(_POSIX_C_SOURCE) && !defined(__APPLE__)\n#define _POSIX_C_SOURCE 200809L\n#endif\n#include \"exports.h\"\n#include <stddef.h>\n"
+    source.push(abi.declarations)
+    source.push(layout_checks(abi.request))
+    source.push(layout_checks(abi.reply))
+    source.push("#define BRIDGE_VERSION ${abi.protocol.version}u\n")
+    source.push("#define FRAME_LIMIT ${abi.protocol.limits.frame_bytes}u\n")
+    let c_flag: u32 = if clients { 1 } else { 0 }
+    let t_flag: u32 = if tasks { 1 } else { 0 }
+    let cb_flag: u32 = if callbacks { 1 } else { 0 }
+    let s_flag: u32 = if streams { 1 } else { 0 }
+    source.push("#define HAS_CLIENTS $c_flag\n")
+    source.push("#define HAS_TASKS $t_flag\n")
+    source.push("#define HAS_CALLBACKS $cb_flag\n")
+    source.push("#define HAS_STREAMS $s_flag\n")
+    source.push("#define TARGET \"${abi.identity.target}\"\n#define API \"${abi.identity.api}\"\n")
+    source.push("#define IMPLEMENTATION \"${abi.identity.implementation}\"\n#define BUILD \"${abi.identity.build}\"\n")
+    source.push("#define INVOKE ${abi.invoke}\n#define RUN ${abi.prefix}run\n")
+    source.push("#define SEND_SCALAR ${abi.prefix}scalar\n#define SEND_TEXT ${abi.prefix}text\n")
+    source.push("#define SEND_FRAME ${abi.prefix}frame\n")
+    push_feature_macros(mut source, abi.prefix, clients, tasks, callbacks, streams, arrow)
+    source.push("#define ENTER ${rt}_thread_enter\n#define LEAVE ${rt}_thread_leave\n")
+    source.push("#define LAST_TRAP ${rt}_last_trap_code\n")
+    source.push(emit_ops_table(d))
+    source.push(FRAME_STORE)
+    if arrow {
+        source.push(ARROW_C)
+    }
+    source.push(SCHEDULER_TYPES)
+    source.push(CALLBACKS_C)
+    source.push(SCHEDULER_CORE)
+    source.push(SCHEDULER_CLOSE_SYNC)
+    source.push(STREAMS_C)
+    source.push(INVOKE_PREFIX)
+    if arrow {
+        source.push(INVOKE_ARROW_CASES)
+    }
+    source.push(INVOKE_SUFFIX)
+    source
+}
+
+// ---------------------------------------------------------------------------
+// Atomic frame handle table (Size / Take / Discard)
+// ---------------------------------------------------------------------------
+
+priv const FRAME_STORE: str = r#"
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum { IDENTITY = 1, DISPATCH = 2, QUICK = 3, SIZE = 4, TAKE = 5, DISCARD = 6,
+       OPEN = 7, ADMIT = 8, COMPLETE = 9, CANCEL = 10, CLOSE = 11,
+       CALLBACK = 12, CALLBACK_COMPLETE = 13, CALLBACK_CANCEL = 14, PAGE = 15,
+       STREAM_START = 16, STREAM_DEMAND = 17, STREAM_ITEM = 18, STREAM_COMMIT = 19,
+       STREAM_TERMINAL = 20, STREAM_STOP = 21, STREAM_RELEASE = 22 };
+enum { TRAP = 0, SUCCESS = 1, DECLARED_FAILURE = 2, VALIDATION_FAILURE = 3,
+       ARGUMENT_ERROR = 4, CANCELLED = 5, CLOSED = 6, BUSY = 7, TOO_LARGE = 8,
+       WRONG_LIBRARY = 9, CRASHED = 10, PROTOCOL_ERROR = 11, REENTRANT = 12,
+       HOST_ERROR = 13, UNSUPPORTED = 14, INVALID_HANDLE = 15, SHORT_BUFFER = 16,
+       ALLOCATION_FAILED = 17, QUEUED = 18, ADMITTED = 19, PENDING = 20,
+       STREAM_ITEM_OUT = 21, STREAM_END = 22, STREAM_STOPPED = 23 };
+enum { KIND_CLIENT = 1, KIND_CALL = 2, KIND_STREAM = 3, KIND_CALLBACK = 4, FRAME = 5, KIND_HOST_ERROR = 6, BUCKETS = 256 };
+
+typedef struct frame {
+    struct frame *next;
+    uint64_t id;
+    uint32_t size;
+    uint8_t bytes[];
+} frame;
+
+typedef struct {
+    frame *overflow;
+    uint8_t *inline_dst;
+    uint32_t inline_cap;
+    uint32_t inline_len;
+    uint8_t written; /* 0 = none, 1 = inline, 2 = overflow */
+} reply_sink_t;
+
+typedef struct {
+    reply_sink_t sink;
+    uint64_t host_err_token;
+} call_channel_t;
+
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static frame *frames[BUCKETS];
+static uint64_t serial;
+#define OWNER ((uint64_t)(uintptr_t)&frames)
+
+static uint32_t publish(uint64_t channel, const uint8_t *bytes, size_t size, int text) {
+    reply_sink_t *sink = (reply_sink_t *)(uintptr_t)channel;
+    size_t prefix = text ? 4 : 0;
+    if (!sink || sink->written || (!bytes && size)) return PROTOCOL_ERROR;
+    if (size > FRAME_LIMIT - prefix) return TOO_LARGE;
+    size_t total = size + prefix;
+    if (sink->inline_dst && total <= (size_t)sink->inline_cap) {
+        if (text) {
+            uint32_t length = (uint32_t)size;
+            memcpy(sink->inline_dst, &length, 4);
+        }
+        if (size) memcpy(sink->inline_dst + prefix, bytes, size);
+        sink->inline_len = (uint32_t)total;
+        sink->written = 1;
+        return SUCCESS;
+    }
+    frame *f = malloc(sizeof *f + total);
+    if (!f) return ALLOCATION_FAILED;
+    f->size = (uint32_t)total;
+    if (text) {
+        uint32_t length = (uint32_t)size;
+        memcpy(f->bytes, &length, 4);
+    }
+    if (size) memcpy(f->bytes + prefix, bytes, size);
+    sink->overflow = f;
+    sink->written = 2;
+    return SUCCESS;
+}
+
+uint32_t SEND_TEXT(uint64_t channel, const uint8_t *bytes, size_t size) {
+    return publish(channel, bytes, size, 1);
+}
+
+uint32_t SEND_SCALAR(uint64_t channel, uint64_t bits, uint32_t width) {
+    if (width > sizeof bits) return PROTOCOL_ERROR;
+    return publish(channel, (const uint8_t *)&bits, width, 0);
+}
+
+uint32_t SEND_FRAME(uint64_t channel, const uint8_t *bytes, size_t size) {
+    return publish(channel, bytes, size, 0);
+}
+
+#if HAS_CLIENTS
+typedef struct {
+    reply_sink_t sink;
+    uint64_t box_id;
+} open_channel_t;
+
+uint32_t SEND_CLIENT(uint64_t channel, uint64_t box_id) {
+    open_channel_t *ch = (open_channel_t *)(uintptr_t)channel;
+    if (!ch || ch->box_id || !box_id) return PROTOCOL_ERROR;
+    ch->box_id = box_id;
+    return SUCCESS;
+}
+#endif
+
+#if HAS_TASKS
+typedef struct {
+    uint64_t a;
+    uint64_t b;
+} pair_channel_t;
+
+uint32_t SEND_PAIR(uint64_t channel, uint64_t a, uint64_t b) {
+    pair_channel_t *ch = (pair_channel_t *)(uintptr_t)channel;
+    if (!ch || !a || !b) return PROTOCOL_ERROR;
+    ch->a = a;
+    ch->b = b;
+    return SUCCESS;
+}
+#endif
+
+static uint32_t acquire(frame *f, bridge_reply_v1 *r) {
+    pthread_mutex_lock(&lock);
+    if (serial == UINT64_MAX) {
+        pthread_mutex_unlock(&lock);
+        free(f);
+        return ALLOCATION_FAILED;
+    }
+    f->id = ++serial;
+    frame **head = &frames[f->id % BUCKETS];
+    f->next = *head;
+    *head = f;
+    r->kind = FRAME;
+    r->owner = OWNER;
+    r->handle = f->id;
+    r->size = f->size;
+    pthread_mutex_unlock(&lock);
+    return SUCCESS;
+}
+
+static inline uint32_t finish_sink(reply_sink_t *sink, uint32_t status, bridge_reply_v1 *r) {
+    if (sink->written == 1) {
+        r->kind = 0;
+        r->handle = 0;
+        r->owner = OWNER;
+        r->size = sink->inline_len;
+        return status;
+    }
+    if (sink->written == 2 && sink->overflow) {
+        frame *f = sink->overflow;
+        sink->overflow = NULL;
+        uint32_t acq = acquire(f, r);
+        return acq == SUCCESS ? status : acq;
+    }
+    return PROTOCOL_ERROR;
+}
+
+static inline void free_sink(reply_sink_t *sink) {
+    if (sink->overflow) {
+        free(sink->overflow);
+        sink->overflow = NULL;
+    }
+    sink->written = 0;
+}
+
+static uint32_t consume(const bridge_request_v1 *q, bridge_reply_v1 *r) {
+    if (q->operation || q->input || q->input_size ||
+        (q->selector != TAKE && (q->capacity || q->destination))) return PROTOCOL_ERROR;
+    if (q->kind != FRAME || q->owner != OWNER || !q->handle) return INVALID_HANDLE;
+    pthread_mutex_lock(&lock);
+    frame **link = &frames[q->handle % BUCKETS];
+    while (*link && (*link)->id != q->handle) link = &(*link)->next;
+    frame *f = *link;
+    if (!f) {
+        pthread_mutex_unlock(&lock);
+        return INVALID_HANDLE;
+    }
+    if (q->selector == SIZE || (q->selector == TAKE &&
+        (q->capacity < f->size || (!q->destination && f->size)))) {
+        r->size = f->size;
+        pthread_mutex_unlock(&lock);
+        return q->selector == SIZE ? SUCCESS : SHORT_BUFFER;
+    }
+    *link = f->next;
+    pthread_mutex_unlock(&lock);
+    if (q->selector == TAKE) {
+        if (f->size) memcpy(q->destination, f->bytes, f->size);
+        r->size = f->size;
+    }
+    free(f);
+    return SUCCESS;
+}
+
+static void discard_frame_by_id(uint64_t fid) {
+    if (!fid) return;
+    pthread_mutex_lock(&lock);
+    frame **link = &frames[fid % BUCKETS];
+    while (*link && (*link)->id != fid) link = &(*link)->next;
+    frame *f = *link;
+    if (f) *link = f->next;
+    pthread_mutex_unlock(&lock);
+    if (f) free(f);
+}
+"#
+
+// ---------------------------------------------------------------------------
+// Optional Apache Arrow C Data Interface zero-copy batch table
+// (Emitted strictly when the description uses the "arrow" feature)
+// ---------------------------------------------------------------------------
+
+priv const ARROW_C: str = r#"
+enum { CMD_ARROW_TAKE = 23, CMD_ARROW_RELEASE = 24, KIND_ARROW_BATCH = 7 };
+
+typedef struct arrow_batch_entry {
+    struct arrow_batch_entry *next;
+    uint64_t id;
+    struct ArrowSchema schema;
+    struct ArrowArray array;
+} arrow_batch_entry;
+
+static pthread_mutex_t arrow_lock = PTHREAD_MUTEX_INITIALIZER;
+static arrow_batch_entry *arrow_batches[BUCKETS];
+static uint64_t arrow_serial;
+
+static void release_arrow_entry(arrow_batch_entry *e) {
+    if (!e) return;
+    if (e->array.release) {
+        e->array.release(&e->array);
+        e->array.release = NULL;
+    }
+    if (e->schema.release) {
+        e->schema.release(&e->schema);
+        e->schema.release = NULL;
+    }
+    free(e);
+}
+
+__attribute__((destructor))
+static void arrow_cleanup_all(void) {
+    pthread_mutex_lock(&arrow_lock);
+    for (size_t i = 0; i < BUCKETS; i++) {
+        arrow_batch_entry *cur = arrow_batches[i];
+        arrow_batches[i] = NULL;
+        while (cur) {
+            arrow_batch_entry *next = cur->next;
+            release_arrow_entry(cur);
+            cur = next;
+        }
+    }
+    pthread_mutex_unlock(&arrow_lock);
+}
+
+uint64_t ARROW_REGISTER(uint64_t schema_ptr, uint64_t array_ptr) {
+    arrow_batch_entry *e = calloc(1, sizeof *e);
+    if (!e) return 0;
+    if (schema_ptr) {
+        struct ArrowSchema *src = (struct ArrowSchema *)(uintptr_t)schema_ptr;
+        e->schema = *src;
+        src->release = NULL;
+    }
+    if (array_ptr) {
+        struct ArrowArray *src = (struct ArrowArray *)(uintptr_t)array_ptr;
+        e->array = *src;
+        src->release = NULL;
+    }
+    pthread_mutex_lock(&arrow_lock);
+    if (arrow_serial == UINT64_MAX) {
+        pthread_mutex_unlock(&arrow_lock);
+        release_arrow_entry(e);
+        return 0;
+    }
+    e->id = ++arrow_serial;
+    arrow_batch_entry **head = &arrow_batches[e->id % BUCKETS];
+    e->next = *head;
+    *head = e;
+    uint64_t id = e->id;
+    pthread_mutex_unlock(&arrow_lock);
+    return id;
+}
+
+uint64_t ARROW_SCHEMA_PTR(uint64_t id) {
+    if (!id) return 0;
+    pthread_mutex_lock(&arrow_lock);
+    arrow_batch_entry *e = arrow_batches[id % BUCKETS];
+    while (e && e->id != id) e = e->next;
+    uint64_t ptr = e ? (uint64_t)(uintptr_t)&e->schema : 0;
+    pthread_mutex_unlock(&arrow_lock);
+    return ptr;
+}
+
+uint64_t ARROW_ARRAY_PTR(uint64_t id) {
+    if (!id) return 0;
+    pthread_mutex_lock(&arrow_lock);
+    arrow_batch_entry *e = arrow_batches[id % BUCKETS];
+    while (e && e->id != id) e = e->next;
+    uint64_t ptr = e ? (uint64_t)(uintptr_t)&e->array : 0;
+    pthread_mutex_unlock(&arrow_lock);
+    return ptr;
+}
+
+static uint32_t handle_arrow_take(const bridge_request_v1 *q, bridge_reply_v1 *r) {
+    (void)r;
+    if (q->operation || q->input_size || q->capacity || q->callback) return PROTOCOL_ERROR;
+    if (q->kind != KIND_ARROW_BATCH || q->owner != OWNER || !q->handle) return INVALID_HANDLE;
+    if (!q->input || !q->destination) return ARGUMENT_ERROR;
+    pthread_mutex_lock(&arrow_lock);
+    arrow_batch_entry **link = &arrow_batches[q->handle % BUCKETS];
+    while (*link && (*link)->id != q->handle) link = &(*link)->next;
+    arrow_batch_entry *e = *link;
+    if (!e) {
+        pthread_mutex_unlock(&arrow_lock);
+        return INVALID_HANDLE;
+    }
+    *link = e->next;
+    pthread_mutex_unlock(&arrow_lock);
+    struct ArrowSchema *out_schema = (struct ArrowSchema *)(uintptr_t)q->input;
+    struct ArrowArray *out_array = (struct ArrowArray *)(uintptr_t)q->destination;
+    *out_schema = e->schema;
+    e->schema.release = NULL;
+    *out_array = e->array;
+    e->array.release = NULL;
+    free(e);
+    return SUCCESS;
+}
+
+static uint32_t handle_arrow_release(const bridge_request_v1 *q) {
+    if (q->operation || q->input || q->input_size || q->destination || q->capacity || q->callback)
+        return PROTOCOL_ERROR;
+    if (q->kind != KIND_ARROW_BATCH || q->owner != OWNER || !q->handle) return INVALID_HANDLE;
+    pthread_mutex_lock(&arrow_lock);
+    arrow_batch_entry **link = &arrow_batches[q->handle % BUCKETS];
+    while (*link && (*link)->id != q->handle) link = &(*link)->next;
+    arrow_batch_entry *e = *link;
+    if (!e) {
+        pthread_mutex_unlock(&arrow_lock);
+        return INVALID_HANDLE;
+    }
+    *link = e->next;
+    pthread_mutex_unlock(&arrow_lock);
+    release_arrow_entry(e);
+    return SUCCESS;
+}
+"#
+
+// ---------------------------------------------------------------------------
+// Scheduler data structures & lookup helpers
+// ---------------------------------------------------------------------------
+
+priv const SCHEDULER_TYPES: str = r#"
+enum {
+    ORDINARY_LIMIT = 32,
+    NESTED_LIMIT = 8,
+    LIVE_LIMIT = 8,
+    WAITING_CALLS_LIMIT = 10000,
+    OP_PLAIN = 0,
+    OP_QUICK = 1,
+    OP_OPEN = 2,
+    OP_METHOD = 3,
+    OP_PAGE = 4,
+    OP_STREAM = 5,
+    POOL_ORDINARY = 0,
+    POOL_NESTED = 1,
+};
+
+#define WAITING_BYTES_LIMIT ((uint64_t)256u * 1024u * 1024u)
+
+typedef enum {
+    CLIENT_OPEN = 1,
+    CLIENT_CLOSING = 2,
+    CLIENT_CLOSED = 3,
+    CLIENT_RETIRED = 4,
+} client_state_t;
+
+typedef enum {
+    CALL_QUEUED = 1,
+    CALL_ADMITTED = 2,
+    CALL_RUNNING = 3,
+    CALL_DONE = 4,
+} call_state_t;
+
+typedef struct bridge_call bridge_call;
+typedef struct bridge_client bridge_client;
+typedef struct bridge_callback bridge_callback;
+typedef struct bridge_stream bridge_stream;
+
+struct bridge_callback {
+    bridge_callback *hash_next;
+    bridge_callback *call_prev;
+    bridge_callback *call_next;
+    bridge_callback *tls_prev;
+    uint64_t id;
+    bridge_call *call;
+    bridge_client *client;
+    uint64_t call_id;
+    uint64_t client_id;
+    bridge_callback *parent_cb;
+    uint32_t op_dispatch;
+    uint32_t depth;
+    int is_per_call;
+    bridge_callback_v1 fn;
+    int in_host;
+    int completed;
+    int cancel_sent;
+    uint32_t cancel_in_flight;
+    uint32_t status;
+    uint64_t host_error_token;
+    uint8_t *resp_bytes;
+    uint32_t resp_size;
+    pthread_cond_t cond;
+};
+
+struct bridge_client {
+    bridge_client *hash_next;
+    uint64_t id;
+    uint32_t client_idx;
+    uint64_t owner_box;
+    bridge_callback_v1 client_cb;
+    client_state_t state;
+    uint32_t active_calls;
+    int close_started;
+    int close_done;
+    uint32_t close_status;
+    uint32_t close_trap_code;
+    uint8_t *close_err_bytes;
+    uint32_t close_err_size;
+    pthread_cond_t drain_cond;
+    pthread_cond_t close_cond;
+    pthread_mutex_t borrow_lock;
+    bridge_call *calls_head;
+    bridge_stream *streams_head;
+};
+
+struct bridge_call {
+    bridge_call *hash_next;
+    bridge_call *q_prev;
+    bridge_call *q_next;
+    bridge_call *c_prev;
+    bridge_call *c_next;
+    uint64_t id;
+    const op_info_t *op;
+    bridge_client *client;
+    bridge_callback *parent_cb;
+    bridge_callback_v1 client_cb;
+    bridge_callback_v1 call_cb;
+    bridge_callback *active_cbs_head;
+    uint32_t depth;
+    int pool;
+    int in_queue;
+    int has_slot;
+    int heap_owned;
+    int is_stream;
+    int complete_started;
+    int resolved;
+    int cancel_requested;
+    int cancel_fired;
+    uint32_t cancel_in_flight;
+    uint32_t outcome;
+    call_state_t state;
+    uint64_t host_cancel_box;
+    uint8_t *snapshot;
+    uint32_t snapshot_size;
+    int cond_inited;
+    pthread_cond_t cond;
+};
+
+typedef enum {
+    HANDOFF_IDLE = 0,
+    HANDOFF_DEMANDED = 1,
+    HANDOFF_OFFERED = 2,
+} handoff_state_t;
+
+struct bridge_stream {
+    bridge_stream *hash_next;
+    bridge_stream *c_prev;
+    bridge_stream *c_next;
+    uint64_t id;
+    bridge_client *client;
+    bridge_call call;
+    int active_invocation;
+    int producer_done;
+    int released;
+    int read_pending;
+    int emit_in_flight;
+    int stop_requested;
+    int stopped_by_dispose;
+    int has_terminal;
+    int terminal_delivered;
+    handoff_state_t handoff;
+    uint64_t committed_count;
+    frame *offered_frame;
+    uint64_t offered_frame_id;
+    uint32_t offered_frame_size;
+    uint32_t terminal_status;
+    uint32_t terminal_trap_code;
+    uint64_t terminal_host_err_token;
+    frame *terminal_frame;
+    pthread_cond_t cond;
+};
+
+static pthread_mutex_t sched_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic uint64_t pool_state[2];
+#define POOL_WAITERS(st) ((uint32_t)((st) >> 32))
+#define POOL_USED(st) ((uint32_t)(st))
+static uint32_t live_used;
+static uint32_t waiting_calls;
+static uint64_t waiting_bytes;
+static bridge_call *q_head[2];
+static bridge_call *q_tail[2];
+static bridge_call *call_table[BUCKETS];
+static uint64_t call_serial;
+static bridge_client *client_table[BUCKETS];
+static uint64_t client_serial;
+static bridge_stream *stream_table[BUCKETS];
+static uint64_t stream_serial;
+
+static size_t stop_client_streams_locked(bridge_client *client, bridge_stream *skip_stream,
+                                         uint32_t reason,
+                                         bridge_call **targets, uint64_t *boxes, size_t max_boxes,
+                                         bridge_callback **cbs, size_t max_cbs, size_t *cb_count_out,
+                                         uint64_t *drop_fids, size_t max_drops, size_t *drop_count_out);
+
+static inline const op_info_t *find_op(uint32_t dispatch) {
+#ifdef OPS_MAX_DISPATCH
+    if (dispatch <= OPS_MAX_DISPATCH) {
+        int16_t idx = OPS_INDEX[dispatch];
+        return idx >= 0 ? &OPS[idx] : NULL;
+    }
+    return NULL;
+#else
+    for (size_t i = 0; i < OPS_COUNT; i++) {
+        if (OPS[i].dispatch == dispatch) return &OPS[i];
+    }
+    return NULL;
+#endif
+}
+
+static bridge_client *find_client_locked(uint64_t id) {
+    if (!id) return NULL;
+    bridge_client *c = client_table[id % BUCKETS];
+    while (c && c->id != id) c = c->hash_next;
+    return c;
+}
+
+static bridge_call *find_call_locked(uint64_t id) {
+    if (!id) return NULL;
+    bridge_call *c = call_table[id % BUCKETS];
+    while (c && c->id != id) c = c->hash_next;
+    return c;
+}
+"#
+
+// ---------------------------------------------------------------------------
+// Single exported INVOKE entrypoint
+// ---------------------------------------------------------------------------
+
+priv const INVOKE_PREFIX: str = r#"
+static inline int same(const char *actual, const char *expected) {
+    return actual == expected || (actual && expected && !strcmp(actual, expected));
+}
+
+uint32_t INVOKE(const bridge_request_v1 *q, bridge_reply_v1 *r) {
+    if (!r) return PROTOCOL_ERROR;
+    *r = (bridge_reply_v1){ .version = BRIDGE_VERSION, .target = TARGET, .api = API,
+                            .implementation = IMPLEMENTATION, .build = BUILD };
+    if (!q) return PROTOCOL_ERROR;
+    if (q->version != BRIDGE_VERSION || !same(q->target, TARGET) || !same(q->api, API) ||
+        !same(q->implementation, IMPLEMENTATION) || !same(q->build, BUILD))
+        return WRONG_LIBRARY;
+    switch (q->selector) {
+        case IDENTITY:
+            if (q->callback) return UNSUPPORTED;
+            if (q->operation || q->kind || q->owner || q->handle || q->input ||
+                q->input_size || q->destination || q->capacity) return PROTOCOL_ERROR;
+            return SUCCESS;
+        case DISPATCH: case QUICK: case PAGE:
+            return handle_sync_call(q, r, 0);
+        case OPEN:
+#if !HAS_CLIENTS
+            return UNSUPPORTED;
+#else
+            return handle_sync_call(q, r, 1);
+#endif
+        case ADMIT:
+            return handle_admit(q, r);
+        case COMPLETE:
+            if (q->callback) return UNSUPPORTED;
+            return handle_complete(q, r);
+        case CANCEL:
+            if (q->callback) return UNSUPPORTED;
+            return handle_cancel(q);
+        case CLOSE:
+            if (q->callback) return UNSUPPORTED;
+            return handle_close(q, r);
+        case CALLBACK_COMPLETE:
+            if (q->callback) return UNSUPPORTED;
+            return handle_callback_complete(q, r);
+        case SIZE: case TAKE: case DISCARD:
+            if (q->callback) return UNSUPPORTED;
+            return consume(q, r);
+        case STREAM_START:
+            return handle_stream_start(q, r);
+        case STREAM_DEMAND:
+            if (q->callback) return UNSUPPORTED;
+            return handle_stream_demand(q, r);
+        case STREAM_ITEM:
+            if (q->callback) return UNSUPPORTED;
+            return handle_stream_item(q, r);
+        case STREAM_COMMIT:
+            if (q->callback) return UNSUPPORTED;
+            return handle_stream_commit(q, r);
+        case STREAM_TERMINAL:
+            if (q->callback) return UNSUPPORTED;
+            return handle_stream_terminal(q, r);
+        case STREAM_STOP:
+            if (q->callback) return UNSUPPORTED;
+            return handle_stream_stop(q);
+        case STREAM_RELEASE:
+            if (q->callback) return UNSUPPORTED;
+            return handle_stream_release(q);
+"#
+
+priv const INVOKE_ARROW_CASES: str = r#"        case CMD_ARROW_TAKE:
+            return handle_arrow_take(q, r);
+        case CMD_ARROW_RELEASE:
+            return handle_arrow_release(q);
+"#
+
+priv const INVOKE_SUFFIX: str = r#"        default: return UNSUPPORTED;
+    }
+}
+"#

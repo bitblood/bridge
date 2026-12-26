@@ -1,0 +1,318 @@
+namespace bridge_build
+
+// ---------------------------------------------------------------------------
+// Native binding compiler, linker, single-symbol & target floor verifier
+// ---------------------------------------------------------------------------
+
+/// Owned result of compiling and verifying a native Bridge library (`.Shared`
+/// or `.Static`). Exposes the C ABI interface, single exported symbol, C11
+/// header, target metadata, and verified binary bytes.
+@derive(std.Json)
+pub struct BuiltLibrary {
+    pub interface: bridge_core.Interface
+    pub target: Target
+    pub kind: Library
+    pub filename: str
+    pub bytes: Vec<u8>
+    pub symbol: str
+    pub header: str
+}
+
+/// Convert a `BuiltLibrary` into an `Artifact` suitable for `publish_output`.
+pub fn BuiltLibrary.to_artifact(b: BuiltLibrary) -> Artifact {
+    Artifact {
+        library: b.kind,
+        target: b.target.clone(),
+        identity: b.interface.identity.clone(),
+        files: [bridge_core.File { path: b.filename.clone(), bytes: b.bytes.clone() }],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Private binding workspace staging & manifest generation
+// ---------------------------------------------------------------------------
+
+priv fn add_native_member(workspace: str, member: str) -> str fails { bridge_core.Problem } {
+    let words = tokenize_blood(workspace)
+    if manifest_field(words, "members") is .Some(i) && words[i].text == "[" {
+        let at = words[i].start + 1
+        return "${workspace[..at]}\"$member\", ${workspace[at..]}"
+    }
+    fail file_problem("workspace.blood")
+}
+
+priv fn standalone_workspace(manifest: str) -> str fails { bridge_core.Problem } {
+    let words = tokenize_blood(manifest)
+    let .Some(i) = manifest_field(words, "grants") else {
+        return "Workspace { members: [\".\"] }"
+    }
+    let depth: u64 = 0
+    for j in i..words.len() {
+        if words[j].text == "[" { depth += 1 }
+        if words[j].text == "]" {
+            if depth == 0 { break }
+            depth -= 1
+            if depth == 0 {
+                let grants = manifest[words[i].start..words[j].start + 1]
+                return "Workspace { members: [\".\"], grants: $grants }"
+            }
+        }
+    }
+    fail file_problem("package.blood")
+}
+
+priv fn longest_package_for(origin: str, packages: Vec<str>) -> Option<str> {
+    let best = ""
+    for pkg in packages {
+        if origin.starts_with("$pkg.") && pkg.len() > best.len() {
+            best = pkg.clone()
+        }
+    }
+    if best.is_empty() { .None } else { .Some(best) }
+}
+
+priv fn add_origin_pkg(origin: str, known: Vec<str>, author: str, mut deps: Vec<str>) {
+    if longest_package_for(origin, known) is .Some(pkg) {
+        if pkg != author && !deps.contains(pkg) { deps.push(pkg) }
+    }
+}
+
+/// Collect only the external workspace/locked packages directly referenced by
+/// the selected API. Plain TOML-exported packages without `bridge_core` emit
+/// ZERO dependency on `bridge_core`.
+priv fn referenced_packages(inputs: Vec<Input>, d: bridge_core.Description) -> Vec<str> {
+    let known: Vec<str> = []
+    for input in inputs {
+        if !input.package.is_empty() && !known.contains(input.package) {
+            known.push(input.package.clone())
+        }
+    }
+    let deps: Vec<str> = []
+    for v in d.values {
+        if v.kind is .Record || v.kind is .Enum || v.kind is .ArrowBatch {
+            add_origin_pkg(v.origin, known, d.package, mut deps)
+        }
+    }
+    for c in d.clients {
+        for sym in [c.origin.clone(), c.layer.clone(), c.state.clone(), c.open.origin.clone()] {
+            add_origin_pkg(sym, known, d.package, mut deps)
+        }
+        if c.close is .Some(cl) { add_origin_pkg(cl.origin, known, d.package, mut deps) }
+    }
+    for p in d.providers { add_origin_pkg(p.layer, known, d.package, mut deps) }
+    for cb in d.callbacks { add_origin_pkg(cb.origin, known, d.package, mut deps) }
+    for entry in d.entries {
+        for op in entry.operations {
+            if op.delivery is .Stream { sink, .. } {
+                add_origin_pkg(sink, known, d.package, mut deps)
+            }
+        }
+    }
+    if (has_callbacks(d) || has_streams(d)) && known.contains("bridge_core")
+            && "bridge_core" != d.package && !deps.contains("bridge_core") {
+        deps.push("bridge_core")
+    }
+    if uses_shape(d) && known.contains("shape") && "shape" != d.package && !deps.contains("shape") {
+        deps.push("shape")
+    }
+    deps.sort()
+    deps
+}
+
+priv fn binding_ffi_symbols(d: bridge_core.Description, prefix: str) -> Vec<str> {
+    let syms: Vec<str> = [
+        "\"${prefix}run\"", "\"${prefix}scalar\"", "\"${prefix}text\"", "\"${prefix}frame\"",
+    ]
+    if has_clients(d) {
+        for s in ["client", "open_client", "clone_client", "run_client", "close_client"] {
+            syms.push("\"${prefix}$s\"")
+        }
+    }
+    if has_tasks(d) {
+        for s in ["pair", "cancel_new", "cancel_fire", "cancel_drop", "run_tasks"] {
+            syms.push("\"${prefix}$s\"")
+        }
+    }
+    if has_callbacks(d) {
+        for s in [
+            "host_error", "cb_invoke", "cb_status", "cb_token", "cb_reply_size",
+            "cb_take_reply", "cb_finish", "cb_val_err", "cb_proto_err",
+        ] {
+            syms.push("\"${prefix}$s\"")
+        }
+    }
+    if has_streams(d) {
+        for s in ["run_stream", "stream_emit", "stream_emit_fail"] {
+            syms.push("\"${prefix}$s\"")
+        }
+    }
+    if bridge_core.uses_arrow(d) {
+        for s in ["arrow_register", "arrow_schema_ptr", "arrow_array_ptr"] {
+            syms.push("\"${prefix}$s\"")
+        }
+    }
+    syms
+}
+
+/// Generate the `package.blood` manifest for the private native binding package.
+pub fn binding_manifest(inputs: Vec<Input>, d: bridge_core.Description, name: str,
+        prefix: str) -> str {
+    let caps = std.text.join([".$c" for c in d.capabilities], ", ")
+    let author = std.json.encode(d.package)
+    let dep_items: Vec<str> = ["Dep { name: $author, caps: [$caps] }"]
+    for pkg in referenced_packages(inputs, d) {
+        dep_items.push("Dep { name: ${std.json.encode(pkg)} }")
+    }
+    let deps = std.text.join(dep_items, ", ")
+    let ffi = std.text.join(binding_ffi_symbols(d, prefix), ", ")
+    "Package { name: \"$name\", caps: [$caps], deps: [$deps], ffi: Ffi { symbols: [$ffi] } }\n"
+}
+
+/// Render all generated sources (`package.blood`, `entry.blood`, `binding.c`, header)
+/// in memory without touching disk.
+pub fn render_binding_artifacts(inputs: Vec<Input>, d: bridge_core.Description,
+        abi: bridge_core.Interface, name: str, rt: str)
+        -> BindingArtifacts fails { bridge_core.Problem } {
+    BindingArtifacts {
+        package_manifest: binding_manifest(inputs, d, name, abi.prefix),
+        entry_blood: native_exports(d, abi.prefix, name)?,
+        binding_c: invoke_source(d, abi, rt),
+        header: abi.declarations.clone(),
+    }
+}
+
+priv fn copy_native_inputs(p: Project, t: Tools)
+        needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let req = CliRequest {
+        action: .Generate,
+        project_dir: p.work.clone(),
+        package: .Some(p.package.clone()),
+    }
+    let _ = copy_workspace(req, t.root)?
+    let graph = package_graph(t, p.package)?
+    if graph.inputs != p.inputs {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            location: p.package.clone(),
+            code: "modified_input",
+            message: "Project inputs changed after the description was read.",
+            fix: "Reopen the original workspace and rerun generate.",
+        })
+    }
+}
+
+priv fn write_binding_project(t: Tools, inputs: Vec<Input>, d: bridge_core.Description,
+        abi: bridge_core.Interface, name: str, rt: str)
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let ws = std.path.join(t.root, "workspace.blood")
+    let original = if file_exists(ws)? { read_text(ws)? }
+        else { standalone_workspace(read_text(std.path.join(t.root, "package.blood"))?)? }
+    let dir = std.path.join(t.root, name)
+    std.sys.Fs.create_dir_mode(dir, 0o700) catch { _ => fail file_problem(name) }
+    let artifacts = render_binding_artifacts(inputs, d, abi, name, rt)?
+    write_text(ws, add_native_member(original, name)?)?
+    write_text(std.path.join(dir, "package.blood"), artifacts.package_manifest)?
+    write_text(std.path.join(dir, "entry.blood"), artifacts.entry_blood)?
+    write_text(std.path.join(dir, "binding.c"), artifacts.binding_c)?
+}
+
+priv fn link_binding(t: Tools, target: Target, kind: Library, symbol: str) -> str
+        needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let _ = link_tool(t, "clang", native_binding_args())?
+    let plan = native_link_plan(target, kind, symbol)
+    for step in plan.steps {
+        let _ = link_tool(t, step.program, step.args)?
+    }
+    verify_exports(t, target, kind, plan.filename, symbol)?
+    plan.filename
+}
+
+priv fn verify_interface(p: Project, d: bridge_core.Description, abi: bridge_core.Interface,
+        target: Target) -> Library fails { bridge_core.Problem } {
+    let arrow = bridge_core.uses_arrow(d)
+    let shared = native_identity(p, d, .Shared, target)?
+    let kind: Library = if abi.identity.build == shared.build { .Shared } else { .Static }
+    let expected = if kind == .Shared { shared.clone() }
+        else { native_identity(p, d, .Static, target)? }
+    if std.json.encode(abi) != std.json.encode(describe_native(expected, arrow)) {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "native_interface",
+            location: d.package.clone(),
+            message: "The interface differs from the checked description, target ${expected.target} or library build.",
+            fix: "Call native_interface again for the selected description and current target, then rerun generate.",
+        })
+    }
+    kind
+}
+
+priv fn compile_verified_library(p: Project, d: bridge_core.Description,
+        abi: bridge_core.Interface, kind: Library, expected: Target, t: Tools)
+        -> BuiltLibrary
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    copy_native_inputs(p, t)?
+    let rt = abi.prefix[..32].clone()
+    let name = "bridge_$rt"
+    write_binding_project(t, p.inputs, d, abi, name, rt)?
+    let args = native_compile_args(name, rt)
+    let _ = command_text(t, args, CommandFailure {
+        location: d.package.clone(),
+        code: "native_compile",
+        fix: "Check the selected exports and Clang installation with Blood ${bridge_core.BLOOD_VERSION}, then rerun generate.",
+    })?
+    let dir = std.path.join(t.root, name)
+    let link = Tools { root: dir.clone(), env: t.env.clone(), verbose: t.verbose }
+    let filename = link_binding(link, expected, kind, abi.invoke)?
+    let path = std.path.join(dir, filename)
+    let target = verify_native_target(t, expected, path, kind)?
+    let bytes = std.sys.Fs.read(path) catch { _ => fail file_problem(filename) }
+    BuiltLibrary {
+        interface: abi.clone(),
+        target,
+        kind,
+        filename,
+        bytes,
+        symbol: abi.invoke.clone(),
+        header: abi.declarations.clone(),
+    }
+}
+
+priv fn verify_matching_compiler(t: Tools, expected: Compiler)
+        needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let compiler = compiler_info(t)?
+    if std.json.encode(compiler) != std.json.encode(expected) {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "compiler_version",
+            location: "blood",
+            message: "Expected Blood ${expected.version} ${expected.compiler}, found ${compiler.version} ${compiler.compiler}.",
+            fix: "Select the original compiler, check blood --version and rerun generate.",
+        })
+    }
+}
+
+/// Compile one private native library (`.Shared` or `.Static`), verify its
+/// single exported symbol via `nm` and host binary/runtime floor via `otool`
+/// or `readelf`, and return a complete `BuiltLibrary`.
+pub fn build_library(p: Project, d: bridge_core.Description, kind: Library) -> BuiltLibrary
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let work = prepare_temp_dir()?
+    defer discard_project(work)
+    let t = native_tools(work, p.request.verbose)
+    verify_matching_compiler(t, p.compiler)?
+    let expected = native_target(t)?
+    let abi = native_interface_for_target(p, d, kind, expected)?
+    compile_verified_library(p, d, abi, kind, expected, t)?
+}
+
+/// Compile a native library matching a previously computed `Interface` and
+/// return an `Artifact` directly for SDK publication.
+pub fn build_artifact(p: Project, d: bridge_core.Description, abi: bridge_core.Interface)
+        -> Artifact
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let work = prepare_temp_dir()?
+    defer discard_project(work)
+    let t = native_tools(work, p.request.verbose)
+    verify_matching_compiler(t, p.compiler)?
+    let expected = native_target(t)?
+    let kind = verify_interface(p, d, abi, expected)?
+    let built = compile_verified_library(p, d, abi, kind, expected, t)?
+    built.to_artifact()
+}

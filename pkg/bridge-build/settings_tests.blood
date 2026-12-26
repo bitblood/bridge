@@ -1,0 +1,276 @@
+namespace bridge_build
+
+priv fn normalized_target_config(tc: TargetConfig) -> TargetConfig {
+    let out = tc.clone()
+    out.location = ""
+    out
+}
+
+priv fn assert_configs_equivalent(a: Config, b: Config) {
+    assert a.exports == b.exports
+    assert a.plain_enums == b.plain_enums
+    assert a.arrow == b.arrow
+    assert a.configured_targets() == b.configured_targets()
+    for tid in bridge_core.TargetId.all() {
+        assert a.has_target(tid) == b.has_target(tid)
+        assert normalized_target_config(a.target_config(tid))
+            == normalized_target_config(b.target_config(tid))
+    }
+}
+
+priv fn resolve_effective_targets(req: CliRequest, cfg: Config) -> Vec<bridge_core.TargetId> {
+    if !req.targets.is_empty() {
+        return req.targets.clone()
+    }
+    cfg.configured_targets()
+}
+
+priv fn expect_parse_error(raw: str, expected_code: str, expected_loc: str, msg_substr: str) {
+    match (try parse_config(raw)) {
+        .Err(p) => {
+            assert !p.diagnostics.is_empty()
+            let d = p.diagnostics[0].clone()
+            assert d.code == expected_code
+            assert d.location == expected_loc
+            if !msg_substr.is_empty() {
+                assert d.message.contains(msg_substr)
+            }
+        }
+        .Ok(_) => {
+            dbg("expected error $expected_code at $expected_loc for: $raw")
+            assert false
+        }
+    }
+}
+
+test "settings concise targets list matches equivalent empty target tables" {
+    let concise_raw = """
+exports = ["calc.add"]
+plain_enums = ["calc.Mode"]
+arrow = true
+targets = ["python", "node", "go"]
+"""
+    let expanded_raw = """
+exports = ["calc.add"]
+plain_enums = ["calc.Mode"]
+arrow = true
+
+[targets.python]
+[targets.node]
+[targets.go]
+"""
+    let concise = parse_config(concise_raw) catch {
+        e => {
+            dbg("concise parse failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    let expanded = parse_config(expanded_raw) catch {
+        e => {
+            dbg("expanded parse failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert concise.configured_targets() == [.Python, .Node, .Go]
+    assert_configs_equivalent(concise, expanded)
+    for tid in bridge_core.TargetId.all() {
+        assert concise.target_config(tid).location == "bridge.toml:4:1"
+    }
+
+    // Order of arrow relative to targets = [...] does not change defaults.
+    let late_arrow_raw = "targets = [\"python\", \"node\"]\narrow = true\n"
+    let expanded_sub_raw = "arrow = true\n[targets.python]\n[targets.node]\n"
+    let .Ok(late_arrow) = try parse_config(late_arrow_raw) else { assert false; return }
+    let .Ok(expanded_sub) = try parse_config(expanded_sub_raw) else { assert false; return }
+    assert late_arrow.configured_targets() == [.Python, .Node]
+    assert !late_arrow.has_target(.Go)
+    assert late_arrow.target_config(.Go).common.arrow
+    assert_configs_equivalent(late_arrow, expanded_sub)
+
+    // Alias "typescript" in concise form matches [targets.node].
+    let .Ok(ts_concise) = try parse_config("targets = [\"typescript\"]\n") else { assert false; return }
+    let .Ok(node_expanded) = try parse_config("[targets.node]\n") else { assert false; return }
+    assert ts_concise.configured_targets() == [.Node]
+    assert_configs_equivalent(ts_concise, node_expanded)
+
+    // Empty concise list leaves no targets configured.
+    let .Ok(empty_concise) = try parse_config("targets = []\n") else { assert false; return }
+    assert empty_concise.configured_targets().is_empty()
+    assert_configs_equivalent(empty_concise, Config.empty())
+}
+
+test "settings concise targets agree with expanded form under CLI target overrides" {
+    let .Ok(concise) = try parse_config("exports = [\"calc.add\"]\ntargets = [\"python\", \"go\"]\n") else {
+        assert false
+        return
+    }
+    let .Ok(expanded) = try parse_config("exports = [\"calc.add\"]\n[targets.python]\n[targets.go]\n") else {
+        assert false
+        return
+    }
+
+    let cases: Vec<Vec<str>> = [
+        ["preview"],
+        ["preview", "--target", "node"],
+        ["generate", "--target", "python,typescript"],
+        ["check", "-t", "all"],
+    ]
+    for args in cases {
+        let .Ok(req) = try parse_cli(args, "/ws") else { assert false; return }
+        let c_targets = resolve_effective_targets(req, concise)
+        let e_targets = resolve_effective_targets(req, expanded)
+        assert c_targets == e_targets
+        for tid in c_targets {
+            assert normalized_target_config(concise.target_config(tid))
+                == normalized_target_config(expanded.target_config(tid))
+        }
+    }
+}
+
+test "settings concise targets reject duplicate names and duplicate aliases" {
+    expect_parse_error(
+        "targets = [\"python\", \"python\"]\n",
+        "duplicate_target",
+        "bridge.toml:1:1",
+        "python",
+    )
+    expect_parse_error(
+        "targets = [\"node\", \"typescript\"]\n",
+        "duplicate_target",
+        "bridge.toml:1:1",
+        "node",
+    )
+    expect_parse_error(
+        "targets = [\"typescript\", \"node\"]\n",
+        "duplicate_target",
+        "bridge.toml:1:1",
+        "node",
+    )
+}
+
+test "settings concise targets reject unknown names and invalid types" {
+    expect_parse_error(
+        "targets = [\"ruby\"]\n",
+        "unknown_target",
+        "bridge.toml:1:1",
+        "ruby",
+    )
+    expect_parse_error(
+        "targets = [\"python\", \"py\"]\n",
+        "unknown_target",
+        "bridge.toml:1:1",
+        "py",
+    )
+    expect_parse_error(
+        "targets = [\"node\", \"js\"]\n",
+        "unknown_target",
+        "bridge.toml:1:1",
+        "js",
+    )
+    expect_parse_error(
+        "targets = \"python\"\n",
+        "invalid_setting",
+        "bridge.toml:1:1",
+        "targets",
+    )
+    expect_parse_error(
+        "targets = [123]\n",
+        "invalid_setting",
+        "bridge.toml:1:1",
+        "targets",
+    )
+    expect_parse_error(
+        "targets = [\"\"]\n",
+        "invalid_setting",
+        "bridge.toml:1:1",
+        "targets",
+    )
+}
+
+test "settings concise targets reject conflicting declarations with source location" {
+    expect_parse_error(
+        "targets = [\"python\"]\n\n[targets.python]\npackage = \"demo\"\n",
+        "duplicate_key",
+        "bridge.toml:3:1",
+        "targets",
+    )
+    expect_parse_error(
+        "targets = [\"python\"]\n\n[targets.node]\npackage = \"demo\"\n",
+        "duplicate_key",
+        "bridge.toml:3:1",
+        "targets",
+    )
+    expect_parse_error(
+        "targets = [\"python\"]\ntargets.python.package = \"demo\"\n",
+        "duplicate_key",
+        "bridge.toml:2:1",
+        "targets",
+    )
+    expect_parse_error(
+        "targets.python.package = \"demo\"\ntargets = [\"python\"]\n",
+        "duplicate_key",
+        "bridge.toml:2:1",
+        "targets",
+    )
+    expect_parse_error(
+        "targets = [\"python\"]\n\n[python]\npackage = \"demo\"\n",
+        "conflicting_targets",
+        "bridge.toml:3:1",
+        "python",
+    )
+    expect_parse_error(
+        "targets = [\"python\"]\n\n[node]\npackage = \"demo\"\n",
+        "conflicting_targets",
+        "bridge.toml:3:1",
+        "node",
+    )
+    expect_parse_error(
+        "[targets.python]\npackage = \"demo\"\ntargets = [\"python\"]\n",
+        "unknown_setting",
+        "bridge.toml:3:1",
+        "targets",
+    )
+    expect_parse_error(
+        "python = { package = \"demo\" }\ntargets = [\"node\"]\n",
+        "conflicting_targets",
+        "bridge.toml:2:1",
+        "targets",
+    )
+    expect_parse_error(
+        "python.package = \"demo\"\ntargets = [\"node\"]\n",
+        "conflicting_targets",
+        "bridge.toml:2:1",
+        "targets",
+    )
+}
+
+test "settings existing target tables remain valid alongside concise support" {
+    let raw = """
+exports = ["calc.add"]
+
+[targets.python]
+package = "calc_py"
+models = "validated"
+
+[targets.node]
+package = "@acme/calc"
+errors = "result"
+
+[targets.go]
+module = "example.com/calc"
+"""
+    let cfg = parse_config(raw) catch {
+        e => {
+            dbg("parse failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert cfg.configured_targets() == [.Python, .Node, .Go]
+    assert cfg.target_config(.Python).common.package_name == "calc_py"
+    assert cfg.target_config(.Python).common.models is .Validated
+    assert cfg.target_config(.Node).errors is .Result
+    assert cfg.target_config(.Go).module_path == "example.com/calc"
+}

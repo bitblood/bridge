@@ -1,0 +1,800 @@
+namespace bridge_build
+
+// ---------------------------------------------------------------------------
+// TOML parser tests
+// ---------------------------------------------------------------------------
+
+test "toml parses nested sections, inline tables, arrays, escapes, multiline strings and scalars" {
+    let raw = r#"
+# Top-level configuration
+exports = [
+    "users.create", # trailing comment
+    "users.update",
+]
+plain_enums = ['users.Status']
+arrow = true
+targets.go.module = "github.com/acme/sdk"
+
+[targets.python]
+package = "my_sdk"
+models = "validated"
+retries = 1_000
+offset = -42
+note = "line1\nline2\t\"quoted\"\\end\u0041"
+raw_path = 'C:\Users\demo'
+banner = """
+Hello
+World"""
+renames = { "users.create" = "create_user", "users.update" = "update_user" }
+"#
+    let doc = parse_toml(raw) catch {
+        e => {
+            dbg("parse failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert doc.root.get_str_array("exports") == .Some(["users.create", "users.update"])
+    assert doc.root.get_str_array("plain_enums") == .Some(["users.Status"])
+    assert doc.root.get_bool("arrow") == .Some(true)
+
+    let .Some(py) = doc.get_table("targets.python") else {
+        dbg("missing targets.python")
+        assert false
+        return
+    }
+    assert py.get_str("package") == .Some("my_sdk")
+    assert py.get_str("models") == .Some("validated")
+    assert py.get_int("retries") == .Some(1000)
+    assert py.get_int("offset") == .Some(-42)
+    assert py.get_str("note") == .Some("line1\nline2\t\"quoted\"\\endA")
+    assert py.get_str("raw_path") == .Some("C:\\Users\\demo")
+    assert py.get_str("banner") == .Some("Hello\nWorld")
+
+    let .Some(renames) = py.get_inline_str_map("renames") else {
+        dbg("missing renames")
+        assert false
+        return
+    }
+    assert renames.len() == 2
+    assert renames[0].key == "users.create" && renames[0].value == "create_user"
+    assert renames[1].key == "users.update" && renames[1].value == "update_user"
+
+    let .Some(go) = doc.get_table("targets.go") else {
+        dbg("missing targets.go")
+        assert false
+        return
+    }
+    assert go.get_str("module") == .Some("github.com/acme/sdk")
+}
+
+test "toml rejects duplicate keys and duplicate tables with exact line:col" {
+    let dup_key = "arrow = true\narrow = false\n"
+    match (try parse_toml(dup_key)) {
+        .Err(p) => {
+            assert p.diagnostics[0].code == "duplicate_key"
+            assert p.diagnostics[0].location == "bridge.toml:2:1"
+        }
+        .Ok(_) => { dbg("expected duplicate_key"); assert false }
+    }
+
+    let dup_table = "[targets.python]\npackage = \"a\"\n\n[targets.python]\npackage = \"b\"\n"
+    match (try parse_toml(dup_table)) {
+        .Err(p) => {
+            assert p.diagnostics[0].code == "duplicate_table"
+            assert p.diagnostics[0].location == "bridge.toml:4:1"
+        }
+        .Ok(_) => { dbg("expected duplicate_table"); assert false }
+    }
+
+    let dup_inline = "[python]\nrenames = { \"a.b\" = \"x\", \"a.b\" = \"y\" }\n"
+    match (try parse_toml(dup_inline)) {
+        .Err(p) => {
+            assert p.diagnostics[0].code == "duplicate_key"
+            assert p.diagnostics[0].location == "bridge.toml:2:26"
+        }
+        .Ok(_) => { dbg("expected duplicate inline key"); assert false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Settings & CLI tests
+// ---------------------------------------------------------------------------
+
+test "settings parses new targets.* and legacy sections and rejects conflicts" {
+    let modern = r#"
+exports = ["users.create"]
+plain_enums = ["users.Role"]
+arrow = true
+
+[targets.python]
+package = "users_py"
+models = "pydantic"
+types = "exact"
+formatter = "ruff"
+renames = { "users.create" = "make_user" }
+exclude = ["users.internal"]
+
+[targets.node]
+package = "@acme/users"
+models = "zod"
+errors = "result"
+formatter = "none"
+
+[targets.go]
+module = "github.com/acme/users"
+models = "validate"
+initialisms = ["SKU", "GTIN"]
+arrow = false
+"#
+    let cfg = parse_config(modern) catch {
+        e => {
+            dbg("${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert cfg.exports == ["users.create"]
+    assert cfg.plain_enums == ["users.Role"]
+    assert cfg.arrow
+    assert cfg.configured_targets() == [.Python, .Node, .Go]
+
+    let py = cfg.target_config(.Python)
+    assert py.common.package_name == "users_py"
+    assert py.common.models is .Validated
+    assert py.common.types is .Exact
+    assert py.common.formatter == .Explicit { tool: "ruff" }
+    assert py.common.arrow
+    assert py.common.renames.len() == 1 && py.common.renames[0].name == "make_user"
+    assert py.common.exclude == ["users.internal"]
+
+    let node = cfg.target_config(.Node)
+    assert node.common.package_name == "@acme/users"
+    assert node.common.models is .Validated
+    assert node.errors is .Result
+    assert node.common.formatter is .None
+    assert node.common.arrow
+
+    let go = cfg.target_config(.Go)
+    assert go.module_path == "github.com/acme/users"
+    assert go.common.models is .Validated
+    assert go.initialisms == ["SKU", "GTIN"]
+    assert !go.common.arrow
+
+    let legacy = "[python]\npackage = \"old_py\"\n[typescript]\nerrors = \"result\"\n[go]\nmodule = \"example.com/old\"\n"
+    let lcfg = parse_config(legacy) catch {
+        e => {
+            dbg("${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert lcfg.target_config(.Python).common.package_name == "old_py"
+    assert lcfg.target_config(.Node).errors is .Result
+    assert lcfg.target_config(.Go).module_path == "example.com/old"
+
+    let conflict = "[targets.python]\npackage = \"a\"\n[python]\npackage = \"b\"\n"
+    match (try parse_config(conflict)) {
+        .Err(p) => {
+            assert p.diagnostics[0].code == "duplicate_target"
+            assert p.diagnostics[0].location == "bridge.toml:3:1"
+        }
+        .Ok(_) => { dbg("expected duplicate_target"); assert false }
+    }
+
+    let alias_conflict = "[targets.node]\npackage = \"a\"\n[targets.typescript]\npackage = \"b\"\n"
+    match (try parse_config(alias_conflict)) {
+        .Err(p) => assert p.diagnostics[0].code == "duplicate_target"
+        .Ok(_) => { dbg("expected alias duplicate_target"); assert false }
+    }
+}
+
+test "validate_target_config applies exclude and rejects invalid rename with span" {
+    let desc = sample_description("demo.greet", "str")
+    let .Ok(good_cfg) = try parse_config("[targets.python]\nrenames = { \"demo.greet\" = \"say_hi\" }\n") else {
+        assert false
+        return
+    }
+    let selected = validate_target_config(good_cfg.target_config(.Python), desc) catch {
+        e => {
+            dbg("${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert selected.entries.len() == 1
+
+    let .Ok(bad_cfg) = try parse_config("[targets.python]\nrenames = { \"demo.missing\" = \"nope\" }\n") else {
+        assert false
+        return
+    }
+    match (try validate_target_config(bad_cfg.target_config(.Python), desc)) {
+        .Err(p) => {
+            assert p.diagnostics[0].code == "invalid_rename"
+            assert p.diagnostics[0].location.starts_with("bridge.toml:2:")
+        }
+        .Ok(_) => { dbg("expected invalid_rename"); assert false }
+    }
+}
+
+test "cli parser handles all actions, targets, flags, and errors" {
+    let req = parse_cli(["generate", "--target", "python,typescript", "--package", "demo", "--out", "sdk", "--json"], "/ws") catch {
+        e => {
+            dbg("${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert req.action is .Generate
+    assert req.targets == [.Python, .Node]
+    assert req.package == .Some("demo")
+    assert req.out_dir == .Some("sdk")
+    assert req.json && !req.api_diff
+
+    let check_req = parse_cli(["check", "-t", "all", "--api-diff", "-v"], "/ws") catch {
+        e => {
+            dbg("${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert check_req.action is .Check
+    assert check_req.targets == [.Python, .Node, .Go]
+    assert check_req.api_diff && check_req.verbose
+
+    let .Ok(help_req) = try parse_cli(["--help", "--json"], "/ws") else {
+        assert false
+        return
+    }
+    assert help_req.action is .Help && help_req.json
+
+    let .Ok(ver_req) = try parse_cli(["--version"], "/ws") else {
+        assert false
+        return
+    }
+    assert ver_req.action is .Version
+
+    assert (try parse_cli(["generate", "--api-diff"], "/ws")) is .Err(_)
+    assert (try parse_cli(["generate", "--target", "cobol"], "/ws")) is .Err(_)
+    assert (try parse_cli(["generate", "preview"], "/ws")) is .Err(_)
+}
+
+// ---------------------------------------------------------------------------
+// Process security tests
+// ---------------------------------------------------------------------------
+
+test "process runner rejects shell interpreters and builds minimal env" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live } {
+        for shell in ["sh", "/bin/bash", "/usr/bin/zsh", "cmd.exe", "powershell"] {
+            let cmd = std.sys.command(shell)
+            cmd.args = ["-c", "echo hi"]
+            match (try run(cmd)) {
+                .Err(p) => assert p.diagnostics[0].code == "child_command"
+                .Ok(_) => { dbg("expected shell rejection for $shell"); assert false }
+            }
+            assert !tool_available(shell)
+        }
+        let env = minimal_env(["BRIDGE_TEST=1"])
+        assert env.contains("LC_ALL=C")
+        assert env.contains("BRIDGE_TEST=1")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Signature, blood show parser, Shape probe JSON, and end-to-end open_project
+// ---------------------------------------------------------------------------
+
+test "parse_fn_signature handles containers, ArrowBatch, FieldPatch, fails and rejects mut" {
+    let sig = "pub fn create(user: User, tags: Vec<str>, meta: Map<str, Option<i64>>, raw: Vec<u8>, patch: FieldPatch<str>, batch: bridge_core.ArrowBatch) -> Result<Receipt, ApiError> fails { ApiError }"
+    let parsed = parse_fn_signature("billing.create", sig) catch {
+        e => {
+            dbg("${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    let op = parsed.operation
+    assert op.origin == "billing.create"
+    assert op.params.len() == 6
+    assert op.params[0].ty == "billing.User"
+    assert op.params[1].ty == "std.Vec<str>"
+    assert op.params[2].ty == "std.Map<str,std.Option<i64>>"
+    assert op.params[3].ty == "std.Vec<u8>"
+    assert op.params[4].ty == "std.FieldPatch<str>"
+    assert op.params[5].ty == "bridge_core.ArrowBatch"
+    assert op.result == "std.Result<billing.Receipt,billing.ApiError>"
+    assert op.failures == ["billing.ApiError"]
+    assert parsed.custom_types.contains("billing.User")
+    assert parsed.custom_types.contains("billing.Receipt")
+    assert parsed.custom_types.contains("billing.ApiError")
+
+    let has_arrow = for v in parsed.values {
+        if v.origin == "bridge_core.ArrowBatch" && (v.kind is .ArrowBatch) { break true }
+    } else { false }
+    let has_bytes = for v in parsed.values {
+        if v.origin == "std.Vec<u8>" && (v.kind is .Bytes) { break true }
+    } else { false }
+    assert has_arrow && has_bytes
+
+    assert (try parse_fn_signature("billing.bad", "pub fn bad(mut x: u64)")) is .Err(_)
+    assert (try parse_fn_signature("billing.bad", "pub fn bad(m: Map<u64, str>)")) is .Err(_)
+}
+
+test "parse_shown_type parses structs with defaults/docs, rejects priv fields, and parses enums" {
+    let shown_struct = r#"namespace demo;
+/// A customer record.
+@derive(std.Eq)
+pub struct Customer {
+    /// Display name.
+    pub name: str
+    pub retries: u32 = 3
+    pub active: bool = true
+    pub tags: Vec<str> = []
+    pub meta: Option<Address>
+}"#
+    let parsed = parse_shown_type("demo.Customer", shown_struct, []) catch {
+        e => {
+            dbg("${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert parsed.value.kind is .Record
+    assert parsed.value.doc == "A customer record."
+    assert parsed.value.fields.len() == 5
+    assert parsed.value.fields[0].name == "name" && parsed.value.fields[0].doc == "Display name."
+    assert parsed.value.fields[1].fallback == .Literal { kind: "u32", value: "3" }
+    assert parsed.value.fields[2].fallback == .Literal { kind: "bool", value: "true" }
+    assert parsed.value.fields[3].fallback is .Computed
+    assert parsed.value.fields[4].ty == "std.Option<demo.Address>"
+    assert parsed.custom_types == ["demo.Address"]
+
+    let priv_struct = "namespace demo;\npub struct Secret {\n    priv token: str\n}\n"
+    match (try parse_shown_type("demo.Secret", priv_struct, [])) {
+        .Err(p) => assert p.diagnostics[0].code == "private_field"
+        .Ok(_) => { dbg("expected private_field"); assert false }
+    }
+
+    let shown_enum = r#"namespace demo;
+/// Operation outcome.
+pub enum Outcome {
+    /// All good.
+    Ok
+    Failed { code: u32, reason: str }
+    Raw(Vec<u8>)
+}"#
+    let ep = parse_shown_type("demo.Outcome", shown_enum, []) catch {
+        e => {
+            dbg("${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert ep.value.kind is .Enum && !ep.value.plain
+    assert ep.value.variants.len() == 3
+    assert ep.value.variants[0].name == "Ok" && ep.value.variants[0].fields.is_empty()
+    assert ep.value.variants[1].name == "Failed" && ep.value.variants[1].fields.len() == 2 && !ep.value.variants[1].positional
+    assert ep.value.variants[2].name == "Raw" && ep.value.variants[2].positional && ep.value.variants[2].fields[0].ty == "std.Vec<u8>"
+
+    let plain_enum = "namespace demo;\npub enum Scalar {\n    Text(str)\n    Num(i64)\n}\n"
+    let pp = parse_shown_type("demo.Scalar", plain_enum, ["demo.Scalar"]) catch {
+        e => {
+            dbg("${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert pp.value.plain
+}
+
+test "shape probe source has zero bridge_core dependency and merges shape JSON" {
+    let src = build_shape_probe_source(["demo.User"])
+    assert !src.contains("bridge_core")
+    assert src.contains("shape.Describe.describe_ref<r#demo.r#User>")
+
+    let json = r#"[[{"origin":"demo.User","doc":"Validated user","validation":[{"field":"","rule":"model_check","arguments":[],"aliases":[],"deferred":true}],"shape":true,"computed_default":null},{"origin":"demo.User.age","doc":"","validation":[{"field":"age","rule":"min","arguments":["18"],"aliases":[],"deferred":false},{"field":"age","rule":"wire_name","arguments":["user_age"],"aliases":["age_years"],"deferred":false}],"shape":false,"computed_default":"21"}]]"#
+    let sources: Vec<bridge_core.Source> = [bridge_core.Source { origin: "demo.User" }]
+    merge_shape_probe_json(json, ["demo.User"], mut sources) catch {
+        e => {
+            dbg("${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert sources.len() == 2
+    assert sources[0].shape && sources[0].doc == "Validated user"
+    assert sources[0].validation.len() == 1 && sources[0].validation[0].deferred
+    assert sources[1].origin == "demo.User.age" && sources[1].computed_default == .Some("21")
+    assert sources[1].validation.len() == 2 && sources[1].validation[1].aliases == ["age_years"]
+}
+
+test "open_project discovers zero-modification TOML exports end-to-end without bridge_core dep" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live } {
+        run_open_project_e2e_test()
+    }
+}
+
+priv fn run_open_project_e2e_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-e2e-") catch {
+        _ => {
+            dbg("tempdir failed")
+            assert false
+            return
+        }
+    }
+    defer { let _ = try tmp.close() }
+    let root = tmp.path()
+    let pkg_blood = "Package {\n    name: \"demo\"\n    version: \"0.3.0\"\n    caps: []\n}\n"
+    let demo_blood = r#"namespace demo
+
+/// Greeting tone.
+pub enum Tone {
+    Friendly
+    Formal { title: str }
+}
+
+/// Request payload.
+pub struct GreetInput {
+    /// Recipient name.
+    pub name: str
+    pub repeat: u32 = 1
+    pub tone: Tone
+}
+
+/// Build a greeting string.
+pub fn greet(input: GreetInput) -> str {
+    let prefix = match input.tone {
+        .Friendly => "Hi"
+        .Formal { title } => "Dear $title"
+    }
+    "$prefix ${input.name} x${input.repeat}"
+}
+
+pub fn ping(x: u64) -> u64 {
+    x + 1
+}
+"#
+    let bridge_toml = r#"
+exports = ["demo.*"]
+
+[targets.python]
+package = "demo_sdk"
+models = "validated"
+"#
+    assert (try std.sys.write_text(std.path.join(root, "package.blood"), pkg_blood)) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(root, "demo.blood"), demo_blood)) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(root, "bridge.toml"), bridge_toml)) is .Ok(_)
+
+    let req = parse_cli(["preview", "--target", "python"], root) catch {
+        e => {
+            dbg("cli parse: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    let proj = open_project(req) catch {
+        e => {
+            dbg("open_project failed [${e.diagnostics[0].code}] ${e.diagnostics[0].location}: ${e.diagnostics[0].message} (${e.diagnostics[0].fix})")
+            assert false
+            return
+        }
+    }
+    defer proj.close()
+
+    assert proj.package_name() == "demo"
+    assert proj.compiler().version == bridge_core.BLOOD_VERSION
+    assert proj.has_target_config(.Python)
+    assert proj.configured_targets() == [.Python]
+
+    let desc = proj.description()
+    assert desc.package == "demo"
+    assert desc.version == "0.3.0"
+    assert desc.entries.len() == 2
+    assert desc.entries[0].origin == "demo.greet"
+    assert desc.entries[1].origin == "demo.ping"
+
+    let .Some(input_val) = bridge_core.find_value(desc, "demo.GreetInput") else {
+        dbg("missing GreetInput value")
+        assert false
+        return
+    }
+    assert input_val.kind is .Record && input_val.fields.len() == 3
+    assert input_val.fields[1].fallback == .Literal { kind: "u32", value: "1" }
+
+    let .Some(tone_val) = bridge_core.find_value(desc, "demo.Tone") else {
+        dbg("missing Tone value")
+        assert false
+        return
+    }
+    assert tone_val.kind is .Enum && tone_val.variants.len() == 2
+    assert tone_val.variants[1].name == "Formal" && tone_val.variants[1].fields.len() == 1
+}
+
+test "open_project falls back to workspace-root bridge.toml and prefers package-local config" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live } {
+        run_workspace_root_config_test()
+    }
+}
+
+priv fn run_workspace_root_config_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-ws-toml-") catch {
+        _ => {
+            dbg("tempdir failed")
+            assert false
+            return
+        }
+    }
+    defer { let _ = try tmp.close() }
+    let root = tmp.path()
+    let alpha_dir = std.path.join(root, "pkg/alpha")
+    let beta_dir = std.path.join(root, "pkg/beta")
+    assert (try std.sys.Fs.make_dir_all(alpha_dir)) is .Ok(_)
+    assert (try std.sys.Fs.make_dir_all(beta_dir)) is .Ok(_)
+
+    let ws_blood = "Workspace {\n    members: [\"pkg/*\"]\n}\n"
+    let alpha_pkg = "Package {\n    name: \"alpha\"\n    version: \"0.1.0\"\n    caps: []\n}\n"
+    let beta_pkg = "Package {\n    name: \"beta\"\n    version: \"0.1.0\"\n    caps: []\n}\n"
+    let alpha_src = "namespace alpha\n\npub fn add(a: u64, b: u64) -> u64 { a + b }\npub fn mul(a: u64, b: u64) -> u64 { a * b }\n"
+    let beta_src = "namespace beta\n\npub fn noop() -> bool { true }\n"
+    let root_toml = "exports = [\"alpha.add\"]\n\n[targets.python]\npackage = \"alpha_root\"\n"
+
+    assert (try std.sys.write_text(std.path.join(root, "workspace.blood"), ws_blood)) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(alpha_dir, "package.blood"), alpha_pkg)) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(alpha_dir, "alpha.blood"), alpha_src)) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(beta_dir, "package.blood"), beta_pkg)) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(beta_dir, "beta.blood"), beta_src)) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(root, "bridge.toml"), root_toml)) is .Ok(_)
+
+    // 1. Only workspace-root bridge.toml exists -> discovered cleanly, default out under workspace root.
+    let req1 = parse_cli(["preview", "--package", "alpha", "--target", "python"], root) catch {
+        e => { dbg("cli parse: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let proj1 = open_project(req1) catch {
+        e => {
+            dbg("open_project root fallback failed [${e.diagnostics[0].code}]: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer proj1.close()
+    assert proj1.package_name() == "alpha"
+    assert proj1.description().entries.len() == 1
+    assert proj1.description().entries[0].origin == "alpha.add"
+    assert proj1.config().target_config(.Python).common.package_name == "alpha_root"
+    assert proj1.config_root() == std.path.normalize(root)
+    assert proj1.out == std.path.join(std.path.normalize(root), "bridge-out")
+
+    // 2. Package-local pkg/alpha/bridge.toml takes precedence when both exist, default out under member dir.
+    let local_toml = "exports = [\"alpha.mul\"]\n\n[targets.python]\npackage = \"alpha_local\"\n"
+    assert (try std.sys.write_text(std.path.join(alpha_dir, "bridge.toml"), local_toml)) is .Ok(_)
+
+    let req2 = parse_cli(["preview", "--package", "alpha", "--target", "python"], root) catch {
+        e => { dbg("cli parse: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let proj2 = open_project(req2) catch {
+        e => {
+            dbg("open_project local precedence failed [${e.diagnostics[0].code}]: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer proj2.close()
+    assert proj2.description().entries.len() == 1
+    assert proj2.description().entries[0].origin == "alpha.mul"
+    assert proj2.config().target_config(.Python).common.package_name == "alpha_local"
+    assert proj2.config_root() == std.path.normalize(alpha_dir)
+    assert proj2.out == std.path.join(std.path.normalize(alpha_dir), "bridge-out")
+}
+
+// ---------------------------------------------------------------------------
+// Output publication, verification, path safety, API diff & reports tests
+// ---------------------------------------------------------------------------
+
+priv fn sample_description(fn_origin: str, return_ty: str) -> bridge_core.Description {
+    let op = bridge_core.Operation {
+        origin: fn_origin.clone(),
+        params: [bridge_core.Field { name: "x", ty: "u64" }],
+        result: return_ty.clone(),
+        dispatch: 1,
+    }
+    bridge_core.Description {
+        versions: bridge_core.versions(),
+        package: "demo",
+        version: "0.1.0",
+        entries: [bridge_core.Declaration {
+            origin: fn_origin.clone(),
+            kind: .Function,
+            operations: [op],
+        }],
+    }
+}
+
+priv fn sample_generation(fn_origin: str, sig_name: str, sig_text: str, docs: str,
+        files: Vec<bridge_core.File>) -> Generation {
+    let hex64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let id = bridge_core.LibraryIdentity {
+        target: "darwin-arm64",
+        api: hex64.clone(),
+        implementation: hex64.clone(),
+        build: hex64.clone(),
+    }
+    let artifact = Artifact {
+        library: .Shared,
+        target: Target {
+            os: "darwin", arch: "arm64", cpu: "apple-m1", abi: "macho",
+            minimum_os: "15.0", runtime: "libSystem", minimum_runtime: "1", backend: "llvm",
+        },
+        identity: id,
+        files: [bridge_core.File { path: "native/libdemo.dylib", bytes: std.bytes.of_str("MOCK_DYLIB") }],
+    }
+    let rendered = bridge_core.Rendered {
+        files: files.clone(),
+        signatures: [bridge_core.Signature {
+            origin: fn_origin.clone(),
+            name: sig_name.clone(),
+            signature: sig_text.clone(),
+            docs: docs.clone(),
+        }],
+        examples: [],
+        deferred: [],
+        formatting: [],
+        preview: "demo preview",
+    }
+    Generation {
+        language: "python",
+        description: sample_description(fn_origin, "str"),
+        inputs: [Input { package: "demo", path: "demo.blood", hash: "blake3:$hex64" }],
+        rendered,
+        artifact,
+    }
+}
+
+test "output publish_output, check_output, tamper detection, path refusal, API diff and reports" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        run_output_tests()
+    }
+}
+
+priv fn run_output_tests() needs { std.sys.Fs, std.sys.Env } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-out-") catch {
+        _ => {
+            dbg("tempdir failed")
+            assert false
+            return
+        }
+    }
+    defer { let _ = try tmp.close() }
+    let out_dir = std.path.join(tmp.path(), "py-sdk")
+
+    let bad_gen = sample_generation("demo.greet", "greet", "def greet(x: int) -> str", "Say hi", [
+        bridge_core.File { path: "../escape.py", bytes: std.bytes.of_str("bad") },
+    ])
+    match (try publish_output(out_dir, move bad_gen)) {
+        .Err(p) => assert p.diagnostics[0].code == "invalid_path"
+        .Ok(_) => { dbg("expected invalid_path refusal"); assert false }
+    }
+
+    let collide_gen = sample_generation("demo.greet", "greet", "def greet(x: int) -> str", "Say hi", [
+        bridge_core.File { path: "Pkg/a.py", bytes: std.bytes.of_str("a") },
+        bridge_core.File { path: "pkg/b.py", bytes: std.bytes.of_str("b") },
+    ])
+    match (try publish_output(out_dir, move collide_gen)) {
+        .Err(p) => assert p.diagnostics[0].code == "name_collision"
+        .Ok(_) => { dbg("expected name_collision refusal"); assert false }
+    }
+
+    let gen1 = sample_generation("demo.greet", "greet", "def greet(x: int) -> str", "Say hi", [
+        bridge_core.File { path: "demo/__init__.py", bytes: std.bytes.of_str("def greet(x: int) -> str: ...\n") },
+    ])
+    let pub1 = publish_output(out_dir, move gen1) catch {
+        e => {
+            dbg("publish failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert pub1.root == out_dir && pub1.generation_key.len() == 128
+
+    let exp1 = sample_generation("demo.greet", "greet", "def greet(x: int) -> str", "Say hi", [
+        bridge_core.File { path: "demo/__init__.py", bytes: std.bytes.of_str("def greet(x: int) -> str: ...\n") },
+    ])
+    exp1.artifact.files = []
+    let chk1 = check_output(out_dir, exp1, true) catch {
+        e => {
+            dbg("check failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert chk1.status == 0 && !chk1.stale && chk1.report.changes.is_empty()
+    assert render_report_human(chk1.report).contains(out_dir)
+    assert render_report_json(chk1.report).contains("\"status\":0")
+
+    let exp2 = sample_generation("demo.greet", "say_hello", "def say_hello(x: int) -> str", "Say hello!", [
+        bridge_core.File { path: "demo/__init__.py", bytes: std.bytes.of_str("def say_hello(x: int) -> str: ...\n") },
+    ])
+    exp2.artifact.files = []
+    let chk2 = check_output(out_dir, exp2, true) catch {
+        e => {
+            dbg("diff check failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert chk2.status == 1 && chk2.stale
+    let has_rename = for c in chk2.report.changes {
+        if c.origin == "demo.greet" && c.kind == "renamed" { break true }
+    } else { false }
+    let has_doc = for c in chk2.report.changes {
+        if c.origin == "demo.greet" && c.kind == "documentation" { break true }
+    } else { false }
+    assert has_rename && has_doc
+    let human = render_report_human(chk2.report)
+    assert human.contains("stale_output") && human.contains("renamed")
+
+    assert (try std.sys.write_text(std.path.join(out_dir, "demo/__init__.py"), "# tampered\n")) is .Ok(_)
+    let exp3 = sample_generation("demo.greet", "greet", "def greet(x: int) -> str", "Say hi", [
+        bridge_core.File { path: "demo/__init__.py", bytes: std.bytes.of_str("def greet(x: int) -> str: ...\n") },
+    ])
+    exp3.artifact.files = []
+    let chk3 = check_output(out_dir, exp3, false) catch {
+        e => {
+            dbg("tamper check failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert chk3.status == 1 && chk3.stale
+    assert chk3.report.diagnostics[0].code == "edited_file"
+
+    let err_rep = Report.failure("generate", "python", "demo",
+        bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "author_check", location: "demo.blood:1:1", message: "bad", fix: "fix it",
+        }))
+    assert err_rep.status == 2
+    assert render_report_json(err_rep).contains("\"status\":2")
+}
+
+test "parse_shown_type handles Blood frozen show inline attributes on structs and enums" {
+    let shown_struct = """
+namespace signup;
+
+@derive(shape.Schema)
+struct User {
+    @shape.Str(min_len: 2) name: str
+    @shape.Number(min: 18) @std.Json(omit_empty) age: u8
+}
+"""
+    let parsed = parse_shown_type("signup.User", shown_struct, []) catch {
+        e => {
+            dbg("parse_shown_type struct failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert parsed.value.origin == "signup.User"
+    assert parsed.value.fields.len() == 2
+    assert parsed.value.fields[0].name == "name" && parsed.value.fields[0].ty == "str"
+    assert parsed.value.fields[1].name == "age" && parsed.value.fields[1].ty == "u8"
+
+    let shown_enum = """
+namespace signup;
+
+enum Event {
+    @shape.Str(min_len: 1) Created { @shape.Str(min_len: 2) id: str }
+    Deleted
+}
+"""
+    let parsed_enum = parse_shown_type("signup.Event", shown_enum, []) catch {
+        e => {
+            dbg("parse_shown_type enum failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert parsed_enum.value.variants.len() == 2
+    assert parsed_enum.value.variants[0].name == "Created"
+    assert parsed_enum.value.variants[0].fields.len() == 1
+    assert parsed_enum.value.variants[0].fields[0].name == "id"
+    assert parsed_enum.value.variants[1].name == "Deleted"
+}

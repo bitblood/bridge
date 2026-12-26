@@ -1,0 +1,515 @@
+namespace bridge_build
+
+// ---------------------------------------------------------------------------
+// D04: Multi-host distribution rehearsal & inventory combiner tests
+// ---------------------------------------------------------------------------
+
+priv fn rehearsal_target(platform: str) -> Target {
+    if platform == PLATFORM_DARWIN_ARM64 {
+        return Target {
+            os: "darwin", arch: "arm64", cpu: "apple-m1", abi: "mach-o",
+            minimum_os: "15.0", runtime: "libSystem", minimum_runtime: "", backend: "Apple clang 16.0",
+        }
+    }
+    if platform == PLATFORM_LINUX_ARM64 {
+        return Target {
+            os: "linux", arch: "arm64", cpu: "armv8-a", abi: "elf",
+            minimum_os: "5.4", runtime: "glibc", minimum_runtime: "2.28", backend: "clang 18.0",
+        }
+    }
+    Target {
+        os: "linux", arch: "x86_64", cpu: "x86-64", abi: "elf",
+        minimum_os: "5.4", runtime: "glibc", minimum_runtime: "2.28", backend: "clang 18.0",
+    }
+}
+
+priv fn rehearsal_stage_python(root: str, label: str, target: Target, ver: str) -> StagedPackage
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let wheel = test_build_wheel("demo", ver, target, true)
+    let sdk_dir = std.path.join(root, "sdk-$label")
+    let stage_dir = std.path.join(root, "stage-$label")
+    let gen = test_stage_generation(target, ver, [wheel])
+    let _ = publish_output(sdk_dir, move gen)?
+    stage_package(PackageStageRequest {
+        sdk_dir,
+        stage_dir,
+        host_override: .Some(target.clone()),
+    })?
+}
+
+priv fn rehearsal_run_native_python_consumer(stage_dir: str, staged: StagedPackage, host: Target)
+        -> ConsumerVerification
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let wheel_path = std.path.join(stage_dir, staged.inventory.artifacts[0].relative_path)
+    let script = "import sys, zipfile; z = zipfile.ZipFile(sys.argv[1]); names = z.namelist(); assert any(n.endswith('.dylib') or n.endswith('.so') for n in names); assert any(n.endswith('/METADATA') for n in names); print(f'python {sys.version_info.major}.{sys.version_info.minor} ok ({len(names)} entries)')"
+    let env = test_consumer_env_without_blood([])
+    let out = test_run_with_env("python3", ["-c", script, wheel_path], stage_dir, env)?
+    let ok = out.status is .Code { code } && code == 0
+    let stdout = std.text.from_utf8_lossy(out.stdout).trim()
+    let summary = if ok && !stdout.is_empty() { stdout } else { "python3 wheel consumer check failed" }
+    ConsumerVerification {
+        target: "python",
+        platform: "${host.os}-${host.arch}",
+        host_os: host.os.clone(),
+        host_arch: host.arch.clone(),
+        runtime: "python3",
+        command: "python3 -c <verify-wheel>",
+        passed: ok,
+        summary,
+    }
+}
+
+priv fn rehearsal_run_native_node_consumer(work_dir: str, host: Target, ver: str)
+        -> (StagedPackage, ConsumerVerification)
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let platform = "${host.os}-${host.arch}"
+    let producer = std.path.join(work_dir, "node-producer")
+    let build_dir = std.path.join(producer, "build")
+    std.sys.Fs.make_dir_all(build_dir) catch {
+        std.sys.IoError { .. } => fail stage_io(build_dir, "Could not create node build dir")
+    }
+    let addon_bytes = test_compile_minimal_napi_addon(build_dir, host)?
+    let sdk_dir = std.path.join(producer, "node-sdk")
+    let gen = test_make_generation(
+        "node", .Static, host, ver,
+        test_node_rendered_files(ver, platform, ""),
+        [bridge_core.File { path: "native/$platform/addon.node", bytes: addon_bytes }],
+    )
+    let _ = publish_output(sdk_dir, move gen)?
+    let stage_dir = std.path.join(work_dir, "stage-node-$platform")
+    let staged = stage_package(PackageStageRequest {
+        sdk_dir,
+        stage_dir: stage_dir.clone(),
+        forbidden_paths: [producer.clone()],
+    })?
+
+    let consumer_dir = std.path.join(work_dir, "node-consumer")
+    let npm_cache = std.path.join(work_dir, "node-npm-cache")
+    std.sys.Fs.make_dir_all(consumer_dir) catch {
+        std.sys.IoError { .. } => fail stage_io(consumer_dir, "Could not create node consumer dir")
+    }
+    std.sys.Fs.make_dir_all(npm_cache) catch {
+        std.sys.IoError { .. } => fail stage_io(npm_cache, "Could not create npm cache dir")
+    }
+    std.sys.write_text(
+        std.path.join(consumer_dir, "package.json"),
+        "{\"name\":\"rehearsal-consumer\",\"private\":true,\"type\":\"module\"}\n",
+    ) catch {
+        std.sys.IoError { .. } => fail stage_io(consumer_dir, "Could not write consumer package.json")
+    }
+    let tgz_path = std.path.join(stage_dir, staged.inventory.artifacts[0].relative_path)
+    let env = test_consumer_env_without_blood([])
+    let install_res = test_run_with_env(
+        "npm",
+        ["install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund", "--cache", npm_cache, tgz_path],
+        consumer_dir,
+        env,
+    )?
+    let installed = install_res.status is .Code { code } && code == 0
+    let run_res = test_run_with_env(
+        "node",
+        ["--input-type=module", "-e", "import { greet } from 'demo'; console.log(greet());"],
+        consumer_dir,
+        env,
+    )?
+    let ran = installed && run_res.status is .Code { code } && code == 0
+    let greeting = std.text.from_utf8_lossy(run_res.stdout).trim()
+    let passed = ran && greeting == "hello-from-relocated-addon"
+    let verif = ConsumerVerification {
+        target: "node",
+        platform,
+        host_os: host.os.clone(),
+        host_arch: host.arch.clone(),
+        runtime: "node",
+        command: "npm install --offline <tgz> && node -e greet()",
+        passed,
+        summary: if passed { "offline node consumer returned $greeting" } else { "node consumer failed" },
+    }
+    (staged, verif)
+}
+
+priv fn make_consumer(target: str, t: Target, runtime: str, summary: str) -> ConsumerVerification {
+    ConsumerVerification {
+        target: target.clone(),
+        platform: "${t.os}-${t.arch}",
+        host_os: t.os.clone(),
+        host_arch: t.arch.clone(),
+        runtime: runtime.clone(),
+        command: "$runtime native-consumer-check",
+        passed: true,
+        summary: summary.clone(),
+    }
+}
+
+test "dist_rehearsal combines darwin-arm64, linux-arm64 and linux-x86_64 deterministically" {
+    provide { std.sys.Host } {
+        run_dist_rehearsal_full_matrix_test()
+    }
+}
+
+priv fn run_dist_rehearsal_full_matrix_test()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-rehearsal-full-") catch {
+        _ => { dbg("tempdir failed"); assert false; return }
+    }
+    defer { let _ = try tmp.close() }
+
+    let host = host_target(tmp.path()) catch {
+        e => { dbg("host_target failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let linux_arm = rehearsal_target(PLATFORM_LINUX_ARM64)
+    let linux_x64 = rehearsal_target(PLATFORM_LINUX_X86_64)
+
+    let staged_mac = rehearsal_stage_python(tmp.path(), "mac", host, "0.2.0") catch {
+        e => { dbg("stage mac failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let staged_arm = rehearsal_stage_python(tmp.path(), "linux-arm", linux_arm, "0.2.0") catch {
+        e => { dbg("stage linux-arm failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let staged_x64 = rehearsal_stage_python(tmp.path(), "linux-x64", linux_x64, "0.2.0") catch {
+        e => { dbg("stage linux-x64 failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+
+    // Native consumer check executed live on this host (darwin-arm64).
+    let mac_consumer = rehearsal_run_native_python_consumer(staged_mac.stage_dir, staged_mac, host) catch {
+        e => { dbg("native python consumer failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    assert mac_consumer.passed
+    let arm_consumer = make_consumer("python", linux_arm, "python3 (glibc 2.28)", "verified on linux-arm64")
+    let x64_consumer = make_consumer("python", linux_x64, "python3 (glibc 2.28)", "verified on linux-x86_64")
+
+    let sub_mac = HostSubmission { stage_dir: staged_mac.stage_dir.clone(), consumer: mac_consumer }
+    let sub_arm = HostSubmission { stage_dir: staged_arm.stage_dir.clone(), consumer: arm_consumer }
+    let sub_x64 = HostSubmission { stage_dir: staged_x64.stage_dir.clone(), consumer: x64_consumer }
+
+    let rep_a = rehearse_distribution(RehearsalRequest {
+        strict_platforms: true,
+        submissions: [sub_mac, sub_arm, sub_x64],
+    }) catch {
+        e => { dbg("rehearse A failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let rep_b = rehearse_distribution(RehearsalRequest {
+        strict_platforms: true,
+        submissions: [
+            HostSubmission { stage_dir: staged_x64.stage_dir.clone(), consumer: make_consumer("python", linux_x64, "python3 (glibc 2.28)", "verified on linux-x86_64") },
+            HostSubmission { stage_dir: staged_mac.stage_dir.clone(), consumer: rep_a.entries[0].consumer.clone() },
+            HostSubmission { stage_dir: staged_arm.stage_dir.clone(), consumer: make_consumer("python", linux_arm, "python3 (glibc 2.28)", "verified on linux-arm64") },
+        ],
+    }) catch {
+        e => { dbg("rehearse B failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+
+    assert rep_a == rep_b
+    assert rep_a.dry_run
+    assert !rep_a.publish_performed
+    assert rep_a.complete
+    assert rep_a.package == "demo"
+    assert rep_a.version == "0.2.0"
+    assert rep_a.entries.len() == 3
+    assert rep_a.unverified_platforms.is_empty()
+    assert rep_a.platform_matrix.len() == 3
+
+    let json_a = render_distribution_report_json(rep_a)
+    let json_b = render_distribution_report_json(rep_b)
+    assert json_a == json_b
+    let parsed = parse_distribution_report_json(json_a) catch {
+        e => { dbg("parse report json failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    assert parsed == rep_a
+
+    let human_a = render_distribution_report_human(rep_a)
+    let human_b = render_distribution_report_human(rep_b)
+    assert human_a == human_b
+    assert human_a.contains("publish_performed: false")
+    assert human_a.contains("[verified] python/darwin-arm64")
+    assert human_a.contains("[verified] python/linux-arm64")
+    assert human_a.contains("[verified] python/linux-x86_64")
+    assert human_a.contains("Dry-run only: no registry upload or publish action was performed.")
+
+    // Writing the dry-run report leaves staged directories completely untouched.
+    let report_dir = std.path.join(tmp.path(), "dry-run-out")
+    let written = write_distribution_report(report_dir, rep_a) catch {
+        e => { dbg("write report failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let disk_json = std.sys.Fs.read_text(written) catch {
+        _ => { dbg("read written report failed"); assert false; return }
+    }
+    assert disk_json == json_a
+    assert (try verify_staged_package(staged_mac.stage_dir)) is .Ok(_)
+}
+
+test "dist_rehearsal marks missing platforms unverified in dry-run and rejects them in strict mode" {
+    provide { std.sys.Host } {
+        run_dist_rehearsal_missing_platforms_test()
+    }
+}
+
+priv fn run_dist_rehearsal_missing_platforms_test()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-rehearsal-missing-") catch {
+        _ => { dbg("tempdir failed"); assert false; return }
+    }
+    defer { let _ = try tmp.close() }
+
+    let host = host_target(tmp.path()) catch {
+        e => { dbg("host_target failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let (staged_node, node_consumer) = rehearsal_run_native_node_consumer(tmp.path(), host, "0.2.0") catch {
+        e => { dbg("native node consumer failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    assert node_consumer.passed
+
+    // 1. Dry-run mode succeeds and explicitly lists unprovided Linux platforms as unverified.
+    let dry_report = rehearse_distribution(RehearsalRequest {
+        strict_platforms: false,
+        submissions: [HostSubmission {
+            stage_dir: staged_node.stage_dir.clone(),
+            consumer: node_consumer.clone(),
+        }],
+    }) catch {
+        e => { dbg("dry-run missing platforms failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    assert dry_report.dry_run
+    assert !dry_report.publish_performed
+    assert !dry_report.complete
+    assert dry_report.entries.len() == 1
+    assert dry_report.entries[0].platform == "${host.os}-${host.arch}"
+    assert dry_report.unverified_platforms.len() == 2
+    assert dry_report.unverified_platforms[0].platform == PLATFORM_LINUX_ARM64
+    assert dry_report.unverified_platforms[0].status == "unverified"
+    assert dry_report.unverified_platforms[1].platform == PLATFORM_LINUX_X86_64
+    assert dry_report.unverified_platforms[1].status == "unverified"
+
+    let human = render_distribution_report_human(dry_report)
+    assert human.contains("[verified] node/darwin-arm64")
+    assert human.contains("[unverified] node/linux-arm64")
+    assert human.contains("[unverified] node/linux-x86_64")
+    assert human.contains("2 unverified platform slot(s)")
+
+    // 2. Strict mode rejects the exact same partial submission with missing_platform.
+    match (try rehearse_distribution(RehearsalRequest {
+        strict_platforms: true,
+        submissions: [HostSubmission {
+            stage_dir: staged_node.stage_dir,
+            consumer: node_consumer,
+        }],
+    })) {
+        .Err(p) => {
+            assert p.diagnostics[0].code == "missing_platform"
+            assert p.diagnostics[0].message.contains("node/linux-arm64")
+            assert p.diagnostics[0].message.contains("node/linux-x86_64")
+        }
+        .Ok(_) => { dbg("expected missing_platform rejection in strict mode"); assert false }
+    }
+}
+
+test "dist_rehearsal rejects duplicates, version mismatches, consumer failures and tampered artifacts" {
+    provide { std.sys.Host } {
+        run_dist_rehearsal_rejections_test()
+    }
+}
+
+priv fn run_dist_rehearsal_rejections_test()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-rehearsal-reject-") catch {
+        _ => { dbg("tempdir failed"); assert false; return }
+    }
+    defer { let _ = try tmp.close() }
+
+    let mac = rehearsal_target(PLATFORM_DARWIN_ARM64)
+    let linux_arm = rehearsal_target(PLATFORM_LINUX_ARM64)
+    let staged_mac = rehearsal_stage_python(tmp.path(), "mac-v020", mac, "0.2.0") catch {
+        e => { dbg("stage mac failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let staged_mac_dup = rehearsal_stage_python(tmp.path(), "mac-dup", mac, "0.2.0") catch {
+        e => { dbg("stage mac dup failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let staged_arm_v030 = rehearsal_stage_python(tmp.path(), "arm-v030", linux_arm, "0.3.0") catch {
+        e => { dbg("stage arm v030 failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+
+    let ok_mac = make_consumer("python", mac, "python3", "ok on darwin-arm64")
+    let ok_arm = make_consumer("python", linux_arm, "python3", "ok on linux-arm64")
+
+    // 1. Duplicate target identity (python, darwin-arm64).
+    match (try rehearse_distribution(RehearsalRequest {
+        submissions: [
+            HostSubmission { stage_dir: staged_mac.stage_dir.clone(), consumer: ok_mac.clone() },
+            HostSubmission { stage_dir: staged_mac_dup.stage_dir.clone(), consumer: ok_mac.clone() },
+        ],
+    })) {
+        .Err(p) => assert p.diagnostics[0].code == "duplicate_target_identity"
+        .Ok(_) => { dbg("expected duplicate_target_identity rejection"); assert false }
+    }
+
+    // 2. Mismatched package versions across inventories (0.2.0 vs 0.3.0).
+    match (try rehearse_distribution(RehearsalRequest {
+        submissions: [
+            HostSubmission { stage_dir: staged_mac.stage_dir.clone(), consumer: ok_mac.clone() },
+            HostSubmission { stage_dir: staged_arm_v030.stage_dir.clone(), consumer: ok_arm.clone() },
+        ],
+    })) {
+        .Err(p) => assert p.diagnostics[0].code == "version_mismatch"
+        .Ok(_) => { dbg("expected version_mismatch rejection"); assert false }
+    }
+
+    // 3. Mismatched expected package name.
+    match (try rehearse_distribution(RehearsalRequest {
+        package: "other_pkg",
+        submissions: [HostSubmission { stage_dir: staged_mac.stage_dir.clone(), consumer: ok_mac.clone() }],
+    })) {
+        .Err(p) => assert p.diagnostics[0].code == "package_mismatch"
+        .Ok(_) => { dbg("expected package_mismatch rejection"); assert false }
+    }
+
+    // 4. Failed consumer verification record.
+    let failed_mac = ConsumerVerification {
+        target: "python",
+        platform: PLATFORM_DARWIN_ARM64,
+        host_os: "darwin",
+        host_arch: "arm64",
+        runtime: "python3",
+        command: "pytest",
+        passed: false,
+        summary: "import failed",
+    }
+    match (try rehearse_distribution(RehearsalRequest {
+        submissions: [HostSubmission { stage_dir: staged_mac.stage_dir.clone(), consumer: failed_mac }],
+    })) {
+        .Err(p) => assert p.diagnostics[0].code == "consumer_verification_failed"
+        .Ok(_) => { dbg("expected consumer_verification_failed rejection"); assert false }
+    }
+
+    // 5. Consumer verification platform disagrees with staged inventory.
+    match (try rehearse_distribution(RehearsalRequest {
+        submissions: [HostSubmission { stage_dir: staged_mac.stage_dir.clone(), consumer: ok_arm }],
+    })) {
+        .Err(p) => assert p.diagnostics[0].code == "consumer_mismatch"
+        .Ok(_) => { dbg("expected consumer_mismatch rejection"); assert false }
+    }
+
+    // 6. Tampered staged artifact on disk is caught via verify_staged_package.
+    let art_path = std.path.join(staged_mac_dup.stage_dir, staged_mac_dup.inventory.artifacts[0].relative_path)
+    assert (try std.sys.write_text(art_path, "TAMPERED_BYTES")) is .Ok(_)
+    match (try rehearse_distribution(RehearsalRequest {
+        submissions: [HostSubmission { stage_dir: staged_mac_dup.stage_dir, consumer: ok_mac }],
+    })) {
+        .Err(p) => assert p.diagnostics[0].code == "checksum_mismatch"
+        .Ok(_) => { dbg("expected checksum_mismatch rejection"); assert false }
+    }
+}
+
+test "dist_rehearsal tracks per-target unverified platforms across python and node" {
+    provide { std.sys.Host } {
+        run_dist_rehearsal_multi_target_test()
+    }
+}
+
+priv fn run_dist_rehearsal_multi_target_test()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-rehearsal-multi-") catch {
+        _ => { dbg("tempdir failed"); assert false; return }
+    }
+    defer { let _ = try tmp.close() }
+
+    let host = host_target(tmp.path()) catch {
+        e => { dbg("host_target failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let linux_arm = rehearsal_target(PLATFORM_LINUX_ARM64)
+    let linux_x64 = rehearsal_target(PLATFORM_LINUX_X86_64)
+
+    let py_mac = rehearsal_stage_python(tmp.path(), "py-mac", host, "0.2.0") catch {
+        e => { dbg("stage py-mac failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let py_arm = rehearsal_stage_python(tmp.path(), "py-arm", linux_arm, "0.2.0") catch {
+        e => { dbg("stage py-arm failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let py_x64 = rehearsal_stage_python(tmp.path(), "py-x64", linux_x64, "0.2.0") catch {
+        e => { dbg("stage py-x64 failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let (node_mac, node_consumer) = rehearsal_run_native_node_consumer(tmp.path(), host, "0.2.0") catch {
+        e => { dbg("native node consumer failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let py_mac_consumer = rehearsal_run_native_python_consumer(py_mac.stage_dir, py_mac, host) catch {
+        e => { dbg("native py consumer failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+
+    let report = rehearse_distribution(RehearsalRequest {
+        strict_platforms: false,
+        submissions: [
+            HostSubmission { stage_dir: py_mac.stage_dir, consumer: py_mac_consumer },
+            HostSubmission { stage_dir: py_arm.stage_dir, consumer: make_consumer("python", linux_arm, "python3", "ok arm64") },
+            HostSubmission { stage_dir: py_x64.stage_dir, consumer: make_consumer("python", linux_x64, "python3", "ok x86_64") },
+            HostSubmission { stage_dir: node_mac.stage_dir, consumer: node_consumer },
+        ],
+    }) catch {
+        e => { dbg("multi-target rehearsal failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+
+    assert report.dry_run
+    assert !report.publish_performed
+    assert !report.complete
+    assert report.targets == ["node", "python"]
+    assert report.entries.len() == 4
+    assert report.platform_matrix.len() == 6
+    assert report.unverified_platforms.len() == 2
+    assert report.unverified_platforms[0].target == "node"
+    assert report.unverified_platforms[0].platform == PLATFORM_LINUX_ARM64
+    assert report.unverified_platforms[1].target == "node"
+    assert report.unverified_platforms[1].platform == PLATFORM_LINUX_X86_64
+}
+
+test "dist_rehearsal rejects mismatched per-target API hashes and unsafe report_dir" {
+    provide { std.sys.Host } {
+        run_dist_rehearsal_api_and_report_dir_tests()
+    }
+}
+
+priv fn run_dist_rehearsal_api_and_report_dir_tests()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-rehearsal-api-") catch {
+        _ => { dbg("tempdir failed"); assert false; return }
+    }
+    defer { let _ = try tmp.close() }
+
+    let mac = rehearsal_target(PLATFORM_DARWIN_ARM64)
+    let arm = rehearsal_target(PLATFORM_LINUX_ARM64)
+    let staged_mac = rehearsal_stage_python(tmp.path(), "api-mac", mac, "0.2.0") catch {
+        _ => { assert false; return }
+    }
+    let staged_arm = rehearsal_stage_python(tmp.path(), "api-arm", arm, "0.2.0") catch {
+        _ => { assert false; return }
+    }
+
+    // Rewrite arm inventory with a different API hash (keeping version and checksums valid).
+    let altered = staged_arm.inventory.clone()
+    altered.identity.api = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    assert (try std.sys.write_text(
+        staged_arm.inventory_path,
+        render_package_inventory_json(altered),
+    )) is .Ok(_)
+
+    match (try rehearse_distribution(RehearsalRequest {
+        submissions: [
+            HostSubmission { stage_dir: staged_mac.stage_dir.clone(), consumer: make_consumer("python", mac, "python3", "ok mac") },
+            HostSubmission { stage_dir: staged_arm.stage_dir.clone(), consumer: make_consumer("python", arm, "python3", "ok arm") },
+        ],
+    })) {
+        .Err(p) => assert p.diagnostics[0].code == "api_mismatch"
+        .Ok(_) => { dbg("expected api_mismatch rejection"); assert false }
+    }
+
+    // Validate unsafe report_dir paths are rejected.
+    let rep = rehearse_distribution(RehearsalRequest {
+        submissions: [
+            HostSubmission { stage_dir: staged_mac.stage_dir, consumer: make_consumer("python", mac, "python3", "ok mac") },
+        ],
+    }) catch { _ => { assert false; return } }
+
+    for bad_dir in ["", "../escape", "sub/../escape", "bad\\dir", "bad\0dir"] {
+        match (try write_distribution_report(bad_dir, rep)) {
+            .Err(p) => assert p.diagnostics[0].code == "unsafe_report_dir"
+            .Ok(_) => { dbg("expected unsafe_report_dir for '$bad_dir'"); assert false }
+        }
+    }
+}

@@ -1,0 +1,672 @@
+namespace bridge_build
+
+/// Per-target configuration parsed from `[targets.<lang>]` or legacy `[<lang>]` in `bridge.toml`.
+@derive(std.Json, std.Eq)
+pub struct TargetConfig {
+    pub target: bridge_core.TargetId
+    pub configured: bool = false
+    pub location: str = "bridge.toml"
+    pub common: bridge_core.CommonSettings = bridge_core.CommonSettings {}
+    pub module_path: str = ""
+    pub errors: bridge_core.ErrorStyle = .Throw
+    pub initialisms: Vec<str> = []
+    pub out_dir: str = ""
+}
+
+/// Unified `bridge.toml` configuration model.
+pub struct Config {
+    pub exports: Vec<str> = []
+    pub plain_enums: Vec<str> = []
+    pub arrow: bool = false
+    pub targets: Vec<TargetConfig> = []
+}
+
+pub fn Config.empty() -> Config {
+    let targets: Vec<TargetConfig> = [
+        TargetConfig { target: .Python },
+        TargetConfig { target: .Node },
+        TargetConfig { target: .Go },
+    ]
+    Config { targets }
+}
+
+pub fn Config.target_config(c: Config, id: bridge_core.TargetId) -> TargetConfig {
+    for tc in c.targets {
+        if tc.target == id { return tc.clone() }
+    }
+    TargetConfig { target: id }
+}
+
+pub fn Config.has_target(c: Config, id: bridge_core.TargetId) -> bool {
+    for tc in c.targets {
+        if tc.target == id { return tc.configured }
+    }
+    false
+}
+
+pub fn Config.configured_targets(c: Config) -> Vec<bridge_core.TargetId> {
+    let out: Vec<bridge_core.TargetId> = []
+    for tc in c.targets {
+        if tc.configured { out.push(tc.target) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// bridge.toml parsing & validation
+// ---------------------------------------------------------------------------
+
+/// Parse `bridge.toml` into a validated `Config`. Supports concise `targets = [...]`,
+/// `[targets.<lang>]`, and legacy `[python]`/`[typescript]`/`[node]`/`[go]` sections,
+/// rejecting duplicates and conflicting forms.
+pub fn parse_config(text: str) -> Config fails { bridge_core.Problem } {
+    if text.trim().is_empty() { return Config.empty() }
+    let doc = parse_toml_named("bridge.toml", text)?
+    let cfg = Config.empty()
+    let seen_targets: Vec<bridge_core.TargetId> = []
+    let deferred_tables: Vec<(bridge_core.TargetId, TomlTable)> = []
+    let has_target_list = false
+    let has_target_table = false
+    for entry in doc.root.entries {
+        let loc = entry.span.format("bridge.toml")
+        match entry.key {
+            "exports" => cfg.exports = expect_str_list(entry.value, loc, "exports")?
+            "plain_enums" => cfg.plain_enums = expect_str_list(entry.value, loc, "plain_enums")?
+            "arrow" => cfg.arrow = expect_bool(entry.value, loc, "arrow")?
+            "targets" => match entry.value {
+                .Table { table } => {
+                    has_target_table = true
+                    collect_targets_table(table, mut seen_targets, mut deferred_tables)?
+                }
+                .Array { .. } => {
+                    if has_target_table {
+                        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                            code: "conflicting_targets", location: loc.clone(),
+                            message: "Cannot combine concise 'targets = [...]' with target table sections in bridge.toml.",
+                            fix: "Use either targets = [...] or [targets.<lang>] tables, not both.",
+                        })
+                    }
+                    has_target_list = true
+                    collect_targets_list(entry.value, entry.span, loc, mut seen_targets, mut deferred_tables)?
+                }
+                _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                    code: "invalid_setting", location: loc.clone(),
+                    message: "Expected an array of target names or [targets.<lang>] tables for 'targets'.",
+                    fix: "Use targets = [\"python\", \"node\", \"go\"] or [targets.<lang>] sections.",
+                })
+            }
+            "python" | "node" | "typescript" | "go" => {
+                if has_target_list {
+                    fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                        code: "conflicting_targets", location: loc.clone(),
+                        message: "Cannot combine concise 'targets = [...]' with '[${entry.key}]' table in bridge.toml.",
+                        fix: "Use either targets = [...] or [targets.<lang>] tables, not both.",
+                    })
+                }
+                has_target_table = true
+                let tid = parse_target_section_name(entry.key, loc)?
+                let sub = expect_table(entry.value, loc, entry.key)?
+                register_target_table(tid, move sub, loc, mut seen_targets, mut deferred_tables)?
+            }
+            _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "unknown_setting", location: loc.clone(),
+                message: "Unknown top-level setting '${entry.key}' in bridge.toml.",
+                fix: "Use exports, plain_enums, arrow, targets = [...], or [targets.python|node|go].",
+            })
+        }
+    }
+    for pair in deferred_tables {
+        let parsed = parse_target_table(pair.0, pair.1, cfg.arrow)?
+        set_target_config(mut cfg, move parsed)
+    }
+    if cfg.arrow {
+        for tc in mut cfg.targets {
+            if !tc.configured { tc.common.arrow = true }
+        }
+    }
+    cfg
+}
+
+priv fn set_target_config(mut cfg: Config, move tc: TargetConfig) {
+    for i in 0..cfg.targets.len() {
+        if cfg.targets[i].target == tc.target {
+            cfg.targets[i] = tc
+            return
+        }
+    }
+    cfg.targets.push(move tc)
+}
+
+priv fn resolve_target_name(name: str) -> Option<bridge_core.TargetId> {
+    match name {
+        "python" => .Some(.Python)
+        "node" | "typescript" => .Some(.Node)
+        "go" => .Some(.Go)
+        _ => .None
+    }
+}
+
+priv fn parse_target_section_name(name: str, loc: str) -> bridge_core.TargetId fails { bridge_core.Problem } {
+    let .Some(tid) = resolve_target_name(name) else {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "unknown_target", location: loc.clone(),
+            message: "Unknown target section '$name'.",
+            fix: "Supported targets are python, node (or typescript), and go.",
+        })
+    }
+    tid
+}
+
+priv fn collect_targets_list(value: TomlValue, span: TomlSpan, loc: str,
+        mut seen: Vec<bridge_core.TargetId>,
+        mut out: Vec<(bridge_core.TargetId, TomlTable)>) fails { bridge_core.Problem } {
+    let names = expect_str_list(value, loc, "targets")?
+    for name in names {
+        let .Some(tid) = resolve_target_name(name) else {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "unknown_target", location: loc.clone(),
+                message: "Unknown target '$name' in 'targets'.",
+                fix: "Supported targets are python, node (or typescript), and go.",
+            })
+        }
+        register_target_table(tid, TomlTable { span }, loc, mut seen, mut out)?
+    }
+}
+
+priv fn register_target_table(tid: bridge_core.TargetId, move table: TomlTable, loc: str,
+        mut seen: Vec<bridge_core.TargetId>,
+        mut out: Vec<(bridge_core.TargetId, TomlTable)>) fails { bridge_core.Problem } {
+    if seen.contains(tid) {
+        let name = bridge_core.TargetId.as_str(tid)
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "duplicate_target", location: loc.clone(),
+            message: "Target '$name' is configured more than once in bridge.toml.",
+            fix: "Keep only one section for '$name' (prefer [targets.$name]).",
+        })
+    }
+    seen.push(tid)
+    out.push((tid, move table))
+}
+
+priv fn collect_targets_table(sub: TomlTable, mut seen: Vec<bridge_core.TargetId>,
+        mut out: Vec<(bridge_core.TargetId, TomlTable)>) fails { bridge_core.Problem } {
+    for entry in sub.entries {
+        let loc = entry.span.format("bridge.toml")
+        let tid = parse_target_section_name(entry.key, loc)?
+        let tbl = expect_table(entry.value, loc, entry.key)?
+        register_target_table(tid, move tbl, loc, mut seen, mut out)?
+    }
+}
+
+priv fn parse_target_table(tid: bridge_core.TargetId, tbl: TomlTable, global_arrow: bool)
+        -> TargetConfig fails { bridge_core.Problem } {
+    let tc = TargetConfig {
+        target: tid,
+        configured: true,
+        location: tbl.span.format("bridge.toml"),
+        common: bridge_core.CommonSettings { arrow: global_arrow },
+    }
+    for entry in tbl.entries {
+        let loc = entry.span.format("bridge.toml")
+        apply_target_setting(mut tc, entry.key, entry.value, loc)?
+    }
+    tc
+}
+
+priv fn apply_target_setting(mut tc: TargetConfig, key: str, value: TomlValue, loc: str)
+        fails { bridge_core.Problem } {
+    match key {
+        "package" => tc.common.package_name = expect_non_empty_str(value, loc, "package")?
+        "module" => tc.module_path = expect_non_empty_str(value, loc, "module")?
+        "models" => tc.common.models = parse_model_style(expect_str(value, loc, "models")?, loc)?
+        "types" => tc.common.types = parse_type_style(expect_str(value, loc, "types")?, loc)?
+        "errors" => tc.errors = parse_error_style(expect_str(value, loc, "errors")?, loc)?
+        "formatter" => tc.common.formatter = parse_formatter_mode(expect_str(value, loc, "formatter")?, loc)?
+        "renames" => tc.common.renames = parse_renames(value, loc)?
+        "exclude" => tc.common.exclude = expect_str_list(value, loc, "exclude")?
+        "initialisms" => tc.initialisms = expect_str_list(value, loc, "initialisms")?
+        "arrow" => tc.common.arrow = expect_bool(value, loc, "arrow")?
+        "out" => tc.out_dir = expect_non_empty_str(value, loc, "out")?
+        _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "unknown_setting", location: loc.clone(),
+            message: "Unknown setting '$key' in target '${bridge_core.TargetId.as_str(tc.target)}'.",
+            fix: "Use package, module, models, types, errors, formatter, renames, exclude, initialisms, arrow, or out.",
+        })
+    }
+}
+
+priv fn parse_model_style(raw: str, loc: str) -> bridge_core.ModelStyle fails { bridge_core.Problem } {
+    match raw {
+        "native" | "dataclass" | "plain" | "struct" | "types" => .Native
+        "validated" | "pydantic" | "zod" | "validate" => .Validated
+        _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_setting", location: loc.clone(),
+            message: "Unsupported models style '$raw'.",
+            fix: "Use \"native\" (or \"dataclass\"/\"types\"/\"struct\") or \"validated\" (or \"pydantic\"/\"zod\"/\"validate\").",
+        })
+    }
+}
+
+priv fn parse_type_style(raw: str, loc: str) -> bridge_core.TypeStyle fails { bridge_core.Problem } {
+    match raw {
+        "native" => .Native
+        "exact" => .Exact
+        _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_setting", location: loc.clone(),
+            message: "Unsupported types style '$raw'.",
+            fix: "Use \"native\" or \"exact\".",
+        })
+    }
+}
+
+priv fn parse_error_style(raw: str, loc: str) -> bridge_core.ErrorStyle fails { bridge_core.Problem } {
+    match raw {
+        "throw" | "exception" => .Throw
+        "result" => .Result
+        _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_setting", location: loc.clone(),
+            message: "Unsupported errors style '$raw'.",
+            fix: "Use \"throw\" or \"result\".",
+        })
+    }
+}
+
+priv fn parse_formatter_mode(raw: str, loc: str) -> bridge_core.FormatterMode fails { bridge_core.Problem } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_setting", location: loc.clone(),
+            message: "Formatter setting cannot be empty.",
+            fix: "Use \"auto\", \"none\", or a formatter command name.",
+        })
+    }
+    match trimmed {
+        "auto" => .Auto
+        "none" => .None
+        _ => .Explicit { tool: trimmed }
+    }
+}
+
+priv fn parse_renames(value: TomlValue, loc: str) -> Vec<bridge_core.Rename> fails { bridge_core.Problem } {
+    let tbl = expect_table(value, loc, "renames")?
+    let out: Vec<bridge_core.Rename> = []
+    for entry in tbl.entries {
+        let eloc = entry.span.format("bridge.toml")
+        let spelling = expect_non_empty_str(entry.value, eloc, entry.key)?
+        out.push(bridge_core.Rename {
+            origin: entry.key.clone(),
+            name: spelling,
+            location: eloc,
+        })
+    }
+    out
+}
+
+priv fn expect_str(value: TomlValue, loc: str, key: str) -> str fails { bridge_core.Problem } {
+    let .Str { value: s } = value else {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_setting", location: loc.clone(),
+            message: "Expected a string for '$key'.",
+            fix: "Quote the value for '$key' in bridge.toml.",
+        })
+    }
+    s.clone()
+}
+
+priv fn expect_non_empty_str(value: TomlValue, loc: str, key: str) -> str fails { bridge_core.Problem } {
+    let s = expect_str(value, loc, key)?
+    if s.trim().is_empty() {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_setting", location: loc.clone(),
+            message: "Setting '$key' cannot be empty.",
+            fix: "Provide a non-empty string value for '$key'.",
+        })
+    }
+    s
+}
+
+priv fn expect_bool(value: TomlValue, loc: str, key: str) -> bool fails { bridge_core.Problem } {
+    let .Bool { value: b } = value else {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_setting", location: loc.clone(),
+            message: "Expected a boolean for '$key'.",
+            fix: "Use true or false for '$key' in bridge.toml.",
+        })
+    }
+    b
+}
+
+priv fn expect_table(value: TomlValue, loc: str, key: str) -> TomlTable fails { bridge_core.Problem } {
+    let .Table { table } = value else {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "settings_table", location: loc.clone(),
+            message: "Expected a table for '$key'.",
+            fix: "Use a [$key] section or inline table { ... }.",
+        })
+    }
+    table.clone()
+}
+
+priv fn expect_str_list(value: TomlValue, loc: str, key: str) -> Vec<str> fails { bridge_core.Problem } {
+    let .Array { items } = value else {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_setting", location: loc.clone(),
+            message: "Expected an array of strings for '$key'.",
+            fix: "Write $key = [\"...\"].",
+        })
+    }
+    let out: Vec<str> = []
+    for item in items {
+        let .Str { value: s } = item else {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "invalid_setting", location: loc.clone(),
+                message: "Every item in '$key' must be a string.",
+                fix: "Quote every element in $key = [\"...\"].",
+            })
+        }
+        if s.trim().is_empty() {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "invalid_setting", location: loc.clone(),
+                message: "Empty string is not allowed in '$key'.",
+                fix: "Remove empty entries from '$key'.",
+            })
+        }
+        out.push(s.clone())
+    }
+    out
+}
+
+/// Apply a target's exclusions to `d` and verify that every rename targets an
+/// existing origin in the selected `Description`.
+pub fn validate_target_config(config: TargetConfig, d: bridge_core.Description)
+        -> bridge_core.Description fails { bridge_core.Problem } {
+    let selected = bridge_core.select(d, bridge_core.Selection { exclude: config.common.exclude.clone() })?
+    for r in config.common.renames {
+        if !bridge_core.origin_exists_in_selected(selected, r.origin) {
+            let loc = if r.location.is_empty() { config.location.clone() } else { r.location.clone() }
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "invalid_rename", location: loc.clone(),
+                message: "Rename target '${r.origin}' does not exist in the selected API.",
+                fix: "Use a qualified origin from the selected API or remove the stale rename.",
+            })
+        }
+    }
+    selected
+}
+
+// ---------------------------------------------------------------------------
+// Unified CLI argument parser
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Json)
+pub enum CliAction {
+    Generate
+    Preview
+    Check
+    Test
+    Docs
+    Package
+    Dist
+    Targets
+    Init
+    Doctor
+    Help
+    Version
+}
+
+pub fn CliAction.as_str(a: CliAction) -> str {
+    match a {
+        .Generate => "generate"
+        .Preview => "preview"
+        .Check => "check"
+        .Test => "test"
+        .Docs => "docs"
+        .Package => "package"
+        .Dist => "dist"
+        .Targets => "targets"
+        .Init => "init"
+        .Doctor => "doctor"
+        .Help => "help"
+        .Version => "version"
+    }
+}
+
+/// Parsed CLI invocation for `bridge`.
+pub struct CliRequest {
+    pub action: CliAction
+    pub targets: Vec<bridge_core.TargetId> = []
+    pub package: Option<str> = .None
+    pub out_dir: Option<str> = .None
+    pub sdk_dir: Option<str> = .None
+    pub stage_dir: Option<str> = .None
+    pub strict_platforms: bool = false
+    pub cases_file: Option<str> = .None
+    pub explain: Option<str> = .None
+    pub api_diff: bool = false
+    pub json: bool = false
+    pub verbose: bool = false
+    pub project_dir: str
+    pub executable: str = "bridge"
+}
+
+priv struct CliState {
+    action: Option<CliAction> = .None
+    targets: Vec<bridge_core.TargetId> = []
+    package: Option<str> = .None
+    out_dir: Option<str> = .None
+    sdk_dir: Option<str> = .None
+    sdk_dir_at: u64 = 0
+    stage_dir: Option<str> = .None
+    stage_dir_at: u64 = 0
+    strict_platforms_at: u64 = 0
+    cases_file: Option<str> = .None
+    cases_at: u64 = 0
+    explain: Option<str> = .None
+    explain_at: u64 = 0
+    api_diff_at: u64 = 0
+    json: bool = false
+    verbose: bool = false
+}
+
+/// Parse CLI arguments following the executable name without touching disk.
+pub fn parse_cli(args: Vec<str>, project_dir: str) -> CliRequest fails { bridge_core.Problem } {
+    if args.is_empty() || args.contains("--help") || args.contains("-h") {
+        return CliRequest {
+            action: .Help,
+            json: args.contains("--json"),
+            verbose: args.contains("--verbose") || args.contains("-v"),
+            project_dir: project_dir.clone(),
+        }
+    }
+    if args.contains("--version") || args.contains("-V") {
+        return CliRequest {
+            action: .Version,
+            json: args.contains("--json"),
+            project_dir: project_dir.clone(),
+        }
+    }
+    let st = CliState {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        parse_cli_arg(args, arg, mut i, mut st)?
+    }
+    let .Some(action) = st.action else {
+        fail cli_err("missing_command", 1, "A command is required.",
+            "Use generate, preview, check, test, docs, package, dist, targets, init, doctor, --help, or --version.")
+    }
+    validate_cli_action_flags(action, st)?
+    CliRequest {
+        action,
+        targets: st.targets,
+        package: st.package,
+        out_dir: st.out_dir,
+        sdk_dir: st.sdk_dir,
+        stage_dir: st.stage_dir,
+        strict_platforms: st.strict_platforms_at != 0,
+        cases_file: st.cases_file,
+        explain: st.explain,
+        api_diff: st.api_diff_at != 0,
+        json: st.json,
+        verbose: st.verbose,
+        project_dir: project_dir.clone(),
+    }
+}
+
+priv fn validate_cli_action_flags(action: CliAction, st: CliState) fails { bridge_core.Problem } {
+    if st.api_diff_at != 0 && !(action is .Check) {
+        fail cli_err("api_diff_command", st.api_diff_at,
+            "Only check compares API changes.", "Use bridge check --api-diff.")
+    }
+    if st.explain_at != 0 && !(action is .Preview) {
+        fail cli_err("explain_command", st.explain_at,
+            "Only preview explains an operation.", "Use bridge preview --explain <origin>.")
+    }
+    if st.cases_at != 0 && !(action is .Test) {
+        fail cli_err("cases_command", st.cases_at,
+            "Only test accepts a cases file.", "Use bridge test --cases <file>.")
+    }
+    if st.sdk_dir_at != 0 && !(action is .Package) {
+        fail cli_err("sdk_dir_command", st.sdk_dir_at,
+            "Only package accepts --sdk-dir.", "Use bridge package --sdk-dir <dir>.")
+    }
+    if st.stage_dir_at != 0 && !(action is .Dist) {
+        fail cli_err("stage_dir_command", st.stage_dir_at,
+            "Only dist accepts --stage-dir.", "Use bridge dist --stage-dir <dir>.")
+    }
+    if st.strict_platforms_at != 0 && !(action is .Dist) {
+        fail cli_err("strict_platforms_command", st.strict_platforms_at,
+            "Only dist accepts --strict-platforms.", "Use bridge dist --strict-platforms.")
+    }
+}
+
+priv fn parse_cli_arg(args: Vec<str>, arg: str, mut i: u64, mut st: CliState) fails { bridge_core.Problem } {
+    match arg {
+        "--target" | "-t" => {
+            let val = cli_option_value(args, i, "--target")?
+            i += 1
+            add_cli_targets(val, i, mut st.targets)?
+        }
+        "--package" | "-p" => {
+            if st.package.is_some() { fail cli_repeated(i) }
+            st.package = .Some(cli_option_value(args, i, "--package")?)
+            i += 1
+        }
+        "--out" | "-o" => {
+            if st.out_dir.is_some() { fail cli_repeated(i) }
+            st.out_dir = .Some(cli_option_value(args, i, "--out")?)
+            i += 1
+        }
+        "--sdk-dir" => {
+            if st.sdk_dir.is_some() { fail cli_repeated(i) }
+            st.sdk_dir_at = i
+            st.sdk_dir = .Some(cli_option_value(args, i, "--sdk-dir")?)
+            i += 1
+        }
+        "--stage-dir" => {
+            if st.stage_dir.is_some() { fail cli_repeated(i) }
+            st.stage_dir_at = i
+            st.stage_dir = .Some(cli_option_value(args, i, "--stage-dir")?)
+            i += 1
+        }
+        "--strict-platforms" => {
+            if st.strict_platforms_at != 0 { fail cli_repeated(i) }
+            st.strict_platforms_at = i
+        }
+        "--cases" => {
+            if st.cases_file.is_some() { fail cli_repeated(i) }
+            st.cases_at = i
+            st.cases_file = .Some(cli_option_value(args, i, "--cases")?)
+            i += 1
+        }
+        "--explain" | "--op" => {
+            if st.explain.is_some() { fail cli_repeated(i) }
+            st.explain_at = i
+            st.explain = .Some(cli_option_value(args, i, arg)?)
+            i += 1
+        }
+        "--json" => {
+            if st.json { fail cli_repeated(i) }
+            st.json = true
+        }
+        "--verbose" | "-v" => {
+            if st.verbose { fail cli_repeated(i) }
+            st.verbose = true
+        }
+        "--api-diff" => {
+            if st.api_diff_at != 0 { fail cli_repeated(i) }
+            st.api_diff_at = i
+        }
+        _ => parse_cli_action(arg, i, mut st)?
+    }
+}
+
+priv fn parse_cli_action(arg: str, i: u64, mut st: CliState) fails { bridge_core.Problem } {
+    let next: CliAction = match arg {
+        "generate" => .Generate
+        "preview" => .Preview
+        "check" => .Check
+        "test" => .Test
+        "docs" => .Docs
+        "package" => .Package
+        "dist" => .Dist
+        "targets" => .Targets
+        "init" => .Init
+        "doctor" => .Doctor
+        "help" => .Help
+        "version" => .Version
+        _ => fail cli_err("unknown_argument", i, "Unknown argument '$arg'.",
+            "Use --help to list commands and options.")
+    }
+    if st.action.is_some() {
+        fail cli_err("duplicate_command", i, "Only one command is allowed.",
+            "Keep one of generate, preview, check, test, docs, package, dist, targets, init, or doctor.")
+    }
+    st.action = .Some(next)
+}
+
+priv fn add_cli_targets(raw: str, idx: u64, mut targets: Vec<bridge_core.TargetId>) fails { bridge_core.Problem } {
+    for part in raw.split(",") {
+        let name = part.trim()
+        if name == "all" {
+            for t in bridge_core.TargetId.all() {
+                if !targets.contains(t) { targets.push(t) }
+            }
+            continue
+        }
+        let .Some(tid) = resolve_target_name(name) else {
+            fail cli_err("unknown_target", idx, "Unknown target '$name'.",
+                "Use python, node (or typescript), go, or all.")
+        }
+        if !targets.contains(tid) { targets.push(tid) }
+    }
+}
+
+priv fn cli_option_value(args: Vec<str>, i: u64, flag: str) -> str fails { bridge_core.Problem } {
+    let val = args.get_cloned(i) ?? ""
+    if val.is_empty() || val.starts_with("-") {
+        fail cli_err("missing_value", i, "Option $flag needs a value.",
+            "Provide a value after $flag.")
+    }
+    for c in val.chars() {
+        if c < 32 || c == 127 {
+            fail cli_err("invalid_value", i + 1, "The value contains a control character.",
+                "Remove control characters from the argument.")
+        }
+    }
+    val
+}
+
+priv fn cli_repeated(i: u64) -> bridge_core.Problem {
+    cli_err("duplicate_option", i, "Repeated option.", "Supply each option once.")
+}
+
+priv fn cli_err(code: str, index: u64, msg: str, fix: str) -> bridge_core.Problem {
+    bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: code.clone(),
+        location: "argument $index",
+        message: msg.clone(),
+        fix: fix.clone(),
+    })
+}

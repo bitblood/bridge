@@ -1,0 +1,745 @@
+namespace bridge_build
+
+/// The compiler that produced a description, including its exact build stamp.
+@derive(std.Json, std.Eq)
+pub struct Compiler {
+    pub version: str
+    pub compiler: str
+    pub store_vintage: str
+}
+
+/// A workspace source, manifest or locked dependency used by this package.
+/// Paths are relative to the project. Locked packages use their repository path.
+@derive(std.Json, std.Eq)
+pub struct Input {
+    pub package: str
+    pub path: str
+    pub hash: str
+    pub commit: str = ""
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum Library {
+    Shared
+    Static
+}
+
+/// Requirements observed for a particular native build.
+@derive(std.Json, std.Eq)
+pub struct Target {
+    pub os: str
+    pub arch: str
+    pub cpu: str
+    pub abi: str
+    pub minimum_os: str
+    pub runtime: str
+    pub minimum_runtime: str
+    pub backend: str
+}
+
+/// A verified native build artifact plus its deterministic identity.
+@derive(std.Json)
+pub struct Artifact {
+    pub library: Library
+    pub target: Target
+    pub identity: bridge_core.LibraryIdentity
+    pub files: Vec<bridge_core.File>
+}
+
+/// A live private workspace. Close the project once all generated files and
+/// diagnostics have been copied out.
+pub linear struct Project {
+    pub request: CliRequest
+    pub package: str
+    pub folder: str
+    pub config_dir: str
+    pub out: str
+    pub work: str
+    pub member: str
+    pub description: bridge_core.Description
+    pub compiler: Compiler
+    pub inputs: Vec<Input>
+    pub config: Config
+    priv owner: str
+}
+
+pub fn Project.open(request: CliRequest) -> Project
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    open_project(request)?
+}
+
+pub fn Project.close(move p: Project) needs { std.sys.Fs } {
+    let Project { owner, .. } = move p
+    discard_project(owner)
+}
+
+pub fn Project.description(p: Project) -> bridge_core.Description {
+    p.description.clone()
+}
+
+pub fn Project.compiler(p: Project) -> Compiler {
+    p.compiler.clone()
+}
+
+pub fn Project.inputs(p: Project) -> Vec<Input> {
+    p.inputs.clone()
+}
+
+pub fn Project.config(p: Project) -> Config {
+    p.config.clone()
+}
+
+pub fn Project.root(p: Project) -> str {
+    p.folder.clone()
+}
+
+pub fn Project.config_root(p: Project) -> str {
+    p.config_dir.clone()
+}
+
+pub fn Project.member(p: Project) -> str {
+    p.member.clone()
+}
+
+pub fn Project.package_name(p: Project) -> str {
+    p.package.clone()
+}
+
+pub fn Project.has_target_config(p: Project, id: bridge_core.TargetId) -> bool {
+    p.config.has_target(id)
+}
+
+pub fn Project.configured_targets(p: Project) -> Vec<bridge_core.TargetId> {
+    p.config.configured_targets()
+}
+
+/// Build an owned description in a private isolated copy of the author
+/// workspace. Supports both zero-modification TOML `exports = [...]` and
+/// `@derive(bridge_core.Api)` / `QuickApi`, plus automatic Shape enrichment.
+pub fn open_project(request: CliRequest) -> Project
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    if request.action is .Help || request.action is .Version {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "help",
+            location: "--help",
+            message: "Help and version do not require an author package.",
+            fix: "Handle help or version before opening a project.",
+        })
+    }
+    check_temp_parent(request.project_dir, std.sys.temp_dir())?
+    let work = prepare_temp_dir()?
+    errdefer discard_project(work)
+    let workspace = copy_workspace(request, work)?
+    let m = workspace.member
+    let t = tools_for(work, request.verbose)
+    let compiler = compiler_info(t)?
+    let toml_text = if !workspace.config_path.is_empty() { read_text(workspace.config_path)? } else { "" }
+    let config = parse_config(toml_text)?
+    let graph = package_graph(t, m.name)?
+    let author = graph.packages[0]
+    if author.source.kind != "workspace" || std.path.normalize(author.source.path) != m.path {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "package_identity",
+            location: m.name.clone(),
+            message: "The compiler resolved a different member.",
+            fix: "Check the selected member's path in workspace.blood.",
+        })
+    }
+    check_author(t, m.name, graph.inputs)?
+    let catalog = catalog_for(t, graph.inputs)?
+    let info = bridge_core.PackageInfo {
+        name: m.name.clone(),
+        version: if m.versioned { author.version.clone() } else { "" },
+        capabilities: author.caps.clone() ?? [],
+    }
+    let description = discover_project_api(t, m, config, graph.inputs, catalog, mut info)?
+    verify_inputs(t, graph.inputs)?
+    let folder = std.path.normalize(std.path.join(workspace.root, m.path))
+    Project {
+        request: request.clone(),
+        package: m.name.clone(),
+        folder,
+        config_dir: workspace.config_dir.clone(),
+        out: workspace.out.clone(),
+        member: m.path.clone(),
+        description,
+        compiler,
+        inputs: graph.inputs.clone(),
+        config,
+        work: work.clone(),
+        owner: work,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Blood CLI invocation & compiler checks
+// ---------------------------------------------------------------------------
+
+priv struct Tools {
+    root: str
+    env: Vec<str>
+    verbose: bool
+}
+
+priv fn tools_for(root: str, verbose: bool) -> Tools needs { std.sys.Env } {
+    Tools {
+        root: root.clone(),
+        env: minimal_env(["BLOOD_NO_VERDICT_CACHE=1"]),
+        verbose,
+    }
+}
+
+priv fn invoke_blood(t: Tools, args: Vec<str>) -> std.sys.BytesOutput
+        needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let cmd = std.sys.command("blood")
+    cmd.cwd = t.root.clone()
+    cmd.args = args.clone()
+    cmd.env = .Some(t.env.clone())
+    run(cmd) catch {
+        error => {
+            if !error.diagnostics.is_empty() && error.diagnostics[0].code == "child_spawn" {
+                fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                    code: "missing_blood",
+                    location: "blood",
+                    message: "Could not start Blood ${bridge_core.BLOOD_VERSION}.",
+                    fix: "Install Blood ${bridge_core.BLOOD_VERSION} and add it to PATH. Check blood --version and retry.",
+                })
+            }
+            fail error
+        }
+    }
+}
+
+priv fn decode_output<T: std.Json>(text: str, location: str) -> T fails { bridge_core.Problem } {
+    std.json.decode<T>(text) catch {
+        std.json.Bad { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "compiler_output",
+            location: location.clone(),
+            message: "Blood returned an unexpected response.",
+            fix: "Run blood check with Blood ${bridge_core.BLOOD_VERSION} and retry.",
+        })
+    }
+}
+
+priv fn as_text(bytes: Vec<u8>, location: str) -> str fails { bridge_core.Problem } {
+    std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "compiler_output",
+            location: location.clone(),
+            message: "Blood returned invalid UTF-8.",
+            fix: "Use Blood ${bridge_core.BLOOD_VERSION} and retry.",
+        })
+    }
+}
+
+priv struct CommandFailure {
+    location: str
+    code: str
+    fix: str
+}
+
+priv fn command_text(t: Tools, args: Vec<str>, info: CommandFailure) -> str
+        needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let result = invoke_blood(t, args)?
+    if !(result.status is .Code { code: status } && status == 0) {
+        let context = if t.verbose {
+            let count = result.stdout.len() + result.stderr.len()
+            " Blood returned $count bytes of diagnostics during ${args.get_cloned(1) ?? "inspection"}."
+        } else { "" }
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: info.code.clone(),
+            location: info.location.clone(),
+            message: "Could not verify the project.$context",
+            fix: info.fix.clone(),
+        })
+    }
+    as_text(result.stdout, info.location)?
+}
+
+priv fn compiler_info(t: Tools) -> Compiler
+        needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let text = command_text(t, ["--json", "--version"], CommandFailure {
+        location: "blood",
+        code: "compiler_version",
+        fix: "Install Blood ${bridge_core.BLOOD_VERSION}, then retry with blood --version.",
+    })?
+    let info = decode_output<Compiler>(text, "blood")?
+    if info.version != bridge_core.BLOOD_VERSION || info.compiler.is_empty() || info.store_vintage.is_empty() {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "compiler_version",
+            location: "blood",
+            message: "Expected Blood ${bridge_core.BLOOD_VERSION}, found ${info.version}.",
+            fix: "Select Blood ${bridge_core.BLOOD_VERSION}, check blood --version and retry.",
+        })
+    }
+    info
+}
+
+// ---------------------------------------------------------------------------
+// File operations & private workspace staging
+// ---------------------------------------------------------------------------
+
+priv fn file_problem(path: str) -> bridge_core.Problem {
+    bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: "project_io",
+        location: path.clone(),
+        message: "Could not read or copy a project file.",
+        fix: "Check file access, UTF-8 source encoding and temporary directory space.",
+    })
+}
+
+priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { bridge_core.Problem } {
+    std.sys.Fs.read_text(path) catch { _ => fail file_problem(path) }
+}
+
+priv fn write_text(path: str, text: str) needs { std.sys.Fs } fails { bridge_core.Problem } {
+    std.sys.write_text(path, text) catch { _ => fail file_problem(path) }
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } fails { bridge_core.Problem } {
+    std.sys.Fs.exists(path) catch { _ => fail file_problem(path) }
+}
+
+priv fn above(from: str, name: str) -> Option<str> needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let dir = from.clone()
+    loop {
+        if file_exists(std.path.join(dir, name))? { return .Some(dir) }
+        let up = std.path.parent(dir) ?? ""
+        if up.is_empty() || up == dir { return .None }
+        dir = up
+    }
+}
+
+priv fn check_temp_parent(cwd: str, parent: str) needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let root = above(cwd, "workspace.blood")? ?? (above(cwd, "package.blood")? ?? "")
+    if root.is_empty() { return }
+    let author = std.sys.Fs.resolve(root) catch { _ => fail file_problem(root) }
+    let temp = std.sys.Fs.resolve(parent) catch { _ => fail file_problem(parent) }
+    if temp == author || std.path.is_under_in(std.path.host_flavor(), temp, author) {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "temporary_overlap",
+            location: "TMPDIR",
+            message: "The temporary directory is inside the author workspace.",
+            fix: "Set TMPDIR to a directory outside the author workspace and retry.",
+        })
+    }
+}
+
+priv fn prepare_temp_dir() -> str needs { std.sys.Fs, std.sys.Env } fails { bridge_core.Problem } {
+    let base = std.sys.temp_dir()
+    for i in 0..1024 {
+        let dir = std.path.join(base, "bridge-project-${std.os.current_pid()}-$i")
+        if (try std.sys.Fs.create_dir_mode(dir, 0o700)) is .Ok(_) { return dir }
+    }
+    fail file_problem(base)
+}
+
+priv fn discard_project(dir: str) needs { std.sys.Fs } {
+    for _ in 0..2 {
+        let result = try std.sys.Fs.remove_tree(dir)
+        if result is .Ok(_) { return }
+        if result is .Err(err) && !(err.kind is .NotEmpty) { return }
+    }
+}
+
+priv fn dir_entries(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let items = std.sys.Fs.list(path) catch { _ => fail file_problem(path) }
+    items.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    items
+}
+
+priv fn copy_one(from: str, to: str) needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let _ = std.sys.Fs.copy_file(from, to) catch { _ => fail file_problem(from) }
+}
+
+priv fn make_dirs(path: str) needs { std.sys.Fs } fails { bridge_core.Problem } {
+    std.sys.Fs.make_dir_all(path) catch { _ => fail file_problem(path) }
+}
+
+priv fn copy_tree(from: str, to: str, cache: bool) needs { std.sys.Fs } fails { bridge_core.Problem } {
+    make_dirs(to)?
+    for item in dir_entries(from)? {
+        if !cache && (item.name.starts_with(".") || item.name == "bridge-out") { continue }
+        let src = std.path.join(from, item.name)
+        let dest = std.path.join(to, item.name)
+        match item.kind {
+            .Dir => {
+                if !cache && file_exists(std.path.join(src, "package.blood"))? { continue }
+                copy_tree(src, dest, cache)?
+            }
+            .File => {
+                if cache || item.name.ends_with(".blood") || item.name == "bridge.toml" {
+                    copy_one(src, dest)?
+                }
+            }
+            .Symlink | .Other => {
+                if cache || item.name.ends_with(".blood") || item.name == "bridge.toml" {
+                    fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                        code: "project_file",
+                        location: src.clone(),
+                        message: "Expected a regular file in the project.",
+                        fix: "Use a regular file in the package or restore the pinned dependency with blood pkg fetch.",
+                    })
+                }
+            }
+        }
+    }
+}
+
+priv fn fingerprint(contents: Vec<u8>) -> str {
+    let bytes = std.hash.blake3(contents)
+    "blake3:${std.enc.hex_str(bytes)}"
+}
+
+priv fn input_file(root: str, package: str, rel: str) -> Input needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let path = std.path.join(root, rel)
+    let content = std.sys.Fs.read(path) catch { _ => fail file_problem(rel) }
+    Input { package: package.clone(), path: rel.clone(), hash: fingerprint(content) }
+}
+
+// ---------------------------------------------------------------------------
+// Workspace membership & input lock graph
+// ---------------------------------------------------------------------------
+
+priv struct Member {
+    name: str
+    path: str
+    versioned: bool
+}
+
+priv struct Workspace {
+    root: str
+    member: Member
+    out: str
+    config_path: str
+    config_dir: str
+}
+
+priv fn register_member(root: str, dir: str, mut members: Vec<Member>)
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let path = std.path.join(dir, "package.blood")
+    if !file_exists(path)? { return }
+    let parts = tokenize_blood(read_text(path)?)
+    let .Some(index) = manifest_field(parts, "name") else {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "manifest",
+            location: path.clone(),
+            message: "The package has no name.",
+            fix: "Set name in package.blood.",
+        })
+    }
+    let name = manifest_literal(parts[index], path)?
+    let rel = std.path.relative(root, dir)
+    for prev in members {
+        if prev.path == rel { return }
+        if prev.name == name {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "duplicate_package",
+                location: path.clone(),
+                message: "Both ${prev.path} and $rel declare $name.",
+                fix: "Use a unique package name in each member.",
+            })
+        }
+    }
+    members.push(Member { name, path: rel, versioned: manifest_field(parts, "version").is_some() })
+}
+
+priv fn walk_member_dirs(root: str, dir: str, recursive: bool, mut members: Vec<Member>)
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    for entry in dir_entries(dir)? {
+        if !(entry.kind is .Dir) || entry.name.starts_with(".") || entry.name == "bridge-out" { continue }
+        let folder = std.path.join(dir, entry.name)
+        register_member(root, folder, mut members)?
+        if recursive { walk_member_dirs(root, folder, true, mut members)? }
+    }
+}
+
+priv fn collect_members(root: str, paths: Vec<str>) -> Vec<Member>
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let members: Vec<Member> = []
+    for path in paths {
+        let leaf = std.path.file_name(path) ?? ""
+        if leaf == "*" || leaf == "**" {
+            let from = std.path.join(root, std.path.parent(path) ?? "")
+            if file_exists(from)? { walk_member_dirs(root, from, leaf == "**", mut members)? }
+        } else {
+            register_member(root, std.path.normalize(std.path.join(root, path)), mut members)?
+        }
+    }
+    members.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    members
+}
+
+priv fn pick_member(req: CliRequest, root: str, members: Vec<Member>, nearest: str)
+        -> Member fails { bridge_core.Problem } {
+    let requested = req.package.clone() ?? ""
+    for m in members {
+        if !requested.is_empty() {
+            if requested == m.name { return m.clone() }
+        } else if std.path.normalize(std.path.join(root, m.path)) == nearest {
+            return m.clone()
+        }
+    }
+    if requested.is_empty() && members.len() == 1 { return members[0].clone() }
+    let exe = if req.executable.is_empty() { "bridge" } else { req.executable }
+    let choices: Vec<str> = ["$exe preview --package ${m.name}" for m in members]
+    let missing = !requested.is_empty() || members.is_empty()
+    let code = if missing { "package_missing" } else { "package_ambiguous" }
+    let message = if missing { "The requested package is not a workspace member." } else { "Choose a workspace member." }
+    let fix = if choices.is_empty() { "Run bridge from an author package." } else { std.text.join(choices, "\n") }
+    fail bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: code.clone(),
+        location: root.clone(),
+        message: message.clone(),
+        fix: fix.clone(),
+    })
+}
+
+priv fn resolve_workspace_config(root: str, work: str, member: Member)
+        -> (str, str) needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let folder = std.path.normalize(std.path.join(root, member.path))
+    let root_toml = std.path.join(root, "bridge.toml")
+    let work_root_toml = std.path.join(work, "bridge.toml")
+    if file_exists(root_toml)? && !file_exists(work_root_toml)? {
+        copy_one(root_toml, work_root_toml)?
+    }
+    let member_toml = std.path.normalize(std.path.join(std.path.join(work, member.path), "bridge.toml"))
+    if file_exists(member_toml)? {
+        return (member_toml, folder)
+    }
+    if file_exists(work_root_toml)? {
+        return (work_root_toml, root.clone())
+    }
+    ("", folder)
+}
+
+priv fn copy_workspace(req: CliRequest, work: str) -> Workspace
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let here = std.path.normalize(req.project_dir)
+    let nearest = above(here, "package.blood")? ?? ""
+    let root = above(here, "workspace.blood")? ?? nearest.clone()
+    if root.is_empty() {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "package_missing",
+            location: here.clone(),
+            message: "No package.blood or workspace.blood was found.",
+            fix: "Run bridge from an author package.",
+        })
+    }
+    let manifest = std.path.join(root, "workspace.blood")
+    let paths: Vec<str> = if file_exists(manifest)? {
+        copy_one(manifest, std.path.join(work, "workspace.blood"))?
+        workspace_member_paths(read_text(manifest)?)?
+    } else { ["."] }
+    let members = collect_members(root, paths)?
+    let member = pick_member(req, root, members, nearest)?
+    for m in members {
+        let from = std.path.normalize(std.path.join(root, m.path))
+        let to = std.path.normalize(std.path.join(work, m.path))
+        copy_tree(from, to, false)?
+    }
+    let (config_path, config_dir) = resolve_workspace_config(root, work, member)?
+    let req_out = req.out_dir.clone() ?? ""
+    let out = if req_out.is_empty() { std.path.join(config_dir, "bridge-out") }
+        else if std.path.is_abs(req_out) { std.path.normalize(req_out) }
+        else { std.path.normalize(std.path.join(here, req_out)) }
+    let lock = std.path.join(root, "package.lock")
+    if file_exists(lock)? {
+        copy_one(lock, std.path.join(work, "package.lock"))?
+        let cache = std.path.join(root, ".blood/pkgs")
+        if file_exists(cache)? { copy_tree(cache, std.path.join(work, ".blood/pkgs"), true)? }
+    }
+    Workspace { root, member, out, config_path, config_dir }
+}
+
+@derive(std.Json)
+priv struct PackageSource {
+    kind: str
+    path: str = ""
+    hash: str = ""
+    commit: str = ""
+}
+
+@derive(std.Json)
+priv struct PackageFacts {
+    name: str
+    version: str
+    source: PackageSource
+    deps: Vec<str>
+    caps: Option<Vec<str>> = .None
+    cached: bool
+}
+
+priv struct PackageGraph {
+    packages: Vec<PackageFacts> = []
+    inputs: Vec<Input> = []
+}
+
+priv fn gather_sources(root: str, package: str, rel: str, mut inputs: Vec<Input>)
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let dir = std.path.join(root, rel)
+    for entry in dir_entries(dir)? {
+        let path = std.path.normalize(std.path.join(rel, entry.name))
+        if entry.kind is .Dir {
+            if entry.name.starts_with(".") || entry.name == "bridge-out" { continue }
+            if !file_exists(std.path.join(std.path.join(root, path), "package.blood"))? {
+                gather_sources(root, package, path, mut inputs)?
+            }
+        } else if entry.kind is .File && entry.name.ends_with(".blood") && !entry.name.ends_with("_tests.blood") {
+            inputs.push(input_file(root, package, path)?)
+        }
+    }
+}
+
+priv fn package_graph(t: Tools, name: str) -> PackageGraph
+        needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let graph = PackageGraph {}
+    let frontier: Vec<str> = [name.clone()]
+    let i: u64 = 0
+    while i < frontier.len() {
+        let next = frontier[i].clone()
+        i += 1
+        let text = command_text(t, ["--json", "pkg", "info", next.clone()], CommandFailure {
+            location: next.clone(),
+            code: "locked_input",
+            fix: "Check the workspace and package.lock, then run blood pkg fetch and retry offline.",
+        })?
+        let pkg = decode_output<PackageFacts>(text, next)?
+        if pkg.name != next {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "package_identity",
+                location: next.clone(),
+                message: "The compiler resolved a different package.",
+                fix: "Check the package name and its dependency declaration.",
+            })
+        }
+        record_package_inputs(t.root, pkg, mut graph.inputs)?
+        for dep in pkg.deps {
+            if !frontier.contains(dep) { frontier.push(dep.clone()) }
+        }
+        graph.packages.push(move pkg)
+    }
+    for file in ["workspace.blood", "package.lock"] {
+        if file_exists(std.path.join(t.root, file))? {
+            graph.inputs.push(input_file(t.root, "", file)?)
+        }
+    }
+    graph.inputs.sort_by { a, b =>
+        if a.package == b.package { std.text.cmp(a.path, b.path) }
+        else { std.text.cmp(a.package, b.package) }
+    }
+    graph
+}
+
+priv fn record_package_inputs(root: str, pkg: PackageFacts, mut inputs: Vec<Input>)
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let src = pkg.source
+    if src.kind == "workspace" {
+        gather_sources(root, pkg.name, src.path, mut inputs)?
+        return
+    }
+    if src.kind != "git" || src.commit.is_empty() || src.hash.is_empty() || !pkg.cached {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "locked_input",
+            location: pkg.name.clone(),
+            message: "The pinned package is missing or unavailable.",
+            fix: "Restore the author lock and run blood pkg fetch before retrying.",
+        })
+    }
+    inputs.push(Input {
+        package: pkg.name.clone(),
+        path: src.path.clone(),
+        hash: src.hash.clone(),
+        commit: src.commit.clone(),
+    })
+}
+
+priv fn verify_inputs(t: Tools, inputs: Vec<Input>) needs { std.sys.Fs } fails { bridge_core.Problem } {
+    for input in inputs {
+        if !input.commit.is_empty() { continue }
+        if input_file(t.root, input.package, input.path)?.hash != input.hash {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "modified_input",
+                location: input.path.clone(),
+                message: "A probe changed a project input.",
+                fix: "Restore the original files and remove changes made by build-time code.",
+            })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Author package verification
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct CheckOutput {
+    diagnostics: Vec<str> = []
+    error: str = ""
+    message: str = ""
+}
+
+priv fn refusal_site(line: str, inputs: Vec<Input>, fallback: str) -> str {
+    for input in inputs {
+        if !input.path.ends_with(".blood") { continue }
+        let prefix = "${input.path}:"
+        if (try line.find(prefix)) is .Ok(from) {
+            let at = from + prefix.len()
+            let digits: [u8] = line
+            while at < digits.len() {
+                let b = digits[at]
+                if b != 58 && (b < 48 || b > 57) { break }
+                at += 1
+            }
+            return line[from..at].clone()
+        }
+    }
+    fallback.clone()
+}
+
+priv fn check_author(t: Tools, name: str, inputs: Vec<Input>)
+        needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let output = invoke_blood(t, ["--json", "check", "--all-errors"])?
+    if output.status is .Code { code } && code == 0 { return }
+    let text = as_text(output.stdout, name)?
+    let report = std.json.decode<CheckOutput>(text) ?? CheckOutput {}
+    if report.message.contains("package.lock") || report.message.contains("blood pkg fetch") {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "locked_input",
+            location: "package.lock",
+            message: "Blood could not verify the pinned contents.",
+            fix: "Restore the author lock and run blood pkg fetch before retrying.",
+        })
+    }
+    let first = report.diagnostics.get_cloned(0) ?? report.message.clone()
+    let site = refusal_site(first, inputs, name)
+    let count = report.diagnostics.len()
+    let context = if t.verbose { " blood check --all-errors returned $count diagnostics." } else { "" }
+    fail bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: "author_check",
+        location: site,
+        message: "Blood refused the author package.$context",
+        fix: author_correction(first),
+    })
+}
+
+priv fn author_correction(detail: str) -> str {
+    if detail.contains("Option<u64> after") || detail.contains("Return a page") {
+        return "Use @bridge_core.Pages on a method with an Option<u64> cursor, a u32 limit and a result containing items: Vec<T> and next: Option<u64>."
+    }
+    if detail.contains("positive u32 page size") { return "Use a positive u32 for @bridge_core.Pages size." }
+    if detail.contains("Add bridge_core.HostError") {
+        return "Add bridge_core.HostError to the fails row of every callback operation."
+    }
+    if detail.contains("bridge_core.StreamStopped") {
+        return "Use @bridge_core.Stream on a unit-returning producer that declares bridge_core.StreamStopped."
+    }
+    if detail.contains("Choose one @bridge_core.Stream") {
+        return "Choose one delivery mode. Keep either @bridge_core.Stream or @bridge_core.Pages on the operation."
+    }
+    if detail.contains("Replace mut") { return "Replace the mut parameter with an owned public value or service." }
+    if detail.contains("derive_attr") {
+        return "Check the Bridge annotation and its public signature with blood check --all-errors."
+    }
+    "Run blood check --all-errors and correct the author project."
+}

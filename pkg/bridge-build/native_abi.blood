@@ -1,0 +1,706 @@
+namespace bridge_build
+
+// ---------------------------------------------------------------------------
+// Native C ABI layouts (96B request / 64B reply), command catalog,
+// C11 header declarations, build recipe & 4-tier BLAKE3 identity
+// ---------------------------------------------------------------------------
+
+/// One external command step in the deterministic native link plan.
+@derive(std.Json, std.Eq)
+pub struct NativeStep {
+    pub program: str
+    pub args: Vec<str>
+}
+
+/// Complete link plan for one native library target and kind.
+@derive(std.Json, std.Eq)
+pub struct NativeLink {
+    pub filename: str
+    pub steps: Vec<NativeStep>
+}
+
+/// Deterministic recipe capturing all environment pins, compiler flags,
+/// C binding compilation flags, and linker steps for a native build.
+@derive(std.Json, std.Eq)
+pub struct BuildRecipe {
+    pub environment: Vec<str>
+    pub blood: Vec<str>
+    pub binding: Vec<str>
+    pub link: NativeLink
+}
+
+/// Generated private binding package sources ready for native compilation.
+@derive(std.Json, std.Eq)
+pub struct BindingArtifacts {
+    pub package_manifest: str
+    pub entry_blood: str
+    pub binding_c: str
+    pub header: str
+}
+
+// ---------------------------------------------------------------------------
+// 96-byte bridge_request_v1 & 64-byte bridge_reply_v1 C ABI layouts
+// ---------------------------------------------------------------------------
+
+priv fn append_layout_field(mut layout: bridge_core.Layout, name: str,
+        kind: bridge_core.NativeType, width: u32) {
+    layout.fields.push(bridge_core.LayoutField {
+        name: name.clone(),
+        kind,
+        width,
+        offset: layout.size,
+    })
+    layout.size += width
+}
+
+priv fn native_record_layout(name: str) -> bridge_core.Layout {
+    bridge_core.Layout { name: name.clone(), alignment: 8, size: 0, fields: [] }
+}
+
+priv fn append_tokens_and_owner(mut layout: bridge_core.Layout) {
+    append_layout_field(mut layout, "owner", .Unsigned, 8)
+    append_layout_field(mut layout, "handle", .Unsigned, 8)
+}
+
+priv fn append_identities(mut layout: bridge_core.Layout) {
+    for name in ["target", "api", "implementation", "build"] {
+        append_layout_field(mut layout, name, .ConstPointer, 8)
+    }
+}
+
+/// Exact 96-byte, 8-byte aligned layout of `bridge_request_v1`.
+pub fn request_layout() -> bridge_core.Layout {
+    let q = native_record_layout("bridge_request_v1")
+    for name in ["version", "selector", "operation", "kind"] {
+        append_layout_field(mut q, name, .Unsigned, 4)
+    }
+    append_tokens_and_owner(mut q)
+    append_layout_field(mut q, "input", .ConstPointer, 8)
+    append_layout_field(mut q, "input_size", .Unsigned, 4)
+    append_layout_field(mut q, "capacity", .Unsigned, 4)
+    append_layout_field(mut q, "destination", .Pointer, 8)
+    append_identities(mut q)
+    append_layout_field(mut q, "callback", .Callback, 8)
+    q
+}
+
+/// Exact 64-byte, 8-byte aligned layout of `bridge_reply_v1`.
+pub fn reply_layout() -> bridge_core.Layout {
+    let r = native_record_layout("bridge_reply_v1")
+    for name in ["version", "kind", "size", "trap_code"] {
+        append_layout_field(mut r, name, .Unsigned, 4)
+    }
+    append_tokens_and_owner(mut r)
+    append_identities(mut r)
+    r
+}
+
+priv fn c_field_type(f: bridge_core.LayoutField) -> str {
+    match f.kind {
+        .Unsigned | .FloatBits => "uint${f.width * 8}_t "
+        .Signed => "int${f.width * 8}_t "
+        .Pointer => "uint8_t *"
+        .ConstPointer => if f.name == "input" { "const uint8_t *" } else { "const char *" }
+        .Callback => "bridge_callback_v1 "
+    }
+}
+
+priv fn push_c_record(mut out: str, layout: bridge_core.Layout) {
+    out.push("struct ${layout.name} {\n")
+    for field in layout.fields {
+        out.push("    ${c_field_type(field)}${field.name};\n")
+    }
+    out.push("};\n")
+}
+
+priv fn layout_checks(layout: bridge_core.Layout) -> str {
+    let name = layout.name
+    let out = "_Static_assert(sizeof($name) == ${layout.size}, \"$name\");\n"
+    out.push("_Static_assert(_Alignof($name) == ${layout.alignment}, \"$name alignment\");\n")
+    for f in layout.fields {
+        out.push("_Static_assert(offsetof($name, ${f.name}) == ${f.offset}, \"${f.name}\");\n")
+        out.push("_Static_assert(sizeof((($name *)0)->${f.name}) == ${f.width}, \"${f.name}\");\n")
+    }
+    out
+}
+
+priv const ARROW_C_HEADER_DECLS: str = r#"#ifndef ARROW_C_DATA_INTERFACE
+#define ARROW_C_DATA_INTERFACE
+#define ARROW_FLAG_DICTIONARY_ORDERED 1
+#define ARROW_FLAG_NULLABLE 2
+#define ARROW_FLAG_MAP_KEYS_SORTED 4
+struct ArrowSchema {
+    const char *format;
+    const char *name;
+    const char *metadata;
+    int64_t flags;
+    int64_t n_children;
+    struct ArrowSchema **children;
+    struct ArrowSchema *dictionary;
+    void (*release)(struct ArrowSchema *);
+    void *private_data;
+};
+struct ArrowArray {
+    int64_t length;
+    int64_t null_count;
+    int64_t offset;
+    int64_t n_buffers;
+    int64_t n_children;
+    const void **buffers;
+    struct ArrowArray **children;
+    struct ArrowArray *dictionary;
+    void (*release)(struct ArrowArray *);
+    void *private_data;
+};
+#endif
+"#
+
+/// Generate the C11 header declarations for the single exported invoke symbol.
+/// Includes Apache Arrow C Data Interface structs only when `include_arrow` is true.
+pub fn header_text(invoke: str, q: bridge_core.Layout, r: bridge_core.Layout,
+        include_arrow: bool) -> str {
+    let h = r#"#ifndef BRIDGE_RECORDS_V1
+#define BRIDGE_RECORDS_V1
+#include <stdint.h>
+typedef struct bridge_request_v1 bridge_request_v1;
+typedef struct bridge_reply_v1 bridge_reply_v1;
+typedef uint32_t (*bridge_callback_v1)(const bridge_request_v1 *request, bridge_reply_v1 *reply);
+"#
+    push_c_record(mut h, q)
+    push_c_record(mut h, r)
+    h.push("#endif\n")
+    if include_arrow {
+        h.push(ARROW_C_HEADER_DECLS)
+    }
+    h.push("#ifdef __cplusplus\nextern \"C\"\n#endif\n")
+    h.push("uint32_t $invoke(const bridge_request_v1 *request, bridge_reply_v1 *reply);\n")
+    h
+}
+
+// ---------------------------------------------------------------------------
+// Command catalog (22 standard commands + optional ArrowTake / ArrowRelease)
+// ---------------------------------------------------------------------------
+
+priv fn base_command(command: bridge_core.Command, rule: str) -> bridge_core.NativeCommand {
+    bridge_core.NativeCommand {
+        command,
+        rule: rule.clone(),
+        inputs: [],
+        replies: [
+            bridge_core.ReplyRule { outcome: .WrongLibrary, ownership: [] },
+            bridge_core.ReplyRule { outcome: .ProtocolError, ownership: [] },
+            bridge_core.ReplyRule { outcome: .Unsupported, ownership: [] },
+        ],
+    }
+}
+
+priv fn add_replies(mut c: bridge_core.NativeCommand, outcomes: Vec<bridge_core.Outcome>,
+        ownership: Vec<bridge_core.Ownership>) {
+    for tag in outcomes {
+        c.replies.push(bridge_core.ReplyRule { outcome: tag, ownership: ownership.clone() })
+    }
+}
+
+priv fn rule_sync_call(mut c: bridge_core.NativeCommand) -> Vec<bridge_core.Ownership> {
+    let is_client = c.command == .Dispatch || c.command == .Page
+    if is_client { c.inputs.push(.Client) }
+    add_replies(mut c, [.DeclaredFailure, .ValidationFailure], [.Acquire { kind: .Frame }])
+    add_replies(mut c, [.Trap, .ArgumentError, .TooLarge, .AllocationFailed], [])
+    if is_client {
+        add_replies(mut c, [.HostError], [.Acquire { kind: .HostError }])
+        add_replies(mut c, [.Cancelled, .Closed, .Busy, .Crashed, .Reentrant, .InvalidHandle], [])
+    }
+    [.Acquire { kind: .Frame }]
+}
+
+priv fn rule_lifecycle(mut c: bridge_core.NativeCommand) -> (bool, Vec<bridge_core.Ownership>) {
+    match c.command {
+        .Open => {
+            add_replies(mut c, [.DeclaredFailure, .ValidationFailure], [.Acquire { kind: .Frame }])
+            add_replies(mut c, [.Trap, .ArgumentError, .Cancelled, .Busy, .TooLarge, .AllocationFailed], [])
+            (true, [.Acquire { kind: .Client }])
+        }
+        .Admit => {
+            c.inputs.push(.Client)
+            add_replies(mut c, [.Admitted, .Queued], [.Acquire { kind: .Call }])
+            add_replies(mut c, [
+                .ArgumentError, .Cancelled, .Closed, .Busy, .TooLarge,
+                .Crashed, .Reentrant, .InvalidHandle, .AllocationFailed,
+            ], [])
+            (false, [])
+        }
+        .Complete => {
+            c.inputs.push(.Call)
+            add_replies(mut c, [.DeclaredFailure, .ValidationFailure],
+                [.Release { kind: .Call }, .Acquire { kind: .Frame }])
+            add_replies(mut c, [.HostError],
+                [.Release { kind: .Call }, .Acquire { kind: .HostError }])
+            add_replies(mut c, [
+                .Trap, .ArgumentError, .Cancelled, .Closed, .TooLarge, .Crashed, .AllocationFailed,
+            ], [.Release { kind: .Call }])
+            add_replies(mut c, [.InvalidHandle], [])
+            (true, [.Release { kind: .Call }, .Acquire { kind: .Frame }])
+        }
+        .Cancel => {
+            c.inputs.push(.Call)
+            add_replies(mut c, [.InvalidHandle], [])
+            (true, [.Keep { kind: .Call }])
+        }
+        .Close => {
+            c.inputs.push(.Client)
+            add_replies(mut c, [.DeclaredFailure],
+                [.Release { kind: .Client }, .Acquire { kind: .Frame }])
+            add_replies(mut c, [.Trap, .Crashed, .AllocationFailed], [.Release { kind: .Client }])
+            add_replies(mut c, [.Reentrant, .InvalidHandle], [])
+            (true, [.Release { kind: .Client }])
+        }
+        _ => (true, [])
+    }
+}
+
+priv fn rule_callback_or_frame(mut c: bridge_core.NativeCommand) -> Vec<bridge_core.Ownership> {
+    match c.command {
+        .Callback => {
+            c.inputs.push(.Call)
+            add_replies(mut c, [.Pending], [.Acquire { kind: .Callback }])
+            add_replies(mut c, [.Cancelled, .HostError], [])
+            []
+        }
+        .CallbackComplete => {
+            c.inputs.push(.Callback)
+            add_replies(mut c, [.HostError],
+                [.Release { kind: .Callback }, .Acquire { kind: .HostError }])
+            add_replies(mut c, [.ArgumentError, .TooLarge, .InvalidHandle, .AllocationFailed], [])
+            [.Release { kind: .Callback }]
+        }
+        .CallbackCancel => {
+            c.inputs.push(.Callback)
+            add_replies(mut c, [.InvalidHandle], [])
+            [.Keep { kind: .Callback }]
+        }
+        .Size => {
+            c.inputs.push(.Frame)
+            add_replies(mut c, [.InvalidHandle], [])
+            [.Keep { kind: .Frame }]
+        }
+        .Take => {
+            c.inputs.push(.Frame)
+            add_replies(mut c, [.InvalidHandle], [])
+            add_replies(mut c, [.ShortBuffer], [.Keep { kind: .Frame }])
+            [.TakeFrame]
+        }
+        .Discard => {
+            c.inputs.push(.Frame)
+            add_replies(mut c, [.InvalidHandle], [])
+            [.DiscardFrame]
+        }
+        _ => []
+    }
+}
+
+priv fn rule_stream(mut c: bridge_core.NativeCommand) -> (bool, Vec<bridge_core.Ownership>) {
+    match c.command {
+        .StreamStart => {
+            c.inputs.push(.Client)
+            add_replies(mut c, [
+                .ArgumentError, .Cancelled, .Closed, .Busy, .TooLarge,
+                .Crashed, .Reentrant, .InvalidHandle, .AllocationFailed,
+            ], [])
+            (true, [.Acquire { kind: .Stream }])
+        }
+        .StreamDemand => {
+            c.inputs.push(.Stream)
+            add_replies(mut c, [.StreamItem, .DeclaredFailure, .ValidationFailure],
+                [.Keep { kind: .Stream }, .Acquire { kind: .Frame }])
+            add_replies(mut c, [.HostError],
+                [.Keep { kind: .Stream }, .Acquire { kind: .HostError }])
+            add_replies(mut c, [
+                .StreamEnd, .Trap, .ArgumentError, .Cancelled, .Closed,
+                .TooLarge, .Crashed, .Reentrant, .AllocationFailed,
+            ], [.Keep { kind: .Stream }])
+            add_replies(mut c, [.InvalidHandle], [])
+            (false, [])
+        }
+        .StreamItem => {
+            c.inputs.push(.Stream)
+            add_replies(mut c, [.StreamItem], [.Keep { kind: .Stream }, .Acquire { kind: .Frame }])
+            add_replies(mut c, [.Pending, .StreamEnd, .Reentrant], [.Keep { kind: .Stream }])
+            add_replies(mut c, [.InvalidHandle], [])
+            (false, [])
+        }
+        .StreamCommit => {
+            c.inputs.push(.Stream)
+            add_replies(mut c, [.StreamEnd, .Cancelled, .Closed, .Crashed, .Trap, .InvalidHandle], [])
+            (true, [.Keep { kind: .Stream }])
+        }
+        .StreamTerminal => {
+            c.inputs.push(.Stream)
+            add_replies(mut c, [.DeclaredFailure, .ValidationFailure],
+                [.Keep { kind: .Stream }, .Acquire { kind: .Frame }])
+            add_replies(mut c, [.HostError],
+                [.Keep { kind: .Stream }, .Acquire { kind: .HostError }])
+            add_replies(mut c, [
+                .Pending, .StreamEnd, .Trap, .ArgumentError, .Cancelled,
+                .Closed, .TooLarge, .Crashed, .AllocationFailed,
+            ], [.Keep { kind: .Stream }])
+            add_replies(mut c, [.InvalidHandle], [])
+            (false, [])
+        }
+        .StreamStop => {
+            c.inputs.push(.Stream)
+            add_replies(mut c, [.InvalidHandle], [])
+            (true, [.Keep { kind: .Stream }])
+        }
+        .StreamRelease => {
+            c.inputs.push(.Stream)
+            add_replies(mut c, [.InvalidHandle], [])
+            (true, [.Release { kind: .Stream }])
+        }
+        _ => (true, [])
+    }
+}
+
+priv fn rule_arrow(mut c: bridge_core.NativeCommand) -> Vec<bridge_core.Ownership> {
+    c.inputs.push(.ArrowBatch)
+    if c.command == .ArrowTake {
+        add_replies(mut c, [.ArgumentError, .InvalidHandle], [])
+    } else {
+        add_replies(mut c, [.InvalidHandle], [])
+    }
+    [.Release { kind: .ArrowBatch }]
+}
+
+priv fn command_rule(command: bridge_core.Command, rule: str) -> bridge_core.NativeCommand {
+    let c = base_command(command, rule)
+    let add_success = true
+    let effects: Vec<bridge_core.Ownership> = match command {
+        .Identity => []
+        .Dispatch | .Quick | .Page => rule_sync_call(mut c)
+        .Open | .Admit | .Complete | .Cancel | .Close => {
+            let (s, e) = rule_lifecycle(mut c)
+            add_success = s
+            e
+        }
+        .Callback | .CallbackComplete | .CallbackCancel | .Size | .Take | .Discard =>
+            rule_callback_or_frame(mut c)
+        .StreamStart | .StreamDemand | .StreamItem | .StreamCommit
+            | .StreamTerminal | .StreamStop | .StreamRelease => {
+            let (s, e) = rule_stream(mut c)
+            add_success = s
+            e
+        }
+        .ArrowTake | .ArrowRelease => rule_arrow(mut c)
+    }
+    if add_success {
+        c.replies.push(bridge_core.ReplyRule { outcome: .Success, ownership: effects })
+    }
+    c
+}
+
+priv fn standard_commands(include_arrow: bool) -> Vec<bridge_core.NativeCommand> {
+    let cmds: Vec<bridge_core.NativeCommand> = [
+        command_rule(.Identity, "Supply the expected version and four NUL-terminated identities on every request. Replies borrow the actual identities from the loaded image."),
+        command_rule(.Dispatch, "Run the numbered ordinary operation once. Success returns one frame."),
+        command_rule(.Quick, "Run the numbered quick operation synchronously once. Success returns one frame."),
+        command_rule(.Size, "Read the frame size without consuming the handle."),
+        command_rule(.Take, "Copy to destination and consume on success. A short capacity reports size and keeps the handle live. Free the destination even on decoding failure."),
+        command_rule(.Discard, "Consume a live frame without copying or allocating."),
+        command_rule(.Open, "Open a stateful client via the ordinary admission pool. Success returns one Client handle. Failed or cancelled open publishes no state."),
+        command_rule(.Admit, "Snapshot input and admit or enqueue an operation in FIFO order within the ordinary (capacity 0) or nested (capacity 1) pool, returning a Call handle."),
+        command_rule(.Complete, "Run or await an admitted or queued Call handle, release the Call handle on resolution, and return one Frame or Client handle on success."),
+        command_rule(.Cancel, "Cancel a queued, admitted, or running Call handle. Unstarted queued or admitted calls unlink and release immediately (no tombstones); running calls signal stop and retain their slot until drain."),
+        command_rule(.Close, "Atomically transition a Client to Closing, evict queued calls, signal and drain running calls and active callbacks, run author close once outside locks, and share the outcome across closers. Rejects self, ancestor, or cyclic close waits with Reentrant without mutating target state."),
+        command_rule(.Callback, "Invoke a host callback with a unique Callback handle, encoded arguments, and scope identity. Releases all Bridge locks before calling host code."),
+        command_rule(.CallbackComplete, "Complete a pending Callback handle with Success, DeclaredFailure, HostError, or Cancelled, validating payload limits and minting a call-scoped HostError token on unplanned host exceptions."),
+        command_rule(.CallbackCancel, "Notify an active host Callback handle that its parent call was cancelled or its owning client is closing."),
+        command_rule(.Page, "Fetch one stateless page via the ordinary or nested pool, validating positive limit, item count, nonempty nonfinal pages, and strictly increasing cursors before exposing a frame."),
+        command_rule(.StreamStart, "Snapshot input and admit a live producer into one of the eight dedicated live slots without using ordinary or nested capacity. Fails immediately with Busy at capacity."),
+        command_rule(.StreamDemand, "Authorize one item handoff and park without polling or holding cancellation locks until one Frame arrives or a terminal outcome is delivered once. Rejects overlapping reads and callback reentry with Reentrant."),
+        command_rule(.StreamItem, "Inspect an already offered uncommitted stream item without authorizing new demand or blocking."),
+        command_rule(.StreamCommit, "Acknowledge that the consumer owns the decoded item and release the parked emitter before user iteration code runs. Reports stop if stop won before commitment."),
+        command_rule(.StreamTerminal, "Inspect or consume a stream's terminal outcome without issuing demand, returning Pending while still active."),
+        command_rule(.StreamStop, "Idempotently stop a live stream via disposal (operation 0 or StreamStopped, ending pending reads normally and discarding unread outcomes) or cancellation (operation Cancelled), waking both sides even between reads."),
+        command_rule(.StreamRelease, "Release the consumer's Stream handle, discarding any unread outcome or uncommitted frame; the live producer slot is released on actual producer and callback completion."),
+    ]
+    if include_arrow {
+        cmds.push(command_rule(.ArrowTake, "Transfer ownership of an ArrowBatch handle into caller-provided ArrowSchema* (input) and ArrowArray* (destination) via zero-copy struct move, zeroing source release pointers and consuming the handle."))
+        cmds.push(command_rule(.ArrowRelease, "Release an unconsumed ArrowBatch handle, invoking its ArrowArray and ArrowSchema release callbacks cleanly."))
+    }
+    cmds
+}
+
+/// Construct the full native `Interface` contract for a library identity.
+pub fn describe_native(identity: bridge_core.LibraryIdentity, include_arrow: bool)
+        -> bridge_core.Interface {
+    let prefix = "b${identity.build}_"
+    let invoke = "${prefix}invoke"
+    let request = request_layout()
+    let reply = reply_layout()
+    let declarations = header_text(invoke, request, reply, include_arrow)
+    let callback = bridge_core.CallbackEntry {
+        name: "bridge_callback_v1",
+        request: request.clone(),
+        reply: reply.clone(),
+    }
+    bridge_core.Interface {
+        protocol: bridge_core.protocol(),
+        identity: identity.clone(),
+        prefix,
+        invoke,
+        declarations,
+        request,
+        reply,
+        callback: .Some(callback),
+        threads: bridge_core.ThreadRules {
+            enter: .None,
+            exit: .None,
+            instructions: "invoke enters and leaves Blood on this thread. Keep the image loaded through thread exit. Capture trap_code from the same reply.",
+        },
+        commands: standard_commands(include_arrow),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic build recipe (compiler, binding C flags & link steps)
+// ---------------------------------------------------------------------------
+
+priv fn native_compile_args(name: str, rt: str) -> Vec<str> {
+    [
+        "build", name.clone(), "--release", "--lto", "off", "--emit", "staticlib",
+        "--rt-prefix", rt.clone(), "--emit-header", "$name/exports.h", "-o", "$name/blood.a",
+    ]
+}
+
+priv fn native_binding_args() -> Vec<str> {
+    ["-std=c11", "-O2", "-fPIC", "-pthread", "-c", "binding.c", "-o", "binding.o"]
+}
+
+/// Relink into one object and narrow its exported surface to a single symbol.
+pub fn native_link_plan(target: Target, kind: Library, symbol: str) -> NativeLink {
+    let mac = target.os == "darwin"
+    let steps: Vec<NativeStep> = []
+    if mac {
+        steps.push(NativeStep {
+            program: "clang",
+            args: [
+                "-nostdlib", "-Wl,-r,-exported_symbol,_$symbol",
+                "binding.o", "blood.a", "-o", "combined.o",
+            ],
+        })
+    } else {
+        steps.push(NativeStep {
+            program: "ld",
+            args: ["-r", "binding.o", "blood.a", "-o", "raw.o"],
+        })
+        steps.push(NativeStep {
+            program: "objcopy",
+            args: ["-G", symbol.clone(), "raw.o", "combined.o"],
+        })
+    }
+    let ext = if kind == .Static { "a" } else if mac { "dylib" } else { "so" }
+    let filename = "lib$symbol.$ext"
+    if kind == .Static {
+        steps.push(NativeStep { program: "ar", args: ["rcs", filename.clone(), "combined.o"] })
+    } else if mac {
+        steps.push(NativeStep {
+            program: "clang",
+            args: [
+                "-dynamiclib", "-pthread", "combined.o",
+                "-Wl,-install_name,@rpath/$filename", "-o", filename.clone(),
+            ],
+        })
+    } else {
+        steps.push(NativeStep {
+            program: "clang",
+            args: [
+                "-shared", "-pthread", "-Wl,-z,defs", "-Wl,-soname,$filename",
+                "combined.o", "-lm", "-ldl", "-o", filename.clone(),
+            ],
+        })
+    }
+    NativeLink { filename, steps }
+}
+
+/// Build the deterministic `BuildRecipe` for a target, library kind, and symbol.
+pub fn build_recipe(target: Target, kind: Library, name: str, rt: str, symbol: str) -> BuildRecipe {
+    BuildRecipe {
+        environment: native_environment(target.os == "darwin"),
+        blood: native_compile_args(name, rt),
+        binding: native_binding_args(),
+        link: native_link_plan(target, kind, symbol),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4-tier BLAKE3 identity (target, api, implementation, build)
+// ---------------------------------------------------------------------------
+
+priv fn native_hash<T: std.Json>(value: T) -> str {
+    let encoded = std.json.encode(value)
+    let bytes = std.hash.blake3(encoded)
+    std.enc.hex_str(bytes)
+}
+
+priv fn strip_op_docs(mut op: bridge_core.Operation) {
+    op.doc = ""
+    for field in mut op.params { field.doc = "" }
+}
+
+priv fn strip_entry_docs(mut entries: Vec<bridge_core.Declaration>) {
+    for entry in mut entries {
+        entry.doc = ""
+        for op in mut entry.operations { strip_op_docs(mut op) }
+        if entry.client.clone() is .Some(binding) {
+            binding.layer = ""
+            entry.client = .Some(binding)
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct WireDescription {
+    description: bridge_core.Description
+    wire: bridge_core.Wire
+}
+
+/// Hash the canonical wire-visible API description (ignoring docs, spans,
+/// opaque client state names, and sample computed defaults).
+pub fn native_api_hash(description: bridge_core.Description) -> str {
+    let d = description.clone()
+    d.version = ""
+    strip_entry_docs(mut d.entries)
+    strip_entry_docs(mut d.callbacks)
+    for client in mut d.clients {
+        client.layer = ""
+        client.state = ""
+        strip_op_docs(mut client.open)
+        client.open.result = ""
+        if client.close.clone() is .Some(close) {
+            strip_op_docs(mut close)
+            for field in mut close.params { field.ty = "" }
+            client.close = .Some(close)
+        }
+    }
+    for provider in mut d.providers { provider.layer = "" }
+    for value in mut d.values {
+        value.doc = ""
+        for field in mut value.fields { field.doc = "" }
+        for variant in mut value.variants {
+            variant.doc = ""
+            for field in mut variant.fields { field.doc = "" }
+        }
+    }
+    d.sources.retain { s => s.shape || !s.validation.is_empty() }
+    for source in mut d.sources {
+        source.computed_default = .None
+        source.span = .None
+        source.doc = ""
+    }
+    native_hash(WireDescription { description: d, wire: bridge_core.protocol().wire })
+}
+
+priv fn verify_native_selection(full: bridge_core.Description,
+        selected: bridge_core.Description) fails { bridge_core.Problem } {
+    bridge_core.check(selected, bridge_core.versions())?
+    if full == selected { return }
+    let exclude: Vec<str> = []
+    for entry in full.entries {
+        let found = false
+        for keep in selected.entries {
+            if keep.origin != entry.origin { continue }
+            found = true
+            let methods = [op.origin.clone() for op in keep.operations]
+            for op in entry.operations {
+                if !methods.contains(op.origin) { exclude.push(op.origin.clone()) }
+            }
+            break
+        }
+        if !found { exclude.push(entry.origin.clone()) }
+    }
+    let sub = try bridge_core.select(full, bridge_core.Selection { exclude })
+    if sub is .Ok(expected) && expected == selected { return }
+    fail bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: "native_selection",
+        location: full.package.clone(),
+        message: "The selected API does not match the open project.",
+        fix: "Reopen the project and apply bridge_core.select to its current description before building.",
+    })
+}
+
+@derive(std.Json)
+priv struct ImplementationInputs {
+    emitter: str
+    api: str
+    package: str
+    version: str
+    inputs: Vec<Input>
+}
+
+@derive(std.Json)
+priv struct BuildInputs {
+    implementation: str
+    compiler: Compiler
+    library: Library
+    target: Target
+    protocol: bridge_core.Protocol
+    recipe: BuildRecipe
+}
+
+/// Compute the 4-tier BLAKE3 `LibraryIdentity` (`target`, `api`, `implementation`, `build`).
+pub fn native_fingerprints(d: bridge_core.Description, inputs: Vec<Input>, compiler: Compiler,
+        kind: Library, target: Target) -> bridge_core.LibraryIdentity {
+    let api = native_api_hash(d)
+    let ordered = inputs.clone()
+    ordered.sort_by { a, b =>
+        if a.package == b.package { std.text.cmp(a.path, b.path) }
+        else { std.text.cmp(a.package, b.package) }
+    }
+    let implementation = native_hash(ImplementationInputs {
+        emitter: "bridge-native-v2.1",
+        api: api.clone(),
+        package: d.package.clone(),
+        version: d.version.clone(),
+        inputs: ordered,
+    })
+    let rt = "b<build[0..31]>"
+    let recipe = build_recipe(target, kind, "bridge_$rt", rt, "b<build>_invoke")
+    let build = native_hash(BuildInputs {
+        implementation: implementation.clone(),
+        compiler: compiler.clone(),
+        library: kind,
+        target: target.clone(),
+        protocol: bridge_core.protocol(),
+        recipe,
+    })
+    bridge_core.LibraryIdentity {
+        target: "${target.os}-${target.arch}",
+        api,
+        implementation,
+        build,
+    }
+}
+
+priv fn native_identity(p: Project, d: bridge_core.Description, kind: Library, target: Target)
+        -> bridge_core.LibraryIdentity fails { bridge_core.Problem } {
+    verify_native_selection(p.description, d)?
+    native_fingerprints(d, p.inputs, p.compiler, kind, target)
+}
+
+/// Compute the native `Interface` for an explicit `Target` without probing the host again.
+pub fn native_interface_for_target(p: Project, d: bridge_core.Description, kind: Library,
+        target: Target) -> bridge_core.Interface fails { bridge_core.Problem } {
+    let id = native_identity(p, d, kind, target)?
+    let abi = describe_native(id, bridge_core.uses_arrow(d))
+    let _ = native_exports(d, abi.prefix, "binding")?
+    abi
+}
+
+/// Inspect the host target and describe the supported native commands, C11
+/// declarations, and 4-tier BLAKE3 identities for the selected description.
+pub fn native_interface(p: Project, d: bridge_core.Description, kind: Library)
+        -> bridge_core.Interface
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let t = native_tools(p.work, p.request.verbose)
+    let target = native_target(t)?
+    native_interface_for_target(p, d, kind, target)?
+}

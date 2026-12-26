@@ -1,0 +1,500 @@
+namespace bridge_build
+
+// ---------------------------------------------------------------------------
+// Host target detection (macOS arm64 / Linux arm64 / Linux x86_64) &
+// binary/export verification (nm, otool Mach-O, readelf ELF64/GLIBC floor)
+// ---------------------------------------------------------------------------
+
+/// Pin the C compiler, release backend, baseline CPU, and macOS deployment floor
+/// so Blood's IR and the C11 binding share the exact verified baseline.
+pub fn native_environment(mac: bool) -> Vec<str> {
+    let pins: Vec<str> = ["BLOOD_CC=clang", "BLOOD_RELEASE_CC=clang", "BLOOD_CPU=generic"]
+    if mac { pins.push("MACOSX_DEPLOYMENT_TARGET=15.0") }
+    pins
+}
+
+priv fn native_tools(root: str, verbose: bool) -> Tools needs { std.sys.Env } {
+    let t = tools_for(root, verbose)
+    for pin in native_environment(std.os.macos()) { t.env.push(pin.clone()) }
+    t
+}
+
+priv fn unsupported_target() -> bridge_core.Problem {
+    bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: "native_target",
+        location: "target",
+        message: "Unsupported native host or compiler target.",
+        fix: "Rerun generate on macOS 15+ arm64 or glibc Linux arm64 or x86-64 using a native Clang.",
+    })
+}
+
+priv fn target_tool_failure(program: str, message: str, fix: str) -> bridge_core.Problem {
+    bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: "native_tool",
+        location: program.clone(),
+        message: message.clone(),
+        fix: fix.clone(),
+    })
+}
+
+priv fn wrong_artifact() -> bridge_core.Problem {
+    bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: "native_artifact",
+        location: "library",
+        message: "The native library does not match the selected platform, CPU, format or deployment version.",
+        fix: "Check the native toolchain and rerun generate on the intended target.",
+    })
+}
+
+priv fn target_output(t: Tools, program: str, args: Vec<str>, fix: str) -> str
+        needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let cmd = std.sys.command(program)
+    cmd.cwd = t.root.clone()
+    cmd.args = args.clone()
+    cmd.env = .Some(t.env.clone())
+    let output = run(cmd) catch {
+        error => {
+            if !error.diagnostics.is_empty() && error.diagnostics[0].code == "child_spawn" {
+                fail target_tool_failure(program, "Could not start $program.", fix)
+            }
+            fail error
+        }
+    }
+    if output.status is .Code { code } && code == 0 {
+        if (try std.bytes.to_str(output.stdout)) is .Ok(text) {
+            return text
+        }
+    }
+    fail target_tool_failure(program, "$program could not verify the native target.", fix)
+}
+
+/// Convert a dotted numeric `major.minor[.patch]` string to a comparable integer.
+priv fn version_order(version: str) -> Option<u64> {
+    if version.len() > 14 { return .None }
+    let parts = version.split(".")
+    if parts.len() < 2 || parts.len() > 3 { return .None }
+    let order: u64 = 0
+    for part in parts {
+        if part.is_empty() || part.len() > 4 { return .None }
+        for i in 0..part.len() {
+            if !std.text.is_ascii_digit(part.byte(i)) { return .None }
+        }
+        let value: Option<u64> = try std.num.parse_u64(part)
+        let .Some(component) = value else { return .None }
+        order = order * 10000 + component
+    }
+    .Some(if parts.len() == 2 { order * 10000 } else { order })
+}
+
+priv fn clang_version(line: str) -> Option<str> {
+    let .Ok(pair) = try line.split_once("clang version ") else { return .None }
+    let version = pair.after.splitn(" ", 2)[0].splitn("\"", 2)[0]
+    if version_order(version).is_none() { return .None }
+    .Some(version.clone())
+}
+
+priv fn target_backend(line: str, arm_linux: bool) -> str fails { bridge_core.Problem } {
+    let version = clang_version(line) ?? "unknown"
+    if arm_linux && (version_order(version) ?? 0) < (version_order("17.0") ?? 0) {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "native_backend",
+            location: "clang",
+            message: "Expected Clang/LLVM 17+ on Linux arm64, found $version.",
+            fix: "Put Clang 17+ on PATH, check clang --version and rerun generate.",
+        })
+    }
+    if version == "unknown" {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "native_backend",
+            location: "clang",
+            message: "Expected a Clang version in the emitted module, found none.",
+            fix: "Install native Clang, check clang --version and rerun generate.",
+        })
+    }
+    if line.contains("Apple clang version ") { "Apple clang $version" } else { "clang $version" }
+}
+
+priv fn baseline_features(attributes: str, arm: bool) -> bool {
+    let .Ok(pair) = try attributes.split_once("\"target-features\"=\"") else { return false }
+    let .Ok(features) = try pair.after.split_once("\"") else { return false }
+    for flag in features.before.split(",") {
+        if flag.starts_with("-") { continue }
+        let allowed = match flag {
+            "+fp-armv8" | "+neon" | "+v8a" | "+outline-atomics" => arm
+            "+cmov" | "+cx8" | "+fxsr" | "+mmx" | "+sse" | "+sse2" | "+x87" | "+64bit-mode" => !arm
+            _ => false
+        }
+        if !allowed { return false }
+    }
+    true
+}
+
+/// Parse Clang's emitted LLVM IR metadata to verify the host triple, CPU baseline,
+/// and backend compiler version.
+pub fn compiler_target(os: str, arch: str, ir: str) -> Target fails { bridge_core.Problem } {
+    let triple = ""
+    let attributes = ""
+    let producer = ""
+    for line in ir.lines() {
+        if line.starts_with("target triple = ") {
+            triple = line.split("\"").get_cloned(1) ?? ""
+        }
+        if line.starts_with("attributes #") { attributes = line.clone() }
+        if line.contains("!{!\"") && line.contains("clang version ") {
+            producer = line.clone()
+        }
+    }
+    let backend = target_backend(producer, os == "linux" && arch == "arm64")?
+    if os == "darwin" {
+        if arch != "arm64" || triple != "arm64-apple-macosx15.0.0"
+                || !attributes.contains("\"target-cpu\"=\"apple-m1\"") {
+            fail unsupported_target()
+        }
+        return Target {
+            os: "darwin",
+            arch: "arm64",
+            cpu: "apple-m1",
+            abi: "mach-o",
+            minimum_os: "15.0",
+            runtime: "libSystem",
+            minimum_runtime: "",
+            backend,
+        }
+    }
+    let arm = arch == "arm64"
+    let machine = if arm { "aarch64-" } else { "x86_64-" }
+    let cpu = if arm { "generic" } else { "x86-64" }
+    if os != "linux" || (!arm && arch != "x86_64")
+            || !triple.starts_with(machine) || !triple.ends_with("-linux-gnu")
+            || !attributes.contains("\"target-cpu\"=\"$cpu\"") || !baseline_features(attributes, arm) {
+        fail unsupported_target()
+    }
+    Target {
+        os: "linux",
+        arch: arch.clone(),
+        cpu: if arm { "armv8-a" } else { "x86-64" },
+        abi: "elf",
+        minimum_os: "",
+        runtime: "glibc",
+        minimum_runtime: "",
+        backend,
+    }
+}
+
+priv fn native_target(t: Tools) -> Target
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let .Some(machine) = std.os.host_arch() else { fail unsupported_target() }
+    let arch = match machine {
+        .Aarch64 => "arm64"
+        .X86_64 => "x86_64"
+    }
+    let os = if std.os.macos() { "darwin" }
+        else if std.os.linux() { "linux" }
+        else { fail unsupported_target() }
+    if os == "darwin" {
+        let system = target_output(t, "sw_vers", ["-productVersion"],
+            "Check sw_vers -productVersion on macOS 15+ and rerun generate.")?
+        if (version_order(system.trim()) ?? 0) < (version_order("15.0") ?? 0) {
+            fail unsupported_target()
+        }
+    }
+    let probe = std.sys.AtomicFile.create(std.path.join(t.root, "bridge-target.c"), 0o600) catch {
+        _ => fail file_problem("bridge-target.c")
+    }
+    defer probe.abort()
+    let path = probe.temp_path().to_str() catch { _ => fail file_problem("bridge-target.c") }
+    probe.write_all("int bridge_cpu(void) { return 1; }\n") catch {
+        _ => fail file_problem("bridge-target.c")
+    }
+    let ir = target_output(t, "clang", ["-x", "c", "-S", "-emit-llvm", "-o", "-", path],
+        "Install native Clang 16+ (17+ on Linux arm64), check clang --version and rerun generate.")?
+    compiler_target(os, arch, ir)?
+}
+
+/// Inspect the host OS, CPU architecture, and native Clang LLVM backend to
+/// produce a verified `Target` descriptor.
+pub fn host_target(work_dir: str) -> Target
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let dir = if work_dir.is_empty() { std.sys.temp_dir() } else { work_dir }
+    let t = native_tools(dir, false)
+    native_target(t)?
+}
+
+// ---------------------------------------------------------------------------
+// Single-symbol export verification via `nm`
+// ---------------------------------------------------------------------------
+
+priv fn link_tool(t: Tools, program: str, args: Vec<str>) -> str
+        needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let cmd = std.sys.command(program)
+    cmd.cwd = t.root.clone()
+    cmd.args = args.clone()
+    cmd.env = .Some(t.env.clone())
+    let output = run(cmd)?
+    if !(output.status is .Code { code } && code == 0) {
+        let count = output.stdout.len() + output.stderr.len()
+        let context = if t.verbose { " The tool returned $count bytes of diagnostics." } else { "" }
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "native_link",
+            location: program.clone(),
+            message: "$program could not build or inspect the native binding.$context",
+            fix: "Install native Clang, system headers, the linker and binutils, then rerun generate.",
+        })
+    }
+    as_text(output.stdout, program)?
+}
+
+priv fn parse_nm_symbols(nm_output: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for line in nm_output.lines() {
+        let row = line.trim()
+        if row.is_empty() || row.ends_with(":") { continue }
+        let fields = row.split(" ")
+        names.push(fields.pop() ?? "")
+    }
+    names
+}
+
+/// Verify via `nm` that `filename` exports strictly the single invoke symbol.
+priv fn verify_exports(t: Tools, target: Target, kind: Library, filename: str, symbol: str)
+        needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let mac = target.os == "darwin"
+    let flags: Vec<str> = if mac { ["-gU"] } else { ["-g", "--defined-only"] }
+    if !mac && kind == .Shared { flags.push("-D") }
+    flags.push(filename.clone())
+    let nm = link_tool(t, "nm", flags)?
+    let expected = if mac { "_$symbol" } else { symbol.clone() }
+    let names = parse_nm_symbols(nm)
+    if names.len() != 1 || names[0] != expected {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "native_symbols",
+            location: filename.clone(),
+            message: "The native library did not export exactly $symbol.",
+            fix: "Use the native Clang and linker for this target and rerun generate.",
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mach-O verification (macOS arm64 via `otool`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct MachState {
+    header: bool = false
+    machine: bool = false
+    build: bool = false
+    platform: bool = false
+    minimum: bool = false
+}
+
+priv fn advance_mach_line(mut st: MachState, line: str, filetype: str) fails { bridge_core.Problem } {
+    if line == "Mach header" {
+        if st.header { fail wrong_artifact() }
+        st.header = true
+    } else if line.starts_with("MH_") {
+        if !st.header || st.machine { fail wrong_artifact() }
+        let words = line.split_whitespace()
+        if words.len() < 5 || words[0] != "MH_MAGIC_64" || words[1] != "ARM64"
+                || words[2] != "ALL" || words[4] != filetype {
+            fail wrong_artifact()
+        }
+        st.machine = true
+    } else if line == "cmd LC_BUILD_VERSION" {
+        if !st.machine || st.build { fail wrong_artifact() }
+        st.build = true
+    } else if line.starts_with("platform ") {
+        if !st.build || st.platform || line != "platform MACOS" { fail wrong_artifact() }
+        st.platform = true
+    } else if line.starts_with("minos ") {
+        if !st.platform || st.minimum || line != "minos 15.0" { fail wrong_artifact() }
+        st.minimum = true
+    }
+}
+
+priv fn check_mach(report: str, kind: Library) fails { bridge_core.Problem } {
+    let archive = report.starts_with("Archive : ")
+    if archive != (kind == .Static) { fail wrong_artifact() }
+    let filetype = if archive { "OBJECT" } else { "DYLIB" }
+    let st = MachState {}
+    let at: u64 = 0
+    while (try report.next_field("\n", mut at)) is .Ok(raw) {
+        advance_mach_line(mut st, raw.trim(), filetype)?
+    }
+    if !st.minimum { fail wrong_artifact() }
+}
+
+// ---------------------------------------------------------------------------
+// ELF64 & GLIBC floor verification (Linux arm64 / x86_64 via `readelf`)
+// ---------------------------------------------------------------------------
+
+priv fn require_version(mut floor: str, version: str) fails { bridge_core.Problem } {
+    let .Some(order) = version_order(version) else { fail wrong_artifact() }
+    if order > (version_order(floor) ?? 0) { floor = version.clone() }
+}
+
+priv fn check_glibc(response: str, minimum: str) fails { bridge_core.Problem } {
+    let .Ok(glibc) = try response.trim().strip_prefix("glibc ") else { fail unsupported_target() }
+    let .Some(installed) = version_order(glibc) else { fail unsupported_target() }
+    let .Some(required) = version_order(minimum) else { fail wrong_artifact() }
+    if installed < required {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "native_runtime",
+            location: "glibc",
+            message: "The linked library requires glibc $minimum or newer, found $glibc.",
+            fix: "Check getconf GNU_LIBC_VERSION and rerun generate with the matching native system libraries.",
+        })
+    }
+}
+
+priv fn elf_floor(line: str, mut minimum: str) fails { bridge_core.Problem } {
+    let .Ok(pair) = try line.split_once("Name: GLIBC_") else { return }
+    let version = pair.after.splitn(" ", 2)[0]
+    if version == "ABI_DT_RELR" {
+        require_version(mut minimum, "2.36")?
+    } else {
+        require_version(mut minimum, version)?
+    }
+}
+
+@derive(Copy)
+priv struct ElfHeaderState {
+    header: bool = false
+    class64: bool = false
+    little: bool = false
+    abi: bool = false
+    format: bool = false
+    cpu: bool = false
+}
+
+priv fn advance_elf_header(mut st: ElfHeaderState, line: str, filetype: str, machine: str)
+        fails { bridge_core.Problem } {
+    if line == "ELF Header:" {
+        if st.header { fail wrong_artifact() }
+        st.header = true
+    } else if line.starts_with("Class:") {
+        if st.class64 || !line.ends_with(" ELF64") { fail wrong_artifact() }
+        st.class64 = true
+    } else if line.starts_with("Data:") {
+        if st.little || !line.ends_with(" 2's complement, little endian") { fail wrong_artifact() }
+        st.little = true
+    } else if line.starts_with("OS/ABI:") {
+        if st.abi || !(line.ends_with(" UNIX - System V") || line.ends_with(" UNIX - GNU")) {
+            fail wrong_artifact()
+        }
+        st.abi = true
+    } else if line.starts_with("Type:") {
+        if st.format || !line.ends_with(" $filetype") { fail wrong_artifact() }
+        st.format = true
+    } else if line.starts_with("Machine:") {
+        if st.cpu || !line.ends_with(" $machine") { fail wrong_artifact() }
+        st.cpu = true
+    }
+}
+
+priv fn check_elf_header(report: str, arch: str, kind: Library) fails { bridge_core.Problem } {
+    let archive = report.trim_start_view().starts_with("File: ")
+    if archive != (kind == .Static) { fail wrong_artifact() }
+    let filetype = if kind == .Shared { "DYN (Shared object file)" } else { "REL (Relocatable file)" }
+    let machine = if arch == "arm64" { "AArch64" } else { "Advanced Micro Devices X86-64" }
+    let st = ElfHeaderState {}
+    let at: u64 = 0
+    while (try report.next_field("\n", mut at)) is .Ok(raw) {
+        advance_elf_header(mut st, raw.trim(), filetype, machine)?
+    }
+    if !st.header || !st.class64 || !st.little || !st.abi || !st.format || !st.cpu {
+        fail wrong_artifact()
+    }
+}
+
+@derive(Copy)
+priv struct ElfInspectState {
+    needs_section: bool = false
+    comments: bool = false
+    verified: bool = false
+}
+
+priv fn advance_elf_inspect(mut st: ElfInspectState, line: str, target: Target,
+        mut result: Target) fails { bridge_core.Problem } {
+    if line.starts_with("Version needs section ") {
+        st.needs_section = true
+    } else if line.is_empty() || line.starts_with("Version ") || line.starts_with("String dump ")
+            || line.starts_with("Displaying notes ") {
+        st.needs_section = false
+    }
+    if st.needs_section && line.starts_with("0x") {
+        elf_floor(line, mut result.minimum_runtime)?
+    }
+    if line.starts_with("String dump of section '.comment':") {
+        st.comments = true
+        return
+    }
+    if !line.starts_with("[") { st.comments = false }
+    if st.comments && line.contains("clang version ") {
+        let backend = target_backend(line, target.arch == "arm64")?
+        if backend != target.backend { fail wrong_artifact() }
+        st.verified = true
+    }
+    if (try line.split_once("OS: Linux, ABI: ")) is .Ok(note) {
+        require_version(mut result.minimum_os, note.after)?
+    }
+    if (try line.split_once("x86 ISA needed: ")) is .Ok(note) && note.after != "x86-64-baseline" {
+        fail wrong_artifact()
+    }
+}
+
+priv fn inspect_elf(report: str, target: Target, kind: Library) -> Target fails { bridge_core.Problem } {
+    check_elf_header(report, target.arch, kind)?
+    let result = target.clone()
+    let st = ElfInspectState {}
+    let at: u64 = 0
+    while (try report.next_field("\n", mut at)) is .Ok(raw) {
+        advance_elf_inspect(mut st, raw.trim(), target, mut result)?
+    }
+    if !st.verified || (kind == .Shared && result.minimum_runtime.is_empty()) {
+        fail wrong_artifact()
+    }
+    result
+}
+
+priv fn read_elf(t: Tools, path: str, target: Target, kind: Library) -> Target
+        needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let report = target_output(t, "readelf", ["-W", "-h", "-n", "-V", "-p", ".comment", path.clone()],
+        "Install GNU binutils, check readelf --version and rerun generate.")?
+    inspect_elf(report, target, kind)?
+}
+
+priv fn verify_elf(t: Tools, path: str, target: Target, kind: Library) -> Target
+        needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let result = read_elf(t, path, target, kind)?
+    if kind == .Shared { return result }
+    let image = std.sys.AtomicFile.create(std.path.join(t.root, "bridge-glibc.so"), 0o600) catch {
+        _ => fail file_problem("bridge-glibc.so")
+    }
+    defer image.abort()
+    let temp = image.temp_path().to_str() catch { _ => fail file_problem("bridge-glibc.so") }
+    let _ = target_output(t, "clang", [
+        "-shared", "-Wl,-z,defs", "-Wl,--whole-archive", path.clone(),
+        "-Wl,--no-whole-archive", "-lm", "-pthread", "-ldl", "-o", temp.clone(),
+    ], "Check the system linker and glibc development files, then rerun generate.")?
+    read_elf(t, temp, result, .Shared)?
+}
+
+/// Verify the built native library binary matches the host target's Mach-O or
+/// ELF64 format, CPU baseline, deployment version, and GLIBC runtime floor.
+priv fn verify_native_target(t: Tools, expected: Target, path: str, kind: Library) -> Target
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let host = native_target(t)?
+    if host != expected { fail wrong_artifact() }
+    if host.os == "darwin" {
+        let report = target_output(t, "otool", ["-arch", "all", "-hv", "-l", path.clone()],
+            "Install the Xcode Command Line Tools, check otool -h and rerun generate.")?
+        check_mach(report, kind)?
+        return host
+    }
+    let result = verify_elf(t, path, host, kind)?
+    let glibc = target_output(t, "getconf", ["GNU_LIBC_VERSION"],
+        "Check getconf GNU_LIBC_VERSION on a glibc Linux host and rerun generate.")?
+    check_glibc(glibc, result.minimum_runtime)?
+    result
+}
