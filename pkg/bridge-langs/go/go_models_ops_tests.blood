@@ -1,0 +1,387 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Regression tests for Go operation local-variable hygiene (no parameter
+// shadowing or duplicate declarations in generated Go operations).
+// ---------------------------------------------------------------------------
+
+priv fn go_extract_func_block(src: str, header_prefix: str) -> str {
+    let .Ok(start) = try src.find(header_prefix) else { return "" }
+    let tail = src[start..src.len()].clone()
+    let depth: i64 = 0
+    let started = false
+    let pos: u64 = 0
+    for ch in tail.chars() {
+        let c: u32 = ch
+        if c == 123 {
+            depth += 1
+            started = true
+        } else if c == 125 {
+            depth -= 1
+            if started && depth == 0 {
+                return tail[0..pos + 1].clone()
+            }
+        }
+        pos += 1
+    }
+    ""
+}
+
+priv fn go_is_ident_char(code: u32) -> bool {
+    is_ascii_alnum(code) || code == 95
+}
+
+priv fn go_extract_declared_locals(fn_src: str) -> Vec<str> {
+    let decls: Vec<str> = []
+    let lines = fn_src.lines()
+    for i in 1..lines.len() {
+        let trimmed = lines[i].trim()
+        if trimmed.starts_with("var ") {
+            let rest = trimmed[4..trimmed.len()].trim()
+            let end: u64 = 0
+            for ch in rest.chars() {
+                if !go_is_ident_char(ch) { break }
+                end += 1
+            }
+            if end > 0 {
+                decls.push(rest[0..end].clone())
+            }
+        }
+        if (try trimmed.find(":=")) is .Ok(col_pos) {
+            let lhs = trimmed[0..col_pos].trim()
+            let clean_lhs = if lhs.starts_with("if ") {
+                lhs[3..lhs.len()].trim()
+            } else if lhs.starts_with("for ") {
+                lhs[4..lhs.len()].trim()
+            } else {
+                lhs
+            }
+            // Strip any leading `{ ` block opener on single-line decode statements
+            if clean_lhs.starts_with("{") {
+                clean_lhs = clean_lhs[1..clean_lhs.len()].trim()
+            }
+            for part in clean_lhs.split(",") {
+                let name = part.trim()
+                if !name.is_empty() && name != "_" && valid_go_identifier(name) {
+                    decls.push(name)
+                }
+            }
+        }
+        if (try trimmed.find("func(")) is .Ok(fpos) {
+            let after = trimmed[fpos + 5..trimmed.len()].clone()
+            if (try after.find(")")) is .Ok(cpos) {
+                let plist = after[0..cpos].clone()
+                for part in plist.split(",") {
+                    let p = part.trim()
+                    if p.is_empty() { continue }
+                    let end: u64 = 0
+                    for ch in p.chars() {
+                        if !go_is_ident_char(ch) { break }
+                        end += 1
+                    }
+                    if end > 0 {
+                        let name = p[0..end].clone()
+                        if valid_go_identifier(name) { decls.push(name) }
+                    }
+                }
+            }
+        }
+    }
+    decls
+}
+
+priv fn go_assert_no_param_collision(fn_src: str, params: Vec<str>) {
+    assert !fn_src.is_empty()
+    let decls = go_extract_declared_locals(fn_src)
+    for p in params {
+        assert !decls.contains(p)
+    }
+}
+
+priv fn go_shadowing_description() -> bridge_core.Description {
+    let fail_err = bridge_core.Value {
+        origin: "geom.Error",
+        kind: .Enum,
+        variants: [
+            bridge_core.Variant {
+                name: "BadInput",
+                fields: [bridge_core.Field { name: "detail", ty: "str" }],
+                positional: false,
+                doc: "Invalid input.",
+            },
+        ],
+    }
+    let page_ty = bridge_core.Value {
+        origin: "geom.ItemPage",
+        kind: .Record,
+        fields: [
+            bridge_core.Field { name: "items", ty: "Vec<str>" },
+            bridge_core.Field { name: "next", ty: "Option<u64>" },
+        ],
+    }
+    bridge_core.Description {
+        versions: base_versions(["failures", "clients", "pages", "streams"]),
+        package: "geom",
+        version: "0.1.0",
+        entries: [
+            bridge_core.Declaration {
+                origin: "geom.area",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "geom.area",
+                    params: [
+                        bridge_core.Field { name: "w", ty: "i32" },
+                        bridge_core.Field { name: "h", ty: "i32" },
+                    ],
+                    result: "i32",
+                    dispatch: 1,
+                }],
+            },
+            bridge_core.Declaration {
+                origin: "geom.format_with_err",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "geom.format_with_err",
+                    params: [
+                        bridge_core.Field { name: "err", ty: "str" },
+                        bridge_core.Field { name: "out_buf", ty: "i32" },
+                    ],
+                    result: "i32",
+                    failures: ["geom.Error"],
+                    dispatch: 2,
+                }],
+            },
+            bridge_core.Declaration {
+                origin: "geom.stress_locals",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "geom.stress_locals",
+                    params: [
+                        bridge_core.Field { name: "w", ty: "i32" },
+                        bridge_core.Field { name: "err", ty: "str" },
+                        bridge_core.Field { name: "out_buf", ty: "i32" },
+                        bridge_core.Field { name: "r", ty: "i32" },
+                    ],
+                    result: "i32",
+                    failures: ["geom.Error"],
+                    dispatch: 3,
+                }],
+            },
+            bridge_core.Declaration {
+                origin: "geom.Worker",
+                kind: .Client,
+                operations: [
+                    bridge_core.Operation {
+                        origin: "geom.Worker.compute",
+                        params: [
+                            bridge_core.Field { name: "w", ty: "i32" },
+                            bridge_core.Field { name: "err", ty: "str" },
+                            bridge_core.Field { name: "out_buf", ty: "i32" },
+                            bridge_core.Field { name: "c", ty: "i32" },
+                        ],
+                        result: "i32",
+                        failures: ["geom.Error"],
+                        dispatch: 11,
+                    },
+                    bridge_core.Operation {
+                        origin: "geom.Worker.list",
+                        params: [
+                            bridge_core.Field { name: "w", ty: "i32" },
+                            bridge_core.Field { name: "err", ty: "str" },
+                            bridge_core.Field { name: "after", ty: "Option<u64>" },
+                            bridge_core.Field { name: "limit", ty: "u32" },
+                        ],
+                        result: "geom.ItemPage",
+                        delivery: .Page { after: "after", limit: "limit", size: 32, item: "str" },
+                        failures: ["geom.Error"],
+                        dispatch: 12,
+                    },
+                    bridge_core.Operation {
+                        origin: "geom.Worker.watch",
+                        params: [
+                            bridge_core.Field { name: "w", ty: "i32" },
+                            bridge_core.Field { name: "err", ty: "str" },
+                        ],
+                        result: "str",
+                        delivery: .Stream { sink: "geom.Sink", item: "str", stop: "", demand: 16 },
+                        failures: ["geom.Error"],
+                        dispatch: 13,
+                    },
+                ],
+                client: .Some(bridge_core.Binding {
+                    open: "geom.Worker.open",
+                    layer: "geom.Worker.layer",
+                    close: "geom.Worker.close",
+                    callbacks: [],
+                }),
+            },
+        ],
+        clients: [bridge_core.ClientFacts {
+            origin: "geom.Worker",
+            layer: "geom.Worker.layer",
+            state: "geom.WorkerState",
+            by_view: false,
+            shareable: true,
+            needs_cleanup: true,
+            open: bridge_core.Operation {
+                origin: "geom.Worker.open",
+                params: [
+                    bridge_core.Field { name: "w", ty: "i32" },
+                    bridge_core.Field { name: "err", ty: "str" },
+                ],
+                result: "()",
+                failures: ["geom.Error"],
+                dispatch: 10,
+            },
+            close: .Some(bridge_core.Operation {
+                origin: "geom.Worker.close",
+                params: [],
+                result: "()",
+                failures: ["geom.Error"],
+                dispatch: 14,
+            }),
+        }],
+        values: [
+            fail_err,
+            page_ty,
+            bridge_core.Value { origin: "Vec<str>", kind: .List, args: ["str"] },
+            bridge_core.Value { origin: "Option<u64>", kind: .Option, args: ["u64"] },
+        ],
+        capabilities: [],
+    }
+}
+
+test "go ops avoid shadowing parameters named w, err, outBuf, r and c" {
+    provide { std.sys.Host } {
+        run_go_param_shadowing_test()
+    }
+}
+
+priv fn run_go_param_shadowing_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let d = go_shadowing_description()
+    let config = bridge_build.TargetConfig {
+        target: .Go,
+        module_path: "example.com/geom",
+    }
+    let rendered = render_target(.Go, d, config, sample_abi(false)) catch { _ => { assert false; return } }
+    let src = find_rendered_text(rendered, "geom.go")
+
+    // 1. area(w, h): writer must not redeclare `w`, and must encode actual `w` and `h`.
+    let area_fn = go_extract_func_block(src, "func Area(w int32, h int32) (int32, error)")
+    go_assert_no_param_collision(area_fn, ["w", "h"])
+    assert !area_fn.contains("var w bridgeabi.WireOut")
+    assert area_fn.contains(".WriteI32(w, 1)")
+    assert area_fn.contains(".WriteI32(h, 1)")
+
+    // 2. format_with_err(err, out_buf): must not redeclare `err` or `outBuf`, and must encode both.
+    let fmt_fn = go_extract_func_block(src, "func FormatWithErr(err string, outBuf int32) (int32, error)")
+    go_assert_no_param_collision(fmt_fn, ["err", "outBuf"])
+    assert !fmt_fn.contains("var outBuf [4096]byte")
+    assert fmt_fn.contains(".WriteString(err, 1)")
+    assert fmt_fn.contains(".WriteI32(outBuf, 1)")
+
+    // 3. stress_locals(w, err, out_buf, r): none of the four params may be redeclared or shadowed.
+    let stress_fn = go_extract_func_block(src, "func StressLocals(w int32, err string, outBuf int32, r int32) (int32, error)")
+    go_assert_no_param_collision(stress_fn, ["w", "err", "outBuf", "r"])
+    assert stress_fn.contains(".WriteI32(w, 1)")
+    assert stress_fn.contains(".WriteString(err, 1)")
+    assert stress_fn.contains(".WriteI32(outBuf, 1)")
+    assert stress_fn.contains(".WriteI32(r, 1)")
+
+    // 4. Client Open(ctx, w, err): writer and error locals must not collide with `w` or `err`.
+    let open_fn = go_extract_func_block(src, "func OpenWorker(ctx context.Context, w int32, err string) (*Worker, error)")
+    go_assert_no_param_collision(open_fn, ["w", "err"])
+    assert open_fn.contains(".WriteI32(w, 1)")
+    assert open_fn.contains(".WriteString(err, 1)")
+
+    // 5. Client single op Compute(ctx, w, err, outBuf, c): receiver and locals must not collide.
+    let compute_fn = go_extract_func_block(src, "Compute(ctx context.Context, w int32, err string, outBuf int32, c int32) (int32, error)")
+    assert !src.contains("func (c *Worker) Compute(ctx context.Context, w int32, err string, outBuf int32, c int32)")
+    go_assert_no_param_collision(compute_fn, ["w", "err", "outBuf", "c"])
+    assert compute_fn.contains(".WriteI32(w, 1)")
+    assert compute_fn.contains(".WriteString(err, 1)")
+    assert compute_fn.contains(".WriteI32(outBuf, 1)")
+    assert compute_fn.contains(".WriteI32(c, 1)")
+
+    // 6. Client page op List(ctx, w, err): snapshot closure parameter must not shadow `w`.
+    let list_fn = go_extract_func_block(src, "List(ctx context.Context, w int32, err string) iter.Seq2[string, error]")
+    go_assert_no_param_collision(list_fn, ["w", "err"])
+    assert list_fn.contains(".WriteI32(w, 1)")
+    assert list_fn.contains(".WriteString(err, 1)")
+
+    // 7. Client stream op Watch(ctx, w, err): snapshot closure parameter must not shadow `w`.
+    let watch_fn = go_extract_func_block(src, "Watch(ctx context.Context, w int32, err string) iter.Seq2[string, error]")
+    go_assert_no_param_collision(watch_fn, ["w", "err"])
+    assert watch_fn.contains(".WriteI32(w, 1)")
+    assert watch_fn.contains(".WriteString(err, 1)")
+
+    go_verify_rendered_module(rendered)
+}
+
+test "go ops avoid collisions with renamed underscore params and multiple maps" {
+    provide { std.sys.Host } {
+        run_go_underscore_and_map_collision_test()
+    }
+}
+
+priv fn run_go_underscore_and_map_collision_test()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let d = bridge_core.Description {
+        versions: base_versions(["failures"]),
+        package: "geom",
+        version: "0.1.0",
+        entries: [
+            bridge_core.Declaration {
+                origin: "geom.merge_maps",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "geom.merge_maps",
+                    params: [
+                        bridge_core.Field { name: "w", ty: "Map<str, i32>" },
+                        bridge_core.Field { name: "w2", ty: "Map<str, i32>" },
+                        bridge_core.Field { name: "err", ty: "str" },
+                        bridge_core.Field { name: "err2", ty: "str" },
+                        bridge_core.Field { name: "buf", ty: "i32" },
+                        bridge_core.Field { name: "buf2", ty: "i32" },
+                        bridge_core.Field { name: "z", ty: "i32" },
+                        bridge_core.Field { name: "k", ty: "i32" },
+                    ],
+                    result: "i32",
+                    dispatch: 1,
+                }],
+            },
+        ],
+        values: [
+            bridge_core.Value { origin: "Map<str, i32>", kind: .Map, args: ["str", "i32"] },
+        ],
+        capabilities: [],
+    }
+    let config = bridge_build.TargetConfig {
+        target: .Go,
+        module_path: "example.com/geom",
+        common: bridge_core.CommonSettings {
+            renames: [
+                bridge_core.Rename { origin: "geom.merge_maps.w2", name: "_w" },
+                bridge_core.Rename { origin: "geom.merge_maps.err2", name: "_err" },
+                bridge_core.Rename { origin: "geom.merge_maps.buf", name: "outBuf" },
+                bridge_core.Rename { origin: "geom.merge_maps.buf2", name: "_outBuf" },
+                bridge_core.Rename { origin: "geom.merge_maps.z", name: "_zero" },
+                bridge_core.Rename { origin: "geom.merge_maps.k", name: "_keys" },
+            ],
+        },
+    }
+    let rendered = render_target(.Go, d, config, sample_abi(false)) catch { _ => { assert false; return } }
+    let src = find_rendered_text(rendered, "geom.go")
+    let fn_src = go_extract_func_block(src, "func MergeMaps(")
+    go_assert_no_param_collision(fn_src, ["w", "_w", "err", "_err", "outBuf", "_outBuf", "_zero", "_keys"])
+    assert fn_src.contains("var _w1 bridgeabi.WireOut")
+    assert fn_src.contains("var _outBuf1 [4096]byte")
+    assert fn_src.contains("var _zero1 int32")
+    assert fn_src.contains("_w1.WriteString(err, 1)")
+    assert fn_src.contains("_w1.WriteString(_err, 1)")
+    assert fn_src.contains("_w1.WriteI32(outBuf, 1)")
+    assert fn_src.contains("_w1.WriteI32(_outBuf, 1)")
+    assert fn_src.contains("_w1.WriteI32(_zero, 1)")
+    assert fn_src.contains("_w1.WriteI32(_keys, 1)")
+    go_verify_rendered_module(rendered)
+}

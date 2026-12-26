@@ -1,0 +1,274 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Unit tests for Go README/sample synthesis and cross-target typed examples
+// ---------------------------------------------------------------------------
+
+priv fn go_pack_test_versions(features: Vec<str>) -> bridge_core.Versions {
+    bridge_core.Versions {
+        blood: bridge_core.BLOOD_VERSION,
+        producer: bridge_core.VERSION,
+        schema: 1,
+        abi: 1,
+        features: features.clone(),
+    }
+}
+
+priv fn go_pack_test_abi(include_arrow: bool) -> bridge_core.Interface {
+    let id = bridge_core.LibraryIdentity {
+        target: "darwin-arm64",
+        api: "1111111111111111111111111111111111111111111111111111111111111111",
+        implementation: "2222222222222222222222222222222222222222222222222222222222222222",
+        build: "3333333333333333333333333333333333333333333333333333333333333333",
+    }
+    bridge_build.describe_native(id, include_arrow)
+}
+
+priv fn go_pack_test_find_file(r: bridge_core.Rendered, path: str) -> str {
+    for f in r.files {
+        if f.path == path {
+            return std.text.from_utf8(f.bytes) ?? ""
+        }
+    }
+    ""
+}
+
+priv fn cross_target_sample_description() -> bridge_core.Description {
+    bridge_core.Description {
+        versions: go_pack_test_versions([]),
+        package: "demo_pkg",
+        version: "0.1.0",
+        entries: [bridge_core.Declaration {
+            origin: "demo.submit",
+            kind: .Function,
+            operations: [bridge_core.Operation {
+                origin: "demo.submit",
+                params: [
+                    bridge_core.Field { name: "req", ty: "demo.Outer" },
+                    bridge_core.Field {
+                        name: "loud",
+                        ty: "bool",
+                        fallback: .Literal { kind: "bool", value: "false" },
+                    },
+                ],
+                result: "str",
+                dispatch: 1,
+            }],
+        }],
+        values: [
+            bridge_core.Value {
+                origin: "demo.Inner",
+                kind: .Record,
+                fields: [
+                    bridge_core.Field { name: "raw_code", ty: "str" },
+                    bridge_core.Field { name: "count", ty: "u64" },
+                    bridge_core.Field {
+                        name: "note",
+                        ty: "opt<str>",
+                        fallback: .Literal { kind: "none", value: "none" },
+                    },
+                ],
+            },
+            bridge_core.Value {
+                origin: "demo.Outer",
+                kind: .Record,
+                fields: [
+                    bridge_core.Field { name: "inner", ty: "demo.Inner" },
+                    bridge_core.Field { name: "when", ty: "std.time.Timestamp" },
+                ],
+            },
+            bridge_core.Value { origin: "std.time.Timestamp", kind: .Timestamp },
+            bridge_core.Value { origin: "opt<str>", kind: .Option, args: ["str"] },
+        ],
+    }
+}
+
+test "shared typed example renders one logical call across Python, Node, and Go with nested record, rename, and optional param" {
+    let d = cross_target_sample_description()
+    let abi = go_pack_test_abi(false)
+
+    // 1. One shared logical call computed by bridge_core.
+    let op = d.entries[0].operations[0]
+    let logical = match bridge_core.build_sample_call(d, op) {
+        .Call { call } => call
+        .Omit { .. } => { assert false; return }
+    }
+    assert logical.args.len() == 2
+    assert logical.args[0].required
+    assert !logical.args[1].required
+
+    // 2. Python host spelling (snake_case rename, datetime import, optional param omitted).
+    let py_cfg = bridge_build.TargetConfig {
+        target: .Python,
+        common: bridge_core.CommonSettings {
+            renames: [bridge_core.Rename { origin: "demo.Inner.raw_code", name: "code_name" }],
+        },
+    }
+    let py_out = render_target(.Python, d, py_cfg, abi) catch { _ => { assert false; return } }
+    assert py_out.examples.len() == 1
+    let py_code = py_out.examples[0].code
+    assert py_code.starts_with("import datetime\nimport demo_pkg\n")
+    assert py_code.contains("demo_pkg.submit(demo_pkg.Outer(inner=demo_pkg.Inner(code_name=\"Ada\", count=1), when=datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)))")
+    assert !py_code.contains("raw_code")
+    assert !py_code.contains("note=")
+    let py_readme = go_pack_test_find_file(py_out, "README.md")
+    assert py_readme.contains("## Usage\n\n```python\n$py_code\n```")
+
+    // 3. Node host spelling (camelCase rename, bigint `1n`, Date, optional param omitted).
+    let node_cfg = bridge_build.TargetConfig {
+        target: .Node,
+        common: bridge_core.CommonSettings {
+            renames: [bridge_core.Rename { origin: "demo.Inner.raw_code", name: "codeName" }],
+        },
+    }
+    let node_out = render_target(.Node, d, node_cfg, abi) catch { _ => { assert false; return } }
+    assert node_out.examples.len() == 1
+    let node_code = node_out.examples[0].code
+    assert node_code.contains("await submit({ inner: { codeName: \"Ada\", count: 1n }, when: new Date(0) })")
+    assert !node_code.contains("rawCode")
+    assert !node_code.contains("note:")
+    let node_readme = go_pack_test_find_file(node_out, "README.md")
+    assert node_readme.contains("## Usage\n\n```ts\n$node_code\n```")
+
+    // 4. Go host spelling (standalone runnable main, qualified types, PascalCase rename, time import, nil for optional `*bool` param).
+    let go_cfg = bridge_build.TargetConfig {
+        target: .Go,
+        module_path: "example.com/demo_pkg",
+        common: bridge_core.CommonSettings {
+            renames: [bridge_core.Rename { origin: "demo.Inner.raw_code", name: "CodeName" }],
+        },
+    }
+    let go_out = render_target(.Go, d, go_cfg, abi) catch { _ => { assert false; return } }
+    assert go_out.examples.len() == 1
+    let go_code = go_out.examples[0].code
+    assert go_code.starts_with("package main\n\nimport (\n")
+    assert go_code.contains("\t\"fmt\"\n")
+    assert go_code.contains("\t\"log\"\n")
+    assert go_code.contains("\t\"time\"\n")
+    assert go_code.contains("\t\"example.com/demo_pkg/demo\"\n")
+    assert go_code.contains("out, err := demo.Submit(demo.Outer{Inner: demo.Inner{CodeName: \"Ada\", Count: 1}, When: time.Unix(0, 0).UTC()}, nil)")
+    assert go_code.contains("if err != nil {\n\t\tlog.Fatal(err)\n\t}")
+    assert go_code.contains("fmt.Println(out)")
+    assert !go_code.contains("RawCode")
+    assert !go_code.contains("Note:")
+    let go_readme = go_pack_test_find_file(go_out, "README.md")
+    assert go_readme.contains("## Usage\n\n```go\n$go_code\n```")
+}
+
+test "go README omits unsynthesizable ArrowBatch and recursive required record with explicit reason" {
+    let arrow_d = bridge_core.Description {
+        versions: go_pack_test_versions(["arrow"]),
+        package: "arrow_only",
+        version: "0.1.0",
+        entries: [bridge_core.Declaration {
+            origin: "arrow_only.ingest",
+            kind: .Function,
+            operations: [bridge_core.Operation {
+                origin: "arrow_only.ingest",
+                params: [bridge_core.Field { name: "batch", ty: "bridge_core.ArrowBatch" }],
+                result: "u64",
+                dispatch: 1,
+            }],
+        }],
+        values: [
+            bridge_core.Value { origin: "bridge_core.ArrowBatch", kind: .ArrowBatch },
+        ],
+    }
+    let arrow_cfg = bridge_build.TargetConfig {
+        target: .Go,
+        module_path: "example.com/arrow_only",
+        common: bridge_core.CommonSettings { arrow: true },
+    }
+    let arrow_out = render_target(.Go, arrow_d, arrow_cfg, go_pack_test_abi(true)) catch {
+        _ => { assert false; return }
+    }
+    assert arrow_out.examples.is_empty()
+    let arrow_readme = go_pack_test_find_file(arrow_out, "README.md")
+    assert !arrow_readme.contains("```go")
+    assert arrow_readme.contains("## Usage\n\nUsage example omitted:")
+    assert arrow_readme.contains("ArrowBatch")
+
+    let rec_d = bridge_core.Description {
+        versions: go_pack_test_versions([]),
+        package: "cycle_pkg",
+        version: "0.1.0",
+        entries: [bridge_core.Declaration {
+            origin: "cycle_pkg.walk",
+            kind: .Function,
+            operations: [bridge_core.Operation {
+                origin: "cycle_pkg.walk",
+                params: [bridge_core.Field { name: "node", ty: "cycle_pkg.Node" }],
+                result: "()",
+                dispatch: 1,
+            }],
+        }],
+        values: [
+            bridge_core.Value {
+                origin: "cycle_pkg.Node",
+                kind: .Record,
+                fields: [bridge_core.Field { name: "next", ty: "cycle_pkg.Node" }],
+            },
+        ],
+    }
+    let rec_cfg = bridge_build.TargetConfig {
+        target: .Go,
+        module_path: "example.com/cycle_pkg",
+    }
+    let rec_out = render_target(.Go, rec_d, rec_cfg, go_pack_test_abi(false)) catch {
+        _ => { assert false; return }
+    }
+    assert rec_out.examples.is_empty()
+    let rec_readme = go_pack_test_find_file(rec_out, "README.md")
+    assert !rec_readme.contains("```go")
+    assert rec_readme.contains("## Usage\n\nUsage example omitted:")
+    assert rec_readme.contains("recursive type `Node`")
+}
+
+test "go README package main examples qualify Option, Change, and Ok with root SDK package and record inner imports" {
+    let d = bridge_core.Description {
+        versions: go_pack_test_versions([]),
+        package: "demo_pkg",
+        version: "0.1.0",
+        entries: [bridge_core.Declaration {
+            origin: "ops.apply",
+            kind: .Function,
+            operations: [bridge_core.Operation {
+                origin: "ops.apply",
+                params: [
+                    bridge_core.Field { name: "patch_at", ty: "patch<std.time.Timestamp>" },
+                    bridge_core.Field { name: "res_item", ty: "res<items.Item, str>" },
+                    bridge_core.Field { name: "nested_opt", ty: "opt<opt<i32>>" },
+                ],
+                result: "()",
+                dispatch: 1,
+            }],
+        }],
+        values: [
+            bridge_core.Value {
+                origin: "items.Item",
+                kind: .Record,
+                fields: [bridge_core.Field { name: "name", ty: "str" }],
+            },
+            bridge_core.Value { origin: "std.time.Timestamp", kind: .Timestamp },
+            bridge_core.Value { origin: "patch<std.time.Timestamp>", kind: .Patch, args: ["std.time.Timestamp"] },
+            bridge_core.Value { origin: "res<items.Item, str>", kind: .Result, args: ["items.Item", "str"] },
+            bridge_core.Value { origin: "opt<i32>", kind: .Option, args: ["i32"] },
+            bridge_core.Value { origin: "opt<opt<i32>>", kind: .Option, args: ["opt<i32>"] },
+        ],
+    }
+    let cfg = bridge_build.TargetConfig {
+        target: .Go,
+        module_path: "example.com/demo_pkg",
+    }
+    let out = render_target(.Go, d, cfg, go_pack_test_abi(false)) catch { _ => { assert false; return } }
+    assert out.examples.len() == 1
+    let code = out.examples[0].code
+    assert !code.contains("bridgeabi.")
+    assert code.contains("\t\"time\"\n")
+    assert code.contains("\t\"example.com/demo_pkg\"\n")
+    assert code.contains("\t\"example.com/demo_pkg/items\"\n")
+    assert code.contains("\t\"example.com/demo_pkg/ops\"\n")
+    assert code.contains("demo_pkg.Change[time.Time]{}")
+    assert code.contains("demo_pkg.Ok[items.Item, string](items.Item{Name: \"Ada\"})")
+    assert code.contains("demo_pkg.Option[*int32]{}")
+}

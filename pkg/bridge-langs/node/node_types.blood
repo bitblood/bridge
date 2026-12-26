@@ -1,0 +1,871 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// TypeScript declaration emitter (`dist/index.d.ts`) & Zod v4 strict schema builder
+// ---------------------------------------------------------------------------
+
+/// Escape doc text so `*/` can never close a JSDoc comment or inject code.
+pub fn escape_jsdoc(raw: str) -> str {
+    raw.replace("*/", "*\\/")
+}
+
+priv fn node_push_jsdoc(mut out: str, indent: str, doc: str, extra_lines: Vec<str>) {
+    let clean = escape_jsdoc(doc.trim())
+    if clean.is_empty() && extra_lines.is_empty() { return }
+    out.push("${indent}/**\n")
+    if !clean.is_empty() {
+        for line in clean.lines() {
+            if line.is_empty() {
+                out.push("${indent} *\n")
+            } else {
+                out.push("${indent} * $line\n")
+            }
+        }
+    }
+    for line in extra_lines {
+        out.push("${indent} * ${escape_jsdoc(line)}\n")
+    }
+    out.push("${indent} */\n")
+}
+
+/// True if a TypeScript value of `ty` can be `undefined`, requiring `TaggedOption`.
+pub fn node_is_ambig_option_inner(d: bridge_core.Description, ty: str) -> bool {
+    if ty == "()" { return true }
+    let .Some(v) = bridge_core.find_value(d, ty) else { return false }
+    v.kind is .Option || v.kind is .Patch
+}
+
+/// True if `field` is an `Option<Option<T>>` with a non-required default (3-state patch).
+pub fn node_nested_option_patch(d: bridge_core.Description, f: bridge_core.Field) -> Option<str> {
+    nested_option_patch(d, f)
+}
+
+/// Map a Blood type key to its TypeScript type spelling.
+/// `for_input` maps 64-bit integers to `number | bigint` on input and `bigint` on output.
+pub fn node_ts_type(d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, ty: str, for_input: bool) -> str {
+    match ty {
+        "()" => "undefined"
+        "bool" => "boolean"
+        "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "f32" | "f64" => "number"
+        "i64" | "u64" => if for_input { "number | bigint" } else { "bigint" }
+        "str" => "string"
+        _ => node_ts_value_type(d, plan, settings, ty, for_input)
+    }
+}
+
+priv fn node_ts_value_type(d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, ty: str, for_input: bool) -> str {
+    let .Some(v) = bridge_core.find_value(d, ty) else { return "unknown" }
+    match v.kind {
+        .Bytes => "Uint8Array"
+        .ArrowBatch => "ArrowBatch"
+        .Timestamp => if settings.types == "exact" {
+            if for_input { "number | bigint" } else { "bigint" }
+        } else { "Date" }
+        .Duration => if settings.types == "exact" {
+            if for_input { "number | bigint" } else { "bigint" }
+        } else { "number" }
+        .List => "ReadonlyArray<${node_ts_type(d, plan, settings, v.args[0], for_input)}>"
+        .Map => "Record<string, ${node_ts_type(d, plan, settings, v.args[1], for_input)}>"
+        .Option => {
+            let inner = v.args[0]
+            let inner_ts = node_ts_type(d, plan, settings, inner, for_input)
+            if node_is_ambig_option_inner(d, inner) { "TaggedOption<$inner_ts>" } else { "$inner_ts | undefined" }
+        }
+        .Patch => "Change<${node_ts_type(d, plan, settings, v.args[0], for_input)}>"
+        .Result => "TaggedResult<${node_ts_type(d, plan, settings, v.args[0], for_input)}, ${node_ts_type(d, plan, settings, v.args[1], for_input)}>"
+        .Record => node_host_type(plan, v.origin)
+        .Enum => {
+            if plan.failure_types.contains(v.origin) {
+                let parts: Vec<str> = []
+                for vr in v.variants {
+                    let cls = plan.error_variants.lookup("${v.origin}.${vr.name}")
+                        ?? node_default_error_variant_class(node_host_type(plan, v.origin), vr.name)
+                    parts.push(cls)
+                }
+                if parts.is_empty() { node_host_type(plan, v.origin) } else { std.text.join(parts, " | ") }
+            } else {
+                node_host_type(plan, v.origin)
+            }
+        }
+    }
+}
+
+pub fn node_ts_return_type(d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, ty: str) -> str {
+    if ty == "()" { "void" } else { node_ts_type(d, plan, settings, ty, false) }
+}
+
+priv fn node_type_has_shape(d: bridge_core.Description, models: Vec<str>,
+        ty: str, mut seen: Vec<str>) -> bool {
+    if models.contains(ty) { return true }
+    if seen.contains(ty) { return false }
+    seen.push(ty.clone())
+    let .Some(v) = bridge_core.find_value(d, ty) else { return false }
+    match v.kind {
+        .List | .Option | .Patch => !v.args.is_empty() && node_type_has_shape(d, models, v.args[0], mut seen)
+        .Map => v.args.len() >= 2 && node_type_has_shape(d, models, v.args[1], mut seen)
+        .Result => v.args.len() >= 2 && (
+            node_type_has_shape(d, models, v.args[0], mut seen)
+            || node_type_has_shape(d, models, v.args[1], mut seen)
+        )
+        .Record => {
+            for f in v.fields {
+                if node_type_has_shape(d, models, f.ty, mut seen) { return true }
+            }
+            false
+        }
+        .Enum => {
+            for vr in v.variants {
+                for f in vr.fields {
+                    if node_type_has_shape(d, models, f.ty, mut seen) { return true }
+                }
+            }
+            false
+        }
+        .Bytes | .Timestamp | .Duration | .ArrowBatch => false
+    }
+}
+
+pub fn node_op_uses_shape(d: bridge_core.Description, plan: NodeNaming, op: bridge_core.Operation) -> bool {
+    if plan.shape_models.is_empty() { return false }
+    for p in op.params {
+        let seen: Vec<str> = []
+        if node_type_has_shape(d, plan.shape_models, p.ty, mut seen) { return true }
+    }
+    false
+}
+
+priv fn node_callbacks_return_shape(d: bridge_core.Description, plan: NodeNaming,
+        svc_origins: Vec<str>) -> bool {
+    if plan.shape_models.is_empty() { return false }
+    for cb_op in bridge_core.collect_callback_ops(d, svc_origins) {
+        let seen: Vec<str> = []
+        if node_type_has_shape(d, plan.shape_models, cb_op.result, mut seen) { return true }
+    }
+    false
+}
+
+pub fn node_client_op_uses_shape(d: bridge_core.Description, plan: NodeNaming,
+        entry: bridge_core.Declaration, op: bridge_core.Operation) -> bool {
+    if node_op_uses_shape(d, plan, op) { return true }
+    if op.host_error {
+        if entry.client is .Some(b) && node_callbacks_return_shape(d, plan, b.callbacks) { return true }
+        if node_callbacks_return_shape(d, plan, op.callbacks) { return true }
+    }
+    false
+}
+
+pub fn node_op_error_union(d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, op: bridge_core.Operation) -> str {
+    let parts: Vec<str> = []
+    for f in op.failures {
+        let t = node_ts_type(d, plan, settings, f, false)
+        if !parts.contains(t) { parts.push(t) }
+    }
+    if node_op_uses_shape(d, plan, op) && !parts.contains("ValidationError") {
+        parts.push("ValidationError")
+    }
+    if parts.is_empty() { "never" } else { std.text.join(parts, " | ") }
+}
+
+pub fn node_client_op_error_union(d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, entry: bridge_core.Declaration, op: bridge_core.Operation) -> str {
+    let parts: Vec<str> = []
+    for f in op.failures {
+        let t = node_ts_type(d, plan, settings, f, false)
+        if !parts.contains(t) { parts.push(t) }
+    }
+    if node_client_op_uses_shape(d, plan, entry, op) && !parts.contains("ValidationError") {
+        parts.push("ValidationError")
+    }
+    if parts.is_empty() { "never" } else { std.text.join(parts, " | ") }
+}
+
+priv fn node_cb_fn_ts_type(d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, cb_op: bridge_core.Operation) -> str {
+    let params: Vec<str> = []
+    for p in cb_op.params {
+        let p_name = bridge_core.to_camel_case(p.name)
+        let p_ty = node_ts_type(d, plan, settings, p.ty, false)
+        params.push("$p_name: $p_ty")
+    }
+    params.push("options: { readonly signal: AbortSignal }")
+    let ret_ts = if cb_op.result == "()" { "void" } else { node_ts_type(d, plan, settings, cb_op.result, true) }
+    "(${std.text.join(params, ", ")}) => $ret_ts | Promise<$ret_ts>"
+}
+
+priv fn node_required_params_ts(d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, op: bridge_core.Operation) -> Vec<str> {
+    let trailing = bridge_core.trailing_defaulted_record(d, op)
+    let vp = bridge_core.visible_params(op)
+    let count = if trailing.is_some() { vp.len() - 1 } else { vp.len() }
+    let out: Vec<str> = []
+    for i in 0..count {
+        let p = vp[i]
+        if p.fallback is .Required {
+            let p_name = node_host_name(plan, "${op.origin}.${p.name}")
+            let p_ty = node_ts_type(d, plan, settings, p.ty, true)
+            out.push("$p_name: $p_ty")
+        }
+    }
+    out
+}
+
+pub fn node_client_method_sig(d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, entry: bridge_core.Declaration, op: bridge_core.Operation) -> str {
+    let m_name = node_host_name(plan, op.origin)
+    let params = node_required_params_ts(d, plan, settings, op)
+    let opt_required = !op.callbacks.is_empty() && !op.optional
+    if plan.options_types.lookup(op.origin) is .Some(opt_name) {
+        let q = if opt_required { "" } else { "?" }
+        params.push("options$q: $opt_name")
+    }
+    let err_union = node_client_op_error_union(d, plan, settings, entry, op)
+    let ret = match op.delivery {
+        .Single => {
+            let ok_ret = node_ts_return_type(d, plan, settings, op.result)
+            if settings.errors == "result" && err_union != "never" {
+                "Promise<Result<$ok_ret, $err_union>>"
+            } else { "Promise<$ok_ret>" }
+        }
+        .Page { item, .. } => {
+            let item_ts = node_ts_type(d, plan, settings, item, false)
+            if settings.errors == "result" { "AsyncIterable<Result<$item_ts, $err_union>>" }
+            else { "AsyncIterable<$item_ts>" }
+        }
+        .Stream { item, .. } => {
+            let item_ts = node_ts_type(d, plan, settings, item, false)
+            if settings.errors == "result" {
+                "AsyncIterableIterator<Result<$item_ts, $err_union>> & AsyncDisposable"
+            } else {
+                "AsyncIterableIterator<$item_ts> & AsyncDisposable"
+            }
+        }
+    }
+    "$m_name(${std.text.join(params, ", ")}): $ret"
+}
+
+priv fn node_client_open_sig(d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, entry: bridge_core.Declaration, cf: bridge_core.ClientFacts) -> str {
+    let cls_name = node_host_type(plan, entry.origin)
+    let params = node_required_params_ts(d, plan, settings, cf.open)
+    let has_req_cb = entry.client is .Some(b) && !b.callbacks.is_empty()
+    if plan.options_types.lookup(cf.open.origin) is .Some(opt_name) {
+        let q = if has_req_cb { "" } else { "?" }
+        params.push("options$q: $opt_name")
+    }
+    let err_union = node_op_error_union(d, plan, settings, cf.open)
+    let ret = if settings.errors == "result" && err_union != "never" {
+        "Promise<Result<$cls_name, $err_union>>"
+    } else {
+        "Promise<$cls_name>"
+    }
+    "static open(${std.text.join(params, ", ")}): $ret"
+}
+
+priv fn node_ts_wrapped_return(d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, op: bridge_core.Operation) -> str {
+    let ok_ret = node_ts_return_type(d, plan, settings, op.result)
+    if settings.errors == "result" {
+        let err_union = node_op_error_union(d, plan, settings, op)
+        if err_union == "never" { ok_ret } else { "Result<$ok_ret, $err_union>" }
+    } else {
+        ok_ret
+    }
+}
+
+pub fn node_op_sig(d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, op: bridge_core.Operation, is_quick: bool) -> str {
+    let fn_name = node_host_name(plan, op.origin)
+    let params = node_required_params_ts(d, plan, settings, op)
+    if plan.options_types.lookup(op.origin) is .Some(opt_name) {
+        params.push("options?: $opt_name")
+    }
+    let wrapped = node_ts_wrapped_return(d, plan, settings, op)
+    let ret = if is_quick { wrapped } else { "Promise<$wrapped>" }
+    "function $fn_name(${std.text.join(params, ", ")}): $ret"
+}
+
+pub fn node_sync_op_sig(d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, op: bridge_core.Operation) -> str {
+    let sync_name = plan.names.lookup("${op.origin}#sync") ?? "${node_host_name(plan, op.origin)}Sync"
+    let params = node_required_params_ts(d, plan, settings, op)
+    if node_op_has_options(d, op, true) {
+        if plan.options_types.lookup(op.origin) is .Some(opt_name) {
+            params.push("options?: $opt_name")
+        }
+    }
+    let wrapped = node_ts_wrapped_return(d, plan, settings, op)
+    "function $sync_name(${std.text.join(params, ", ")}): $wrapped"
+}
+
+// ---------------------------------------------------------------------------
+// `dist/index.d.ts` rendering
+// ---------------------------------------------------------------------------
+
+priv const NODE_DTS_PRELUDE: str = r#"export type TaggedOption<T> =
+  | { readonly tag: "None" }
+  | { readonly tag: "Some"; readonly value: T };
+
+export type TaggedResult<T, E> =
+  | { readonly tag: "Ok"; readonly value: T }
+  | { readonly tag: "Err"; readonly error: E };
+
+export type Change<T> = T | null | undefined;
+
+export type Result<T, E> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly error: E };
+
+export type BridgeResult<T, E> = Result<T, E>;
+
+export interface CallOptions {
+  readonly signal?: AbortSignal | undefined;
+}
+
+export interface ValidationIssue {
+  readonly path: string;
+  readonly code: string;
+  readonly message: string;
+  readonly at?: bigint | undefined;
+  readonly field?: string | undefined;
+}
+
+export class BridgeError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string, options?: { cause?: unknown });
+}
+
+export class ValidationError extends Error {
+  override readonly name: "ValidationError";
+  readonly code: "validation_error";
+  readonly issues: ReadonlyArray<ValidationIssue>;
+  readonly truncated: boolean;
+  constructor(fields: { readonly issues: ReadonlyArray<ValidationIssue>; readonly truncated: boolean });
+}
+
+export class ArgumentError extends Error {
+  override readonly name: "ArgumentError";
+  readonly code: "argument_error";
+  constructor(message?: string);
+}
+
+"#
+
+priv const NODE_DTS_ARROW: str = r#"export interface ArrowCDataPointers {
+  readonly schemaPtr: bigint;
+  readonly arrayPtr: bigint;
+}
+
+/**
+ * Zero-copy Apache Arrow C Data Interface batch exported from Blood.
+ * Call `takeCData()` once to transfer ownership of `{ schemaPtr, arrayPtr }`,
+ * or `close()` / `using` to release an unconsumed batch.
+ */
+export declare class ArrowBatch implements Disposable {
+  private constructor();
+  takeCData(): ArrowCDataPointers;
+  close(): void;
+  [Symbol.dispose](): void;
+}
+
+"#
+
+priv fn node_emit_dts_record(mut out: str, d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, v: bridge_core.Value, type_name: str, is_fail: bool) {
+    let doc = doc_of(d, v.origin, v.doc)
+    node_push_jsdoc(mut out, "", doc, [])
+    if is_fail {
+        out.push("export interface ${type_name}Fields {\n")
+        for f in v.fields {
+            let fn_m = node_host_name(plan, "${v.origin}.${f.name}")
+            let ft = node_ts_type(d, plan, settings, f.ty, false)
+            let opt = if f.fallback is .Required { "" } else { "?" }
+            out.push("  readonly $fn_m$opt: $ft;\n")
+        }
+        out.push("}\n\n")
+        out.push("export class $type_name extends Error {\n")
+        out.push("  override readonly name: \"$type_name\";\n")
+        for f in v.fields {
+            let fn_m = node_host_name(plan, "${v.origin}.${f.name}")
+            let ft = node_ts_type(d, plan, settings, f.ty, false)
+            out.push("  readonly $fn_m: $ft;\n")
+        }
+        out.push("  constructor(fields: ${type_name}Fields);\n")
+        out.push("}\n\n")
+        return
+    }
+    out.push("export interface $type_name {\n")
+    for f in v.fields {
+        let fn_m = node_host_name(plan, "${v.origin}.${f.name}")
+        let fdoc = doc_of(d, "${v.origin}.${f.name}", f.doc)
+        node_push_jsdoc(mut out, "  ", fdoc, [])
+        if node_nested_option_patch(d, f) is .Some(inner) {
+            let inner_ts = node_ts_type(d, plan, settings, inner, true)
+            out.push("  readonly $fn_m?: Change<$inner_ts>;\n")
+        } else if bridge_core.find_value(d, f.ty) is .Some(fv) && fv.kind is .Patch {
+            let inner_ts = node_ts_type(d, plan, settings, fv.args[0], true)
+            out.push("  readonly $fn_m?: Change<$inner_ts>;\n")
+        } else {
+            let ft = node_ts_type(d, plan, settings, f.ty, false)
+            let opt = if f.fallback is .Required { "" } else { "?" }
+            out.push("  readonly $fn_m$opt: $ft;\n")
+        }
+    }
+    out.push("}\n\n")
+}
+
+priv fn node_emit_dts_enum(mut out: str, d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, v: bridge_core.Value, type_name: str, is_fail: bool) {
+    let doc = doc_of(d, v.origin, v.doc)
+    if is_fail {
+        node_push_jsdoc(mut out, "", doc, [])
+        out.push("export class $type_name extends Error {\n")
+        out.push("  constructor(message?: string, options?: { cause?: unknown });\n")
+        out.push("}\n\n")
+        for vr in v.variants {
+            let vr_origin = "${v.origin}.${vr.name}"
+            let cls = plan.error_variants.lookup(vr_origin)
+                ?? node_default_error_variant_class(type_name, vr.name)
+            node_push_jsdoc(mut out, "", doc_of(d, vr_origin, vr.doc), [])
+            out.push("export class $cls extends $type_name {\n")
+            out.push("  override readonly name: \"$cls\";\n")
+            for f in vr.fields {
+                let fn_m = node_host_name(plan, "$vr_origin.${f.name}")
+                let ft = node_ts_type(d, plan, settings, f.ty, false)
+                out.push("  readonly $fn_m: $ft;\n")
+            }
+            if vr.fields.is_empty() {
+                out.push("  constructor(fields?: Record<string, never>);\n")
+            } else {
+                let fparts: Vec<str> = [
+                    "readonly ${node_host_name(plan, "$vr_origin.${f.name}")}: ${node_ts_type(d, plan, settings, f.ty, false)}"
+                    for f in vr.fields
+                ]
+                out.push("  constructor(fields: { ${std.text.join(fparts, "; ")} });\n")
+            }
+            out.push("}\n\n")
+        }
+        return
+    }
+    node_push_jsdoc(mut out, "", doc, [])
+    if bridge_core.is_plain_enum(v) {
+        let tags: Vec<str> = [std.json.encode(node_host_name(plan, "${v.origin}.${vr.name}")) for vr in v.variants]
+        out.push("export type $type_name = ${std.text.join(tags, " | ")};\n\n")
+        return
+    }
+    if bridge_core.is_plain_value_enum(v) {
+        let parts: Vec<str> = []
+        for vr in v.variants {
+            if !vr.fields.is_empty() {
+                let ft = node_ts_type(d, plan, settings, vr.fields[0].ty, true)
+                if !parts.contains(ft) { parts.push(ft) }
+            }
+        }
+        out.push("export type $type_name = ${std.text.join(parts, " | ")};\n\n")
+        return
+    }
+    out.push("export type $type_name =\n")
+    for vr in v.variants {
+        let vr_origin = "${v.origin}.${vr.name}"
+        let tag = node_host_name(plan, vr_origin)
+        let fparts: Vec<str> = ["readonly type: ${std.json.encode(tag)}"]
+        for f in vr.fields {
+            let fn_m = node_host_name(plan, "$vr_origin.${f.name}")
+            let ft = node_ts_type(d, plan, settings, f.ty, false)
+            let opt = if f.fallback is .Required { "" } else { "?" }
+            fparts.push("readonly $fn_m$opt: $ft")
+        }
+        out.push("  | { ${std.text.join(fparts, "; ")} }\n")
+    }
+    out.push(";\n\n")
+}
+
+priv fn node_emit_dts_options_fields(mut out: str, d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, op: bridge_core.Operation) {
+    let trailing = bridge_core.trailing_defaulted_record(d, op)
+    let vp = bridge_core.visible_params(op)
+    let count = if trailing.is_some() { vp.len() - 1 } else { vp.len() }
+    for i in 0..count {
+        let p = vp[i]
+        if !(p.fallback is .Required) {
+            let p_name = node_host_name(plan, "${op.origin}.${p.name}")
+            let p_ty = node_ts_type(d, plan, settings, p.ty, true)
+            out.push("  readonly $p_name?: $p_ty | undefined;\n")
+        }
+    }
+    if trailing is .Some(rec) {
+        for f in rec.fields {
+            let f_name = node_host_name(plan, "${rec.origin}.${f.name}")
+            if node_nested_option_patch(d, f) is .Some(inner) {
+                let inner_ts = node_ts_type(d, plan, settings, inner, true)
+                out.push("  readonly $f_name?: Change<$inner_ts>;\n")
+            } else if bridge_core.find_value(d, f.ty) is .Some(fv) && fv.kind is .Patch {
+                let inner_ts = node_ts_type(d, plan, settings, fv.args[0], true)
+                out.push("  readonly $f_name?: Change<$inner_ts>;\n")
+            } else {
+                let f_ty = node_ts_type(d, plan, settings, f.ty, true)
+                out.push("  readonly $f_name?: $f_ty | undefined;\n")
+            }
+        }
+    }
+}
+
+priv fn node_emit_dts_client(mut out: str, d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, entry: bridge_core.Declaration) {
+    let cls_name = node_host_type(plan, entry.origin)
+    let .Some(cf) = bridge_core.find_client_facts(d, entry.origin) else { return }
+    if plan.options_types.lookup(cf.open.origin) is .Some(opt_name) {
+        out.push("export interface $opt_name extends CallOptions {\n")
+        node_emit_dts_options_fields(mut out, d, plan, settings, cf.open)
+        if entry.client is .Some(b) {
+            for cb_op in bridge_core.collect_callback_ops(d, b.callbacks) {
+                let prop = node_host_name(plan, cb_op.origin)
+                node_push_jsdoc(mut out, "  ", doc_of(d, cb_op.origin, cb_op.doc), [])
+                out.push("  readonly $prop: ${node_cb_fn_ts_type(d, plan, settings, cb_op)};\n")
+            }
+        }
+        out.push("}\n\n")
+    }
+    for op in entry.operations {
+        if plan.options_types.lookup(op.origin) is .Some(opt_name) {
+            out.push("export interface $opt_name extends CallOptions {\n")
+            node_emit_dts_options_fields(mut out, d, plan, settings, op)
+            for cb_op in bridge_core.collect_callback_ops(d, op.callbacks) {
+                let prop = plan.names.lookup("call:${op.origin}:${cb_op.origin}")
+                    ?? node_call_cb_prop(settings, cb_op.origin)
+                let fn_ty = node_cb_fn_ts_type(d, plan, settings, cb_op)
+                node_push_jsdoc(mut out, "  ", doc_of(d, cb_op.origin, cb_op.doc), [])
+                if op.optional {
+                    out.push("  readonly $prop?: ($fn_ty) | undefined;\n")
+                } else {
+                    out.push("  readonly $prop: $fn_ty;\n")
+                }
+            }
+            out.push("}\n\n")
+        }
+    }
+    node_push_jsdoc(mut out, "", doc_of(d, entry.origin, entry.doc), [])
+    out.push("export declare class $cls_name implements AsyncDisposable {\n")
+    out.push("  private constructor();\n")
+    let open_extra: Vec<str> = ["@throws ${node_host_type(plan, f)}" for f in cf.open.failures]
+    node_push_jsdoc(mut out, "  ", doc_of(d, cf.open.origin, cf.open.doc), open_extra)
+    out.push("  ${node_client_open_sig(d, plan, settings, entry, cf)};\n")
+    for op in entry.operations {
+        let mextra: Vec<str> = ["@throws ${node_host_type(plan, f)}" for f in op.failures]
+        if node_client_op_uses_shape(d, plan, entry, op) { mextra.push("@throws ValidationError") }
+        node_push_jsdoc(mut out, "  ", doc_of(d, op.origin, op.doc), mextra)
+        out.push("  ${node_client_method_sig(d, plan, settings, entry, op)};\n")
+    }
+    let close_ret = if settings.errors == "result" && cf.close is .Some(cl) && !cl.failures.is_empty() {
+        "Promise<Result<void, ${node_op_error_union(d, plan, settings, cl)}>>"
+    } else {
+        "Promise<void>"
+    }
+    out.push("  close(): $close_ret;\n")
+    out.push("  [Symbol.asyncDispose](): Promise<void>;\n")
+    out.push("}\n\n")
+}
+
+/// Render the complete `dist/index.d.ts` TypeScript declaration file.
+pub fn node_render_dts(d: bridge_core.Description, plan: NodeNaming, settings: NodeSettings) -> str {
+    let out = "// Generated by bridge (node). Do not edit manually.\n"
+    if settings.models == "zod" {
+        out.push("import type { z } from \"zod\";\n")
+    }
+    out.push("\n")
+    out.push(NODE_DTS_PRELUDE)
+    for cls in ["ClosedError", "BusyError", "TooLargeError", "WrongLibraryError", "CrashedError", "ProtocolError", "ReentrancyError"] {
+        out.push("export class $cls extends BridgeError {\n")
+        out.push("  override readonly name: \"$cls\";\n")
+        out.push("  constructor(message?: string);\n")
+        out.push("}\n\n")
+    }
+    if settings.arrow {
+        out.push(NODE_DTS_ARROW)
+    }
+    for v in d.values {
+        if !(v.kind is .Record || v.kind is .Enum) { continue }
+        let type_name = node_host_type(plan, v.origin)
+        let is_fail = plan.failure_types.contains(v.origin)
+        if v.kind is .Record {
+            node_emit_dts_record(mut out, d, plan, settings, v, type_name, is_fail)
+        } else {
+            node_emit_dts_enum(mut out, d, plan, settings, v, type_name, is_fail)
+        }
+        if settings.models == "zod" {
+            let schema_ty = if is_fail && v.kind is .Enum {
+                node_ts_type(d, plan, settings, v.origin, false)
+            } else {
+                type_name.clone()
+            }
+            out.push("export declare const ${type_name}Schema: z.ZodType<$schema_ty>;\n\n")
+        }
+    }
+    for entry in d.entries {
+        if entry.kind is .Client {
+            node_emit_dts_client(mut out, d, plan, settings, entry)
+            continue
+        }
+        if entry.kind is .Callback { continue }
+        let is_quick = entry.kind is .Quick
+        for op in entry.operations {
+            if plan.options_types.lookup(op.origin) is .Some(opt_name) {
+                let ext = if is_quick { "" } else { " extends CallOptions" }
+                out.push("export interface $opt_name$ext {\n")
+                node_emit_dts_options_fields(mut out, d, plan, settings, op)
+                out.push("}\n\n")
+            }
+            let extra: Vec<str> = ["@throws ${node_host_type(plan, f)}" for f in op.failures]
+            if node_op_uses_shape(d, plan, op) { extra.push("@throws ValidationError") }
+            node_push_jsdoc(mut out, "", doc_of(d, op.origin, op.doc), extra)
+            out.push("export declare ${node_op_sig(d, plan, settings, op, is_quick)};\n\n")
+            if !is_quick && node_is_pure_sync_op(entry.kind, op) {
+                node_push_jsdoc(mut out, "", doc_of(d, op.origin, op.doc), extra)
+                out.push("export declare ${node_sync_op_sig(d, plan, settings, op)};\n\n")
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Strict Zod v4 schema code generator (Blood primitive bounds + Shape rules)
+// ---------------------------------------------------------------------------
+
+priv const NODE_ZOD_HELPERS_JS: str = r#"const _RE_EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const _RE_UUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+const _RE_URI = /^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s]+$/;
+const _RE_DATE = /^\d{4}-\d{2}-\d{2}$/;
+const _RE_DATETIME = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+
+function _isIsoDate(value) {
+  if (!_RE_DATE.test(value)) return false;
+  const d = new Date(`${value}T00:00:00.000Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().startsWith(value);
+}
+
+function _isIsoDateTime(value) {
+  if (!_RE_DATETIME.test(value)) return false;
+  return !Number.isNaN(Date.parse(value));
+}
+
+function _hasUniqueItems(items) {
+  const seen = new Set();
+  for (const item of items) {
+    const key = typeof item === "object" && item !== null ? JSON.stringify(item, (_k, v) => typeof v === "bigint" ? `${v}n` : v) : `${typeof item}:${String(item)}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+  }
+  return true;
+}
+
+"#
+
+priv fn node_zod_int_expr(ty: str, validations: Vec<bridge_core.Validation>) -> Option<str> {
+    let .Some(bounds) = bridge_core.effective_int_bounds_all(ty, validations) else { return .None }
+    if ty == "i64" || ty == "u64" {
+        let expr = "z.union([z.number().int().refine((value) => Number.isSafeInteger(value) && BigInt(value) >= ${bounds.min}n && BigInt(value) <= ${bounds.max}n), z.bigint().min(${bounds.min}n).max(${bounds.max}n)])"
+        for v in validations {
+            if !v.deferred && v.rule == "multiple_of" {
+                if v.arguments.get_view(0) is .Some(arg) {
+                    expr.push(".refine((value) => BigInt(value) % ${arg}n === 0n)")
+                }
+            }
+        }
+        return .Some(expr)
+    }
+    let expr = "z.number().int().min(${bounds.min}).max(${bounds.max})"
+    for v in validations {
+        if !v.deferred && v.rule == "multiple_of" {
+            if v.arguments.get_view(0) is .Some(arg) {
+                expr.push(".multipleOf($arg)")
+            }
+        }
+    }
+    .Some(expr)
+}
+
+priv fn node_zod_apply_float_rules(base: str, validations: Vec<bridge_core.Validation>) -> str {
+    let expr = base.clone()
+    for v in validations {
+        if v.deferred { continue }
+        let .Some(arg) = v.arguments.get_view(0) else { continue }
+        match v.rule {
+            "min" => expr.push(".min($arg)")
+            "max" => expr.push(".max($arg)")
+            "gt" => expr.push(".gt($arg)")
+            "lt" => expr.push(".lt($arg)")
+            "multiple_of" => expr.push(".multipleOf($arg)")
+            _ => ()
+        }
+    }
+    expr
+}
+
+priv fn node_zod_apply_str_rules(base: str, validations: Vec<bridge_core.Validation>) -> str {
+    let expr = base.clone()
+    for v in validations {
+        if v.deferred { continue }
+        let .Some(arg) = v.arguments.get_view(0) else { continue }
+        match v.rule {
+            "starts_with" => expr.push(".startsWith(${std.json.encode(arg)})")
+            "ends_with" => expr.push(".endsWith(${std.json.encode(arg)})")
+            "pattern" => expr.push(".regex(new RegExp(${std.json.encode(arg)}))")
+            _ => ()
+        }
+    }
+    for v in validations {
+        if v.deferred { continue }
+        let .Some(arg) = v.arguments.get_view(0) else { continue }
+        match v.rule {
+            "min_len" => expr.push(".refine((value) => [...value].length >= $arg)")
+            "max_len" => expr.push(".refine((value) => [...value].length <= $arg)")
+            "format" => {
+                let check = match arg {
+                    "email" => "_RE_EMAIL.test(value)"
+                    "uuid" => "_RE_UUID.test(value)"
+                    "uri" | "url" => "_RE_URI.test(value)"
+                    "date" => "_isIsoDate(value)"
+                    "datetime" | "date-time" => "_isIsoDateTime(value)"
+                    _ => ""
+                }
+                if !check.is_empty() {
+                    expr.push(".refine((value) => $check, { message: ${std.json.encode("Invalid $arg format")} })")
+                }
+            }
+            _ => ()
+        }
+    }
+    expr
+}
+
+priv fn node_zod_apply_list_rules(base: str, validations: Vec<bridge_core.Validation>) -> str {
+    let expr = base.clone()
+    for v in validations {
+        if v.deferred { continue }
+        match v.rule {
+            "min_items" | "min_len" => if v.arguments.get_view(0) is .Some(arg) { expr.push(".min($arg)") }
+            "max_items" | "max_len" => if v.arguments.get_view(0) is .Some(arg) { expr.push(".max($arg)") }
+            "unique_items" => expr.push(".refine((items) => _hasUniqueItems(items), { message: \"Items must be unique\" })")
+            _ => ()
+        }
+    }
+    expr
+}
+
+priv fn node_zod_type_expr(d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, ty: str, validations: Vec<bridge_core.Validation>) -> str {
+    if node_zod_int_expr(ty, validations) is .Some(int_schema) {
+        return int_schema
+    }
+    match ty {
+        "()" => "z.undefined()"
+        "bool" => "z.boolean()"
+        "f32" | "f64" => node_zod_apply_float_rules("z.number()", validations)
+        "str" => node_zod_apply_str_rules("z.string()", validations)
+        _ => {
+            let .Some(v) = bridge_core.find_value(d, ty) else { return "z.unknown()" }
+            match v.kind {
+                .Bytes => "z.instanceof(Uint8Array)"
+                .ArrowBatch => "z.instanceof(ArrowBatch)"
+                .Timestamp => if settings.types == "exact" { "z.bigint()" } else { "z.date()" }
+                .Duration => if settings.types == "exact" { "z.bigint()" } else { "z.number().int()" }
+                .List => {
+                    let inner = node_zod_type_expr(d, plan, settings, v.args[0], [])
+                    node_zod_apply_list_rules("z.array($inner)", validations)
+                }
+                .Map => "z.record(z.string(), ${node_zod_type_expr(d, plan, settings, v.args[1], [])})"
+                .Option => {
+                    let inner = node_zod_type_expr(d, plan, settings, v.args[0], validations)
+                    if node_is_ambig_option_inner(d, v.args[0]) {
+                        "z.union([z.strictObject({ tag: z.literal(\"None\") }), z.strictObject({ tag: z.literal(\"Some\"), value: $inner })])"
+                    } else {
+                        "$inner.optional()"
+                    }
+                }
+                .Patch => "${node_zod_type_expr(d, plan, settings, v.args[0], validations)}.nullable().optional()"
+                .Result => {
+                    let ok_s = node_zod_type_expr(d, plan, settings, v.args[0], [])
+                    let err_s = node_zod_type_expr(d, plan, settings, v.args[1], [])
+                    "z.union([z.strictObject({ tag: z.literal(\"Ok\"), value: $ok_s }), z.strictObject({ tag: z.literal(\"Err\"), error: $err_s })])"
+                }
+                .Record | .Enum => "${node_host_type(plan, v.origin)}Schema"
+            }
+        }
+    }
+}
+
+priv fn node_zod_field_expr(d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, owner_origin: str, f: bridge_core.Field) -> str {
+    let rules = validations_for(d, owner_origin, f.name)
+    if node_nested_option_patch(d, f) is .Some(inner) {
+        return "${node_zod_type_expr(d, plan, settings, inner, rules)}.nullable().optional()"
+    }
+    if bridge_core.find_value(d, f.ty) is .Some(fv) && fv.kind is .Patch {
+        return "${node_zod_type_expr(d, plan, settings, fv.args[0], rules)}.nullable().optional()"
+    }
+    let expr = node_zod_type_expr(d, plan, settings, f.ty, rules)
+    if !(f.fallback is .Required) && !expr.ends_with(".optional()") {
+        "$expr.optional()"
+    } else {
+        expr
+    }
+}
+
+/// Emit strict Zod v4 schemas (`z.strictObject(...)`) for all records & enums when `models == "zod"`.
+pub fn node_emit_js_zod_schemas(mut out: str, d: bridge_core.Description,
+        plan: NodeNaming, settings: NodeSettings) {
+    if settings.models != "zod" { return }
+    out.push(NODE_ZOD_HELPERS_JS)
+    for v in d.values {
+        if !(v.kind is .Record || v.kind is .Enum) { continue }
+        let type_name = node_host_type(plan, v.origin)
+        if plan.failure_types.contains(v.origin) {
+            out.push("export const ${type_name}Schema = z.instanceof($type_name);\n\n")
+            continue
+        }
+        if v.kind is .Record {
+            out.push("export const ${type_name}Schema = z.lazy(() => z.strictObject({\n")
+            for f in v.fields {
+                let fn_m = node_host_name(plan, "${v.origin}.${f.name}")
+                let fexpr = node_zod_field_expr(d, plan, settings, v.origin, f)
+                out.push("  $fn_m: $fexpr,\n")
+            }
+            out.push("}));\n\n")
+            continue
+        }
+        if bridge_core.is_plain_enum(v) {
+            let tags: Vec<str> = [std.json.encode(node_host_name(plan, "${v.origin}.${vr.name}")) for vr in v.variants]
+            out.push("export const ${type_name}Schema = z.enum([${std.text.join(tags, ", ")}]);\n\n")
+        } else if bridge_core.is_plain_value_enum(v) {
+            let arms: Vec<str> = []
+            for vr in v.variants {
+                if !vr.fields.is_empty() {
+                    arms.push(node_zod_type_expr(d, plan, settings, vr.fields[0].ty, []))
+                }
+            }
+            if arms.len() == 1 {
+                out.push("export const ${type_name}Schema = ${arms[0]};\n\n")
+            } else {
+                out.push("export const ${type_name}Schema = z.union([${std.text.join(arms, ", ")}]);\n\n")
+            }
+        } else {
+            let arms: Vec<str> = []
+            for vr in v.variants {
+                let vr_origin = "${v.origin}.${vr.name}"
+                let tag = node_host_name(plan, vr_origin)
+                let fparts: Vec<str> = ["type: z.literal(${std.json.encode(tag)})"]
+                for f in vr.fields {
+                    let fn_m = node_host_name(plan, "$vr_origin.${f.name}")
+                    let fexpr = node_zod_field_expr(d, plan, settings, vr_origin, f)
+                    fparts.push("$fn_m: $fexpr")
+                }
+                arms.push("z.strictObject({ ${std.text.join(fparts, ", ")} })")
+            }
+            out.push("export const ${type_name}Schema = z.lazy(() => z.discriminatedUnion(\"type\", [${std.text.join(arms, ", ")}]));\n\n")
+        }
+    }
+}

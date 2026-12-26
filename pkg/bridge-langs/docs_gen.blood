@@ -1,0 +1,612 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Deterministic Markdown reference documentation generator (S05)
+//
+// Consumes a prepared `TargetPlan`, its rendered `bridge_core.Rendered`
+// metadata (`signatures`, `examples`, `deferred`, `preview`), and the
+// cross-target `bridge_core.ValidationPlan` to emit deterministic multi-page
+// Markdown reference documentation containing only selected API entries.
+// ---------------------------------------------------------------------------
+
+/// One generated Markdown reference page.
+@derive(std.Json, std.Eq)
+pub struct ReferencePage {
+    pub path: str
+    pub title: str
+    pub markdown: str
+}
+
+/// Complete, deterministic Markdown reference documentation bundle for one target.
+@derive(std.Json, std.Eq)
+pub struct ReferenceDocs {
+    pub target: bridge_core.TargetId
+    pub package: str
+    pub version: str
+    pub pages: Vec<ReferencePage>
+    pub files: Vec<bridge_core.File>
+    pub validation: bridge_core.ValidationPlan
+    pub signatures: Vec<bridge_core.Signature>
+    pub examples: Vec<bridge_core.Example>
+    pub deferred: Vec<bridge_core.DeferredRule>
+}
+
+priv struct DocsTargetMeta {
+    package_name: str
+    version: str
+    models_label: str
+    types_label: str
+    code_lang: str
+    model_style: bridge_core.ModelStyle
+    error_note: str
+}
+
+priv struct DocsContext {
+    plan: TargetPlan
+    rendered: bridge_core.Rendered
+    val_plan: bridge_core.ValidationPlan
+    host_names: Map<str, str>
+    failure_types: Vec<str>
+    meta: DocsTargetMeta
+}
+
+priv fn docs_target_meta(plan: TargetPlan) -> DocsTargetMeta {
+    match plan.settings {
+        .Python { settings } => DocsTargetMeta {
+            package_name: settings.package_name.clone(),
+            version: settings.version.clone(),
+            models_label: settings.models.clone(),
+            types_label: settings.types.clone(),
+            code_lang: "python",
+            model_style: if settings.models == "pydantic" { .Validated } else { .Native },
+            error_note: "Declared failures raise typed exception classes with catchable group base classes and exhaustive union aliases.",
+        }
+        .Node { settings } => DocsTargetMeta {
+            package_name: settings.package_name.clone(),
+            version: settings.version.clone(),
+            models_label: settings.models.clone(),
+            types_label: settings.types.clone(),
+            code_lang: "ts",
+            model_style: if settings.models == "zod" { .Validated } else { .Native },
+            error_note: if settings.errors == "result" {
+                "Configured with `errors = \"result\"`: declared failures return `{ ok: false, error }` while infrastructure errors reject."
+            } else {
+                "Declared failures throw typed `Error` subclasses with literal `name` tags and `instanceof` group support."
+            },
+        }
+        .Go { settings } => DocsTargetMeta {
+            package_name: settings.module_path.clone(),
+            version: settings.version.clone(),
+            models_label: settings.models.clone(),
+            types_label: settings.types.clone(),
+            code_lang: "go",
+            model_style: if settings.models == "validate" { .Validated } else { .Native },
+            error_note: "Declared Blood failures implement `error` and `Unwrap()` where nested. Inspect domain errors with `errors.As`.",
+        }
+    }
+}
+
+priv fn docs_resolve_host_names(plan: TargetPlan) -> Map<str, str> fails { bridge_core.Problem } {
+    let desc = plan.selected.clone()
+    desc.entries.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
+    desc.values.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
+    desc.sources.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
+    match plan.settings {
+        .Python { settings } => py_plan_names(desc, settings)?.names
+        .Node { settings } => node_plan_names(desc, settings)?.names
+        .Go { settings } => go_plan_names(desc, settings)?.names
+    }
+}
+
+/// Compute the deterministic `bridge_core.ValidationPlan` for a prepared `TargetPlan`,
+/// matching the placement used by `preview` and `README.md`.
+pub fn plan_target_validation(plan: TargetPlan) -> bridge_core.ValidationPlan fails { bridge_core.Problem } {
+    let meta = docs_target_meta(plan)
+    let names = docs_resolve_host_names(plan)?
+    let desc = plan.selected.clone()
+    desc.entries.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
+    desc.values.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
+    desc.sources.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
+    bridge_core.plan_validation(desc, plan.info.id, meta.model_style, names)
+}
+
+priv fn docs_synthetic_abi(plan: TargetPlan) -> bridge_core.Interface {
+    let digest = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(plan.surface)))
+    let identity = bridge_core.LibraryIdentity {
+        target: "reference-docs",
+        api: digest.clone(),
+        implementation: digest.clone(),
+        build: digest,
+    }
+    bridge_build.describe_native(identity, plan.needs.has_arrow)
+}
+
+priv fn docs_find_signature(sigs: Vec<bridge_core.Signature>, origin: str) -> Option<bridge_core.Signature> {
+    for s in sigs {
+        if s.origin == origin { return .Some(s.clone()) }
+    }
+    .None
+}
+
+priv fn docs_find_example(examples: Vec<bridge_core.Example>, origin: str) -> Option<bridge_core.Example> {
+    for ex in examples {
+        if ex.origin == origin { return .Some(ex.clone()) }
+    }
+    .None
+}
+
+priv fn docs_host_name(ctx: DocsContext, origin: str, fallback: str) -> str {
+    if docs_find_signature(ctx.rendered.signatures, origin) is .Some(sig) {
+        return sig.name
+    }
+    if ctx.host_names.lookup(origin) is .Some(name) {
+        return name
+    }
+    fallback.clone()
+}
+
+priv fn docs_field_host_name(ctx: DocsContext, field_origin: str, blood_name: str) -> str {
+    if ctx.host_names.lookup(field_origin) is .Some(name) {
+        return name
+    }
+    match ctx.plan.info.id {
+        .Python => bridge_core.to_snake_case(blood_name)
+        .Node => bridge_core.to_camel_case(blood_name)
+        .Go => bridge_core.to_pascal_case(blood_name)
+    }
+}
+
+priv fn docs_is_renamed(ctx: DocsContext, origin: str) -> bool {
+    bridge_core.lookup_rename(ctx.plan.renames, origin).is_some()
+}
+
+priv fn docs_missing_sample_reason(d: bridge_core.Description, op: bridge_core.Operation) -> str {
+    match bridge_core.build_sample_call(d, op) {
+        .Omit { reason } => reason
+        .Call { .. } => "no safe standalone sample value could be synthesized for this target"
+    }
+}
+
+priv fn docs_default_label(fb: bridge_core.DefaultValue) -> str {
+    match fb {
+        .Required => "required"
+        .Computed => "optional (computed default)"
+        .Literal { value, .. } => "optional (default: `$value`)"
+    }
+}
+
+priv fn docs_non_failure_values(ctx: DocsContext) -> Vec<bridge_core.Value> {
+    let out: Vec<bridge_core.Value> = []
+    for v in ctx.plan.selected.values {
+        if !(v.kind is .Record || v.kind is .Enum) { continue }
+        if ctx.failure_types.contains(v.origin) { continue }
+        out.push(v.clone())
+    }
+    out
+}
+
+priv fn docs_has_public_entries(d: bridge_core.Description) -> bool {
+    for entry in d.entries {
+        if !(entry.kind is .Callback) { return true }
+    }
+    false
+}
+
+priv fn docs_render_op_section(
+    ctx: DocsContext,
+    op: bridge_core.Operation,
+    heading_level: str,
+) -> str {
+    let sig = docs_find_signature(ctx.rendered.signatures, op.origin)
+    let async_sig = docs_find_signature(ctx.rendered.signatures, "${op.origin}#async")
+    let host_name = match sig {
+        .Some(s) => s.name.clone()
+        .None => docs_host_name(ctx, op.origin, bridge_core.last_segment(op.origin))
+    }
+    let out = "$heading_level `$host_name`\n\n"
+    let doc_text = match sig {
+        .Some(s) => s.docs.clone()
+        .None => doc_of(ctx.plan.selected, op.origin, op.doc)
+    }
+    if !doc_text.is_empty() {
+        out.push("$doc_text\n\n")
+    }
+    out.push("- **Blood origin:** `${op.origin}`\n")
+    if docs_is_renamed(ctx, op.origin) {
+        out.push("- **Renamed:** yes (from `${op.origin}`)\n")
+    }
+    match op.delivery {
+        .Single => ()
+        .Page { item, .. } => out.push("- **Delivery:** paginated (`$item`)\n")
+        .Stream { item, .. } => out.push("- **Delivery:** streaming (`$item`)\n")
+    }
+    out.push("\n")
+
+    if sig is .Some(s) {
+        out.push("```${ctx.meta.code_lang}\n${s.signature}\n")
+        if async_sig is .Some(asig) {
+            out.push("${asig.signature}\n")
+        }
+        out.push("```\n\n")
+    }
+
+    let vp = bridge_core.visible_params(op)
+    if !vp.is_empty() {
+        out.push("**Parameters**\n\n")
+        for p in vp {
+            let p_host = docs_field_host_name(ctx, "${op.origin}.${p.name}", p.name)
+            let req = docs_default_label(p.fallback)
+            let p_doc = if p.doc.is_empty() { "" } else { " — ${p.doc}" }
+            out.push("- `$p_host` (`${p.ty}`, $req)$p_doc\n")
+        }
+        out.push("\n")
+    }
+
+    if !op.failures.is_empty() {
+        out.push("**Declared Errors**\n\n")
+        let sorted_failures = op.failures.clone()
+        sorted_failures.sort()
+        for err_origin in sorted_failures {
+            let err_name = docs_host_name(ctx, err_origin, bridge_core.default_failure_type_name(err_origin))
+            out.push("- [`$err_name`](errors.md) (`$err_origin`)\n")
+        }
+        out.push("\n")
+    }
+
+    if docs_find_example(ctx.rendered.examples, op.origin) is .Some(ex) {
+        out.push("**Example**\n\n")
+        out.push("```${ctx.meta.code_lang}\n${ex.code}\n```\n\n")
+    } else {
+        let reason = docs_missing_sample_reason(ctx.plan.selected, op)
+        out.push("> **Example omitted:** $reason.\n\n")
+    }
+    out
+}
+
+priv fn docs_render_client_section(ctx: DocsContext, entry: bridge_core.Declaration) -> str {
+    let sig = docs_find_signature(ctx.rendered.signatures, entry.origin)
+    let async_sig = docs_find_signature(ctx.rendered.signatures, "${entry.origin}#async")
+    let host_name = match sig {
+        .Some(s) => s.name.clone()
+        .None => docs_host_name(ctx, entry.origin, bridge_core.last_segment(entry.origin))
+    }
+    let out = "## Client `$host_name`\n\n"
+    let doc_text = match sig {
+        .Some(s) => s.docs.clone()
+        .None => doc_of(ctx.plan.selected, entry.origin, entry.doc)
+    }
+    if !doc_text.is_empty() {
+        out.push("$doc_text\n\n")
+    }
+    out.push("- **Blood origin:** `${entry.origin}`\n\n")
+
+    if sig is .Some(s) {
+        out.push("```${ctx.meta.code_lang}\n${s.signature}\n")
+        if async_sig is .Some(asig) {
+            out.push("${asig.signature}\n")
+        }
+        out.push("```\n\n")
+    }
+
+    if docs_find_example(ctx.rendered.examples, entry.origin) is .Some(ex) {
+        out.push("**Example**\n\n")
+        out.push("```${ctx.meta.code_lang}\n${ex.code}\n```\n\n")
+    } else if bridge_core.find_client_facts(ctx.plan.selected, entry.origin) is .Some(cf) {
+        let reason = docs_missing_sample_reason(ctx.plan.selected, cf.open)
+        out.push("> **Example omitted:** $reason.\n\n")
+    }
+
+    let ops = entry.operations.clone()
+    ops.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
+    for op in ops {
+        out.push(docs_render_op_section(ctx, op, "###"))
+    }
+    out
+}
+
+priv fn docs_render_operations_page(ctx: DocsContext) -> ReferencePage {
+    let out = "# Operations — ${ctx.meta.package_name}\n\n"
+    for entry in ctx.plan.selected.entries {
+        if entry.kind is .Callback { continue }
+        if entry.kind is .Client {
+            out.push(docs_render_client_section(ctx, entry))
+            continue
+        }
+        let ops = entry.operations.clone()
+        ops.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
+        for op in ops {
+            out.push(docs_render_op_section(ctx, op, "##"))
+        }
+    }
+    ReferencePage {
+        path: "operations.md",
+        title: "Operations",
+        markdown: out,
+    }
+}
+
+priv fn docs_model_validation_lines(val_plan: bridge_core.ValidationPlan, origin: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    for f in val_plan.fields {
+        if f.owner_origin != origin && !f.owner_origin.starts_with("$origin.") { continue }
+        let subject = if f.blood_field.is_empty() {
+            "${f.host_type} (model-level)"
+        } else {
+            "${f.host_type}.${f.host_field}"
+        }
+        let clauses: Vec<str> = []
+        if !f.host_rules.is_empty() {
+            let labels: Vec<str> = [r.label.clone() for r in f.host_rules]
+            let host_txt = "host: ${std.text.join(labels, ", ")}"
+            if f.narrowed_int_bounds is .Some(b) {
+                host_txt.push(" (${f.leaf_ty} narrowed to ${b.min}..=${b.max})")
+            }
+            clauses.push(host_txt)
+        }
+        if !f.blood_rules.is_empty() {
+            let labels: Vec<str> = [r.label.clone() for r in f.blood_rules]
+            clauses.push("Blood: ${std.text.join(labels, ", ")}")
+        }
+        lines.push("- `$subject` — ${std.text.join(clauses, "; ")}")
+    }
+    lines
+}
+
+priv fn docs_render_value_members(ctx: DocsContext, v: bridge_core.Value) -> str {
+    let out = ""
+    if v.kind is .Record && !v.fields.is_empty() {
+        out.push("**Fields**\n\n")
+        for f in v.fields {
+            let host_f = docs_field_host_name(ctx, "${v.origin}.${f.name}", f.name)
+            let origin_note = if host_f == f.name { "" } else { ", Blood: `${f.name}`" }
+            let req = docs_default_label(f.fallback)
+            let f_doc = if f.doc.is_empty() { "" } else { " — ${f.doc}" }
+            out.push("- `$host_f` (`${f.ty}`, $req$origin_note)$f_doc\n")
+        }
+        out.push("\n")
+    } else if v.kind is .Enum && !v.variants.is_empty() {
+        out.push("**Variants**\n\n")
+        for vr in v.variants {
+            let vr_origin = "${v.origin}.${vr.name}"
+            let vr_name = ctx.host_names.lookup(vr_origin) ?? vr.name.clone()
+            let vr_doc = if vr.doc.is_empty() { "" } else { " — ${vr.doc}" }
+            if vr.fields.is_empty() {
+                out.push("- `$vr_name`$vr_doc\n")
+            } else {
+                let fparts: Vec<str> = []
+                for f in vr.fields {
+                    let hf = docs_field_host_name(ctx, "$vr_origin.${f.name}", f.name)
+                    fparts.push("`$hf`: `${f.ty}`")
+                }
+                out.push("- `$vr_name` (${std.text.join(fparts, ", ")})$vr_doc\n")
+            }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn docs_render_models_page(ctx: DocsContext, models: Vec<bridge_core.Value>) -> ReferencePage {
+    let out = "# Models — ${ctx.meta.package_name}\n\n"
+    for v in models {
+        let sig = docs_find_signature(ctx.rendered.signatures, v.origin)
+        let host_name = match sig {
+            .Some(s) => s.name.clone()
+            .None => docs_host_name(ctx, v.origin, bridge_core.last_segment(v.origin))
+        }
+        out.push("## `$host_name`\n\n")
+        let doc_text = match sig {
+            .Some(s) => s.docs.clone()
+            .None => doc_of(ctx.plan.selected, v.origin, v.doc)
+        }
+        if !doc_text.is_empty() {
+            out.push("$doc_text\n\n")
+        }
+        let kind_label = if v.kind is .Record {
+            "record"
+        } else if bridge_core.is_plain_enum(v) {
+            "plain enum"
+        } else {
+            "tagged enum"
+        }
+        out.push("- **Blood origin:** `${v.origin}`\n")
+        out.push("- **Kind:** $kind_label\n\n")
+        if sig is .Some(s) {
+            out.push("```${ctx.meta.code_lang}\n${s.signature}\n```\n\n")
+        }
+        out.push(docs_render_value_members(ctx, v))
+        let val_lines = docs_model_validation_lines(ctx.val_plan, v.origin)
+        if !val_lines.is_empty() {
+            out.push("**Validation**\n\n")
+            out.push("${std.text.join(val_lines, "\n")}\n\n")
+        }
+    }
+    ReferencePage {
+        path: "models.md",
+        title: "Models",
+        markdown: out,
+    }
+}
+
+priv fn docs_ops_raising(ctx: DocsContext, err_origin: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in ctx.plan.selected.entries {
+        if entry.kind is .Callback { continue }
+        for op in entry.operations {
+            if op.failures.contains(err_origin) {
+                let name = docs_host_name(ctx, op.origin, bridge_core.last_segment(op.origin))
+                let item = "`$name` (`${op.origin}`)"
+                if !out.contains(item) { out.push(item) }
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn docs_render_errors_page(ctx: DocsContext) -> ReferencePage {
+    let out = "# Errors — ${ctx.meta.package_name}\n\n"
+    out.push("${ctx.meta.error_note}\n\n")
+    for err_origin in ctx.failure_types {
+        let sig = docs_find_signature(ctx.rendered.signatures, err_origin)
+        let host_name = match sig {
+            .Some(s) => s.name.clone()
+            .None => docs_host_name(ctx, err_origin, bridge_core.default_failure_type_name(err_origin))
+        }
+        out.push("## `$host_name`\n\n")
+        let doc_text = match sig {
+            .Some(s) => s.docs.clone()
+            .None => doc_of(ctx.plan.selected, err_origin, "")
+        }
+        if !doc_text.is_empty() {
+            out.push("$doc_text\n\n")
+        }
+        out.push("- **Blood origin:** `$err_origin`\n\n")
+        if sig is .Some(s) {
+            out.push("```${ctx.meta.code_lang}\n${s.signature}\n```\n\n")
+        }
+        if bridge_core.find_value(ctx.plan.selected, err_origin) is .Some(v) {
+            out.push(docs_render_value_members(ctx, v))
+        }
+        let callers = docs_ops_raising(ctx, err_origin)
+        if !callers.is_empty() {
+            out.push("**Returned by**\n\n")
+            for c in callers {
+                out.push("- $c\n")
+            }
+            out.push("\n")
+        }
+    }
+    ReferencePage {
+        path: "errors.md",
+        title: "Errors",
+        markdown: out,
+    }
+}
+
+priv fn docs_render_validation_page(ctx: DocsContext) -> ReferencePage {
+    let out = "# Validation — ${ctx.meta.package_name}\n\n"
+    let val_md = bridge_core.format_validation_markdown(ctx.val_plan)
+    if !val_md.is_empty() {
+        out.push("$val_md\n\n")
+    }
+    if !ctx.rendered.deferred.is_empty() {
+        out.push("## Deferred Validation Rules\n\n")
+        out.push("These rules are enforced in native Blood at the FFI boundary:\n\n")
+        out.push("${format_deferred_rules(ctx.rendered.deferred)}\n\n")
+    }
+    ReferencePage {
+        path: "validation.md",
+        title: "Validation",
+        markdown: out,
+    }
+}
+
+priv fn docs_render_index_page(ctx: DocsContext, subpages: Vec<ReferencePage>) -> ReferencePage {
+    let out = "# ${ctx.meta.package_name} (${ctx.plan.info.display_name} Reference)\n\n"
+    out.push("Generated reference documentation for Blood package `${ctx.plan.selected.package}` (version `${ctx.meta.version}`).\n\n")
+    out.push("## Overview\n\n")
+    out.push("- **Target:** ${ctx.plan.info.display_name} (`${bridge_core.TargetId.as_str(ctx.plan.info.id)}`)\n")
+    out.push("- **Models:** `${ctx.meta.models_label}`\n")
+    out.push("- **Types:** `${ctx.meta.types_label}`\n")
+    let caps = ctx.plan.selected.capabilities.clone()
+    caps.sort()
+    let cap_str = if caps.is_empty() { "none" } else { std.text.join(caps, ", ") }
+    out.push("- **Required capabilities:** `$cap_str`\n\n")
+
+    if !ctx.rendered.preview.is_empty() {
+        out.push("```text\n${ctx.rendered.preview}\n```\n\n")
+    }
+
+    if !subpages.is_empty() {
+        out.push("## Pages\n\n")
+        for p in subpages {
+            out.push("- [${p.title}](${p.path})\n")
+        }
+        out.push("\n")
+    }
+
+    if !ctx.rendered.signatures.is_empty() {
+        out.push("## Selected Symbols\n\n")
+        for sig in ctx.rendered.signatures {
+            out.push("- `${sig.name}` (`${sig.origin}`)\n")
+        }
+        out.push("\n")
+    }
+
+    ReferencePage {
+        path: "index.md",
+        title: "Reference Index",
+        markdown: out,
+    }
+}
+
+/// Generate deterministic Markdown reference documentation from an already
+/// prepared `TargetPlan`, its `bridge_core.Rendered` output, and its
+/// `bridge_core.ValidationPlan`.
+pub fn generate_reference_docs_from_rendered(
+    plan: TargetPlan,
+    rendered: bridge_core.Rendered,
+    val_plan: bridge_core.ValidationPlan,
+) -> ReferenceDocs fails { bridge_core.Problem } {
+    let meta = docs_target_meta(plan)
+    let host_names = docs_resolve_host_names(plan)?
+    let failure_types = bridge_core.collect_failure_types(plan.selected)
+    let ctx = DocsContext {
+        plan: plan.clone(),
+        rendered: rendered.clone(),
+        val_plan: val_plan.clone(),
+        host_names,
+        failure_types,
+        meta,
+    }
+
+    let subpages: Vec<ReferencePage> = []
+    if docs_has_public_entries(ctx.plan.selected) {
+        subpages.push(docs_render_operations_page(ctx))
+    }
+    let models = docs_non_failure_values(ctx)
+    if !models.is_empty() {
+        subpages.push(docs_render_models_page(ctx, models))
+    }
+    if !ctx.failure_types.is_empty() {
+        subpages.push(docs_render_errors_page(ctx))
+    }
+    if !ctx.val_plan.fields.is_empty() || !ctx.rendered.deferred.is_empty() {
+        subpages.push(docs_render_validation_page(ctx))
+    }
+    subpages.sort_by { a, b => std.text.cmp(a.path, b.path) }
+
+    let pages: Vec<ReferencePage> = [docs_render_index_page(ctx, subpages)]
+    for p in subpages {
+        pages.push(p.clone())
+    }
+    pages.sort_by { a, b => std.text.cmp(a.path, b.path) }
+
+    let files: Vec<bridge_core.File> = [
+        bridge_core.File { path: p.path.clone(), bytes: std.bytes.of_str(p.markdown) }
+        for p in pages
+    ]
+
+    ReferenceDocs {
+        target: plan.info.id,
+        package: ctx.meta.package_name,
+        version: ctx.meta.version,
+        pages,
+        files,
+        validation: val_plan.clone(),
+        signatures: rendered.signatures.clone(),
+        examples: rendered.examples.clone(),
+        deferred: rendered.deferred.clone(),
+    }
+}
+
+/// Pure, deterministic reference documentation generator for a prepared `TargetPlan`.
+/// Renders the target's planned API and validation placement in memory and emits
+/// byte-for-byte deterministic Markdown pages containing only selected entries.
+pub fn generate_reference_docs(plan: TargetPlan) -> ReferenceDocs fails { bridge_core.Problem } {
+    let abi = docs_synthetic_abi(plan)
+    let rendered = render_target_plan(plan, abi)?
+    let val_plan = plan_target_validation(plan)?
+    generate_reference_docs_from_rendered(plan, rendered, val_plan)?
+}

@@ -1,0 +1,895 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Comprehensive unit & Python 3 syntax/import verification tests
+// ---------------------------------------------------------------------------
+
+priv fn sample_abi(include_arrow: bool) -> bridge_core.Interface {
+    let id = bridge_core.LibraryIdentity {
+        target: "darwin-arm64",
+        api: "1111111111111111111111111111111111111111111111111111111111111111",
+        implementation: "2222222222222222222222222222222222222222222222222222222222222222",
+        build: "3333333333333333333333333333333333333333333333333333333333333333",
+    }
+    bridge_build.describe_native(id, include_arrow)
+}
+
+priv fn base_versions(features: Vec<str>) -> bridge_core.Versions {
+    bridge_core.Versions {
+        blood: bridge_core.BLOOD_VERSION,
+        producer: bridge_core.VERSION,
+        schema: 1,
+        abi: 1,
+        features: features.clone(),
+    }
+}
+
+priv fn find_rendered_text(r: bridge_core.Rendered, path: str) -> str {
+    for f in r.files {
+        if f.path == path {
+            return std.text.from_utf8(f.bytes) ?? ""
+        }
+    }
+    ""
+}
+
+priv fn sample_rich_description(include_shape: bool, include_arrow: bool) -> bridge_core.Description {
+    let features: Vec<str> = ["failures", "plain_enums", "quick"]
+    if include_shape { features.push("shape") }
+    if include_arrow { features.push("arrow") }
+
+    let values: Vec<bridge_core.Value> = [
+        bridge_core.Value {
+            origin: "demo.User",
+            kind: .Record,
+            fields: [
+                bridge_core.Field { name: "age", ty: "u8" },
+                bridge_core.Field { name: "score", ty: "i16" },
+                bridge_core.Field { name: "email", ty: "str" },
+                bridge_core.Field { name: "tags", ty: "list<str>" },
+                bridge_core.Field { name: "bio", ty: "opt<str>", fallback: .Literal { kind: "none", value: "none" } },
+            ],
+            doc: "A user profile record.",
+        },
+        bridge_core.Value { origin: "list<str>", kind: .List, args: ["str"] },
+        bridge_core.Value { origin: "opt<str>", kind: .Option, args: ["str"] },
+        bridge_core.Value {
+            origin: "demo.Role",
+            kind: .Enum,
+            variants: [
+                bridge_core.Variant { name: "Admin", fields: [], positional: false, doc: "" },
+                bridge_core.Variant { name: "Member", fields: [], positional: false, doc: "" },
+            ],
+            doc: "User role enum.",
+        },
+        bridge_core.Value {
+            origin: "demo.Atom",
+            kind: .Enum,
+            plain: true,
+            variants: [
+                bridge_core.Variant { name: "Text", fields: [bridge_core.Field { name: "v", ty: "str" }], positional: true, doc: "" },
+                bridge_core.Variant { name: "Flag", fields: [bridge_core.Field { name: "v", ty: "bool" }], positional: true, doc: "" },
+                bridge_core.Variant { name: "Num", fields: [bridge_core.Field { name: "v", ty: "i64" }], positional: true, doc: "" },
+            ],
+        },
+        bridge_core.Value {
+            origin: "demo.Error",
+            kind: .Enum,
+            variants: [
+                bridge_core.Variant { name: "NotFound", fields: [bridge_core.Field { name: "id", ty: "str" }], positional: false, doc: "Missing entity." },
+                bridge_core.Variant { name: "Forbidden", fields: [], positional: false, doc: "" },
+            ],
+            doc: "Domain failure.",
+        },
+    ]
+
+    let entries: Vec<bridge_core.Declaration> = [
+        bridge_core.Declaration {
+            origin: "demo.create_user",
+            kind: .Function,
+            operations: [bridge_core.Operation {
+                origin: "demo.create_user",
+                params: [
+                    bridge_core.Field { name: "user", ty: "demo.User" },
+                    bridge_core.Field { name: "role", ty: "demo.Role" },
+                ],
+                result: "demo.User",
+                failures: ["demo.Error"],
+                doc: "Create a user.",
+                dispatch: 1,
+            }],
+        },
+        bridge_core.Declaration {
+            origin: "demo.ping",
+            kind: .Quick,
+            operations: [bridge_core.Operation {
+                origin: "demo.ping",
+                params: [bridge_core.Field { name: "atom", ty: "demo.Atom" }],
+                result: "str",
+                doc: "Fast ping.",
+                dispatch: 2,
+            }],
+        },
+    ]
+
+    if include_arrow {
+        values.push(bridge_core.Value { origin: "demo.Batch", kind: .ArrowBatch })
+        entries.push(bridge_core.Declaration {
+            origin: "demo.query_batch",
+            kind: .Function,
+            operations: [bridge_core.Operation {
+                origin: "demo.query_batch",
+                params: [bridge_core.Field { name: "sql", ty: "str" }],
+                result: "demo.Batch",
+                dispatch: 3,
+            }],
+        })
+    }
+
+    let sources: Vec<bridge_core.Source> = []
+    if include_shape {
+        sources.push(bridge_core.Source {
+            origin: "demo.User",
+            shape: true,
+            validation: [
+                bridge_core.Validation { field: "", rule: "model_check", deferred: true },
+            ],
+        })
+        sources.push(bridge_core.Source {
+            origin: "demo.User.age",
+            validation: [
+                bridge_core.Validation { field: "age", rule: "min", arguments: ["18"] },
+                bridge_core.Validation { field: "age", rule: "multiple_of", arguments: ["2"] },
+            ],
+        })
+        sources.push(bridge_core.Source {
+            origin: "demo.User.email",
+            validation: [
+                bridge_core.Validation { field: "email", rule: "min_len", arguments: ["5"] },
+                bridge_core.Validation { field: "email", rule: "max_len", arguments: ["120"] },
+                bridge_core.Validation { field: "email", rule: "starts_with", arguments: ["user_"] },
+                bridge_core.Validation { field: "email", rule: "ends_with", arguments: [".com"] },
+                bridge_core.Validation { field: "email", rule: "format", arguments: ["email"] },
+            ],
+        })
+        sources.push(bridge_core.Source {
+            origin: "demo.User.tags",
+            validation: [
+                bridge_core.Validation { field: "tags", rule: "min_items", arguments: ["1"] },
+                bridge_core.Validation { field: "tags", rule: "unique_items" },
+            ],
+        })
+    }
+
+    bridge_core.Description {
+        versions: base_versions(features),
+        package: "demo_pkg",
+        version: "1.2.3",
+        entries,
+        values,
+        sources,
+        capabilities: ["Net"],
+    }
+}
+
+priv fn sample_client_description() -> bridge_core.Description {
+    let page_rec = bridge_core.Value {
+        origin: "svc.Page",
+        kind: .Record,
+        fields: [
+            bridge_core.Field { name: "items", ty: "list<str>" },
+            bridge_core.Field { name: "next", ty: "opt<u64>" },
+        ],
+    }
+    let open_op = bridge_core.Operation {
+        origin: "svc.open",
+        params: [bridge_core.Field { name: "dsn", ty: "str" }],
+        result: "svc.State",
+        dispatch: 10,
+    }
+    let cb_decl = bridge_core.Declaration {
+        origin: "svc.Hooks",
+        kind: .Callback,
+        operations: [bridge_core.Operation {
+            origin: "svc.Hooks.on_event",
+            params: [bridge_core.Field { name: "msg", ty: "str" }],
+            result: "bool",
+            host_error: true,
+            dispatch: 20,
+        }],
+    }
+    let client_decl = bridge_core.Declaration {
+        origin: "svc.Store",
+        kind: .Client,
+        doc: "Stateful key-value store client.",
+        client: .Some(bridge_core.Binding {
+            open: "svc.open",
+            layer: "svc.layer",
+            close: "svc.close",
+            callbacks: ["svc.Hooks"],
+        }),
+        operations: [
+            bridge_core.Operation {
+                origin: "svc.Store.get",
+                params: [bridge_core.Field { name: "key", ty: "str" }],
+                result: "opt<str>",
+                dispatch: 11,
+            },
+            bridge_core.Operation {
+                origin: "svc.Store.list",
+                params: [
+                    bridge_core.Field { name: "prefix", ty: "str" },
+                    bridge_core.Field { name: "after", ty: "opt<u64>" },
+                    bridge_core.Field { name: "limit", ty: "u32" },
+                ],
+                result: "svc.Page",
+                delivery: .Page { after: "after", limit: "limit", size: 50, item: "str" },
+                dispatch: 12,
+            },
+            bridge_core.Operation {
+                origin: "svc.Store.watch",
+                params: [bridge_core.Field { name: "topic", ty: "str" }],
+                result: "()",
+                delivery: .Stream { sink: "svc.Sink", item: "str", stop: "bridge_core.StreamStopped", demand: 1 },
+                dispatch: 13,
+            },
+        ],
+    }
+    bridge_core.Description {
+        versions: base_versions(["callbacks", "clients", "pages", "streams"]),
+        package: "svc_pkg",
+        version: "0.4.0",
+        entries: [client_decl],
+        callbacks: [cb_decl],
+        clients: [bridge_core.ClientFacts {
+            origin: "svc.Store",
+            layer: "svc.layer",
+            state: "svc.State",
+            by_view: true,
+            shareable: true,
+            needs_cleanup: true,
+            open: open_op,
+            close: .Some(bridge_core.Operation {
+                origin: "svc.close",
+                params: [bridge_core.Field { name: "state", ty: "svc.State", mode: .Move }],
+                result: "()",
+                dispatch: 14,
+            }),
+        }],
+        values: [
+            page_rec,
+            bridge_core.Value { origin: "list<str>", kind: .List, args: ["str"] },
+            bridge_core.Value { origin: "opt<str>", kind: .Option, args: ["str"] },
+            bridge_core.Value { origin: "opt<u64>", kind: .Option, args: ["u64"] },
+        ],
+    }
+}
+
+priv fn py_compile_and_import_check(rendered: bridge_core.Rendered, module_name: str,
+        check_import: bool)
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-py-check-") catch {
+        _ => fail langs_error(LangIssue { code: "test_io", location: "tmp", message: "Failed to create temp dir.", fix: "Check TMPDIR." })
+    }
+    defer tmp.close_quiet()
+    let dir = tmp.path()
+
+    let py_files: Vec<str> = []
+    for f in rendered.files {
+        let dest = std.path.join(dir, f.path)
+        if (try std.path.parent(dest)) is .Ok(parent) {
+            std.sys.Fs.make_dir_all(parent) catch {
+                _ => fail langs_error(LangIssue { code: "test_io", location: parent.clone(), message: "Failed to create parent dir.", fix: "Check disk." })
+            }
+        }
+        std.sys.Fs.write(dest, f.bytes) catch {
+            _ => fail langs_error(LangIssue { code: "test_io", location: dest.clone(), message: "Failed to write file.", fix: "Check disk." })
+        }
+        if f.path.ends_with(".py") {
+            py_files.push(dest)
+        }
+    }
+
+    let args: Vec<str> = ["-m", "py_compile"]
+    for p in py_files { args.push(p.clone()) }
+    let out = bridge_build.run_tool("python3", args, dir, [])?
+    let ok = match out.status { .Code { code } => code == 0, _ => false }
+    if !ok {
+        let err_txt = std.text.from_utf8_lossy(out.stderr)
+        fail langs_error(LangIssue { code: "py_compile_failed", location: module_name.clone(), message: "python3 -m py_compile failed: $err_txt", fix: "Fix generated Python syntax." })
+    }
+
+    if check_import {
+        let code = "import sys; sys.path.insert(0, '.'); import $module_name as m; assert hasattr(m, '__all__')"
+        let imp = bridge_build.run_tool("python3", ["-c", code], dir, [])?
+        let imp_ok = match imp.status { .Code { code } => code == 0, _ => false }
+        if !imp_ok {
+            let err_txt = std.text.from_utf8_lossy(imp.stderr)
+            fail langs_error(LangIssue { code: "py_import_failed", location: module_name.clone(), message: "python3 import failed: $err_txt", fix: "Fix generated Python imports." })
+        }
+    }
+}
+
+test "registry reports all three active targets and validates python, node, and go" {
+    let all = available_targets()
+    assert all.len() == 3
+    let py = target_info(.Python)
+    assert py.display_name == "Python"
+    assert py.library_kind == .Shared
+    assert py.default_models == "dataclass"
+    assert py.validated_models == "pydantic"
+    assert py.formatter_tool == "ruff"
+
+    let node = target_info(.Node)
+    assert node.library_kind == .Static
+    assert node.default_models == "types"
+    assert node.validated_models == "zod"
+
+    let go = target_info(.Go)
+    assert go.library_kind == .Static
+    assert go.default_models == "struct"
+    assert go.validated_models == "validate"
+    assert go.formatter_tool == "gofmt"
+
+    let d = sample_rich_description(false, false)
+    let py_res = try validate_target(.Python, d, bridge_build.TargetConfig { target: .Python })
+    assert py_res is .Ok(_)
+    let node_res = try validate_target(.Node, d, bridge_build.TargetConfig { target: .Node })
+    assert node_res is .Ok(_)
+    let go_res = try validate_target(.Go, d, bridge_build.TargetConfig { target: .Go })
+    assert go_res is .Ok(_)
+}
+
+test "python dataclass default has zero pydantic or arrow code and imports cleanly in python3" {
+    provide { std.sys.Host } {
+        run_python_dataclass_test()
+    }
+}
+
+priv fn run_python_dataclass_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let d = sample_rich_description(false, false)
+    let cfg = bridge_build.TargetConfig { target: .Python }
+    let abi = sample_abi(false)
+    let rendered = render_target(.Python, d, cfg, abi) catch { _ => { assert false; return } }
+
+    let init_py = find_rendered_text(rendered, "demo_pkg/__init__.py")
+    let rt_py = find_rendered_text(rendered, "demo_pkg/_runtime.py")
+    let pyproject = find_rendered_text(rendered, "pyproject.toml")
+
+    assert init_py.contains("@dataclass(kw_only=True)")
+    assert init_py.contains("class User:")
+    assert init_py.contains("class Role(Enum):")
+    assert init_py.contains("Atom: TypeAlias = str | bool | int")
+    assert init_py.contains("class DemoError(Exception):")
+    assert init_py.contains("class DemoNotFoundError(DemoError):")
+    assert init_py.contains("AnyDemoError: TypeAlias = DemoNotFoundError | DemoForbiddenError")
+    assert init_py.contains("def create_user(")
+    assert init_py.contains("async def create_user_async(")
+    assert init_py.contains("def ping(")
+    assert !init_py.contains("def ping_async(")
+    assert !init_py.contains("pydantic")
+    assert pyproject.contains("dependencies = []")
+
+    // Zero Arrow code emitted when unused
+    assert !init_py.contains("ArrowBatch")
+    assert !rt_py.contains("ArrowBatch")
+    assert !rt_py.contains("_SEL_ARROW_TAKE")
+    assert !rt_py.contains("PyCapsule_New")
+
+    // Verify real Python 3.14 syntax AND runtime import!
+    let check = try py_compile_and_import_check(rendered, "demo_pkg", true)
+    assert check is .Ok(_)
+}
+
+test "python pydantic v2 strict enforces plain integer bounds and shape constraints" {
+    provide { std.sys.Host } {
+        run_python_pydantic_test()
+    }
+}
+
+priv fn run_python_pydantic_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    // 1. Pydantic mode WITHOUT Shape still enforces Blood primitive integer bounds (u8, i16)!
+    let d_plain = sample_rich_description(false, false)
+    let cfg = bridge_build.TargetConfig {
+        target: .Python,
+        common: bridge_core.CommonSettings { models: .Validated },
+    }
+    let r_plain = render_target(.Python, d_plain, cfg, sample_abi(false)) catch { _ => { assert false; return } }
+    let init_plain = find_rendered_text(r_plain, "demo_pkg/__init__.py")
+    assert init_plain.contains("class User(BaseModel):")
+    assert init_plain.contains("model_config = ConfigDict(strict=True, extra=\"forbid\"")
+    assert init_plain.contains("age: int = Field(strict=True, ge=0, le=255)")
+    assert init_plain.contains("score: int = Field(strict=True, ge=-32768, le=32767)")
+    assert find_rendered_text(r_plain, "pyproject.toml").contains("pydantic>=2.0,<3.0")
+
+    // 2. Pydantic mode WITH Shape narrows u8 + min:18 -> ge=18, le=255 and adds validators!
+    let d_shape = sample_rich_description(true, false)
+    let r_shape = render_target(.Python, d_shape, cfg, sample_abi(false)) catch { _ => { assert false; return } }
+    let init_shape = find_rendered_text(r_shape, "demo_pkg/__init__.py")
+    let readme_shape = find_rendered_text(r_shape, "README.md")
+    assert init_shape.contains("age: int = Field(strict=True, ge=18, le=255, multiple_of=2)")
+    assert init_shape.contains("email: str = Field(strict=True, min_length=5, max_length=120)")
+    assert init_shape.contains("tags: list[str] = Field(strict=True, min_length=1)")
+    assert init_shape.contains("@field_validator(\"email\")")
+    assert init_shape.contains("startswith(\"user_\")")
+    assert init_shape.contains("endswith(\".com\")")
+    assert init_shape.contains("_RE_EMAIL")
+    assert init_shape.contains("@field_validator(\"tags\")")
+    assert init_shape.contains("Items must be unique")
+    assert readme_shape.contains("Deferred Validation Rules")
+    assert readme_shape.contains("model_check")
+
+    // Verify valid Python 3.14 syntax via py_compile
+    let check1 = try py_compile_and_import_check(r_plain, "demo_pkg", false)
+    assert check1 is .Ok(_)
+    let check2 = try py_compile_and_import_check(r_shape, "demo_pkg", false)
+    assert check2 is .Ok(_)
+}
+
+test "python arrow batch generates zero-copy pycapsule interface and imports cleanly" {
+    provide { std.sys.Host } {
+        run_python_arrow_test()
+    }
+}
+
+priv fn run_python_arrow_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let d = sample_rich_description(false, true)
+    let cfg = bridge_build.TargetConfig { target: .Python }
+    let abi = sample_abi(true)
+    let rendered = render_target(.Python, d, cfg, abi) catch { _ => { assert false; return } }
+
+    let init_py = find_rendered_text(rendered, "demo_pkg/__init__.py")
+    let rt_py = find_rendered_text(rendered, "demo_pkg/_runtime.py")
+    let readme = find_rendered_text(rendered, "README.md")
+
+    assert init_py.contains("ArrowBatch")
+    assert init_py.contains("-> ArrowBatch:")
+    assert init_py.contains("r.read_arrow_batch(1)")
+    assert rt_py.contains("_SEL_ARROW_TAKE = 23")
+    assert rt_py.contains("_SEL_ARROW_RELEASE = 24")
+    assert rt_py.contains("def __arrow_c_array__(self, requested_schema: Any = None)")
+    assert rt_py.contains("PyCapsule_New")
+    assert rt_py.contains("b\"arrow_schema\"")
+    assert rt_py.contains("b\"arrow_array\"")
+    assert rt_py.contains("def to_pyarrow(self)")
+    assert readme.contains("Zero-Copy Arrow Interop")
+
+    // Verify real Python 3.14 syntax AND runtime import of ArrowBatch & ctypes capsule glue!
+    let check = try py_compile_and_import_check(rendered, "demo_pkg", true)
+    assert check is .Ok(_)
+}
+
+test "python clients callbacks pages streams renames and keyword rejection" {
+    provide { std.sys.Host } {
+        run_python_clients_test()
+    }
+}
+
+priv fn run_python_clients_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let d = sample_client_description()
+    let cfg = bridge_build.TargetConfig {
+        target: .Python,
+        common: bridge_core.CommonSettings {
+            package_name: "kv-client",
+            renames: [bridge_core.Rename { origin: "svc.Store.get", name: "fetch" }],
+        },
+    }
+    let rendered = render_target(.Python, d, cfg, sample_abi(false)) catch { _ => { assert false; return } }
+
+    let init_py = find_rendered_text(rendered, "kv_client/__init__.py")
+    let clients_py = find_rendered_text(rendered, "kv_client/_clients.py")
+    let rt_py = find_rendered_text(rendered, "kv_client/_runtime.py")
+
+    assert init_py.contains("from ._clients import (")
+    assert init_py.contains("Store,")
+    assert init_py.contains("AsyncStore,")
+    assert clients_py.contains("class _HooksProtocol(Protocol):")
+    assert clients_py.contains("class Store:")
+    assert clients_py.contains("class AsyncStore:")
+    assert clients_py.contains("def fetch(self, key: str)")
+    assert clients_py.contains("async def fetch(self, key: str)")
+    assert clients_py.contains("_PageIterator[str]")
+    assert clients_py.contains("_AsyncPageIterator[str]")
+    assert clients_py.contains("_StreamReader[str]")
+    assert clients_py.contains("_AsyncStreamReader[str]")
+    assert clients_py.contains("ResourceWarning")
+    assert rt_py.contains("os.register_at_fork(after_in_child=_on_fork_child)")
+
+    // Verify real Python 3.14 syntax AND runtime import of __init__.py + _clients.py + _runtime.py!
+    let check = try py_compile_and_import_check(rendered, "kv_client", true)
+    assert check is .Ok(_)
+
+    // Reject Python hard keyword rename
+    let bad_cfg = bridge_build.TargetConfig {
+        target: .Python,
+        common: bridge_core.CommonSettings {
+            renames: [bridge_core.Rename { origin: "svc.Store.get", name: "async" }],
+        },
+    }
+    let bad = try validate_target(.Python, d, bad_cfg)
+    assert bad is .Err(p) && p.diagnostics[0].code == "invalid_rename"
+}
+
+test "python deterministic pep427 wheel passes zipfile and sha256 record verification" {
+    provide { std.sys.Host } {
+        run_python_wheel_test()
+    }
+}
+
+priv fn run_python_wheel_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let d = sample_rich_description(false, false)
+    let cfg = bridge_build.TargetConfig {
+        target: .Python,
+        common: bridge_core.CommonSettings { package_name: "demo-sdk" },
+    }
+    let settings = py_configure(d, cfg) catch { _ => { assert false; return } }
+    let rendered = render_target(.Python, d, cfg, sample_abi(false)) catch { _ => { assert false; return } }
+
+    let mac_target = bridge_build.Target {
+        os: "darwin", arch: "arm64", cpu: "arm64", abi: "macho",
+        minimum_os: "15.0", runtime: "libSystem", minimum_runtime: "15.0", backend: "clang",
+    }
+    let linux_target = bridge_build.Target {
+        os: "linux", arch: "arm64", cpu: "generic", abi: "gnu",
+        minimum_os: "5.10", runtime: "glibc", minimum_runtime: "2.28", backend: "clang",
+    }
+    assert py_wheel_platform_tag(mac_target) == "macosx_15_0_arm64"
+    assert py_wheel_platform_tag(linux_target) == "manylinux_2_28_aarch64"
+    assert py_wheel_version("1.2.3-rc.1+meta") == "1.2.3rc1"
+    assert py_wheel_filename(settings, mac_target) == "demo_sdk-1.2.3-py3-none-macosx_15_0_arm64.whl"
+
+    let art = bridge_build.Artifact {
+        library: .Shared,
+        target: mac_target,
+        identity: sample_abi(false).identity,
+        files: [bridge_core.File { path: "libb333_invoke.dylib", bytes: std.bytes.of_str("FAKE_DYLIB") }],
+    }
+    let whl1 = py_build_wheel(settings, rendered.files, art) catch { _ => { assert false; return } }
+    let whl2 = py_build_wheel(settings, rendered.files, art) catch { _ => { assert false; return } }
+
+    // Byte-for-byte deterministic wheel output!
+    assert whl1.path == "demo_sdk-1.2.3-py3-none-macosx_15_0_arm64.whl"
+    assert whl1.bytes == whl2.bytes
+    assert whl1.bytes.len() > 100
+
+    // Verify with Python's stdlib zipfile + SHA-256 RECORD check!
+    let tmp = std.r#test.TempDir.with_prefix("bridge-whl-check-") catch { _ => { assert false; return } }
+    defer tmp.close_quiet()
+    let dir = tmp.path()
+    let whl_path = std.path.join(dir, whl1.path)
+    std.sys.Fs.write(whl_path, whl1.bytes) catch { _ => { assert false; return } }
+    let script = r#"
+import base64, hashlib, sys, zipfile
+with zipfile.ZipFile(sys.argv[1], 'r') as zf:
+    assert zf.testzip() is None
+    names = set(zf.namelist())
+    assert 'demo_sdk/__init__.py' in names
+    assert 'demo_sdk/_runtime.py' in names
+    assert 'demo_sdk/py.typed' in names
+    assert 'demo_sdk/_native/libb333_invoke.dylib' in names
+    assert 'demo_sdk-1.2.3.dist-info/METADATA' in names
+    assert 'demo_sdk-1.2.3.dist-info/WHEEL' in names
+    assert 'demo_sdk-1.2.3.dist-info/RECORD' in names
+    rec = zf.read('demo_sdk-1.2.3.dist-info/RECORD').decode('utf-8').splitlines()
+    for line in rec:
+        path, digest, size = line.split(',')
+        if path.endswith('/RECORD'):
+            assert digest == '' and size == ''
+            continue
+        data = zf.read(path)
+        expected = 'sha256=' + base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b'=').decode('ascii')
+        assert digest == expected, f'mismatch for {path}: {digest} != {expected}'
+        assert int(size) == len(data)
+"#
+    let res = bridge_build.run_tool("python3", ["-c", script, whl_path], dir, []) catch { _ => { assert false; return } }
+    assert res.status is .Code { code } && code == 0
+}
+
+priv fn sample_assoc_and_submodule_description() -> bridge_core.Description {
+    let limits = bridge_core.Value {
+        origin: "shape.Limits",
+        kind: .Record,
+        fields: [bridge_core.Field { name: "max_depth", ty: "u32" }],
+    }
+    let shape_err = bridge_core.Value {
+        origin: "shape.Error",
+        kind: .Record,
+        fields: [bridge_core.Field { name: "detail", ty: "str" }],
+    }
+    bridge_core.Description {
+        versions: base_versions(["failures"]),
+        package: "shape",
+        version: "0.1.0",
+        entries: [
+            bridge_core.Declaration {
+                origin: "shape.Limits.default",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "shape.Limits.default",
+                    params: [],
+                    result: "shape.Limits",
+                    dispatch: 1,
+                }],
+            },
+            bridge_core.Declaration {
+                origin: "shape.Limits.validate",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "shape.Limits.validate",
+                    params: [bridge_core.Field { name: "l", ty: "shape.Limits" }],
+                    result: "()",
+                    failures: ["shape.Error"],
+                    dispatch: 2,
+                }],
+            },
+            bridge_core.Declaration {
+                origin: "shape.Error.single",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "shape.Error.single",
+                    params: [bridge_core.Field { name: "message", ty: "str" }],
+                    result: "shape.Error",
+                    dispatch: 3,
+                }],
+            },
+            bridge_core.Declaration {
+                origin: "shape.dialect.parse",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "shape.dialect.parse",
+                    params: [bridge_core.Field { name: "sql", ty: "str" }],
+                    result: "str",
+                    dispatch: 4,
+                }],
+            },
+        ],
+        values: [limits, shape_err],
+    }
+}
+
+test "python type-associated functions prefix owning type, submodules unchanged, renames win" {
+    let d = sample_assoc_and_submodule_description()
+    let cfg = bridge_build.TargetConfig { target: .Python }
+    let rendered = render_target(.Python, d, cfg, sample_abi(false)) catch { _ => { assert false; return } }
+    let init_py = find_rendered_text(rendered, "shape/__init__.py")
+
+    assert init_py.contains("def limits_default(")
+    assert init_py.contains("def limits_validate(")
+    assert init_py.contains("def error_single(")
+    assert init_py.contains("def parse(")
+    assert !init_py.contains("def default(")
+    assert !init_py.contains("def dialect_parse(")
+
+    // Explicit rename still takes precedence over default associated name
+    let renamed_cfg = bridge_build.TargetConfig {
+        target: .Python,
+        common: bridge_core.CommonSettings {
+            renames: [bridge_core.Rename { origin: "shape.Limits.default", name: "default_limits" }],
+        },
+    }
+    let r2 = render_target(.Python, d, renamed_cfg, sample_abi(false)) catch { _ => { assert false; return } }
+    let init2 = find_rendered_text(r2, "shape/__init__.py")
+    assert init2.contains("def default_limits(")
+    assert !init2.contains("def limits_default(")
+}
+
+priv fn sample_accel_description() -> bridge_core.Description {
+    let values: Vec<bridge_core.Value> = [
+        bridge_core.Value { origin: "accel.Bytes", kind: .Bytes },
+        bridge_core.Value {
+            origin: "accel.Point",
+            kind: .Record,
+            fields: [
+                bridge_core.Field { name: "x", ty: "f64" },
+                bridge_core.Field { name: "y", ty: "f64" },
+            ],
+        },
+        bridge_core.Value {
+            origin: "accel.Error",
+            kind: .Enum,
+            variants: [
+                bridge_core.Variant { name: "Bad", fields: [], positional: false, doc: "" },
+            ],
+        },
+        bridge_core.Value { origin: "map<str,i64>", kind: .Map, args: ["str", "i64"] },
+    ]
+    let entries: Vec<bridge_core.Declaration> = [
+        bridge_core.Declaration {
+            origin: "accel.add",
+            kind: .Function,
+            operations: [bridge_core.Operation {
+                origin: "accel.add",
+                params: [
+                    bridge_core.Field { name: "a", ty: "i64" },
+                    bridge_core.Field { name: "b", ty: "i64" },
+                ],
+                result: "i64",
+                failures: ["accel.Error"],
+                dispatch: 1,
+            }],
+        },
+        bridge_core.Declaration {
+            origin: "accel.all_prims",
+            kind: .Quick,
+            operations: [bridge_core.Operation {
+                origin: "accel.all_prims",
+                params: [
+                    bridge_core.Field { name: "u", ty: "()" },
+                    bridge_core.Field { name: "b", ty: "bool" },
+                    bridge_core.Field { name: "a8", ty: "i8" },
+                    bridge_core.Field { name: "u8v", ty: "u8" },
+                    bridge_core.Field { name: "a16", ty: "i16" },
+                    bridge_core.Field { name: "u16v", ty: "u16" },
+                    bridge_core.Field { name: "a32", ty: "i32" },
+                    bridge_core.Field { name: "u32v", ty: "u32" },
+                    bridge_core.Field { name: "u64v", ty: "u64" },
+                    bridge_core.Field { name: "f32v", ty: "f32" },
+                    bridge_core.Field { name: "f64v", ty: "f64" },
+                    bridge_core.Field { name: "s", ty: "str" },
+                    bridge_core.Field { name: "raw", ty: "accel.Bytes" },
+                ],
+                result: "str",
+                dispatch: 2,
+            }],
+        },
+        bridge_core.Declaration {
+            origin: "accel.echo_bytes",
+            kind: .Function,
+            operations: [bridge_core.Operation {
+                origin: "accel.echo_bytes",
+                params: [bridge_core.Field { name: "data", ty: "accel.Bytes" }],
+                result: "accel.Bytes",
+                dispatch: 3,
+            }],
+        },
+        bridge_core.Declaration {
+            origin: "accel.make_point",
+            kind: .Function,
+            operations: [bridge_core.Operation {
+                origin: "accel.make_point",
+                params: [
+                    bridge_core.Field { name: "x", ty: "f64" },
+                    bridge_core.Field { name: "y", ty: "f64" },
+                ],
+                result: "accel.Point",
+                dispatch: 4,
+            }],
+        },
+        bridge_core.Declaration {
+            origin: "accel.echo_map",
+            kind: .Function,
+            operations: [bridge_core.Operation {
+                origin: "accel.echo_map",
+                params: [bridge_core.Field { name: "m", ty: "map<str,i64>" }],
+                result: "map<str,i64>",
+                dispatch: 5,
+            }],
+        },
+    ]
+    bridge_core.Description {
+        versions: base_versions(["failures", "quick"]),
+        package: "accel_pkg",
+        version: "0.1.0",
+        entries,
+        values,
+    }
+}
+
+test "python abi3 accelerator emits typed METH_FASTCALL ops and call_inline and passes clang C11 syntax check" {
+    provide { std.sys.Host } {
+        run_python_accel_syntax_test()
+    }
+}
+
+priv fn py_accel_clang_syntax_check(c_src: str, label: str)
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if !bridge_build.tool_available("clang") { return }
+    let tmp = std.r#test.TempDir.with_prefix("bridge-py-accel-") catch { _ => { assert false; return } }
+    defer tmp.close_quiet()
+    let dir = tmp.path()
+    let .Some(py_inc) = py_find_python_include(dir) else { return }
+    let c_path = std.path.join(dir, "_bridge_accel.c")
+    std.sys.write_text(c_path, c_src) catch { _ => { assert false; return } }
+    let extra_env: Vec<str> = []
+    if std.sys.Env.var_non_empty("SDKROOT") is .Some(sdk) {
+        extra_env.push("SDKROOT=$sdk")
+    }
+    let res = bridge_build.run_tool(
+        "clang",
+        ["-std=c11", "-fsyntax-only", "-Wall", "-Wextra", "-I$py_inc", c_path],
+        dir,
+        extra_env,
+    ) catch { _ => { assert false; return } }
+    let ok = res.status is .Code { code } && code == 0
+    if !ok {
+        dbg("clang syntax check ($label) failed: ${std.text.from_utf8_lossy(res.stderr)}")
+    }
+    assert ok
+}
+
+priv fn run_python_accel_syntax_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let d = sample_accel_description()
+    let abi = sample_abi(false)
+    let c_src = py_render_accel_c(d, abi)
+
+    assert c_src.contains("#define Py_LIMITED_API 0x030B0000")
+    assert c_src.contains("_Static_assert(sizeof(bridge_request_v1) == 96")
+    assert c_src.contains("_Static_assert(sizeof(bridge_reply_v1) == 64")
+    assert c_src.contains("py_accel_call_inline")
+    assert c_src.contains("\"call_inline\"")
+    assert c_src.contains("\"admit_call\"")
+    assert c_src.contains("\"complete_call\"")
+    assert c_src.contains("\"cancel_call\"")
+    assert c_src.contains("\"close_client\"")
+    assert c_src.contains("\"complete_callback\"")
+    assert c_src.contains("\"stream_start\"")
+    assert c_src.contains("\"stream_demand\"")
+    assert c_src.contains("\"stream_op\"")
+    assert c_src.contains("static PyObject *op_1(")
+    assert c_src.contains("static PyObject *op_2(")
+    assert c_src.contains("static PyObject *op_3(")
+    assert c_src.contains("static PyObject *op_4(")
+    assert !c_src.contains("static PyObject *op_5(")
+    assert c_src.contains("Py_BEGIN_ALLOW_THREADS")
+    assert c_src.contains("pthread_atfork")
+    assert c_src.contains("PyInit__bridge_accel")
+
+    // Strict Arrow isolation in _bridge_accel.c when Arrow is unused
+    assert !c_src.contains("ArrowSchema")
+    assert !c_src.contains("ArrowArray")
+    assert !c_src.contains("SEL_ARROW_TAKE")
+    assert !c_src.contains("arrow_take_capsules")
+    assert !c_src.contains("arrow_release")
+    assert !c_src.contains("PyCapsule_New")
+
+    // Verify rendered __init__.py wires Tier A fast path for op_1..op_4 and Tier B for op_5
+    let cfg = bridge_build.TargetConfig { target: .Python }
+    let rendered = render_target(.Python, d, cfg, abi) catch {
+        e => {
+            dbg("render_target failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    let init_py = find_rendered_text(rendered, "accel_pkg/__init__.py")
+    assert init_py.contains("_bridge_acc.op_1(")
+    assert init_py.contains("_bridge_acc.op_2(")
+    assert init_py.contains("_bridge_acc.op_3(")
+    assert init_py.contains("_bridge_acc.op_4(Point, x, y)")
+    assert !init_py.contains("_bridge_acc.op_5(")
+    assert init_py.contains("_call_sync_direct(4,")
+    assert init_py.contains("_call_sync_direct(5,")
+    assert init_py.contains("_register_fail_decoder(1, _decode_fail_1)")
+
+    let check_py = try py_compile_and_import_check(rendered, "accel_pkg", true)
+    assert check_py is .Ok(_)
+
+    // Run real clang -std=c11 -fsyntax-only -Wall -Wextra when Python.h + clang are present
+    py_accel_clang_syntax_check(c_src, "plain")
+}
+
+test "python abi3 accelerator emits Arrow PyCapsule entrypoints when Arrow is used and passes clang C11 check" {
+    provide { std.sys.Host } {
+        run_python_accel_arrow_syntax_test()
+    }
+}
+
+priv fn run_python_accel_arrow_syntax_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let d_arrow = sample_rich_description(false, true)
+    let abi_arrow = sample_abi(true)
+    let c_arrow = py_render_accel_c(d_arrow, abi_arrow)
+
+    assert c_arrow.contains("#ifndef ARROW_C_DATA_INTERFACE")
+    assert c_arrow.contains("struct ArrowSchema")
+    assert c_arrow.contains("struct ArrowArray")
+    assert c_arrow.contains("SEL_ARROW_TAKE = 23")
+    assert c_arrow.contains("SEL_ARROW_RELEASE = 24")
+    assert c_arrow.contains("HANDLE_ARROW_BATCH = 7")
+    assert c_arrow.contains("arrow_schema_capsule_destructor")
+    assert c_arrow.contains("arrow_array_capsule_destructor")
+    assert c_arrow.contains("PyCapsule_New")
+    assert c_arrow.contains("\"arrow_take_capsules\"")
+    assert c_arrow.contains("\"arrow_release\"")
+
+    py_accel_clang_syntax_check(c_arrow, "arrow")
+}

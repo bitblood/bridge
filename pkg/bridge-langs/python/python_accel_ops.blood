@@ -1,0 +1,576 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// CPython Stable ABI (`abi3`) client, callback, stream & conditional Arrow C
+// Data `PyCapsule` entrypoints for `_bridge_accel.c`
+// ---------------------------------------------------------------------------
+
+pub const PY_ACCEL_ARROW_DECLS_C: str = r#"#ifndef ARROW_C_DATA_INTERFACE
+#define ARROW_C_DATA_INTERFACE
+struct ArrowSchema {
+    const char *format;
+    const char *name;
+    const char *metadata;
+    int64_t flags;
+    int64_t n_children;
+    struct ArrowSchema **children;
+    struct ArrowSchema *dictionary;
+    void (*release)(struct ArrowSchema *);
+    void *private_data;
+};
+struct ArrowArray {
+    int64_t length;
+    int64_t null_count;
+    int64_t offset;
+    int64_t n_buffers;
+    int64_t n_children;
+    const void **buffers;
+    struct ArrowArray **children;
+    struct ArrowArray *dictionary;
+    void (*release)(struct ArrowArray *);
+    void *private_data;
+};
+#endif
+
+enum {
+    SEL_ARROW_TAKE = 23,
+    SEL_ARROW_RELEASE = 24,
+    HANDLE_ARROW_BATCH = 7
+};
+
+"#
+
+pub const PY_ACCEL_ARROW_OPS_C: str = r#"static void arrow_schema_capsule_destructor(PyObject *capsule) {
+    if (!PyCapsule_IsValid(capsule, "arrow_schema")) return;
+    struct ArrowSchema *s = (struct ArrowSchema *)PyCapsule_GetPointer(capsule, "arrow_schema");
+    if (!s) return;
+    if (s->release != NULL) {
+        s->release(s);
+        s->release = NULL;
+    }
+    free(s);
+}
+
+static void arrow_array_capsule_destructor(PyObject *capsule) {
+    if (!PyCapsule_IsValid(capsule, "arrow_array")) return;
+    struct ArrowArray *a = (struct ArrowArray *)PyCapsule_GetPointer(capsule, "arrow_array");
+    if (!a) return;
+    if (a->release != NULL) {
+        a->release(a);
+        a->release = NULL;
+    }
+    free(a);
+}
+
+static PyObject *py_accel_arrow_take_capsules(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (!accel_ready()) {
+        return raise_bridge_error(0u, ST_CRASHED, NULL, 0, 0);
+    }
+    if (nargs != 2) {
+        PyErr_Format(PyExc_TypeError, "arrow_take_capsules expects 2 arguments, got %zd", nargs);
+        return NULL;
+    }
+    uint64_t owner = 0, handle = 0;
+    if (!parse_arg_unsigned(args[0], UINT64_MAX, "u64", &owner)) return NULL;
+    if (!parse_arg_unsigned(args[1], UINT64_MAX, "u64", &handle)) return NULL;
+    if (owner == 0) {
+        owner = atomic_load_explicit(&g_owner, memory_order_acquire);
+    }
+    if (handle == 0) {
+        return raise_bridge_error(0u, ST_INVALID_HANDLE, NULL, 0, 0);
+    }
+
+    struct ArrowSchema *schema = (struct ArrowSchema *)calloc(1, sizeof(struct ArrowSchema));
+    struct ArrowArray *array = (struct ArrowArray *)calloc(1, sizeof(struct ArrowArray));
+    if (!schema || !array) {
+        free(schema);
+        free(array);
+        bridge_request_v1 rq = make_base_request(SEL_ARROW_RELEASE);
+        rq.kind = HANDLE_ARROW_BATCH;
+        rq.owner = owner;
+        rq.handle = handle;
+        bridge_reply_v1 rr;
+        memset(&rr, 0, sizeof(rr));
+        Py_BEGIN_ALLOW_THREADS
+        (void)g_invoke(&rq, &rr);
+        Py_END_ALLOW_THREADS
+        return raise_bridge_error(0u, ST_ALLOCATION_FAILED, NULL, 0, 0);
+    }
+
+    bridge_request_v1 q = make_base_request(SEL_ARROW_TAKE);
+    q.kind = HANDLE_ARROW_BATCH;
+    q.owner = owner;
+    q.handle = handle;
+    q.input = (const uint8_t *)schema;
+    q.destination = (uint8_t *)array;
+    bridge_reply_v1 r;
+    memset(&r, 0, sizeof(r));
+    uint32_t st = 0;
+    Py_BEGIN_ALLOW_THREADS
+    st = g_invoke(&q, &r);
+    record_owner_nogil(r.owner);
+    Py_END_ALLOW_THREADS
+
+    if (st != ST_SUCCESS || !reply_id_ok(&r)) {
+        if (st == ST_SUCCESS) st = ST_PROTOCOL_ERROR;
+        if (schema->release != NULL) { schema->release(schema); schema->release = NULL; }
+        if (array->release != NULL) { array->release(array); array->release = NULL; }
+        free(schema);
+        free(array);
+        return raise_bridge_error(0u, st, NULL, 0, r.trap_code);
+    }
+
+    PyObject *schema_cap = PyCapsule_New(schema, "arrow_schema", arrow_schema_capsule_destructor);
+    if (!schema_cap) {
+        if (schema->release) { schema->release(schema); schema->release = NULL; }
+        free(schema);
+        if (array->release) { array->release(array); array->release = NULL; }
+        free(array);
+        return NULL;
+    }
+    PyObject *array_cap = PyCapsule_New(array, "arrow_array", arrow_array_capsule_destructor);
+    if (!array_cap) {
+        Py_DECREF(schema_cap);
+        if (array->release) { array->release(array); array->release = NULL; }
+        free(array);
+        return NULL;
+    }
+    PyObject *tup = PyTuple_Pack(2, schema_cap, array_cap);
+    Py_DECREF(schema_cap);
+    Py_DECREF(array_cap);
+    return tup;
+}
+
+static PyObject *py_accel_arrow_release(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (!accel_ready()) {
+        return raise_bridge_error(0u, ST_CRASHED, NULL, 0, 0);
+    }
+    if (nargs != 2) {
+        PyErr_Format(PyExc_TypeError, "arrow_release expects 2 arguments, got %zd", nargs);
+        return NULL;
+    }
+    uint64_t owner = 0, handle = 0;
+    if (!parse_arg_unsigned(args[0], UINT64_MAX, "u64", &owner)) return NULL;
+    if (!parse_arg_unsigned(args[1], UINT64_MAX, "u64", &handle)) return NULL;
+    if (owner == 0) {
+        owner = atomic_load_explicit(&g_owner, memory_order_acquire);
+    }
+    uint32_t st = ST_SUCCESS;
+    if (handle != 0) {
+        bridge_request_v1 q = make_base_request(SEL_ARROW_RELEASE);
+        q.kind = HANDLE_ARROW_BATCH;
+        q.owner = owner;
+        q.handle = handle;
+        bridge_reply_v1 r;
+        memset(&r, 0, sizeof(r));
+        Py_BEGIN_ALLOW_THREADS
+        st = g_invoke(&q, &r);
+        record_owner_nogil(r.owner);
+        Py_END_ALLOW_THREADS
+    }
+    return PyLong_FromUnsignedLong((unsigned long)st);
+}
+
+"#
+
+pub const PY_ACCEL_CLIENT_OPS_C: str = r#"static PyObject *py_accel_admit_call(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (!accel_ready()) return raise_bridge_error(0u, ST_CRASHED, NULL, 0, 0);
+    if (nargs != 6) {
+        PyErr_Format(PyExc_TypeError, "admit_call expects 6 arguments, got %zd", nargs);
+        return NULL;
+    }
+    uint64_t op_u = 0, client_owner = 0, client_handle = 0, cb_ptr = 0, depth_u = 0;
+    const uint8_t *in_ptr = NULL;
+    uint32_t in_len = 0;
+    if (!parse_arg_unsigned(args[0], UINT32_MAX, "u32", &op_u)) return NULL;
+    int pr = parse_payload_bytes(args[1], &in_ptr, &in_len);
+    if (pr < 0) return raise_bridge_error((uint32_t)op_u, ST_TOO_LARGE, NULL, 0, 0);
+    if (pr == 0) return NULL;
+    if (!parse_arg_unsigned(args[2], UINT64_MAX, "u64", &client_owner)) return NULL;
+    if (!parse_arg_unsigned(args[3], UINT64_MAX, "u64", &client_handle)) return NULL;
+    if (!parse_arg_unsigned(args[4], UINT64_MAX, "u64", &cb_ptr)) return NULL;
+    if (!parse_arg_unsigned(args[5], UINT32_MAX, "u32", &depth_u)) return NULL;
+
+    bridge_request_v1 q = make_base_request(SEL_ADMIT);
+    q.operation = (uint32_t)op_u;
+    q.kind = client_handle ? HANDLE_CLIENT : 0u;
+    q.owner = client_handle ? client_owner : 0u;
+    q.handle = client_handle;
+    q.input = in_ptr;
+    q.input_size = in_len;
+    q.capacity = (uint32_t)depth_u;
+    q.callback = (bridge_callback_v1)(uintptr_t)cb_ptr;
+
+    bridge_reply_v1 r;
+    memset(&r, 0, sizeof(r));
+    uint32_t st = 0;
+    Py_BEGIN_ALLOW_THREADS
+    st = g_invoke(&q, &r);
+    record_owner_nogil(r.owner);
+    Py_END_ALLOW_THREADS
+
+    if (!reply_id_ok(&r)) {
+        if (r.kind == HANDLE_FRAME && r.handle != 0) discard_frame_nogil(&r);
+        return raise_bridge_error((uint32_t)op_u, ST_PROTOCOL_ERROR, NULL, 0, 0);
+    }
+    if (st == ST_ADMITTED || st == ST_QUEUED) {
+        if (r.kind != HANDLE_CALL || r.owner == 0 || r.handle == 0) {
+            return raise_bridge_error((uint32_t)op_u, ST_PROTOCOL_ERROR, NULL, 0, 0);
+        }
+        PyObject *py_ow = PyLong_FromUnsignedLongLong((unsigned long long)r.owner);
+        PyObject *py_h = PyLong_FromUnsignedLongLong((unsigned long long)r.handle);
+        if (!py_ow || !py_h) {
+            Py_XDECREF(py_ow);
+            Py_XDECREF(py_h);
+            return NULL;
+        }
+        PyObject *tup = PyTuple_Pack(2, py_ow, py_h);
+        Py_DECREF(py_ow);
+        Py_DECREF(py_h);
+        return tup;
+    }
+    return raise_bridge_error((uint32_t)op_u, st, NULL, 0, r.trap_code);
+}
+
+static PyObject *py_accel_complete_call(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (!accel_ready()) return raise_bridge_error(0u, ST_CRASHED, NULL, 0, 0);
+    if (nargs != 3) {
+        PyErr_Format(PyExc_TypeError, "complete_call expects 3 arguments, got %zd", nargs);
+        return NULL;
+    }
+    uint64_t call_owner = 0, call_id = 0;
+    uint8_t is_open = 0;
+    if (!parse_arg_unsigned(args[0], UINT64_MAX, "u64", &call_owner)) return NULL;
+    if (!parse_arg_unsigned(args[1], UINT64_MAX, "u64", &call_id)) return NULL;
+    if (!parse_arg_bool(args[2], &is_open)) return NULL;
+
+    uint8_t out_buf[INLINE_OUT_CAP];
+    const uint8_t *out_data = NULL;
+    uint32_t out_len = 0;
+    uint8_t *heap_out = NULL;
+    bridge_request_v1 q = make_base_request(SEL_COMPLETE);
+    q.kind = HANDLE_CALL;
+    q.owner = call_owner;
+    q.handle = call_id;
+    q.destination = out_buf;
+    q.capacity = INLINE_OUT_CAP;
+
+    bridge_reply_v1 r;
+    memset(&r, 0, sizeof(r));
+    uint32_t st = 0;
+    Py_BEGIN_ALLOW_THREADS
+    st = g_invoke(&q, &r);
+    record_owner_nogil(r.owner);
+    if (!reply_id_ok(&r)) {
+        if (r.kind == HANDLE_FRAME && r.handle != 0) discard_frame_nogil(&r);
+        st = ST_PROTOCOL_ERROR;
+    } else if ((!is_open && st == ST_SUCCESS) ||
+               st == ST_DECLARED_FAILURE || st == ST_VALIDATION_FAILURE) {
+        uint32_t take_st = take_reply_bytes_nogil(&r, out_buf, INLINE_OUT_CAP,
+                                                  &out_data, &out_len, &heap_out);
+        if (take_st != ST_SUCCESS) st = take_st;
+    }
+    Py_END_ALLOW_THREADS
+
+    PyObject *py_st = PyLong_FromUnsignedLong((unsigned long)st);
+    PyObject *py_kind = PyLong_FromUnsignedLong((unsigned long)r.kind);
+    PyObject *py_ow = PyLong_FromUnsignedLongLong((unsigned long long)r.owner);
+    PyObject *py_h = PyLong_FromUnsignedLongLong((unsigned long long)r.handle);
+    PyObject *py_data = NULL;
+    if (out_data != NULL) {
+        py_data = PyBytes_FromStringAndSize((const char *)out_data, (Py_ssize_t)out_len);
+    } else {
+        Py_INCREF(Py_None);
+        py_data = Py_None;
+    }
+    free(heap_out);
+    PyObject *py_trap = PyLong_FromUnsignedLong((unsigned long)r.trap_code);
+    if (!py_st || !py_kind || !py_ow || !py_h || !py_data || !py_trap) {
+        Py_XDECREF(py_st); Py_XDECREF(py_kind); Py_XDECREF(py_ow);
+        Py_XDECREF(py_h); Py_XDECREF(py_data); Py_XDECREF(py_trap);
+        return NULL;
+    }
+    PyObject *tup = PyTuple_Pack(6, py_st, py_kind, py_ow, py_h, py_data, py_trap);
+    Py_DECREF(py_st); Py_DECREF(py_kind); Py_DECREF(py_ow);
+    Py_DECREF(py_h); Py_DECREF(py_data); Py_DECREF(py_trap);
+    return tup;
+}
+
+static PyObject *py_accel_cancel_call(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (!accel_ready()) Py_RETURN_NONE;
+    if (nargs != 2) {
+        PyErr_Format(PyExc_TypeError, "cancel_call expects 2 arguments, got %zd", nargs);
+        return NULL;
+    }
+    uint64_t owner = 0, call_id = 0;
+    if (!parse_arg_unsigned(args[0], UINT64_MAX, "u64", &owner)) return NULL;
+    if (!parse_arg_unsigned(args[1], UINT64_MAX, "u64", &call_id)) return NULL;
+
+    bridge_request_v1 q = make_base_request(SEL_CANCEL);
+    q.kind = HANDLE_CALL;
+    q.owner = owner;
+    q.handle = call_id;
+    bridge_reply_v1 r;
+    memset(&r, 0, sizeof(r));
+    Py_BEGIN_ALLOW_THREADS
+    (void)g_invoke(&q, &r);
+    Py_END_ALLOW_THREADS
+    Py_RETURN_NONE;
+}
+
+static PyObject *py_accel_close_client(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (!accel_ready()) return raise_bridge_error(0u, ST_CRASHED, NULL, 0, 0);
+    if (nargs != 3) {
+        PyErr_Format(PyExc_TypeError, "close_client expects 3 arguments, got %zd", nargs);
+        return NULL;
+    }
+    uint64_t owner = 0, handle = 0, cb_id = 0;
+    if (!parse_arg_unsigned(args[0], UINT64_MAX, "u64", &owner)) return NULL;
+    if (!parse_arg_unsigned(args[1], UINT64_MAX, "u64", &handle)) return NULL;
+    if (!parse_arg_unsigned(args[2], UINT64_MAX, "u64", &cb_id)) return NULL;
+
+    uint8_t out_buf[INLINE_OUT_CAP];
+    const uint8_t *out_data = NULL;
+    uint32_t out_len = 0;
+    uint8_t *heap_out = NULL;
+    bridge_request_v1 q = make_base_request(SEL_CLOSE);
+    q.kind = HANDLE_CLIENT;
+    q.owner = owner;
+    q.handle = handle;
+    q.destination = out_buf;
+    q.capacity = INLINE_OUT_CAP;
+    if (cb_id != 0) {
+        q.input = (const uint8_t *)&cb_id;
+        q.input_size = 8u;
+    }
+    bridge_reply_v1 r;
+    memset(&r, 0, sizeof(r));
+    uint32_t st = 0;
+    Py_BEGIN_ALLOW_THREADS
+    st = g_invoke(&q, &r);
+    if (!reply_id_ok(&r)) {
+        if (r.kind == HANDLE_FRAME && r.handle != 0) discard_frame_nogil(&r);
+        st = ST_PROTOCOL_ERROR;
+    } else if (st == ST_DECLARED_FAILURE || st == ST_VALIDATION_FAILURE) {
+        uint32_t take_st = take_reply_bytes_nogil(&r, out_buf, INLINE_OUT_CAP,
+                                                  &out_data, &out_len, &heap_out);
+        if (take_st != ST_SUCCESS) st = take_st;
+    }
+    Py_END_ALLOW_THREADS
+
+    PyObject *py_st = PyLong_FromUnsignedLong((unsigned long)st);
+    PyObject *py_data = NULL;
+    if (out_data != NULL) {
+        py_data = PyBytes_FromStringAndSize((const char *)out_data, (Py_ssize_t)out_len);
+    } else {
+        Py_INCREF(Py_None);
+        py_data = Py_None;
+    }
+    free(heap_out);
+    PyObject *py_trap = PyLong_FromUnsignedLong((unsigned long)r.trap_code);
+    if (!py_st || !py_data || !py_trap) {
+        Py_XDECREF(py_st); Py_XDECREF(py_data); Py_XDECREF(py_trap);
+        return NULL;
+    }
+    PyObject *tup = PyTuple_Pack(3, py_st, py_data, py_trap);
+    Py_DECREF(py_st); Py_DECREF(py_data); Py_DECREF(py_trap);
+    return tup;
+}
+
+static PyObject *py_accel_complete_callback(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (!accel_ready()) return raise_bridge_error(0u, ST_CRASHED, NULL, 0, 0);
+    if (nargs != 4) {
+        PyErr_Format(PyExc_TypeError, "complete_callback expects 4 arguments, got %zd", nargs);
+        return NULL;
+    }
+    uint64_t owner = 0, cb_id = 0, op_status = 0;
+    const uint8_t *in_ptr = NULL;
+    uint32_t in_len = 0;
+    if (!parse_arg_unsigned(args[0], UINT64_MAX, "u64", &owner)) return NULL;
+    if (!parse_arg_unsigned(args[1], UINT64_MAX, "u64", &cb_id)) return NULL;
+    if (!parse_arg_unsigned(args[2], UINT32_MAX, "u32", &op_status)) return NULL;
+    int pr = parse_payload_bytes(args[3], &in_ptr, &in_len);
+    if (pr < 0) return raise_bridge_error(0u, ST_TOO_LARGE, NULL, 0, 0);
+    if (pr == 0) return NULL;
+
+    bridge_request_v1 q = make_base_request(SEL_CALLBACK_COMPLETE);
+    q.operation = (uint32_t)op_status;
+    q.kind = HANDLE_CALLBACK;
+    q.owner = owner;
+    q.handle = cb_id;
+    q.input = in_ptr;
+    q.input_size = in_len;
+    bridge_reply_v1 r;
+    memset(&r, 0, sizeof(r));
+    uint32_t st = 0;
+    Py_BEGIN_ALLOW_THREADS
+    st = g_invoke(&q, &r);
+    Py_END_ALLOW_THREADS
+
+    PyObject *py_st = PyLong_FromUnsignedLong((unsigned long)st);
+    PyObject *py_kind = PyLong_FromUnsignedLong((unsigned long)r.kind);
+    PyObject *py_h = PyLong_FromUnsignedLongLong((unsigned long long)r.handle);
+    if (!py_st || !py_kind || !py_h) {
+        Py_XDECREF(py_st); Py_XDECREF(py_kind); Py_XDECREF(py_h);
+        return NULL;
+    }
+    PyObject *tup = PyTuple_Pack(3, py_st, py_kind, py_h);
+    Py_DECREF(py_st); Py_DECREF(py_kind); Py_DECREF(py_h);
+    return tup;
+}
+
+static PyObject *py_accel_stream_start(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (!accel_ready()) return raise_bridge_error(0u, ST_CRASHED, NULL, 0, 0);
+    if (nargs != 5) {
+        PyErr_Format(PyExc_TypeError, "stream_start expects 5 arguments, got %zd", nargs);
+        return NULL;
+    }
+    uint64_t client_owner = 0, client_handle = 0, op_u = 0, depth_u = 0;
+    const uint8_t *in_ptr = NULL;
+    uint32_t in_len = 0;
+    if (!parse_arg_unsigned(args[0], UINT64_MAX, "u64", &client_owner)) return NULL;
+    if (!parse_arg_unsigned(args[1], UINT64_MAX, "u64", &client_handle)) return NULL;
+    if (!parse_arg_unsigned(args[2], UINT32_MAX, "u32", &op_u)) return NULL;
+    int pr = parse_payload_bytes(args[3], &in_ptr, &in_len);
+    if (pr < 0) return raise_bridge_error((uint32_t)op_u, ST_TOO_LARGE, NULL, 0, 0);
+    if (pr == 0) return NULL;
+    if (!parse_arg_unsigned(args[4], UINT32_MAX, "u32", &depth_u)) return NULL;
+
+    bridge_request_v1 q = make_base_request(SEL_STREAM_START);
+    q.operation = (uint32_t)op_u;
+    q.kind = HANDLE_CLIENT;
+    q.owner = client_owner;
+    q.handle = client_handle;
+    q.input = in_ptr;
+    q.input_size = in_len;
+    q.capacity = (uint32_t)depth_u;
+    bridge_reply_v1 r;
+    memset(&r, 0, sizeof(r));
+    uint32_t st = 0;
+    Py_BEGIN_ALLOW_THREADS
+    st = g_invoke(&q, &r);
+    record_owner_nogil(r.owner);
+    Py_END_ALLOW_THREADS
+
+    if (!reply_id_ok(&r)) {
+        if (r.kind == HANDLE_FRAME && r.handle != 0) discard_frame_nogil(&r);
+        return raise_bridge_error((uint32_t)op_u, ST_PROTOCOL_ERROR, NULL, 0, 0);
+    }
+    if (st == ST_SUCCESS) {
+        if (r.kind != HANDLE_STREAM || r.owner == 0 || r.handle == 0) {
+            return raise_bridge_error((uint32_t)op_u, ST_PROTOCOL_ERROR, NULL, 0, 0);
+        }
+        PyObject *py_ow = PyLong_FromUnsignedLongLong((unsigned long long)r.owner);
+        PyObject *py_h = PyLong_FromUnsignedLongLong((unsigned long long)r.handle);
+        if (!py_ow || !py_h) {
+            Py_XDECREF(py_ow); Py_XDECREF(py_h);
+            return NULL;
+        }
+        PyObject *tup = PyTuple_Pack(2, py_ow, py_h);
+        Py_DECREF(py_ow); Py_DECREF(py_h);
+        return tup;
+    }
+    return raise_bridge_error((uint32_t)op_u, st, NULL, 0, r.trap_code);
+}
+
+static PyObject *py_accel_stream_demand(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (!accel_ready()) return raise_bridge_error(0u, ST_CRASHED, NULL, 0, 0);
+    if (nargs != 2) {
+        PyErr_Format(PyExc_TypeError, "stream_demand expects 2 arguments, got %zd", nargs);
+        return NULL;
+    }
+    uint64_t owner = 0, handle = 0;
+    if (!parse_arg_unsigned(args[0], UINT64_MAX, "u64", &owner)) return NULL;
+    if (!parse_arg_unsigned(args[1], UINT64_MAX, "u64", &handle)) return NULL;
+
+    const uint8_t *out_data = NULL;
+    uint32_t out_len = 0;
+    uint8_t *heap_out = NULL;
+    bridge_request_v1 q = make_base_request(SEL_STREAM_DEMAND);
+    q.kind = HANDLE_STREAM;
+    q.owner = owner;
+    q.handle = handle;
+    bridge_reply_v1 r;
+    memset(&r, 0, sizeof(r));
+    uint32_t st = 0;
+    Py_BEGIN_ALLOW_THREADS
+    st = g_invoke(&q, &r);
+    if (!reply_id_ok(&r)) {
+        if (r.kind == HANDLE_FRAME && r.handle != 0) discard_frame_nogil(&r);
+        st = ST_PROTOCOL_ERROR;
+    } else if (st == ST_STREAM_ITEM || st == ST_DECLARED_FAILURE || st == ST_VALIDATION_FAILURE) {
+        uint32_t take_st = take_reply_bytes_nogil(&r, NULL, 0u, &out_data, &out_len, &heap_out);
+        if (take_st != ST_SUCCESS) st = take_st;
+    }
+    Py_END_ALLOW_THREADS
+
+    PyObject *py_st = PyLong_FromUnsignedLong((unsigned long)st);
+    PyObject *py_kind = PyLong_FromUnsignedLong((unsigned long)r.kind);
+    PyObject *py_h = PyLong_FromUnsignedLongLong((unsigned long long)r.handle);
+    PyObject *py_data = NULL;
+    if (out_data != NULL) {
+        py_data = PyBytes_FromStringAndSize((const char *)out_data, (Py_ssize_t)out_len);
+    } else {
+        Py_INCREF(Py_None);
+        py_data = Py_None;
+    }
+    free(heap_out);
+    PyObject *py_trap = PyLong_FromUnsignedLong((unsigned long)r.trap_code);
+    if (!py_st || !py_kind || !py_h || !py_data || !py_trap) {
+        Py_XDECREF(py_st); Py_XDECREF(py_kind); Py_XDECREF(py_h);
+        Py_XDECREF(py_data); Py_XDECREF(py_trap);
+        return NULL;
+    }
+    PyObject *tup = PyTuple_Pack(5, py_st, py_kind, py_h, py_data, py_trap);
+    Py_DECREF(py_st); Py_DECREF(py_kind); Py_DECREF(py_h);
+    Py_DECREF(py_data); Py_DECREF(py_trap);
+    return tup;
+}
+
+static PyObject *py_accel_stream_op(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (!accel_ready()) return raise_bridge_error(0u, ST_CRASHED, NULL, 0, 0);
+    if (nargs != 4) {
+        PyErr_Format(PyExc_TypeError, "stream_op expects 4 arguments, got %zd", nargs);
+        return NULL;
+    }
+    uint64_t sel_u = 0, owner = 0, handle = 0, op_arg = 0;
+    if (!parse_arg_unsigned(args[0], UINT32_MAX, "u32", &sel_u)) return NULL;
+    if (!parse_arg_unsigned(args[1], UINT64_MAX, "u64", &owner)) return NULL;
+    if (!parse_arg_unsigned(args[2], UINT64_MAX, "u64", &handle)) return NULL;
+    if (!parse_arg_unsigned(args[3], UINT32_MAX, "u32", &op_arg)) return NULL;
+
+    bridge_request_v1 q = make_base_request((uint32_t)sel_u);
+    q.operation = (uint32_t)op_arg;
+    q.kind = HANDLE_STREAM;
+    q.owner = owner;
+    q.handle = handle;
+    bridge_reply_v1 r;
+    memset(&r, 0, sizeof(r));
+    uint32_t st = 0;
+    Py_BEGIN_ALLOW_THREADS
+    st = g_invoke(&q, &r);
+    if (r.kind == HANDLE_FRAME && r.handle != 0) discard_frame_nogil(&r);
+    Py_END_ALLOW_THREADS
+
+    PyObject *py_st = PyLong_FromUnsignedLong((unsigned long)st);
+    PyObject *py_trap = PyLong_FromUnsignedLong((unsigned long)r.trap_code);
+    if (!py_st || !py_trap) {
+        Py_XDECREF(py_st); Py_XDECREF(py_trap);
+        return NULL;
+    }
+    PyObject *tup = PyTuple_Pack(2, py_st, py_trap);
+    Py_DECREF(py_st); Py_DECREF(py_trap);
+    return tup;
+}
+
+"#

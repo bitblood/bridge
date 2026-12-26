@@ -1,0 +1,1125 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Node.js N-API C11 addon emitter (`addon.c`) — worker pools, Worker thread
+// env_cleanup_hook, client close, streams, optional Arrow C Data bindings,
+// and NAPI_MODULE_INIT registration
+// ---------------------------------------------------------------------------
+
+pub const NODE_ADDON_WORKERS_AND_CLEANUP: str = r#"typedef struct bg_close_list_s {
+    uint64_t *handles;
+    size_t count;
+} bg_close_list_t;
+
+static void *bg_close_clients_main(void *arg) {
+    bg_close_list_t *list = (bg_close_list_t *)arg;
+    uint64_t owner = load_owner();
+    for (size_t i = 0; i < list->count; i++) {
+        bridge_request_v1 q = make_request(SEL_CLOSE);
+        q.kind = HANDLE_CLIENT;
+        q.owner = owner;
+        q.handle = list->handles[i];
+        bridge_reply_v1 r;
+        memset(&r, 0, sizeof(r));
+        uint32_t st = BRIDGE_INVOKE_FN(&q, &r);
+        if (st == ST_DECLARED_FAILURE && r.kind == HANDLE_FRAME) {
+            discard_frame(&r);
+        }
+    }
+    free(list->handles);
+    free(list);
+    return NULL;
+}
+
+static void env_cleanup_hook(void *arg) {
+    env_state_t *es = (env_state_t *)arg;
+    pthread_mutex_lock(&es->mu);
+    es->alive = false;
+    napi_threadsafe_function env_done_tsfn = es->done_tsfn;
+    es->done_tsfn = NULL;
+    pthread_mutex_unlock(&es->mu);
+
+    if (es->env != NULL) {
+        if (es->err_mapper_ref != NULL) {
+            napi_delete_reference(es->env, es->err_mapper_ref);
+            es->err_mapper_ref = NULL;
+        }
+        if (es->arg_err_ref != NULL) {
+            napi_delete_reference(es->env, es->arg_err_ref);
+            es->arg_err_ref = NULL;
+        }
+    }
+
+    uint64_t *cancel_calls = NULL;
+    size_t cancel_calls_n = 0, cancel_calls_cap = 0;
+    uint64_t *cancel_cbs = NULL;
+    size_t cancel_cbs_n = 0, cancel_cbs_cap = 0;
+    uint64_t *rel_streams = NULL;
+    size_t rel_streams_n = 0, rel_streams_cap = 0;
+    uint64_t *close_clients = NULL;
+    size_t close_clients_n = 0, close_clients_cap = 0;
+    napi_threadsafe_function *abort_tsfns = NULL;
+    size_t abort_tsfns_n = 0, abort_tsfns_cap = 0;
+
+#define PUSH_ITEM(arr, n, cap, T, val) do { \
+    if ((n) == (cap)) { \
+        size_t nc = (cap) ? (cap) * 2 : 16; \
+        T *na = (T *)realloc((arr), nc * sizeof(T)); \
+        if (na) { (arr) = na; (cap) = nc; } \
+    } \
+    if ((n) < (cap)) (arr)[(n)++] = (val); \
+} while (0)
+
+    addon_call_t *dropped_head = NULL;
+    pthread_mutex_lock(&g_lock);
+
+    for (int p = 0; p < 2; p++) {
+        addon_call_t *cur = g_pools[p].head;
+        while (cur != NULL) {
+            addon_call_t *next = cur->next;
+            if (cur->env_state == es) {
+                cur->cancelled = true;
+                if (cur->prev) cur->prev->next = cur->next;
+                else g_pools[p].head = cur->next;
+                if (cur->next) cur->next->prev = cur->prev;
+                else g_pools[p].tail = cur->prev;
+                cur->prev = NULL;
+                cur->next = dropped_head;
+                cur->queued = false;
+                if (g_pools[p].queued_count > 0) g_pools[p].queued_count--;
+                dropped_head = cur;
+                if (!cur->is_direct_dispatch && cur->call_id != 0) {
+                    PUSH_ITEM(cancel_calls, cancel_calls_n, cancel_calls_cap, uint64_t, cur->call_id);
+                }
+            }
+            cur = next;
+        }
+        for (addon_call_t *act = g_pools[p].active_head; act != NULL; act = act->active_next) {
+            if (act->env_state == es) {
+                act->cancelled = true;
+                if (!act->is_direct_dispatch && act->call_id != 0) {
+                    PUSH_ITEM(cancel_calls, cancel_calls_n, cancel_calls_cap, uint64_t, act->call_id);
+                }
+            }
+        }
+    }
+
+    {
+        active_cb_t **link = &g_active_cbs;
+        while (*link != NULL) {
+            if ((*link)->env_state == es) {
+                active_cb_t *found = *link;
+                *link = found->next;
+                PUSH_ITEM(cancel_cbs, cancel_cbs_n, cancel_cbs_cap, uint64_t, found->cb_id);
+                free(found);
+            } else {
+                link = &(*link)->next;
+            }
+        }
+    }
+
+    {
+        cb_reg_t **lists[2] = { &g_call_cbs, &g_client_cbs };
+        for (int i = 0; i < 2; i++) {
+            cb_reg_t **link = lists[i];
+            while (*link != NULL) {
+                if ((*link)->env_state == es) {
+                    cb_reg_t *found = *link;
+                    *link = found->next;
+                    if (found->tsfn) {
+                        PUSH_ITEM(abort_tsfns, abort_tsfns_n, abort_tsfns_cap, napi_threadsafe_function, found->tsfn);
+                    }
+                    free(found);
+                } else {
+                    link = &(*link)->next;
+                }
+            }
+        }
+        for (uint32_t i = 0; i < MAX_STREAM_CB_SLOTS; i++) {
+            if (g_stream_cb_slots[i].in_use && g_stream_cb_slots[i].env_state == es) {
+                if (g_stream_cb_slots[i].tsfn) {
+                    PUSH_ITEM(abort_tsfns, abort_tsfns_n, abort_tsfns_cap, napi_threadsafe_function, g_stream_cb_slots[i].tsfn);
+                }
+                g_stream_cb_slots[i].in_use = false;
+                g_stream_cb_slots[i].stream_handle = 0;
+                g_stream_cb_slots[i].env_state = NULL;
+                g_stream_cb_slots[i].tsfn = NULL;
+            }
+        }
+    }
+
+    {
+        owned_handle_t **link = &g_owned_streams;
+        while (*link != NULL) {
+            if ((*link)->env_state == es) {
+                owned_handle_t *found = *link;
+                *link = found->next;
+                PUSH_ITEM(rel_streams, rel_streams_n, rel_streams_cap, uint64_t, found->handle);
+                free(found);
+            } else {
+                link = &(*link)->next;
+            }
+        }
+    }
+
+    {
+        owned_handle_t **link = &g_owned_clients;
+        while (*link != NULL) {
+            if ((*link)->env_state == es) {
+                owned_handle_t *found = *link;
+                *link = found->next;
+                PUSH_ITEM(close_clients, close_clients_n, close_clients_cap, uint64_t, found->handle);
+                free(found);
+            } else {
+                link = &(*link)->next;
+            }
+        }
+    }
+
+    pthread_mutex_unlock(&g_lock);
+
+#undef PUSH_ITEM
+
+    uint64_t owner = load_owner();
+
+    for (size_t i = 0; i < cancel_cbs_n; i++) {
+        bridge_request_v1 q = make_request(SEL_CALLBACK_COMPLETE);
+        q.kind = HANDLE_CALLBACK;
+        q.owner = owner;
+        q.handle = cancel_cbs[i];
+        q.operation = ST_CANCELLED;
+        bridge_reply_v1 r;
+        memset(&r, 0, sizeof(r));
+        (void)BRIDGE_INVOKE_FN(&q, &r);
+    }
+
+    for (size_t i = 0; i < cancel_calls_n; i++) {
+        bridge_request_v1 q = make_request(SEL_CANCEL);
+        q.kind = HANDLE_CALL;
+        q.owner = owner;
+        q.handle = cancel_calls[i];
+        bridge_reply_v1 r;
+        memset(&r, 0, sizeof(r));
+        (void)BRIDGE_INVOKE_FN(&q, &r);
+    }
+
+    for (size_t i = 0; i < rel_streams_n; i++) {
+        bridge_request_v1 q = make_request(SEL_STREAM_RELEASE);
+        q.kind = HANDLE_STREAM;
+        q.owner = owner;
+        q.handle = rel_streams[i];
+        bridge_reply_v1 r;
+        memset(&r, 0, sizeof(r));
+        (void)BRIDGE_INVOKE_FN(&q, &r);
+    }
+
+    if (env_done_tsfn != NULL) {
+        napi_release_threadsafe_function(env_done_tsfn, napi_tsfn_abort);
+    }
+
+    for (size_t i = 0; i < abort_tsfns_n; i++) {
+        napi_release_threadsafe_function(abort_tsfns[i], napi_tsfn_abort);
+    }
+
+    while (dropped_head != NULL) {
+        addon_call_t *job = dropped_head;
+        dropped_head = job->next;
+        if (job->pending_client_cb_tsfn) {
+            napi_release_threadsafe_function(job->pending_client_cb_tsfn, napi_tsfn_abort);
+        }
+        free(job->heap_input);
+        free(job);
+    }
+
+    if (close_clients_n > 0) {
+        bg_close_list_t *list = (bg_close_list_t *)calloc(1, sizeof(bg_close_list_t));
+        if (list) {
+            list->handles = close_clients;
+            list->count = close_clients_n;
+            if (spawn_detached(bg_close_clients_main, list) != 0) {
+                free(close_clients);
+                free(list);
+            }
+            close_clients = NULL;
+        }
+    }
+
+    free(cancel_calls);
+    free(cancel_cbs);
+    free(rel_streams);
+    free(close_clients);
+    free(abort_tsfns);
+}
+
+static void execute_addon_call(addon_call_t *job, bool unlink_active) {
+    uint8_t stack_out[INLINE_OUT_CAP];
+    bridge_reply_v1 r;
+    memset(&r, 0, sizeof(r));
+    uint32_t st = 0;
+
+    if (job->is_direct_dispatch) {
+        bridge_request_v1 q = make_request(SEL_DISPATCH);
+        q.operation = job->operation;
+        if (job->input_size > 0) {
+            q.input = job->heap_input ? job->heap_input : job->small_input;
+            q.input_size = job->input_size;
+        }
+        q.destination = stack_out;
+        q.capacity = INLINE_OUT_CAP;
+        st = BRIDGE_INVOKE_FN(&q, &r);
+    } else {
+        bridge_request_v1 q = make_request(SEL_COMPLETE);
+        q.kind = HANDLE_CALL;
+        q.owner = job->owner;
+        q.handle = job->call_id;
+        q.destination = stack_out;
+        q.capacity = INLINE_OUT_CAP;
+        st = BRIDGE_INVOKE_FN(&q, &r);
+    }
+
+    bool was_unrefed = false;
+    if (unlink_active) {
+        worker_pool_t *pool = &g_pools[job->pool];
+        pthread_mutex_lock(&g_lock);
+        was_unrefed = job->unrefed_on_cancel;
+        if (job->active_prev) job->active_prev->active_next = job->active_next;
+        else if (pool->active_head == job) pool->active_head = job->active_next;
+        if (job->active_next) job->active_next->active_prev = job->active_prev;
+        job->active_prev = NULL;
+        job->active_next = NULL;
+        pthread_mutex_unlock(&g_lock);
+    } else {
+        was_unrefed = job->unrefed_on_cancel;
+    }
+
+    free(job->heap_input);
+    job->heap_input = NULL;
+
+    call_result_t *res = (call_result_t *)calloc(1, sizeof(call_result_t));
+    if (!res) {
+        if (r.kind == HANDLE_FRAME) discard_frame(&r);
+        if (job->pending_client_cb_tsfn) release_tsfn_safe(job->env_state, job->pending_client_cb_tsfn);
+        free(job);
+        return;
+    }
+    res->req_id = job->req_id;
+    res->keep_alive = !was_unrefed;
+
+    if (job->has_call_cb) {
+        pthread_mutex_lock(&g_lock);
+        cb_reg_t *reg = remove_cb_reg_locked(&g_call_cbs, job->call_id);
+        pthread_mutex_unlock(&g_lock);
+        if (reg) {
+            release_tsfn_safe(reg->env_state, reg->tsfn);
+            free(reg);
+        }
+    }
+
+    if (!identity_matches(&r)) {
+        if (r.kind == HANDLE_FRAME) discard_frame(&r);
+        if (job->pending_client_cb_tsfn) release_tsfn_safe(job->env_state, job->pending_client_cb_tsfn);
+        res->status = ST_PROTOCOL_ERROR;
+    } else if (job->is_open && st == ST_SUCCESS) {
+        if (r.kind == HANDLE_CLIENT && r.owner != 0 && r.handle != 0) {
+            record_owner(r.owner);
+            bool env_alive = false;
+            pthread_mutex_lock(&g_lock);
+            pthread_mutex_lock(&job->env_state->mu);
+            env_alive = job->env_state->alive;
+            if (env_alive) {
+                add_owned_handle_locked(&g_owned_clients, r.handle, job->env_state);
+                if (job->pending_client_cb_tsfn) {
+                    cb_reg_t *reg = (cb_reg_t *)calloc(1, sizeof(cb_reg_t));
+                    if (reg) {
+                        reg->key = r.handle;
+                        reg->env_state = job->env_state;
+                        reg->tsfn = job->pending_client_cb_tsfn;
+                        reg->next = g_client_cbs;
+                        g_client_cbs = reg;
+                        job->pending_client_cb_tsfn = NULL;
+                    }
+                }
+            }
+            pthread_mutex_unlock(&job->env_state->mu);
+            pthread_mutex_unlock(&g_lock);
+            if (job->pending_client_cb_tsfn) {
+                release_tsfn_safe(job->env_state, job->pending_client_cb_tsfn);
+                job->pending_client_cb_tsfn = NULL;
+            }
+            if (!env_alive) {
+                bridge_request_v1 cq = make_request(SEL_CLOSE);
+                cq.kind = HANDLE_CLIENT;
+                cq.owner = r.owner;
+                cq.handle = r.handle;
+                bridge_reply_v1 cr;
+                memset(&cr, 0, sizeof(cr));
+                uint32_t cst = BRIDGE_INVOKE_FN(&cq, &cr);
+                if (cst == ST_DECLARED_FAILURE && cr.kind == HANDLE_FRAME) {
+                    discard_frame(&cr);
+                }
+                res->status = ST_CANCELLED;
+            } else {
+                res->status = ST_SUCCESS;
+                res->handle_or_token = r.handle;
+            }
+        } else {
+            if (job->pending_client_cb_tsfn) release_tsfn_safe(job->env_state, job->pending_client_cb_tsfn);
+            res->status = ST_PROTOCOL_ERROR;
+        }
+    } else {
+        if (job->pending_client_cb_tsfn) {
+            release_tsfn_safe(job->env_state, job->pending_client_cb_tsfn);
+            job->pending_client_cb_tsfn = NULL;
+        }
+        if (reply_expects_frame(st)) {
+            fill_call_result_from_reply(res, st, &r, stack_out, INLINE_OUT_CAP);
+        } else if (st == ST_HOST_ERROR) {
+            if (r.kind == HANDLE_HOST_ERROR && r.handle != 0) {
+                res->status = ST_HOST_ERROR;
+                res->handle_or_token = r.handle;
+            } else {
+                res->status = ST_PROTOCOL_ERROR;
+            }
+        } else if (st == ST_TRAP) {
+            res->status = ST_TRAP;
+            res->trap_code = r.trap_code;
+        } else {
+            res->status = st;
+        }
+    }
+
+    deliver_persistent_result(job->env_state, res);
+    free(job);
+}
+
+static void *pool_worker_main(void *arg) {
+    int pool_idx = (int)(uintptr_t)arg;
+    tls_pool_depth = (uint32_t)pool_idx;
+    worker_pool_t *pool = &g_pools[pool_idx];
+    for (;;) {
+        pthread_mutex_lock(&g_lock);
+        while (pool->head == NULL) {
+            pthread_cond_wait(&pool->cv, &g_lock);
+        }
+        addon_call_t *job = pool->head;
+        pool->head = job->next;
+        if (pool->head) pool->head->prev = NULL;
+        else pool->tail = NULL;
+        job->next = NULL;
+        job->prev = NULL;
+        job->queued = false;
+        if (pool->queued_count > 0) pool->queued_count--;
+        pool->busy_threads++;
+        job->active_prev = NULL;
+        job->active_next = pool->active_head;
+        if (pool->active_head) pool->active_head->active_prev = job;
+        pool->active_head = job;
+        pthread_mutex_unlock(&g_lock);
+
+        execute_addon_call(job, true);
+
+        pthread_mutex_lock(&g_lock);
+        if (pool->busy_threads > 0) pool->busy_threads--;
+        pthread_mutex_unlock(&g_lock);
+    }
+    return NULL;
+}
+
+typedef struct close_job_s {
+    uint64_t client_handle;
+    uint64_t explicit_cb_id;
+    uint64_t req_id;
+    bool keep_alive;
+    env_state_t *env_state;
+} close_job_t;
+
+static void *close_worker_main(void *arg) {
+    close_job_t *cj = (close_job_t *)arg;
+    uint8_t stack_out[INLINE_OUT_CAP];
+    uint64_t owner = load_owner();
+    bridge_request_v1 q = make_request(SEL_CLOSE);
+    q.kind = HANDLE_CLIENT;
+    q.owner = owner;
+    q.handle = cj->client_handle;
+    q.destination = stack_out;
+    q.capacity = INLINE_OUT_CAP;
+    uint64_t cb_id_buf = cj->explicit_cb_id;
+    if (cb_id_buf != 0) {
+        q.input = (const uint8_t *)&cb_id_buf;
+        q.input_size = 8;
+    }
+    bridge_reply_v1 r;
+    memset(&r, 0, sizeof(r));
+    uint32_t st = BRIDGE_INVOKE_FN(&q, &r);
+
+    if (st != ST_REENTRANT && st != ST_INVALID_HANDLE) {
+        addon_call_t *evicted = NULL;
+        cb_reg_t *cb_reg = NULL;
+        pthread_mutex_lock(&g_lock);
+        for (int p = 0; p < 2; p++) {
+            addon_call_t *cur = g_pools[p].head;
+            while (cur != NULL) {
+                addon_call_t *next = cur->next;
+                if (cur->client_handle == cj->client_handle) {
+                    if (cur->prev) cur->prev->next = cur->next;
+                    else g_pools[p].head = cur->next;
+                    if (cur->next) cur->next->prev = cur->prev;
+                    else g_pools[p].tail = cur->prev;
+                    cur->prev = NULL;
+                    cur->next = evicted;
+                    cur->queued = false;
+                    if (g_pools[p].queued_count > 0) g_pools[p].queued_count--;
+                    evicted = cur;
+                }
+                cur = next;
+            }
+        }
+        remove_owned_handle_locked(&g_owned_clients, cj->client_handle);
+        cb_reg = remove_cb_reg_locked(&g_client_cbs, cj->client_handle);
+        pthread_mutex_unlock(&g_lock);
+
+        while (evicted != NULL) {
+            addon_call_t *ev = evicted;
+            evicted = ev->next;
+            ev->next = NULL;
+            execute_addon_call(ev, false);
+        }
+        if (cb_reg) {
+            release_tsfn_safe(cb_reg->env_state, cb_reg->tsfn);
+            free(cb_reg);
+        }
+    }
+
+    if (cj->req_id != 0) {
+        call_result_t *res = (call_result_t *)calloc(1, sizeof(call_result_t));
+        if (res) {
+            res->req_id = cj->req_id;
+            res->keep_alive = cj->keep_alive;
+            if (!identity_matches(&r)) {
+                if (r.kind == HANDLE_FRAME) discard_frame(&r);
+                res->status = ST_PROTOCOL_ERROR;
+            } else if (st == ST_DECLARED_FAILURE) {
+                fill_call_result_from_reply(res, st, &r, stack_out, INLINE_OUT_CAP);
+            } else if (st == ST_TRAP) {
+                res->status = ST_TRAP;
+                res->trap_code = r.trap_code;
+            } else {
+                res->status = st;
+            }
+            deliver_persistent_result(cj->env_state, res);
+        } else if (r.kind == HANDLE_FRAME) {
+            discard_frame(&r);
+        }
+    } else if (r.kind == HANDLE_FRAME) {
+        discard_frame(&r);
+    }
+    free(cj);
+    return NULL;
+}
+
+static void *demand_worker_main(void *arg) {
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&g_lock);
+        while (g_demand_pool.head == NULL) {
+            pthread_cond_wait(&g_demand_pool.cv, &g_lock);
+        }
+        demand_job_t *dj = g_demand_pool.head;
+        g_demand_pool.head = dj->next;
+        if (g_demand_pool.head == NULL) g_demand_pool.tail = NULL;
+        dj->next = NULL;
+        if (g_demand_pool.queued_count > 0) g_demand_pool.queued_count--;
+        g_demand_pool.busy_threads++;
+        pthread_mutex_unlock(&g_lock);
+
+        bridge_request_v1 q = make_request(SEL_STREAM_DEMAND);
+        q.kind = HANDLE_STREAM;
+        q.owner = load_owner();
+        q.handle = dj->stream_handle;
+        q.capacity = dj->depth;
+        bridge_reply_v1 r;
+        memset(&r, 0, sizeof(r));
+        uint32_t st = BRIDGE_INVOKE_FN(&q, &r);
+
+        call_result_t *res = (call_result_t *)calloc(1, sizeof(call_result_t));
+        if (!res) {
+            if (r.kind == HANDLE_FRAME) discard_frame(&r);
+            free(dj);
+            pthread_mutex_lock(&g_lock);
+            if (g_demand_pool.busy_threads > 0) g_demand_pool.busy_threads--;
+            pthread_mutex_unlock(&g_lock);
+            continue;
+        }
+        res->req_id = dj->req_id;
+        res->keep_alive = true;
+
+        if (!identity_matches(&r)) {
+            if (r.kind == HANDLE_FRAME) discard_frame(&r);
+            res->status = ST_PROTOCOL_ERROR;
+        } else if (st == ST_STREAM_ITEM || st == ST_DECLARED_FAILURE || st == ST_VALIDATION_FAILURE) {
+            uint8_t *buf = NULL;
+            uint32_t buf_len = 0;
+            uint32_t take_st = take_frame_bytes(&r, &buf, &buf_len);
+            if (take_st == ST_SUCCESS) {
+                res->status = st;
+                res->heap_bytes = buf;
+                res->bytes_size = buf_len;
+                res->expect_bytes = true;
+            } else {
+                res->status = take_st;
+            }
+        } else if (st == ST_HOST_ERROR) {
+            if (r.kind == HANDLE_HOST_ERROR && r.handle != 0) {
+                res->status = ST_HOST_ERROR;
+                res->handle_or_token = r.handle;
+            } else {
+                res->status = ST_PROTOCOL_ERROR;
+            }
+        } else if (st == ST_TRAP) {
+            res->status = ST_TRAP;
+            res->trap_code = r.trap_code;
+        } else {
+            res->status = st;
+        }
+
+        deliver_persistent_result(dj->env_state, res);
+        free(dj);
+
+        pthread_mutex_lock(&g_lock);
+        if (g_demand_pool.busy_threads > 0) g_demand_pool.busy_threads--;
+        pthread_mutex_unlock(&g_lock);
+    }
+    return NULL;
+}
+
+"#
+
+pub const NODE_ADDON_CLIENT_ENTRYPOINTS: str = r#"static napi_value js_close_client(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value argv[4];
+    env_state_t *es = NULL;
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, (void **)&es) != napi_ok || argc < 4 || !es) {
+        napi_throw_type_error(env, NULL, "closeClient requires 4 arguments");
+        return NULL;
+    }
+    uint64_t client_handle = 0;
+    uint64_t explicit_cb_id = 0;
+    bool keep_alive = true;
+    if (!get_u64_arg(env, argv[0], &client_handle) || !get_u64_arg(env, argv[1], &explicit_cb_id)) {
+        napi_throw_type_error(env, NULL, "clientHandle and explicitCbId must be bigint");
+        return NULL;
+    }
+    napi_get_value_bool(env, argv[2], &keep_alive);
+
+    double req_d = 0.0;
+    uint64_t req_id = 0;
+    napi_valuetype rt = napi_undefined;
+    napi_typeof(env, argv[3], &rt);
+    if (rt == napi_number && napi_get_value_double(env, argv[3], &req_d) == napi_ok && req_d > 0.0) {
+        req_id = (uint64_t)req_d;
+    }
+    if (req_id != 0 && !es->done_tsfn) {
+        napi_throw_error(env, NULL, "runtime not initialized");
+        return NULL;
+    }
+
+    close_job_t *cj = (close_job_t *)calloc(1, sizeof(close_job_t));
+    if (!cj) {
+        napi_throw_error(env, NULL, "out of memory");
+        return NULL;
+    }
+    cj->client_handle = client_handle;
+    cj->explicit_cb_id = explicit_cb_id;
+    cj->req_id = req_id;
+    cj->keep_alive = (req_id != 0 && keep_alive);
+    cj->env_state = es;
+    if (cj->keep_alive) {
+        env_ref_done_tsfn(env, es);
+    }
+
+    if (spawn_detached(close_worker_main, cj) != 0) {
+        if (cj->keep_alive) env_unref_done_tsfn(env, es);
+        free(cj);
+        napi_throw_error(env, NULL, "failed to spawn close thread");
+        return NULL;
+    }
+
+    napi_value undef = NULL;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
+static napi_value js_complete_callback(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value argv[3];
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 3) {
+        napi_throw_type_error(env, NULL, "completeCallback requires (cbId, status, payload)");
+        return NULL;
+    }
+    uint64_t cb_id = 0;
+    uint32_t cb_status = 0;
+    if (!get_u64_arg(env, argv[0], &cb_id) || napi_get_value_uint32(env, argv[1], &cb_status) != napi_ok) {
+        napi_throw_type_error(env, NULL, "invalid completeCallback args");
+        return NULL;
+    }
+    const uint8_t *payload = NULL;
+    size_t payload_len = 0;
+    napi_valuetype pt = napi_undefined;
+    napi_typeof(env, argv[2], &pt);
+    if (pt == napi_object) {
+        napi_typedarray_type ta_type;
+        void *data = NULL;
+        if (napi_get_typedarray_info(env, argv[2], &ta_type, &payload_len, &data, NULL, NULL) == napi_ok
+            && ta_type == napi_uint8_array) {
+            payload = (const uint8_t *)data;
+        }
+    }
+
+    pthread_mutex_lock(&g_lock);
+    remove_active_cb_locked(cb_id);
+    pthread_mutex_unlock(&g_lock);
+
+    bridge_request_v1 q = make_request(SEL_CALLBACK_COMPLETE);
+    q.kind = HANDLE_CALLBACK;
+    q.owner = load_owner();
+    q.handle = cb_id;
+    q.operation = cb_status;
+    q.input = payload;
+    q.input_size = (uint32_t)payload_len;
+    bridge_reply_v1 r;
+    memset(&r, 0, sizeof(r));
+    uint32_t st = BRIDGE_INVOKE_FN(&q, &r);
+
+    napi_value obj = NULL;
+    napi_create_object(env, &obj);
+    napi_value v_st, v_tok;
+    napi_create_uint32(env, st, &v_st);
+    napi_create_bigint_uint64(env, (r.kind == HANDLE_HOST_ERROR) ? r.handle : 0, &v_tok);
+    napi_set_named_property(env, obj, "status", v_st);
+    napi_set_named_property(env, obj, "hostErrorToken", v_tok);
+    return obj;
+}
+
+static napi_value js_stream_start(napi_env env, napi_callback_info info) {
+    size_t argc = 5;
+    napi_value argv[5];
+    env_state_t *es = NULL;
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, (void **)&es) != napi_ok || argc < 5) {
+        napi_throw_type_error(env, NULL, "streamStart requires 5 arguments");
+        return NULL;
+    }
+    uint64_t client_handle = 0;
+    uint32_t operation = 0;
+    uint32_t depth = 0;
+    if (!get_u64_arg(env, argv[0], &client_handle)
+        || napi_get_value_uint32(env, argv[1], &operation) != napi_ok
+        || napi_get_value_uint32(env, argv[3], &depth) != napi_ok) {
+        napi_throw_type_error(env, NULL, "invalid streamStart arguments");
+        return NULL;
+    }
+    napi_typedarray_type ta_type;
+    size_t byte_len = 0;
+    void *data = NULL;
+    if (napi_get_typedarray_info(env, argv[2], &ta_type, &byte_len, &data, NULL, NULL) != napi_ok
+        || ta_type != napi_uint8_array) {
+        napi_throw_type_error(env, NULL, "input must be Uint8Array");
+        return NULL;
+    }
+
+    napi_value obj = NULL;
+    napi_create_object(env, &obj);
+    if (byte_len > LIMIT_FRAME_BYTES) {
+        napi_value v_st, v_h;
+        napi_create_uint32(env, ST_TOO_LARGE, &v_st);
+        napi_create_bigint_uint64(env, 0, &v_h);
+        napi_set_named_property(env, obj, "status", v_st);
+        napi_set_named_property(env, obj, "streamHandle", v_h);
+        return obj;
+    }
+
+    napi_valuetype cb_type = napi_undefined;
+    napi_typeof(env, argv[4], &cb_type);
+    bool has_cb_fn = (cb_type == napi_function);
+    napi_threadsafe_function cb_tsfn = NULL;
+    if (has_cb_fn) {
+        napi_value cb_name = NULL;
+        napi_create_string_utf8(env, "bridge_node_stream_cb", NAPI_AUTO_LENGTH, &cb_name);
+        if (napi_create_threadsafe_function(env, argv[4], NULL, cb_name, 0, 1, NULL, NULL, NULL, call_js_callback, &cb_tsfn) != napi_ok) {
+            napi_value v_st, v_h;
+            napi_create_uint32(env, ST_ALLOCATION_FAILED, &v_st);
+            napi_create_bigint_uint64(env, 0, &v_h);
+            napi_set_named_property(env, obj, "status", v_st);
+            napi_set_named_property(env, obj, "streamHandle", v_h);
+            return obj;
+        }
+        napi_unref_threadsafe_function(env, cb_tsfn);
+    }
+
+    int slot_idx = -1;
+    if (cb_tsfn) {
+        pthread_mutex_lock(&g_lock);
+        for (uint32_t i = 0; i < MAX_STREAM_CB_SLOTS; i++) {
+            uint32_t idx = (g_stream_cb_cursor + i) % MAX_STREAM_CB_SLOTS;
+            if (!g_stream_cb_slots[idx].in_use) {
+                g_stream_cb_slots[idx].in_use = true;
+                g_stream_cb_slots[idx].stream_handle = 0;
+                g_stream_cb_slots[idx].env_state = es;
+                g_stream_cb_slots[idx].tsfn = cb_tsfn;
+                g_stream_cb_cursor = (idx + 1) % MAX_STREAM_CB_SLOTS;
+                slot_idx = (int)idx;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_lock);
+        if (slot_idx < 0) {
+            napi_release_threadsafe_function(cb_tsfn, napi_tsfn_abort);
+            napi_value v_st, v_h;
+            napi_create_uint32(env, ST_BUSY, &v_st);
+            napi_create_bigint_uint64(env, 0, &v_h);
+            napi_set_named_property(env, obj, "status", v_st);
+            napi_set_named_property(env, obj, "streamHandle", v_h);
+            return obj;
+        }
+    }
+
+    bridge_request_v1 q = make_request(SEL_STREAM_START);
+    q.kind = HANDLE_CLIENT;
+    q.owner = load_owner();
+    q.handle = client_handle;
+    q.operation = operation;
+    q.input = (const uint8_t *)data;
+    q.input_size = (uint32_t)byte_len;
+    q.capacity = depth;
+    if (slot_idx >= 0) {
+        q.callback = g_stream_cb_trampolines[slot_idx];
+    }
+    bridge_reply_v1 r;
+    memset(&r, 0, sizeof(r));
+    uint32_t st = BRIDGE_INVOKE_FN(&q, &r);
+
+    uint64_t sh = 0;
+    if (st == ST_SUCCESS && identity_matches(&r) && r.kind == HANDLE_STREAM && r.handle != 0) {
+        record_owner(r.owner);
+        sh = r.handle;
+        pthread_mutex_lock(&g_lock);
+        add_owned_handle_locked(&g_owned_streams, sh, es);
+        if (slot_idx >= 0 && g_stream_cb_slots[slot_idx].in_use) {
+            g_stream_cb_slots[slot_idx].stream_handle = sh;
+        }
+        pthread_mutex_unlock(&g_lock);
+        cb_tsfn = NULL;
+    } else {
+        if (st == ST_SUCCESS) st = ST_PROTOCOL_ERROR;
+        if (slot_idx >= 0) {
+            pthread_mutex_lock(&g_lock);
+            g_stream_cb_slots[slot_idx].in_use = false;
+            g_stream_cb_slots[slot_idx].stream_handle = 0;
+            g_stream_cb_slots[slot_idx].env_state = NULL;
+            g_stream_cb_slots[slot_idx].tsfn = NULL;
+            pthread_mutex_unlock(&g_lock);
+        }
+    }
+    if (cb_tsfn) {
+        napi_release_threadsafe_function(cb_tsfn, napi_tsfn_abort);
+    }
+
+    napi_value v_st, v_h;
+    napi_create_uint32(env, st, &v_st);
+    napi_create_bigint_uint64(env, sh, &v_h);
+    napi_set_named_property(env, obj, "status", v_st);
+    napi_set_named_property(env, obj, "streamHandle", v_h);
+    return obj;
+}
+
+static napi_value js_stream_demand(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value argv[3];
+    env_state_t *es = NULL;
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, (void **)&es) != napi_ok || argc < 3 || !es) {
+        napi_throw_type_error(env, NULL, "streamDemand requires (streamHandle, depth, reqId)");
+        return NULL;
+    }
+    uint64_t sh = 0;
+    uint32_t depth = 0;
+    double req_d = 0.0;
+    if (!get_u64_arg(env, argv[0], &sh) ||
+        napi_get_value_uint32(env, argv[1], &depth) != napi_ok ||
+        napi_get_value_double(env, argv[2], &req_d) != napi_ok || req_d <= 0.0) {
+        napi_throw_type_error(env, NULL, "invalid streamDemand arguments");
+        return NULL;
+    }
+    if (!es->done_tsfn) {
+        napi_throw_error(env, NULL, "runtime not initialized");
+        return NULL;
+    }
+
+    demand_job_t *dj = (demand_job_t *)calloc(1, sizeof(demand_job_t));
+    if (!dj) {
+        napi_throw_error(env, NULL, "out of memory");
+        return NULL;
+    }
+    dj->stream_handle = sh;
+    dj->depth = depth;
+    dj->req_id = (uint64_t)req_d;
+    dj->env_state = es;
+    dj->next = NULL;
+    env_ref_done_tsfn(env, es);
+
+    pthread_mutex_lock(&g_lock);
+    if (g_demand_pool.tail) g_demand_pool.tail->next = dj;
+    else g_demand_pool.head = dj;
+    g_demand_pool.tail = dj;
+    g_demand_pool.queued_count++;
+    uint32_t d_needed = g_demand_pool.busy_threads + g_demand_pool.queued_count;
+    if (d_needed > g_demand_pool.max_threads) d_needed = g_demand_pool.max_threads;
+    while (g_demand_pool.started_threads < d_needed) {
+        if (spawn_detached(demand_worker_main, NULL) == 0) {
+            g_demand_pool.started_threads++;
+        } else {
+            break;
+        }
+    }
+    if (g_demand_pool.started_threads == 0) {
+        g_demand_pool.head = NULL;
+        g_demand_pool.tail = NULL;
+        g_demand_pool.queued_count = 0;
+        pthread_mutex_unlock(&g_lock);
+        env_unref_done_tsfn(env, es);
+        free(dj);
+        napi_throw_error(env, NULL, "failed to spawn stream demand thread");
+        return NULL;
+    }
+    pthread_cond_signal(&g_demand_pool.cv);
+    pthread_mutex_unlock(&g_lock);
+
+    napi_value undef = NULL;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
+static napi_value js_stream_commit(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1];
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1) {
+        napi_throw_type_error(env, NULL, "streamCommit requires (streamHandle)");
+        return NULL;
+    }
+    uint64_t sh = 0;
+    if (!get_u64_arg(env, argv[0], &sh)) {
+        napi_throw_type_error(env, NULL, "streamHandle must be bigint");
+        return NULL;
+    }
+    bridge_request_v1 q = make_request(SEL_STREAM_COMMIT);
+    q.kind = HANDLE_STREAM;
+    q.owner = load_owner();
+    q.handle = sh;
+    bridge_reply_v1 r;
+    memset(&r, 0, sizeof(r));
+    uint32_t st = BRIDGE_INVOKE_FN(&q, &r);
+    if (r.kind == HANDLE_FRAME) discard_frame(&r);
+    napi_value v_st = NULL;
+    napi_create_uint32(env, st, &v_st);
+    return v_st;
+}
+
+static napi_value js_stream_stop(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2];
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 2) {
+        napi_throw_type_error(env, NULL, "streamStop requires (streamHandle, reason)");
+        return NULL;
+    }
+    uint64_t sh = 0;
+    uint32_t reason = 0;
+    if (!get_u64_arg(env, argv[0], &sh) || napi_get_value_uint32(env, argv[1], &reason) != napi_ok) {
+        napi_throw_type_error(env, NULL, "invalid streamStop arguments");
+        return NULL;
+    }
+    bridge_request_v1 q = make_request(SEL_STREAM_STOP);
+    q.kind = HANDLE_STREAM;
+    q.owner = load_owner();
+    q.handle = sh;
+    q.operation = reason;
+    bridge_reply_v1 r;
+    memset(&r, 0, sizeof(r));
+    uint32_t st = BRIDGE_INVOKE_FN(&q, &r);
+    napi_value v_st = NULL;
+    napi_create_uint32(env, st, &v_st);
+    return v_st;
+}
+
+static napi_value js_stream_release(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1];
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1) {
+        napi_throw_type_error(env, NULL, "streamRelease requires (streamHandle)");
+        return NULL;
+    }
+    uint64_t sh = 0;
+    if (!get_u64_arg(env, argv[0], &sh)) {
+        napi_throw_type_error(env, NULL, "streamHandle must be bigint");
+        return NULL;
+    }
+    bridge_request_v1 q = make_request(SEL_STREAM_RELEASE);
+    q.kind = HANDLE_STREAM;
+    q.owner = load_owner();
+    q.handle = sh;
+    bridge_reply_v1 r;
+    memset(&r, 0, sizeof(r));
+    uint32_t st = BRIDGE_INVOKE_FN(&q, &r);
+
+    env_state_t *scb_es = NULL;
+    napi_threadsafe_function scb_tsfn = NULL;
+    pthread_mutex_lock(&g_lock);
+    remove_owned_handle_locked(&g_owned_streams, sh);
+    for (uint32_t i = 0; i < MAX_STREAM_CB_SLOTS; i++) {
+        if (g_stream_cb_slots[i].in_use && g_stream_cb_slots[i].stream_handle == sh) {
+            scb_es = g_stream_cb_slots[i].env_state;
+            scb_tsfn = g_stream_cb_slots[i].tsfn;
+            g_stream_cb_slots[i].in_use = false;
+            g_stream_cb_slots[i].stream_handle = 0;
+            g_stream_cb_slots[i].env_state = NULL;
+            g_stream_cb_slots[i].tsfn = NULL;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+    if (scb_tsfn) {
+        release_tsfn_safe(scb_es, scb_tsfn);
+    }
+    napi_value v_st = NULL;
+    napi_create_uint32(env, st, &v_st);
+    return v_st;
+}
+
+"#
+
+pub const NODE_ADDON_ARROW_ENTRYPOINTS: str = r#"static napi_value js_arrow_take(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1];
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1) {
+        napi_throw_type_error(env, NULL, "arrowTake requires (handle)");
+        return NULL;
+    }
+    uint64_t handle = 0;
+    if (!get_u64_arg(env, argv[0], &handle) || handle == 0) {
+        napi_throw_type_error(env, NULL, "handle must be a non-zero bigint");
+        return NULL;
+    }
+    struct ArrowSchema *schema = (struct ArrowSchema *)calloc(1, sizeof(struct ArrowSchema));
+    struct ArrowArray *array = (struct ArrowArray *)calloc(1, sizeof(struct ArrowArray));
+    napi_value obj = NULL;
+    napi_create_object(env, &obj);
+    if (!schema || !array) {
+        free(schema);
+        free(array);
+        napi_value v_st, v_z;
+        napi_create_uint32(env, ST_ALLOCATION_FAILED, &v_st);
+        napi_create_bigint_uint64(env, 0, &v_z);
+        napi_set_named_property(env, obj, "status", v_st);
+        napi_set_named_property(env, obj, "schemaPtr", v_z);
+        napi_set_named_property(env, obj, "arrayPtr", v_z);
+        return obj;
+    }
+    bridge_request_v1 q = make_request(CMD_ARROW_TAKE);
+    q.kind = HANDLE_ARROW_BATCH;
+    q.owner = load_owner();
+    q.handle = handle;
+    q.input = (const uint8_t *)schema;
+    q.destination = (uint8_t *)array;
+    bridge_reply_v1 r;
+    memset(&r, 0, sizeof(r));
+    uint32_t st = BRIDGE_INVOKE_FN(&q, &r);
+    uint64_t sp = 0;
+    uint64_t ap = 0;
+    if (st == ST_SUCCESS && identity_matches(&r)) {
+        sp = (uint64_t)(uintptr_t)schema;
+        ap = (uint64_t)(uintptr_t)array;
+    } else {
+        free(schema);
+        free(array);
+        if (st == ST_SUCCESS) st = ST_PROTOCOL_ERROR;
+    }
+    napi_value v_st, v_sp, v_ap;
+    napi_create_uint32(env, st, &v_st);
+    napi_create_bigint_uint64(env, sp, &v_sp);
+    napi_create_bigint_uint64(env, ap, &v_ap);
+    napi_set_named_property(env, obj, "status", v_st);
+    napi_set_named_property(env, obj, "schemaPtr", v_sp);
+    napi_set_named_property(env, obj, "arrayPtr", v_ap);
+    return obj;
+}
+
+static napi_value js_arrow_release(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1];
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1) {
+        napi_throw_type_error(env, NULL, "arrowRelease requires (handle)");
+        return NULL;
+    }
+    uint64_t handle = 0;
+    if (!get_u64_arg(env, argv[0], &handle)) {
+        napi_throw_type_error(env, NULL, "handle must be bigint");
+        return NULL;
+    }
+    uint32_t st = ST_SUCCESS;
+    if (handle != 0) {
+        bridge_request_v1 q = make_request(CMD_ARROW_RELEASE);
+        q.kind = HANDLE_ARROW_BATCH;
+        q.owner = load_owner();
+        q.handle = handle;
+        bridge_reply_v1 r;
+        memset(&r, 0, sizeof(r));
+        st = BRIDGE_INVOKE_FN(&q, &r);
+    }
+    napi_value v_st = NULL;
+    napi_create_uint32(env, st, &v_st);
+    return v_st;
+}
+
+"#
+
+pub fn node_render_addon_init(include_arrow: bool, fast_exports: Vec<str>) -> str {
+    let out = r#"NAPI_MODULE_INIT() {
+    (void)init_cached_identity();
+    env_state_t *es = (env_state_t *)calloc(1, sizeof(env_state_t));
+    if (!es) return NULL;
+    pthread_mutex_init(&es->mu, NULL);
+    es->alive = true;
+    es->env = env;
+    napi_add_env_cleanup_hook(env, env_cleanup_hook, es);
+
+    struct { const char *name; napi_callback fn; } fns[] = {
+        { "initRuntime", js_init_runtime },
+        { "identity", js_identity },
+        { "callQuick", js_call_quick },
+        { "callSyncInline", js_call_sync_inline },
+        { "dispatchAsync", js_dispatch_async },
+        { "admitCall", js_admit_call },
+        { "cancelCall", js_cancel_call },
+        { "closeClient", js_close_client },
+        { "completeCallback", js_complete_callback },
+        { "streamStart", js_stream_start },
+        { "streamDemand", js_stream_demand },
+        { "streamCommit", js_stream_commit },
+        { "streamStop", js_stream_stop },
+        { "streamRelease", js_stream_release },
+"#
+    if include_arrow {
+        out.push("        { \"arrowTake\", js_arrow_take },\n")
+        out.push("        { \"arrowRelease\", js_arrow_release },\n")
+    }
+    for name in fast_exports {
+        out.push("        { \"$name\", $name },\n")
+    }
+    out.push(r#"    };
+    for (size_t i = 0; i < sizeof(fns) / sizeof(fns[0]); i++) {
+        napi_value fn = NULL;
+        napi_create_function(env, fns[i].name, NAPI_AUTO_LENGTH, fns[i].fn, es, &fn);
+        napi_set_named_property(env, exports, fns[i].name, fn);
+    }
+    return exports;
+}
+"#)
+    out
+}

@@ -1,0 +1,635 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Comprehensive unit & Go syntax sanity tests for the Go cgo backend
+// ---------------------------------------------------------------------------
+
+priv fn go_check_balanced_syntax(src: str) -> bool {
+    let braces: i64 = 0
+    let parens: i64 = 0
+    let brackets: i64 = 0
+    let in_str = false
+    let in_raw = false
+    let in_line_comment = false
+    let in_block_comment = false
+    let escaped = false
+    let prev: u32 = 0
+
+    for ch in src.chars() {
+        let c: u32 = ch
+        if in_line_comment {
+            if c == 10 { in_line_comment = false }
+            prev = c
+            continue
+        }
+        if in_block_comment {
+            if prev == 42 && c == 47 { in_block_comment = false }
+            prev = c
+            continue
+        }
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if c == 92 {
+                escaped = true
+            } else if c == 34 {
+                in_str = false
+            }
+            prev = c
+            continue
+        }
+        if in_raw {
+            if c == 96 { in_raw = false }
+            prev = c
+            continue
+        }
+        if prev == 47 && c == 47 {
+            in_line_comment = true
+            prev = 0
+            continue
+        }
+        if prev == 47 && c == 42 {
+            in_block_comment = true
+            prev = 0
+            continue
+        }
+        if c == 34 { in_str = true }
+        else if c == 96 { in_raw = true }
+        else if c == 123 { braces += 1 }
+        else if c == 125 { braces -= 1 }
+        else if c == 40 { parens += 1 }
+        else if c == 41 { parens -= 1 }
+        else if c == 91 { brackets += 1 }
+        else if c == 93 { brackets -= 1 }
+        if braces < 0 || parens < 0 || brackets < 0 { return false }
+        prev = c
+    }
+    !in_str && !in_raw && !in_block_comment && braces == 0 && parens == 0 && brackets == 0
+}
+
+priv fn go_verify_rendered_module(rendered: bridge_core.Rendered)
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let go_mod = find_rendered_text(rendered, "go.mod")
+    assert go_mod.starts_with("module ")
+    assert go_mod.contains("\ngo 1.26\n")
+    assert !go_mod.contains("require ")
+
+    let go_files: Vec<bridge_core.File> = []
+    for f in rendered.files {
+        if !f.path.ends_with(".go") { continue }
+        let src = std.text.from_utf8(f.bytes) ?? ""
+        assert src.contains("package ")
+        assert go_check_balanced_syntax(src)
+        go_files.push(f.clone())
+    }
+    assert go_files.len() >= 4
+
+    // If `gofmt` happens to be installed on PATH, run `gofmt -e` to verify real Go parsing!
+    if bridge_build.tool_available("gofmt") {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("bridge-go-check-") else { return }
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        let args: Vec<str> = ["-e"]
+        for f in go_files {
+            let dest = std.path.join(dir, f.path)
+            if (try std.path.parent(dest)) is .Ok(parent) {
+                let _ = try std.sys.Fs.make_dir_all(parent)
+            }
+            let _ = try std.sys.Fs.write(dest, f.bytes)
+            args.push(dest)
+        }
+        let res = try bridge_build.run_tool("gofmt", args, dir, [])
+        if res is .Ok(out) {
+            assert out.status is .Code { code } && code == 0
+        }
+    }
+}
+
+priv fn sample_multi_pkg_description() -> bridge_core.Description {
+    let dialect_err = bridge_core.Value {
+        origin: "sqlscope.dialect.Error",
+        kind: .Enum,
+        variants: [
+            bridge_core.Variant {
+                name: "Syntax",
+                fields: [bridge_core.Field { name: "sql_text", ty: "str" }],
+                positional: false,
+                doc: "SQL syntax error.",
+            },
+        ],
+    }
+    let root_err = bridge_core.Value {
+        origin: "sqlscope.Error",
+        kind: .Enum,
+        variants: [
+            bridge_core.Variant {
+                name: "Parse",
+                fields: [bridge_core.Field { name: "cause", ty: "sqlscope.dialect.Error" }],
+                positional: false,
+                doc: "Outer parse failure wrapping dialect error.",
+            },
+        ],
+    }
+    let dialect_kind = bridge_core.Value {
+        origin: "sqlscope.dialect.Kind",
+        kind: .Enum,
+        variants: [
+            bridge_core.Variant { name: "Postgres", fields: [], positional: false, doc: "" },
+            bridge_core.Variant { name: "Sqlite", fields: [], positional: false, doc: "" },
+        ],
+    }
+    bridge_core.Description {
+        versions: base_versions(["failures", "plain_enums"]),
+        package: "sqlscope",
+        version: "0.3.0",
+        entries: [
+            bridge_core.Declaration {
+                origin: "sqlscope.parse_grpc_jwt_id",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "sqlscope.parse_grpc_jwt_id",
+                    params: [
+                        bridge_core.Field { name: "type", ty: "sqlscope.dialect.Kind" },
+                        bridge_core.Field { name: "user_id", ty: "str" },
+                    ],
+                    result: "str",
+                    failures: ["sqlscope.Error"],
+                    uses_tasks: true,
+                    dispatch: 1,
+                }],
+            },
+        ],
+        values: [dialect_err, root_err, dialect_kind],
+        capabilities: [],
+    }
+}
+
+test "go default struct mode has zero external deps, no validate tags or arrow, and balanced syntax" {
+    provide { std.sys.Host } {
+        run_go_struct_default_test()
+    }
+}
+
+priv fn run_go_struct_default_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let d = sample_rich_description(false, false)
+    let config = bridge_build.TargetConfig {
+        target: .Go,
+        module_path: "example.com/demo",
+    }
+    let rendered = render_target(.Go, d, config, sample_abi(false)) catch { _ => { assert false; return } }
+
+    let go_mod = find_rendered_text(rendered, "go.mod")
+    let demo_go = find_rendered_text(rendered, "demo/demo.go")
+    let root_go = find_rendered_text(rendered, "demo_pkg.go")
+    let abi_go = find_rendered_text(rendered, "internal/bridgeabi/abi.go")
+    let types_go = find_rendered_text(rendered, "internal/bridgeabi/types.go")
+    let wire_go = find_rendered_text(rendered, "internal/bridgeabi/wire.go")
+
+    assert go_mod == "module example.com/demo\n\ngo 1.26\n"
+    assert root_go.contains("package demo_pkg")
+    assert root_go.contains("type Change[T any] = bridgeabi.Change[T]")
+    assert root_go.contains("type Result[T any, E any] = bridgeabi.Result[T, E]")
+    assert root_go.contains("ErrClosed       = bridgeabi.ErrClosed")
+    assert root_go.contains("ErrBusy         = bridgeabi.ErrBusy")
+    assert root_go.contains("ErrReentrant    = bridgeabi.ErrReentrant")
+    assert !root_go.contains("ArrowBatch")
+
+    assert demo_go.contains("package demo")
+    assert demo_go.contains("type User struct {")
+    assert demo_go.contains("Age uint8 `json:\"age\"`")
+    assert demo_go.contains("Score int16 `json:\"score\"`")
+    assert demo_go.contains("type Role string")
+    assert demo_go.contains("RoleAdmin Role = \"Admin\"")
+    assert demo_go.contains("func Text(v string) Atom")
+    assert demo_go.contains("type Error interface {")
+    assert demo_go.contains("type NotFoundError struct {")
+    assert demo_go.contains("func CreateUser(")
+    assert demo_go.contains("func Ping(")
+    assert !demo_go.contains("validate:\"")
+    assert !demo_go.contains("Validate() error")
+
+    // cgo LDFLAGS point at native/<target>/libbridge.a and zero Arrow glue is emitted
+    assert abi_go.contains(r#"#cgo darwin,arm64 LDFLAGS: ${SRCDIR}/native/darwin-arm64/libbridge.a -lpthread"#)
+    assert abi_go.contains(r#"#cgo linux,amd64 LDFLAGS: ${SRCDIR}/native/linux-x86_64/libbridge.a -lpthread -lm -ldl"#)
+    assert abi_go.contains("bridge_request_v1")
+    assert abi_go.contains("bridge_reply_v1")
+    assert !abi_go.contains("CMD_ARROW_TAKE")
+    assert !abi_go.contains("ArrowTake")
+    assert !types_go.contains("ArrowBatch")
+    assert !wire_go.contains("ReadArrowBatch")
+
+    go_verify_rendered_module(rendered)
+}
+
+test "go validate mode emits validator/v10 struct tags and zero-dep Validate() from bounds and shape" {
+    provide { std.sys.Host } {
+        run_go_validate_mode_test()
+    }
+}
+
+priv fn run_go_validate_mode_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let config = bridge_build.TargetConfig {
+        target: .Go,
+        module_path: "example.com/validated",
+        common: bridge_core.CommonSettings { models: .Validated },
+    }
+
+    // 1. WITHOUT Shape: Blood primitive bounds (u8, i16) STILL generate validator/v10 tags & Validate()!
+    let d_plain = sample_rich_description(false, false)
+    let r_plain = render_target(.Go, d_plain, config, sample_abi(false)) catch { _ => { assert false; return } }
+    let demo_plain = find_rendered_text(r_plain, "demo/demo.go")
+    assert demo_plain.contains("Age uint8 `json:\"age\" validate:\"min=0,max=255\"`")
+    assert demo_plain.contains("Score int16 `json:\"score\" validate:\"min=-32768,max=32767\"`")
+    assert demo_plain.contains("func (m *User) Validate() error {")
+    go_verify_rendered_module(r_plain)
+
+    // 2. WITH Shape: narrows u8 + min:18 -> min=18,max=255 + startswith/endswith/email/unique + Validate() checks!
+    let d_shape = sample_rich_description(true, false)
+    let r_shape = render_target(.Go, d_shape, config, sample_abi(false)) catch { _ => { assert false; return } }
+    let demo_shape = find_rendered_text(r_shape, "demo/demo.go")
+    let readme_shape = find_rendered_text(r_shape, "README.md")
+    assert demo_shape.contains("Age uint8 `json:\"age\" validate:\"min=18,max=255\"`")
+    assert demo_shape.contains("Email string `json:\"email\" validate:\"min=5,max=120,startswith=user_,endswith=.com,email\"`")
+    assert demo_shape.contains("Tags []string `json:\"tags\" validate:\"min=1,unique\"`")
+    assert demo_shape.contains("func (m *User) Validate() error {")
+    assert demo_shape.contains("if m.Age < 18 {")
+    assert demo_shape.contains("if m.Age%2 != 0 {")
+    assert demo_shape.contains("utf8.RuneCountInString(m.Email) < 5")
+    assert demo_shape.contains("strings.HasPrefix(m.Email, \"user_\")")
+    assert demo_shape.contains("strings.HasSuffix(m.Email, \".com\")")
+    assert demo_shape.contains("len(m.Tags) < 1")
+    assert demo_shape.contains("items must be unique")
+    assert readme_shape.contains("Deferred Validation Rules")
+    assert readme_shape.contains("model_check")
+    go_verify_rendered_module(r_shape)
+}
+
+test "go multi-package namespaces, initialisms, Unwrap(), keywords, renames, and cycle detection" {
+    provide { std.sys.Host } {
+        run_go_multipkg_and_validation_test()
+    }
+}
+
+priv fn run_go_multipkg_and_validation_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let d = sample_multi_pkg_description()
+    let config = bridge_build.TargetConfig {
+        target: .Go,
+        module_path: "github.com/acme/sqlscope-go",
+        initialisms: ["grpc", "jwt"],
+    }
+    let rendered = render_target(.Go, d, config, sample_abi(false)) catch { _ => { assert false; return } }
+
+    let root_go = find_rendered_text(rendered, "sqlscope.go")
+    let dialect_go = find_rendered_text(rendered, "dialect/dialect.go")
+
+    assert root_go.contains("package sqlscope")
+    assert root_go.contains("\"github.com/acme/sqlscope-go/dialect\"")
+    // Custom initialisms GRPC + JWT + standard ID, plus Go keyword parameter `type` -> `typeVal`
+    assert root_go.contains("func ParseGRPCJWTID(ctx context.Context, typeVal dialect.Kind, userID string) (string, error)")
+    // Nested error Unwrap()
+    assert root_go.contains("func (e *SqlscopeParseError) Unwrap() error {")
+    assert root_go.contains("return e.Cause")
+
+    assert dialect_go.contains("package dialect")
+    assert dialect_go.contains("type SyntaxError struct {")
+    assert dialect_go.contains("SQLText string `json:\"sql_text\"`")
+    go_verify_rendered_module(rendered)
+
+    // Reject invalid module path
+    let bad_mod = bridge_build.TargetConfig { target: .Go, module_path: "../escape" }
+    let bad_mod_res = try validate_target(.Go, d, bad_mod)
+    assert bad_mod_res is .Err(p) && p.diagnostics[0].code == "invalid_module_path"
+
+    // Reject Go keywords as package name or rename
+    for kw in ["chan", "defer", "fallthrough", "func", "go", "interface", "map", "package", "range", "select", "struct", "type", "var"] {
+        let bad_pkg = bridge_build.TargetConfig {
+            target: .Go,
+            common: bridge_core.CommonSettings { package_name: kw.clone() },
+        }
+        let r1 = try validate_target(.Go, d, bad_pkg)
+        assert r1 is .Err(p) && p.diagnostics[0].code == "invalid_package_name"
+
+        let bad_ren = bridge_build.TargetConfig {
+            target: .Go,
+            common: bridge_core.CommonSettings {
+                renames: [bridge_core.Rename { origin: "sqlscope.parse_grpc_jwt_id", name: kw.clone() }],
+            },
+        }
+        let r2 = try validate_target(.Go, d, bad_ren)
+        assert r2 is .Err(p) && p.diagnostics[0].code == "invalid_rename"
+    }
+
+    // Detect Go package import cycle (a.A -> b.B -> a.A)
+    let cyclic = bridge_core.Description {
+        versions: base_versions([]),
+        package: "rootpkg",
+        version: "0.1.0",
+        entries: [bridge_core.Declaration {
+            origin: "rootpkg.run",
+            kind: .Function,
+            operations: [bridge_core.Operation {
+                origin: "rootpkg.run",
+                params: [bridge_core.Field { name: "a", ty: "rootpkg.alpha.A" }],
+                result: "()",
+                dispatch: 1,
+            }],
+        }],
+        values: [
+            bridge_core.Value {
+                origin: "rootpkg.alpha.A",
+                kind: .Record,
+                fields: [bridge_core.Field { name: "b", ty: "opt<rootpkg.beta.B>" }],
+            },
+            bridge_core.Value {
+                origin: "rootpkg.beta.B",
+                kind: .Record,
+                fields: [bridge_core.Field { name: "a", ty: "opt<rootpkg.alpha.A>" }],
+            },
+            bridge_core.Value { origin: "opt<rootpkg.beta.B>", kind: .Option, args: ["rootpkg.beta.B"] },
+            bridge_core.Value { origin: "opt<rootpkg.alpha.A>", kind: .Option, args: ["rootpkg.alpha.A"] },
+        ],
+    }
+    let cyc_res = try validate_target(.Go, cyclic, bridge_build.TargetConfig { target: .Go })
+    assert cyc_res is .Err(p) && p.diagnostics[0].code == "go_import_cycle"
+}
+
+test "go clients, callbacks with recover/Goexit guard, context, and iter.Seq2 pages and streams" {
+    provide { std.sys.Host } {
+        run_go_clients_test()
+    }
+}
+
+priv fn run_go_clients_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let d = sample_client_description()
+    let config = bridge_build.TargetConfig {
+        target: .Go,
+        module_path: "example.com/kvstore",
+        common: bridge_core.CommonSettings {
+            renames: [bridge_core.Rename { origin: "svc.Store.get", name: "Fetch" }],
+        },
+    }
+    let rendered = render_target(.Go, d, config, sample_abi(false)) catch { _ => { assert false; return } }
+
+    let svc_go = find_rendered_text(rendered, "svc/svc.go")
+    let rt_go = find_rendered_text(rendered, "internal/bridgeabi/runtime.go")
+    let cb_go = find_rendered_text(rendered, "internal/bridgeabi/callback_export.go")
+
+    assert svc_go.contains("type StoreCallbacks struct {")
+    assert svc_go.contains("OnEvent func(ctx context.Context, msg string) (bool, error)")
+    assert svc_go.contains("func OpenStore(ctx context.Context, dsn string, callbacks StoreCallbacks) (*Store, error)")
+    assert svc_go.contains("func (c *Store) Close() error")
+    assert svc_go.contains("func (c *Store) Fetch(ctx context.Context, key string) (*string, error)")
+    assert svc_go.contains("func (c *Store) List(ctx context.Context, prefix string) iter.Seq2[string, error]")
+    assert svc_go.contains("func (c *Store) Watch(ctx context.Context, topic string) iter.Seq2[string, error]")
+    assert svc_go.contains("runtime.AddCleanup(c, bridgeabi.CloseClientBestEffort, _handle)")
+
+    // Verify callback recover() + runtime.Goexit() guard & cgo export trampoline
+    assert cb_go.contains("//export bridgeGoCallbackDispatch")
+    assert rt_go.contains("if r := recover(); r != nil {")
+    assert rt_go.contains("isGoexit: !panicked")
+    assert rt_go.contains("runtime.Goexit()")
+    assert rt_go.contains("case <-ctx.Done():")
+
+    go_verify_rendered_module(rendered)
+}
+
+test "go arrow C data interface emits ArrowBatch, TakeCData, and CMD_ARROW_TAKE only when active" {
+    provide { std.sys.Host } {
+        run_go_arrow_test()
+    }
+}
+
+priv fn run_go_arrow_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let d = sample_rich_description(false, true)
+    let config = bridge_build.TargetConfig {
+        target: .Go,
+        module_path: "example.com/arrowdemo",
+    }
+    let rendered = render_target(.Go, d, config, sample_abi(true)) catch { _ => { assert false; return } }
+
+    let root_go = find_rendered_text(rendered, "demo_pkg.go")
+    let demo_go = find_rendered_text(rendered, "demo/demo.go")
+    let abi_go = find_rendered_text(rendered, "internal/bridgeabi/abi.go")
+    let types_go = find_rendered_text(rendered, "internal/bridgeabi/types.go")
+    let wire_go = find_rendered_text(rendered, "internal/bridgeabi/wire.go")
+    let readme = find_rendered_text(rendered, "README.md")
+
+    assert root_go.contains("type ArrowBatch = bridgeabi.ArrowBatch")
+    assert demo_go.contains("func QueryBatch(sql string) (*bridgeabi.ArrowBatch, error)")
+    assert demo_go.contains("r.ReadArrowBatch(1)")
+    assert abi_go.contains("CMD_ARROW_TAKE = 23")
+    assert abi_go.contains("CMD_ARROW_RELEASE = 24")
+    assert abi_go.contains("HANDLE_ARROW_BATCH = 7")
+    assert abi_go.contains("func ArrowTake(handle uint64, schemaPtr, arrayPtr uintptr) error")
+    assert abi_go.contains("func ArrowRelease(handle uint64) error")
+    assert types_go.contains("type ArrowBatch struct {")
+    assert types_go.contains("func (b *ArrowBatch) TakeCData(schemaPtr, arrayPtr uintptr) error")
+    assert types_go.contains("func (b *ArrowBatch) Close() error")
+    assert wire_go.contains("func (w *WireOut) WriteArrowBatch(b *ArrowBatch, depth int) error")
+    assert wire_go.contains("func (r *WireIn) ReadArrowBatch(depth int) (*ArrowBatch, error)")
+    assert readme.contains("Zero-Copy Arrow Interop")
+
+    go_verify_rendered_module(rendered)
+}
+
+test "go type-associated functions stay in owning package without bogus subpackages, submodules unchanged" {
+    provide { std.sys.Host } {
+        run_go_assoc_and_submodule_test()
+    }
+}
+
+priv fn run_go_assoc_and_submodule_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let d = sample_assoc_and_submodule_description()
+    let cfg = bridge_build.TargetConfig {
+        target: .Go,
+        module_path: "example.com/shape",
+    }
+    let rendered = render_target(.Go, d, cfg, sample_abi(false)) catch { _ => { assert false; return } }
+
+    // No bogus Limits/ or Error/ subpackage directories!
+    for f in rendered.files {
+        assert !f.path.starts_with("Limits/")
+        assert !f.path.starts_with("Error/")
+    }
+
+    let root_go = find_rendered_text(rendered, "shape.go")
+    let dialect_go = find_rendered_text(rendered, "dialect/dialect.go")
+
+    assert root_go.contains("package shape")
+    assert root_go.contains("func LimitsDefault(")
+    assert root_go.contains("func LimitsValidate(")
+    assert root_go.contains("func ErrorSingle(")
+    assert !root_go.contains("func Default(")
+
+    // Lowercase submodule remains in dialect/dialect.go as dialect.Parse!
+    assert dialect_go.contains("package dialect")
+    assert dialect_go.contains("func Parse(")
+    assert !dialect_go.contains("func DialectParse(")
+
+    go_verify_rendered_module(rendered)
+
+    // Explicit rename still takes precedence
+    let renamed_cfg = bridge_build.TargetConfig {
+        target: .Go,
+        module_path: "example.com/shape",
+        common: bridge_core.CommonSettings {
+            renames: [bridge_core.Rename { origin: "shape.Limits.default", name: "DefaultLimits" }],
+        },
+    }
+    let r2 = render_target(.Go, d, renamed_cfg, sample_abi(false)) catch { _ => { assert false; return } }
+    let root2 = find_rendered_text(r2, "shape.go")
+    assert root2.contains("func DefaultLimits(")
+    assert !root2.contains("func LimitsDefault(")
+}
+
+priv fn go_extract_cgo_preamble(abi_go: str) -> str {
+    let start_mark = "/*\n"
+    let end_mark = "*/\nimport \"C\""
+    let start_idx = abi_go.find(start_mark) catch { NotFound => return "" }
+    let end_idx = abi_go.find(end_mark) catch { NotFound => return "" }
+    let raw = abi_go[start_idx + start_mark.len()..end_idx]
+    let out = ""
+    for line in raw.lines() {
+        if line.starts_with("#cgo ") { continue }
+        out.push(line)
+        out.push("\n")
+    }
+    out
+}
+
+priv fn go_check_c_preamble_compiles(abi_go: str, needs: bridge_core.RuntimeNeeds)
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let c_src = go_extract_cgo_preamble(abi_go)
+    assert !c_src.is_empty()
+    c_src.push("\nvoid _bridge_test_ref_all(void) {\n")
+    c_src.push("    (void)bridge_verify_identity;\n")
+    c_src.push("    (void)bridge_call_op_inline;\n")
+    if go_needs_admitted(needs) {
+        c_src.push("    (void)bridge_admit_call;\n")
+        c_src.push("    (void)bridge_complete_call_inline;\n")
+        c_src.push("    (void)bridge_cancel_call;\n")
+    }
+    if needs.has_clients {
+        c_src.push("    (void)bridge_close_client_inline;\n")
+    }
+    if needs.has_callbacks {
+        c_src.push("    (void)bridge_callback_complete;\n")
+    }
+    if needs.has_streams {
+        c_src.push("    (void)bridge_stream_start;\n")
+        c_src.push("    (void)bridge_stream_demand;\n")
+        c_src.push("    (void)bridge_stream_commit;\n")
+        c_src.push("    (void)bridge_stream_stop;\n")
+        c_src.push("    (void)bridge_stream_release;\n")
+    }
+    if needs.has_arrow {
+        c_src.push("    (void)bridge_arrow_take;\n")
+        c_src.push("    (void)bridge_arrow_release;\n")
+    }
+    c_src.push("}\n")
+
+    assert bridge_build.tool_available("clang")
+    let .Ok(tmp) = try std.r#test.TempDir.with_prefix("bridge-go-c11-") else { assert false; return }
+    defer tmp.close_quiet()
+    let c_path = std.path.join(tmp.path(), "abi_preamble.c")
+    let w_res = try std.sys.write_text(c_path, c_src)
+    assert w_res is .Ok(_)
+    let res = try bridge_build.run_tool(
+        "clang",
+        ["-std=c11", "-fsyntax-only", "-Wall", "-Wextra", "-Werror", c_path],
+        tmp.path(),
+        [],
+    )
+    if res is .Ok(out) {
+        let ok = out.status is .Code { code } && code == 0
+        if !ok {
+            let stderr = std.text.from_utf8(out.stderr) ?? ""
+            dbg("clang c11 check failed:\n$stderr")
+        }
+        assert ok
+    } else {
+        assert false
+    }
+}
+
+test "go single-cgo-crossing inline reply, stack wire codec, and clang c11 preamble verification" {
+    provide { std.sys.Host } {
+        run_go_inline_fast_path_test()
+    }
+}
+
+priv fn run_go_inline_fast_path_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let d_plain = sample_rich_description(false, false)
+    let cfg = bridge_build.TargetConfig {
+        target: .Go,
+        module_path: "example.com/fastdemo",
+    }
+    let r_plain = render_target(.Go, d_plain, cfg, sample_abi(false)) catch { _ => { assert false; return } }
+
+    let abi_go = find_rendered_text(r_plain, "internal/bridgeabi/abi.go")
+    let rt_go = find_rendered_text(r_plain, "internal/bridgeabi/runtime.go")
+    let wire_go = find_rendered_text(r_plain, "internal/bridgeabi/wire.go")
+    let demo_go = find_rendered_text(r_plain, "demo/demo.go")
+
+    // 1. abi.go: pointer-cached identity, inline C helpers, byteSlicePtr + KeepAlive, ZERO C.CBytes
+    assert abi_go.contains("static const char *g_target = BRIDGE_EXPECTED_TARGET;")
+    assert abi_go.contains("static const char *g_api = BRIDGE_EXPECTED_API;")
+    assert abi_go.contains("static const char *g_impl = BRIDGE_EXPECTED_IMPL;")
+    assert abi_go.contains("static const char *g_build = BRIDGE_EXPECTED_BUILD;")
+    assert abi_go.contains("g_target = r.target;")
+    assert abi_go.contains("g_api = r.api;")
+    assert abi_go.contains("g_impl = r.implementation;")
+    assert abi_go.contains("g_build = r.build;")
+    assert abi_go.contains("static void bridge_call_op_inline(")
+    assert !abi_go.contains("static void bridge_complete_call_inline(")
+    assert !abi_go.contains("static void bridge_close_client_inline(")
+    assert abi_go.contains("if (r->kind == 0 && r->handle == 0) {")
+    assert abi_go.contains("out->inline_used = 1;")
+    assert abi_go.contains("func byteSlicePtr(b []byte) (*C.uint8_t, C.size_t)")
+    assert abi_go.contains("runtime.KeepAlive(payload)")
+    assert abi_go.contains("runtime.KeepAlive(outBuf)")
+    assert abi_go.contains("func CallInto(ctx context.Context, opName string, opID uint32, quick bool, payload []byte, outBuf []byte) (uint32, []byte, error)")
+    assert !abi_go.contains("C.CBytes")
+    assert rt_go.is_empty()
+
+    // 2. wire.go: stack-backed WireOut inline [256]byte + Init(), WireInFrom, safe-copy ReadBytes
+    assert wire_go.contains("inline [256]byte")
+    assert wire_go.contains("func (w *WireOut) Init()")
+    assert wire_go.contains("w.buf = w.inline[:0]")
+    assert wire_go.contains("func WireInFrom(buf []byte) WireIn")
+    assert wire_go.contains("out := make([]byte, int(n))")
+    assert wire_go.contains("copy(out, r.buf[r.pos:r.pos+int(n)])")
+
+    // 3. Generated package ops: stack WireOut + outBuf [4096]byte + CallInto + WireInFrom + &w/&r codecs
+    assert demo_go.contains("var w bridgeabi.WireOut\n\tw.Init()")
+    assert demo_go.contains("var outBuf [4096]byte")
+    assert demo_go.contains("bridgeabi.CallInto(")
+    assert demo_go.contains("r := bridgeabi.WireInFrom(_reply)")
+    assert demo_go.contains("encode_demo_User(&w,")
+    assert demo_go.contains("decode_demo_User(&r,")
+
+    // 4. Client package ops + runtime.go: CallAdmittedInto + direct inline fast path + stack outBuf
+    let d_cli = sample_client_description()
+    let r_cli = render_target(.Go, d_cli, cfg, sample_abi(false)) catch { _ => { assert false; return } }
+    let cli_abi_go = find_rendered_text(r_cli, "internal/bridgeabi/abi.go")
+    let cli_rt_go = find_rendered_text(r_cli, "internal/bridgeabi/runtime.go")
+    let svc_go = find_rendered_text(r_cli, "svc/svc.go")
+    assert cli_abi_go.contains("static void bridge_complete_call_inline(")
+    assert cli_abi_go.contains("static void bridge_close_client_inline(")
+    assert cli_rt_go.contains("func CallAdmittedInto(")
+    assert cli_rt_go.contains("if ctx == nil || ctx.Done() == nil {")
+    assert cli_rt_go.contains("res := cgoCompleteInline(callOwner, callHandle, false, outBuf)")
+    assert cli_rt_go.contains("cgoCloseClientInline(client.Owner, client.Handle, explicitCB, outBuf[:])")
+    assert svc_go.contains("var w bridgeabi.WireOut\n\tw.Init()")
+    assert svc_go.contains("var outBuf [4096]byte")
+    assert svc_go.contains("bridgeabi.CallAdmittedInto(ctx, c.handle,")
+
+    // 5. Real clang -std=c11 -fsyntax-only -Wall -Wextra -Werror check (scalar, client, and Arrow)
+    go_check_c_preamble_compiles(abi_go, bridge_core.derive_runtime_needs(d_plain, false))
+    go_check_c_preamble_compiles(cli_abi_go, bridge_core.derive_runtime_needs(d_cli, false))
+
+    let d_arrow = sample_rich_description(false, true)
+    let r_arrow = render_target(.Go, d_arrow, cfg, sample_abi(true)) catch { _ => { assert false; return } }
+    let abi_arrow = find_rendered_text(r_arrow, "internal/bridgeabi/abi.go")
+    go_check_c_preamble_compiles(abi_arrow, bridge_core.derive_runtime_needs(d_arrow, true))
+}

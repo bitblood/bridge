@@ -1,0 +1,630 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Go module SDK orchestrator (`go.mod`, `README.md`, per-namespace `.go`,
+// `internal/bridgeabi/*.go`), optional `gofmt`, and `libbridge.a` packaging
+// ---------------------------------------------------------------------------
+
+priv fn go_render_mod(settings: GoSettings) -> str {
+    "module ${settings.module_path}\n\ngo 1.26\n"
+}
+
+priv const GO_EXTERNAL_DIR: str = "\x00external"
+
+priv enum GoSample {
+    Value { code: str }
+    Omit { reason: str }
+}
+
+priv fn go_record_sdk_dir(mut sdk_dirs: Vec<str>, dir: str) {
+    if !sdk_dirs.contains(dir) {
+        sdk_dirs.push(dir.clone())
+    }
+}
+
+priv fn go_sdk_import_paths(settings: GoSettings, sdk_dirs: Vec<str>) -> Vec<str> {
+    let paths: Vec<str> = []
+    for d in sdk_dirs {
+        let p = if d.is_empty() { settings.module_path.clone() } else { "${settings.module_path}/$d" }
+        if !paths.contains(p) {
+            paths.push(p)
+        }
+    }
+    paths.sort()
+    paths
+}
+
+priv fn go_render_main_program(std_imports: Vec<str>, sdk_imports: Vec<str>, body_lines: Vec<str>) -> str {
+    let std_sorted = std_imports.clone()
+    std_sorted.sort()
+    let sdk_sorted = sdk_imports.clone()
+    sdk_sorted.sort()
+
+    let lines: Vec<str> = ["package main", "", "import ("]
+    for imp in std_sorted {
+        lines.push("\t\"$imp\"")
+    }
+    if !std_sorted.is_empty() && !sdk_sorted.is_empty() {
+        lines.push("")
+    }
+    for imp in sdk_sorted {
+        lines.push("\t\"$imp\"")
+    }
+    lines.push(")")
+    lines.push("")
+    lines.push("func main() {")
+    for line in body_lines {
+        lines.push("\t$line")
+    }
+    lines.push("}")
+    std.text.join(lines, "\n")
+}
+
+priv fn go_root_pkg_name(plan: GoNaming, settings: GoSettings) -> str {
+    let name = go_pkg_name_for_dir(plan, "")
+    if name.is_empty() { settings.package_name.clone() } else { name }
+}
+
+priv fn go_render_sample_type(d: bridge_core.Description, plan: GoNaming, settings: GoSettings,
+        current_dir: str, ty: str, mut uses_time: bool, mut sdk_dirs: Vec<str>) -> str {
+    let .Some(v) = bridge_core.find_value(d, ty) else {
+        return go_type(d, plan, settings, current_dir, ty)
+    }
+    let root_pkg = go_root_pkg_name(plan, settings)
+    match v.kind {
+        .Bytes => "[]byte"
+        .ArrowBatch => {
+            go_record_sdk_dir(mut sdk_dirs, "")
+            "*${root_pkg}.ArrowBatch"
+        }
+        .Timestamp => if settings.types == "exact" {
+            "int64"
+        } else {
+            uses_time = true
+            "time.Time"
+        }
+        .Duration => if settings.types == "exact" {
+            "int64"
+        } else {
+            uses_time = true
+            "time.Duration"
+        }
+        .List => "[]${go_render_sample_type(d, plan, settings, current_dir, v.args[0], mut uses_time, mut sdk_dirs)}"
+        .Map => "map[string]${go_render_sample_type(d, plan, settings, current_dir, v.args[1], mut uses_time, mut sdk_dirs)}"
+        .Option => {
+            let inner = v.args[0]
+            let inner_go = go_render_sample_type(d, plan, settings, current_dir, inner, mut uses_time, mut sdk_dirs)
+            if go_is_ambig_option_inner(d, inner) {
+                go_record_sdk_dir(mut sdk_dirs, "")
+                "${root_pkg}.Option[$inner_go]"
+            } else {
+                "*$inner_go"
+            }
+        }
+        .Patch => {
+            let inner_go = go_render_sample_type(d, plan, settings, current_dir, v.args[0], mut uses_time, mut sdk_dirs)
+            go_record_sdk_dir(mut sdk_dirs, "")
+            "${root_pkg}.Change[$inner_go]"
+        }
+        .Result => {
+            let ok_go = go_render_sample_type(d, plan, settings, current_dir, v.args[0], mut uses_time, mut sdk_dirs)
+            let err_go = go_render_sample_type(d, plan, settings, current_dir, v.args[1], mut uses_time, mut sdk_dirs)
+            go_record_sdk_dir(mut sdk_dirs, "")
+            "${root_pkg}.Result[$ok_go, $err_go]"
+        }
+        .Record | .Enum => {
+            go_record_sdk_dir(mut sdk_dirs, go_pkg_dir(plan, v.origin))
+            go_qualified_type(plan, current_dir, v.origin)
+        }
+    }
+}
+
+priv fn go_render_sample_fields(d: bridge_core.Description, plan: GoNaming, settings: GoSettings,
+        current_dir: str, fields: Vec<bridge_core.SampleField>,
+        mut uses_time: bool, mut sdk_dirs: Vec<str>) -> Vec<str> {
+    let parts: Vec<str> = []
+    for f in fields {
+        let f_name = go_host_name(plan, f.origin)
+        let f_code = go_render_sample_value(d, plan, settings, current_dir, f.value, mut uses_time, mut sdk_dirs)
+        parts.push("$f_name: $f_code")
+    }
+    parts
+}
+
+priv fn go_render_sample_value(d: bridge_core.Description, plan: GoNaming, settings: GoSettings,
+        current_dir: str, val: bridge_core.SampleValue,
+        mut uses_time: bool, mut sdk_dirs: Vec<str>) -> str {
+    match val {
+        .Unit => "struct{}{}"
+        .Bool { value } => if value { "true" } else { "false" }
+        .Int { value, .. } => "$value"
+        .Float { value, .. } => "$value"
+        .Str { value } => std.json.encode(value)
+        .Bytes { values } => {
+            let parts: Vec<str> = ["$b" for b in values]
+            "[]byte{${std.text.join(parts, ", ")}}"
+        }
+        .Timestamp { epoch_nanos } => if settings.types == "exact" {
+            "$epoch_nanos"
+        } else {
+            uses_time = true
+            "time.Unix(0, $epoch_nanos).UTC()"
+        }
+        .Duration { nanos } => if settings.types == "exact" {
+            "$nanos"
+        } else {
+            uses_time = true
+            "time.Duration($nanos)"
+        }
+        .EmptyList { .. } | .EmptyMap { .. } => "nil"
+        .OptionNone { inner_ty } => if go_is_ambig_option_inner(d, inner_ty) {
+            let root_pkg = go_root_pkg_name(plan, settings)
+            let inner_go = go_render_sample_type(d, plan, settings, current_dir, inner_ty, mut uses_time, mut sdk_dirs)
+            go_record_sdk_dir(mut sdk_dirs, "")
+            "${root_pkg}.Option[$inner_go]{}"
+        } else {
+            "nil"
+        }
+        .PatchUnset { inner_ty } => {
+            let root_pkg = go_root_pkg_name(plan, settings)
+            let inner_go = go_render_sample_type(d, plan, settings, current_dir, inner_ty, mut uses_time, mut sdk_dirs)
+            go_record_sdk_dir(mut sdk_dirs, "")
+            "${root_pkg}.Change[$inner_go]{}"
+        }
+        .ResultOk { ok_ty, err_ty, value } => {
+            let root_pkg = go_root_pkg_name(plan, settings)
+            let ok_t = go_render_sample_type(d, plan, settings, current_dir, ok_ty, mut uses_time, mut sdk_dirs)
+            let err_t = go_render_sample_type(d, plan, settings, current_dir, err_ty, mut uses_time, mut sdk_dirs)
+            let inner = go_render_sample_value(d, plan, settings, current_dir, value, mut uses_time, mut sdk_dirs)
+            go_record_sdk_dir(mut sdk_dirs, "")
+            "${root_pkg}.Ok[$ok_t, $err_t]($inner)"
+        }
+        .Record { origin, fields } => {
+            go_record_sdk_dir(mut sdk_dirs, go_pkg_dir(plan, origin))
+            let tname = go_qualified_type(plan, current_dir, origin)
+            let parts = go_render_sample_fields(d, plan, settings, current_dir, fields, mut uses_time, mut sdk_dirs)
+            "$tname{${std.text.join(parts, ", ")}}"
+        }
+        .PlainEnum { origin, variant } => {
+            go_record_sdk_dir(mut sdk_dirs, go_pkg_dir(plan, origin))
+            go_qualified_type(plan, current_dir, "$origin.$variant")
+        }
+        .PlainValueEnum { origin, variant, value } => {
+            let ctor = plan.plain_constructors.lookup("$origin.$variant")
+                ?? to_go_exported(variant, settings.initialisms)
+            let pkg_dir = go_pkg_dir(plan, origin)
+            go_record_sdk_dir(mut sdk_dirs, pkg_dir)
+            let prefix = if pkg_dir == current_dir { "" } else { "${go_pkg_name_for_dir(plan, pkg_dir)}." }
+            let inner = go_render_sample_value(d, plan, settings, current_dir, value, mut uses_time, mut sdk_dirs)
+            "${prefix}${ctor}($inner)"
+        }
+        .TaggedEnum { origin, variant, fields } => {
+            go_record_sdk_dir(mut sdk_dirs, go_pkg_dir(plan, origin))
+            let vname = go_qualified_type(plan, current_dir, "$origin.$variant")
+            let parts = go_render_sample_fields(d, plan, settings, current_dir, fields, mut uses_time, mut sdk_dirs)
+            "&$vname{${std.text.join(parts, ", ")}}"
+        }
+    }
+}
+
+priv fn go_render_call_args(d: bridge_core.Description, plan: GoNaming, settings: GoSettings,
+        dir: str, op: bridge_core.Operation, call: bridge_core.SampleCall,
+        mut uses_time: bool, mut sdk_dirs: Vec<str>) -> Vec<str> {
+    let vp = bridge_core.visible_params(op)
+    let args: Vec<str> = []
+    for i in 0..call.args.len() {
+        let arg = call.args[i]
+        if arg.value is .Some(v) {
+            args.push(go_render_sample_value(d, plan, settings, dir, v, mut uses_time, mut sdk_dirs))
+        } else if go_nested_option_patch(d, vp[i]) is .Some(inner_ty) {
+            let root_pkg = go_root_pkg_name(plan, settings)
+            let inner_go = go_render_sample_type(d, plan, settings, dir, inner_ty, mut uses_time, mut sdk_dirs)
+            go_record_sdk_dir(mut sdk_dirs, "")
+            args.push("${root_pkg}.Change[$inner_go]{}")
+        } else {
+            let ft = go_field_type(d, plan, settings, dir, vp[i])
+            let zero = if ft.starts_with("*") || ft.starts_with("[]") || ft.starts_with("map[") {
+                "nil"
+            } else {
+                let sample_ft = go_render_sample_type(d, plan, settings, dir, vp[i].ty, mut uses_time, mut sdk_dirs)
+                "$sample_ft{}"
+            }
+            args.push(zero)
+        }
+    }
+    args
+}
+
+priv fn go_op_signature(d: bridge_core.Description, plan: GoNaming, settings: GoSettings,
+        op: bridge_core.Operation) -> str {
+    let dir = go_pkg_dir(plan, op.origin)
+    let fn_name = go_host_name(plan, op.origin)
+    let params: Vec<str> = []
+    if op.uses_tasks { params.push("ctx context.Context") }
+    for p in op.params {
+        let pname = go_host_name(plan, "${op.origin}.${p.name}")
+        params.push("$pname ${go_field_type(d, plan, settings, dir, p)}")
+    }
+    let ret = if op.result == "()" { "error" } else { "(${go_type(d, plan, settings, dir, op.result)}, error)" }
+    "func $fn_name(${std.text.join(params, ", ")}) $ret"
+}
+
+priv fn go_example_for_op(d: bridge_core.Description, plan: GoNaming, settings: GoSettings,
+        op: bridge_core.Operation) -> GoSample {
+    let call = match bridge_core.build_sample_call(d, op) {
+        .Call { call } => call
+        .Omit { reason } => return .Omit { reason }
+    }
+    let dir = go_pkg_dir(plan, op.origin)
+    let pkg_name = go_pkg_name_for_dir(plan, dir)
+    let fn_name = go_host_name(plan, op.origin)
+    let uses_time = false
+    let sdk_dirs: Vec<str> = []
+    go_record_sdk_dir(mut sdk_dirs, dir)
+    let args: Vec<str> = []
+    if call.uses_tasks { args.push("context.Background()") }
+    for a in go_render_call_args(d, plan, settings, GO_EXTERNAL_DIR, op, call, mut uses_time, mut sdk_dirs) {
+        args.push(a.clone())
+    }
+    let std_imps: Vec<str> = ["log"]
+    if call.uses_tasks { std_imps.push("context") }
+    if uses_time { std_imps.push("time") }
+    let call_expr = "$pkg_name.$fn_name(${std.text.join(args, ", ")})"
+    let body: Vec<str> = if op.result == "()" {
+        [
+            "if err := $call_expr; err != nil {",
+            "\tlog.Fatal(err)",
+            "}",
+        ]
+    } else {
+        std_imps.push("fmt")
+        [
+            "out, err := $call_expr",
+            "if err != nil {",
+            "\tlog.Fatal(err)",
+            "}",
+            "fmt.Println(out)",
+        ]
+    }
+    let sdk_imps = go_sdk_import_paths(settings, sdk_dirs)
+    .Value { code: go_render_main_program(std_imps, sdk_imps, body) }
+}
+
+priv fn go_client_op_signature(d: bridge_core.Description, plan: GoNaming, settings: GoSettings,
+        client_name: str, dir: str, op: bridge_core.Operation) -> str {
+    let mname = go_host_name(plan, op.origin)
+    let params: Vec<str> = ["ctx context.Context"]
+    for p in bridge_core.visible_params(op) {
+        let pname = go_host_name(plan, "${op.origin}.${p.name}")
+        params.push("$pname ${go_field_type(d, plan, settings, dir, p)}")
+    }
+    if !op.callbacks.is_empty() {
+        let opt_struct = go_host_name(plan, "${op.origin}#options")
+        params.push(if op.optional { "opts ...$opt_struct" } else { "opts $opt_struct" })
+    }
+    match op.delivery {
+        .Single => {
+            let ret = if op.result == "()" { "error" } else { "(${go_type(d, plan, settings, dir, op.result)}, error)" }
+            "func (c *$client_name) $mname(${std.text.join(params, ", ")}) $ret"
+        }
+        .Page { item, .. } | .Stream { item, .. } => {
+            "func (c *$client_name) $mname(${std.text.join(params, ", ")}) iter.Seq2[${go_type(d, plan, settings, dir, item)}, error]"
+        }
+    }
+}
+
+priv fn go_example_for_client_op(d: bridge_core.Description, plan: GoNaming, settings: GoSettings,
+        op: bridge_core.Operation) -> GoSample {
+    let call = match bridge_core.build_sample_call(d, op) {
+        .Call { call } => call
+        .Omit { reason } => return .Omit { reason }
+    }
+    let mname = go_host_name(plan, op.origin)
+    let uses_time = false
+    let sdk_dirs: Vec<str> = []
+    let args: Vec<str> = ["ctx"]
+    for a in go_render_call_args(d, plan, settings, GO_EXTERNAL_DIR, op, call, mut uses_time, mut sdk_dirs) {
+        args.push(a.clone())
+    }
+    let call_expr = "c.$mname(${std.text.join(args, ", ")})"
+    let code = match op.delivery {
+        .Single => if op.result == "()" { "err := $call_expr" } else { "out, err := $call_expr" }
+        .Page { .. } => "for item, err := range $call_expr { if err != nil { break }; _ = item }"
+        .Stream { .. } => "for item, err := range $call_expr { if err != nil { break }; _ = item; break }"
+    }
+    .Value { code }
+}
+
+priv fn go_collect_client_metadata(desc: bridge_core.Description, plan: GoNaming, settings: GoSettings,
+        entry: bridge_core.Declaration, mut signatures: Vec<bridge_core.Signature>,
+        mut examples: Vec<bridge_core.Example>, mut omitted_reasons: Vec<str>) {
+    let dir = go_pkg_dir(plan, entry.origin)
+    let pkg_name = go_pkg_name_for_dir(plan, dir)
+    let client_name = go_host_name(plan, entry.origin)
+    let open_name = go_host_name(plan, "${entry.origin}#open")
+    let disp_client = if dir.is_empty() { client_name.clone() } else { "$pkg_name.$client_name" }
+    let disp_open = if dir.is_empty() { open_name.clone() } else { "$pkg_name.$open_name" }
+    let open_params: Vec<str> = ["ctx context.Context"]
+    let open_args: Vec<str> = ["ctx"]
+    let open_omit = ""
+    let open_uses_time = false
+    let open_sdk_dirs: Vec<str> = []
+    go_record_sdk_dir(mut open_sdk_dirs, dir)
+    if bridge_core.find_client_facts(desc, entry.origin) is .Some(cf) {
+        for p in cf.open.params {
+            let pname = go_host_name(plan, "${cf.open.origin}.${p.name}")
+            open_params.push("$pname ${go_field_type(desc, plan, settings, dir, p)}")
+        }
+        match bridge_core.build_sample_call(desc, cf.open) {
+            .Call { call } => {
+                for a in go_render_call_args(desc, plan, settings, GO_EXTERNAL_DIR, cf.open, call, mut open_uses_time, mut open_sdk_dirs) {
+                    open_args.push(a.clone())
+                }
+            }
+            .Omit { reason } => { open_omit = reason }
+        }
+    }
+    if entry.client is .Some(b) && !b.callbacks.is_empty() {
+        let cb_struct = go_host_name(plan, "${entry.origin}#callbacks")
+        open_params.push("callbacks $cb_struct")
+        open_args.push("$pkg_name.$cb_struct{}")
+    }
+    signatures.push(bridge_core.Signature {
+        origin: entry.origin.clone(),
+        name: disp_open,
+        signature: "func $open_name(${std.text.join(open_params, ", ")}) (*$client_name, error)",
+        docs: doc_of(desc, entry.origin, entry.doc),
+    })
+    if open_omit.is_empty() {
+        let std_imps: Vec<str> = ["context", "log"]
+        if open_uses_time { std_imps.push("time") }
+        let sdk_imps = go_sdk_import_paths(settings, open_sdk_dirs)
+        let body: Vec<str> = [
+            "ctx := context.Background()",
+            "c, err := $pkg_name.$open_name(${std.text.join(open_args, ", ")})",
+            "if err != nil {",
+            "\tlog.Fatal(err)",
+            "}",
+            "defer c.Close()",
+        ]
+        examples.push(bridge_core.Example {
+            origin: entry.origin.clone(),
+            code: go_render_main_program(std_imps, sdk_imps, body),
+        })
+    } else {
+        omitted_reasons.push("${entry.origin}: $open_omit")
+    }
+    for op in entry.operations {
+        let mname = go_host_name(plan, op.origin)
+        signatures.push(bridge_core.Signature {
+            origin: op.origin.clone(),
+            name: "$disp_client.$mname",
+            signature: go_client_op_signature(desc, plan, settings, client_name, dir, op),
+            docs: doc_of(desc, op.origin, op.doc),
+        })
+        match go_example_for_client_op(desc, plan, settings, op) {
+            .Value { code } => examples.push(bridge_core.Example { origin: op.origin.clone(), code })
+            .Omit { reason } => omitted_reasons.push("${op.origin}: $reason")
+        }
+    }
+}
+
+priv fn go_collect_value_metadata(desc: bridge_core.Description, plan: GoNaming,
+        mut signatures: Vec<bridge_core.Signature>) {
+    for v in desc.values {
+        if !(v.kind is .Record || v.kind is .Enum) { continue }
+        let dir = go_pkg_dir(plan, v.origin)
+        let pkg_name = go_pkg_name_for_dir(plan, dir)
+        let tname = go_host_name(plan, v.origin)
+        let disp = if dir.is_empty() { tname.clone() } else { "$pkg_name.$tname" }
+        let kind_str = if plan.failure_types.contains(v.origin) { "error" }
+            else if v.kind is .Record { "struct" }
+            else if bridge_core.is_plain_enum(v) { "enum" }
+            else { "interface" }
+        signatures.push(bridge_core.Signature {
+            origin: v.origin.clone(),
+            name: disp,
+            signature: "type $tname $kind_str",
+            docs: doc_of(desc, v.origin, v.doc),
+        })
+    }
+}
+
+priv fn go_collect_metadata(desc: bridge_core.Description, plan: GoNaming, settings: GoSettings,
+        mut signatures: Vec<bridge_core.Signature>, mut examples: Vec<bridge_core.Example>,
+        mut omitted_reasons: Vec<str>) {
+    for entry in desc.entries {
+        if entry.kind is .Callback { continue }
+        if entry.kind is .Client {
+            go_collect_client_metadata(desc, plan, settings, entry, mut signatures, mut examples, mut omitted_reasons)
+            continue
+        }
+        for op in entry.operations {
+            let dir = go_pkg_dir(plan, op.origin)
+            let pkg_name = go_pkg_name_for_dir(plan, dir)
+            let fn_name = go_host_name(plan, op.origin)
+            let disp = if dir.is_empty() { fn_name.clone() } else { "$pkg_name.$fn_name" }
+            signatures.push(bridge_core.Signature {
+                origin: op.origin.clone(),
+                name: disp,
+                signature: go_op_signature(desc, plan, settings, op),
+                docs: doc_of(desc, op.origin, op.doc),
+            })
+            match go_example_for_op(desc, plan, settings, op) {
+                .Value { code } => examples.push(bridge_core.Example { origin: op.origin.clone(), code })
+                .Omit { reason } => omitted_reasons.push("${op.origin}: $reason")
+            }
+        }
+    }
+    go_collect_value_metadata(desc, plan, mut signatures)
+}
+
+priv fn go_render_readme(d: bridge_core.Description, plan: GoNaming, settings: GoSettings,
+        needs: bridge_core.RuntimeNeeds, examples: Vec<bridge_core.Example>,
+        omitted_reasons: Vec<str>, val_plan: bridge_core.ValidationPlan) -> str {
+    let sections: Vec<ReadmeSection> = []
+    if examples.is_empty() && !omitted_reasons.is_empty() {
+        sections.push(ReadmeSection {
+            heading: "Usage",
+            body: "Usage example omitted: ${omitted_reasons[0]}.",
+        })
+    }
+    if needs.has_clients {
+        sections.push(ReadmeSection {
+            heading: "Stateful Clients & Live Streams",
+            body: "- Open a client with `Open(ctx, ...)` (or `Open<Name>(ctx, ...)`) and always call `defer c.Close()`.\n- Cancel calls, page fetches, or streams via `context.Context`.\n- Paged and stream operations return single-pass `iter.Seq2[T, error]`.",
+        })
+    }
+    if !plan.failure_types.is_empty() {
+        sections.push(ReadmeSection {
+            heading: "Error Handling",
+            body: "Declared Blood failures implement `error` and `Unwrap()` where nested. Use `errors.As` for domain errors and `errors.Is` for infrastructure sentinels (`ErrClosed`, `ErrBusy`, `ErrTooLarge`, `ErrWrongLibrary`, `ErrReentrant`).",
+        })
+    }
+    let val_md = bridge_core.format_validation_markdown(val_plan)
+    if settings.models == "validate" {
+        let intro = "Generated structs include `go-playground/validator/v10`-compatible `validate` tags derived from Blood primitive bounds and Shape rules, plus a zero-dependency `Validate() error` method."
+        let body = if val_md.is_empty() { intro } else { "$intro\n\n$val_md" }
+        sections.push(ReadmeSection { heading: "Validation", body })
+    } else if !val_md.is_empty() {
+        sections.push(ReadmeSection { heading: "Validation", body: val_md })
+    }
+    if needs.has_arrow {
+        sections.push(ReadmeSection {
+            heading: "Zero-Copy Arrow Interop",
+            body: "`ArrowBatch` exposes `TakeCData(schemaPtr, arrayPtr uintptr) error` (compatible with `apache/arrow-go/arrow/cdata`) and `Close() error` for zero-copy Apache Arrow C Data Interface transfer.",
+        })
+    }
+    build_readme_shell(ReadmeSpec {
+        title: settings.module_path.clone(),
+        subtitle: "Generated Go module SDK for Blood package `${d.package}` (version `${settings.version}`).",
+        install_note: "Requires Go 1.26+ with cgo enabled (`CGO_ENABLED=1`) and a C compiler. No Blood installation is needed:",
+        install_cmd: "go mod edit -replace=${settings.module_path}=./bridge-out/go",
+        usage_lang: "go",
+        usage_code: if examples.is_empty() { "" } else { examples[0].code.clone() },
+        sections,
+        capabilities: d.capabilities.clone(),
+        deferred: val_plan.deferred.clone(),
+    })
+}
+
+/// Pure, deterministic in-memory renderer for the Go module SDK.
+pub fn go_render_with_settings(d: bridge_core.Description, settings: GoSettings,
+        needs: bridge_core.RuntimeNeeds, abi: bridge_core.Interface)
+        -> bridge_core.Rendered fails { bridge_core.Problem } {
+    let desc = prepare_render_description(d, abi)?
+
+    let plan = go_plan_names(desc, settings)?
+    let files: Vec<bridge_core.File> = [
+        bridge_core.File { path: "go.mod", bytes: std.bytes.of_str(go_render_mod(settings)) },
+        bridge_core.File { path: "internal/bridgeabi/abi.go", bytes: std.bytes.of_str(go_render_abi(abi, needs)) },
+        bridge_core.File { path: "internal/bridgeabi/types.go", bytes: std.bytes.of_str(go_render_types(needs.has_arrow)) },
+        bridge_core.File { path: "internal/bridgeabi/wire.go", bytes: std.bytes.of_str(go_render_wire(needs)) },
+    ]
+    let format_paths: Vec<str> = [
+        "internal/bridgeabi/abi.go",
+        "internal/bridgeabi/types.go",
+        "internal/bridgeabi/wire.go",
+    ]
+    if needs.has_callbacks {
+        files.push(bridge_core.File {
+            path: "internal/bridgeabi/callback_export.go",
+            bytes: std.bytes.of_str(go_render_callback_export()),
+        })
+        format_paths.push("internal/bridgeabi/callback_export.go")
+    }
+    if go_needs_admitted(needs) {
+        files.push(bridge_core.File {
+            path: "internal/bridgeabi/runtime.go",
+            bytes: std.bytes.of_str(go_render_runtime(needs)),
+        })
+        format_paths.push("internal/bridgeabi/runtime.go")
+    }
+    let import_lines: Vec<str> = []
+    for pkg in plan.packages {
+        let rel = if pkg.dir.is_empty() { "${pkg.pkg_name}.go" } else { "${pkg.dir}/${pkg.pkg_name}.go" }
+        let src = go_render_package_file(desc, plan, settings, pkg)
+        files.push(bridge_core.File { path: rel.clone(), bytes: std.bytes.of_str(src) })
+        format_paths.push(rel)
+        import_lines.push("\"${pkg.import_path}\"")
+    }
+    import_lines.sort()
+
+    let signatures: Vec<bridge_core.Signature> = []
+    let examples: Vec<bridge_core.Example> = []
+    let omitted_reasons: Vec<str> = []
+    go_collect_metadata(desc, plan, settings, mut signatures, mut examples, mut omitted_reasons)
+    bridge_core.canonicalize_rendered_metadata(mut signatures, mut examples, mut omitted_reasons, mut import_lines)
+
+    let model_style: bridge_core.ModelStyle = if settings.models == "validate" { .Validated } else { .Native }
+    let val_plan = bridge_core.plan_validation(desc, .Go, model_style, plan.names)
+    let deferred = val_plan.deferred.clone()
+    let readme = go_render_readme(desc, plan, settings, needs, examples, omitted_reasons, val_plan)
+    files.push(bridge_core.File { path: "README.md", bytes: std.bytes.of_str(readme) })
+    files.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    format_paths.sort()
+
+    let preview = "Go module SDK: ${settings.module_path}@${settings.version} (package=${settings.package_name}, models=${settings.models}, types=${settings.types}, formatter=${settings.formatter})\nImports: ${std.text.join(import_lines, ", ")}"
+    let val_preview = bridge_core.format_validation_preview(val_plan)
+    if !val_preview.is_empty() {
+        preview.push("\n$val_preview")
+    }
+    let formatting: Vec<bridge_core.Formatting> = if settings.formatter == "none" {
+        []
+    } else {
+        [bridge_core.Formatting { formatter: settings.formatter.clone(), paths: format_paths }]
+    }
+
+    bridge_core.Rendered { files, signatures, examples, deferred, formatting, preview }
+}
+
+pub fn go_format_rendered(
+    p: bridge_build.Project,
+    settings: GoSettings,
+    mut rendered: bridge_core.Rendered,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    apply_optional_formatter(
+        p.work, p.folder, "gofmt", ["-w"], settings.formatter_mode, [], mut rendered,
+    )?
+}
+
+/// Render, optionally format with `gofmt`, and package static `libbridge.a`
+/// at `internal/bridgeabi/native/<target>/libbridge.a` using an already-prepared plan.
+pub fn go_pack_plan(
+    p: bridge_build.Project,
+    selected: bridge_core.Description,
+    settings: GoSettings,
+    needs: bridge_core.RuntimeNeeds,
+    surface: str,
+    built: bridge_build.BuiltLibrary,
+) -> bridge_build.Generation
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let rendered = go_render_with_settings(selected, settings, needs, built.interface)?
+    go_format_rendered(p, settings, mut rendered)?
+    let art = built.to_artifact()
+    if art.files.is_empty() {
+        fail langs_error(LangIssue {
+            code: "missing_artifact",
+            location: art.identity.target.clone(),
+            message: "Expected a compiled static library for Go cgo linking.",
+            fix: "Rerun bridge generate --target go.",
+        })
+    }
+    let final_artifact = bridge_build.Artifact {
+        library: art.library,
+        target: art.target.clone(),
+        identity: art.identity.clone(),
+        files: [bridge_core.File {
+            path: "internal/bridgeabi/native/${art.identity.target}/libbridge.a",
+            bytes: art.files[0].bytes.clone(),
+        }],
+    }
+    bridge_build.Generation {
+        language: "go",
+        description: selected.clone(),
+        inputs: p.inputs.clone(),
+        rendered,
+        artifact: final_artifact,
+        surface: surface.clone(),
+    }
+}

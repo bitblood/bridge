@@ -1,0 +1,885 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Go backend settings validation, multi-package namespace mapping & naming plan
+// ---------------------------------------------------------------------------
+
+/// Validated, normalized Go module SDK settings.
+@derive(std.Json, std.Eq)
+pub struct GoSettings {
+    pub package_name: str
+    pub module_path: str
+    pub version: str
+    pub models: str
+    pub types: str
+    pub formatter: str
+    pub formatter_mode: bridge_core.FormatterMode
+    pub initialisms: Vec<str> = []
+    pub renames: Vec<bridge_core.Rename> = []
+    pub exclude: Vec<str> = []
+    pub arrow: bool = false
+}
+
+/// One generated Go package corresponding to a Blood namespace.
+pub struct GoPackage {
+    pub namespace_name: str
+    pub dir: str
+    pub pkg_name: str
+    pub import_path: str
+    pub imports: Vec<str>
+}
+
+/// Resolved Go host names, multi-package layout, and failure metadata.
+pub struct GoNaming {
+    pub packages: Vec<GoPackage>
+    pub origin_pkg: Map<str, str>
+    pub names: Map<str, str>
+    pub error_variants: Map<str, str>
+    pub plain_constructors: Map<str, str>
+    pub failure_types: Vec<str>
+    pub shape_models: Vec<str>
+}
+
+priv fn go_push_char(mut out: str, code: u32) {
+    if std.text.Char.check(code) is .Some(c) {
+        std.text.push_char(mut out, c)
+    }
+}
+
+priv fn go_upper_ascii(raw: str) -> str {
+    let out = ""
+    for ch in raw.chars() {
+        go_push_char(mut out, bridge_core.to_ascii_upper(ch))
+    }
+    out
+}
+
+priv fn go_lower_ascii(raw: str) -> str {
+    let out = ""
+    for ch in raw.chars() {
+        go_push_char(mut out, bridge_core.to_ascii_lower(ch))
+    }
+    out
+}
+
+priv fn go_title_ascii(raw: str) -> str {
+    let out = ""
+    let first = true
+    for ch in raw.chars() {
+        if first {
+            go_push_char(mut out, bridge_core.to_ascii_upper(ch))
+            first = false
+        } else {
+            go_push_char(mut out, bridge_core.to_ascii_lower(ch))
+        }
+    }
+    out
+}
+
+/// All 25 Go reserved language keywords.
+pub fn go_hard_keywords() -> Vec<str> {
+    [
+        "break", "case", "chan", "const", "continue",
+        "default", "defer", "else", "fallthrough", "for",
+        "func", "go", "goto", "if", "import",
+        "interface", "map", "package", "range", "return",
+        "select", "struct", "switch", "type", "var",
+    ]
+}
+
+/// True when `word` is a Go reserved keyword.
+pub fn is_go_keyword(word: str) -> bool {
+    go_hard_keywords().contains(word)
+}
+
+priv fn go_default_package_name(blood_pkg: str) -> str {
+    let raw = bridge_core.last_segment(blood_pkg)
+    let out = ""
+    for ch in raw.chars() {
+        let lower = bridge_core.to_ascii_lower(ch)
+        if bridge_core.is_ascii_lower(lower) || bridge_core.is_ascii_digit(lower) || lower == 95 {
+            go_push_char(mut out, lower)
+        }
+    }
+    if out.is_empty() { return "bloodsdk" }
+    let first: u32 = out.byte(0).to_u32()
+    if bridge_core.is_ascii_digit(first) {
+        out = "pkg_$out"
+    }
+    if is_go_keyword(out) {
+        out = "${out}_pkg"
+    }
+    out
+}
+
+/// Validate a Go package identifier (`[a-z_][a-z0-9_]*`, non-keyword, not `_`).
+pub fn valid_go_package_name(name: str) -> bool {
+    if name.is_empty() || name == "_" || is_go_keyword(name) { return false }
+    let first = true
+    for ch in name.chars() {
+        let code: u32 = ch
+        if first {
+            if !bridge_core.is_ascii_lower(code) && code != 95 { return false }
+            first = false
+        } else if !bridge_core.is_ascii_lower(code) && !bridge_core.is_ascii_digit(code) && code != 95 {
+            return false
+        }
+    }
+    true
+}
+
+/// Validate a Go module path (slash-separated ASCII segments, no `..`, no leading/trailing `/`).
+pub fn valid_go_module_path(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.ends_with("/") || path.contains("\\") {
+        return false
+    }
+    for seg in path.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.starts_with("-") || seg.starts_with(".") {
+            return false
+        }
+        for ch in seg.chars() {
+            let code: u32 = ch
+            let ok = is_ascii_alnum(code) || code == 45 || code == 46 || code == 95 || code == 126
+            if !ok { return false }
+        }
+    }
+    true
+}
+
+/// Validate an ASCII Go identifier (`[A-Za-z_][A-Za-z0-9_]*`, non-keyword, not `_`).
+pub fn valid_go_identifier(name: str) -> bool {
+    name != "_" && !is_go_keyword(name) && is_ascii_ident(name)
+}
+
+/// Validate a Go initialism token (non-empty ASCII alphanumeric).
+pub fn valid_go_initialism(raw: str) -> bool {
+    if raw.is_empty() { return false }
+    for ch in raw.chars() {
+        if !is_ascii_alnum(ch) { return false }
+    }
+    true
+}
+
+/// Convert a Blood identifier into an exported Go identifier respecting
+/// standard and user-configured initialisms (`get_user_by_id` -> `GetUserByID`).
+pub fn to_go_exported(raw: str, extra_initialisms: Vec<str>) -> str {
+    bridge_core.to_pascal_case_initialisms(raw, extra_initialisms)
+}
+
+/// Convert a Blood identifier into an unexported Go parameter identifier
+/// (`user_id` -> `userID`, `type` -> `typeVal`).
+pub fn to_go_unexported(raw: str, extra_initialisms: Vec<str>) -> str {
+    let words = bridge_core.split_ident_words(raw)
+    let defaults = bridge_core.standard_initialisms()
+    let out = ""
+    for i in 0..words.len() {
+        let w = words[i]
+        if i == 0 {
+            out.push(go_lower_ascii(w))
+        } else {
+            let up = go_upper_ascii(w)
+            if defaults.contains(up) || extra_initialisms.contains(up) {
+                out.push(up)
+            } else {
+                out.push(go_title_ascii(w))
+            }
+        }
+    }
+    if is_go_keyword(out) {
+        out.push("Val")
+    }
+    out
+}
+
+priv fn go_validate_initialisms(raw_list: Vec<str>, loc: str) -> Vec<str> fails { bridge_core.Problem } {
+    let out: Vec<str> = []
+    for item in raw_list {
+        if !valid_go_initialism(item) {
+            fail langs_error(LangIssue {
+                code: "invalid_setting",
+                location: loc.clone(),
+                message: "Invalid Go initialism '$item'.",
+                fix: "Use non-empty ASCII letters and digits for initialisms.",
+            })
+        }
+        let up = go_upper_ascii(item)
+        if !out.contains(up) {
+            out.push(up)
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn go_validate_renames(selected: bridge_core.Description,
+        renames: Vec<bridge_core.Rename>, fallback_loc: str) -> Vec<bridge_core.Rename> fails { bridge_core.Problem } {
+    let out: Vec<bridge_core.Rename> = []
+    for r in renames {
+        let loc = if r.location.is_empty() { fallback_loc } else { r.location }
+        if !valid_go_identifier(r.name) {
+            fail langs_error(LangIssue {
+                code: "invalid_rename",
+                location: loc.clone(),
+                message: "Invalid Go identifier '${r.name}' for '${r.origin}'.",
+                fix: "Use an ASCII Go identifier starting with a letter or '_' that is not a Go keyword.",
+            })
+        }
+        check_rename_origin(selected, r, loc)?
+        out.push(r.clone())
+    }
+    out.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
+    out
+}
+
+priv fn go_configure_with_plan(
+    sel_plan: bridge_core.SelectionPlan,
+    config: bridge_build.TargetConfig,
+    loc: str,
+) -> GoSettings fails { bridge_core.Problem } {
+    let package_name = if config.common.package_name.is_empty() {
+        go_default_package_name(sel_plan.selected.package)
+    } else {
+        if !valid_go_package_name(config.common.package_name) {
+            fail langs_error(LangIssue {
+                code: "invalid_package_name",
+                location: loc.clone(),
+                message: "Invalid Go package name '${config.common.package_name}'.",
+                fix: "Use a lowercase Go identifier (letters, digits, underscores; not a Go keyword).",
+            })
+        }
+        config.common.package_name.clone()
+    }
+
+    let module_path = if config.module_path.is_empty() {
+        package_name.clone()
+    } else {
+        if !valid_go_module_path(config.module_path) {
+            fail langs_error(LangIssue {
+                code: "invalid_module_path",
+                location: loc.clone(),
+                message: "Invalid Go module path '${config.module_path}'.",
+                fix: "Use slash-separated ASCII module segments without '..' or leading/trailing '/'.",
+            })
+        }
+        config.module_path.clone()
+    }
+
+    let models = match config.common.models {
+        .Native => "struct"
+        .Validated => "validate"
+    }
+    let types = match config.common.types {
+        .Native => "native"
+        .Exact => "exact"
+    }
+    let formatter = validate_formatter_mode(.Go, config.common.formatter, loc)?
+    let initialisms = go_validate_initialisms(config.initialisms, loc)?
+    let renames = go_validate_renames(sel_plan.selected, config.common.renames, loc)?
+    let version = if sel_plan.selected.version.is_empty() { "0.0.0" } else { sel_plan.selected.version.clone() }
+
+    GoSettings {
+        package_name,
+        module_path,
+        version,
+        models,
+        types,
+        formatter,
+        formatter_mode: config.common.formatter.clone(),
+        initialisms,
+        renames,
+        exclude: sel_plan.selection.exclude.clone(),
+        arrow: sel_plan.arrow,
+    }
+}
+
+/// Validate a `TargetConfig` for Go against `d` and produce normalized `GoSettings`.
+pub fn go_configure(d: bridge_core.Description, config: bridge_build.TargetConfig)
+        -> GoSettings fails { bridge_core.Problem } {
+    let loc = if config.location.is_empty() { "bridge.toml" } else { config.location.clone() }
+    let sel_plan = bridge_core.prepare_selection(d, config.common.exclude, config.common.arrow, loc)?
+    go_configure_with_plan(sel_plan, config, loc)?
+}
+
+/// Prepare Go selection, settings, and full multi-package naming & import graph in one pass.
+pub fn go_prepare(d: bridge_core.Description, config: bridge_build.TargetConfig)
+        -> (bridge_core.SelectionPlan, GoSettings) fails { bridge_core.Problem } {
+    let loc = if config.location.is_empty() { "bridge.toml" } else { config.location.clone() }
+    let sel_plan = bridge_core.prepare_selection(d, config.common.exclude, config.common.arrow, loc)?
+    let settings = go_configure_with_plan(sel_plan, config, loc)?
+    let _ = go_plan_names(sel_plan.selected, settings)?
+    (sel_plan, settings)
+}
+
+/// Deterministic settings digest for `bridge_build.Generation.surface`.
+pub fn go_settings_surface(settings: GoSettings) -> str {
+    let normalized = settings.clone()
+    for r in mut normalized.renames { r.location = "" }
+    settings_surface_digest(normalized)
+}
+
+// ---------------------------------------------------------------------------
+// Multi-package namespace layout, collision checks & import cycle detection
+// ---------------------------------------------------------------------------
+
+priv fn go_namespace_of(origin: str, root_pkg: str) -> str {
+    let ns = bridge_core.namespace_of(origin)
+    if ns.is_empty() { root_pkg.clone() } else { ns }
+}
+
+priv fn go_fn_namespace_of(origin: str, root_pkg: str) -> str {
+    let ns = bridge_core.fn_namespace_of(origin)
+    if ns.is_empty() { root_pkg.clone() } else { ns }
+}
+
+priv fn go_dir_for_namespace(ns: str, root_pkg: str) -> str {
+    if ns == root_pkg || ns.is_empty() { return "" }
+    let prefix = "$root_pkg."
+    let trimmed = if ns.starts_with(prefix) { ns[prefix.len()..].clone() } else { ns.clone() }
+    trimmed.replace(".", "/")
+}
+
+priv fn go_pkg_name_for_namespace(ns: str, root_pkg: str, root_go_pkg: str) -> str {
+    if ns == root_pkg || ns.is_empty() { return root_go_pkg.clone() }
+    go_default_package_name(ns)
+}
+
+priv fn go_collect_failure_types(d: bridge_core.Description) -> Vec<str> {
+    let out = bridge_core.collect_failure_types(d)
+    // Transitively include nested failure/error types referenced by failure fields
+    // so `Unwrap()` and `errors.As` reach inner causes.
+    let changed = true
+    while changed {
+        changed = false
+        let snapshot = out.clone()
+        for origin in snapshot {
+            let .Some(v) = bridge_core.find_value(d, origin) else { continue }
+            let fields: Vec<bridge_core.Field> = []
+            for f in v.fields { fields.push(f.clone()) }
+            for vr in v.variants {
+                for f in vr.fields { fields.push(f.clone()) }
+            }
+            for f in fields {
+                let target_ty = if bridge_core.find_value(d, f.ty) is .Some(ov) && ov.kind is .Option && !ov.args.is_empty() {
+                    ov.args[0].clone()
+                } else {
+                    f.ty.clone()
+                }
+                if out.contains(target_ty) { continue }
+                if bridge_core.find_value(d, target_ty) is .Some(tv) && (tv.kind is .Record || tv.kind is .Enum) {
+                    let seg = bridge_core.last_segment(tv.origin)
+                    if f.name == "cause" || f.name == "causes" || seg == "Error" || seg.ends_with("Error") {
+                        out.push(tv.origin.clone())
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn go_predeclared_names() -> Vec<str> {
+    let out = go_hard_keywords()
+    for w in [
+        "bool", "byte", "complex64", "complex128", "error",
+        "float32", "float64", "int", "int8", "int16", "int32", "int64",
+        "rune", "string", "uint", "uint8", "uint16", "uint32", "uint64", "uintptr",
+        "true", "false", "iota", "nil", "any", "comparable",
+        "append", "cap", "clear", "close", "complex", "copy", "delete",
+        "imag", "len", "make", "max", "min", "new", "panic", "print", "println", "real", "recover",
+    ] {
+        out.push(w.clone())
+    }
+    out
+}
+
+priv fn go_reserved_root_names(arrow: bool) -> Vec<str> {
+    let out = go_predeclared_names()
+    for w in [
+        "Change", "Set", "Clear", "Option", "Some", "None", "Result", "Ok", "Err", "Val",
+        "ValidationError", "ValidationIssue", "ArgumentError",
+        "ErrClosed", "ErrBusy", "ErrTooLarge", "ErrWrongLibrary", "ErrReentrant",
+        "CrashedError", "ProtocolError",
+    ] {
+        out.push(w.clone())
+    }
+    if arrow {
+        out.push("ArrowBatch")
+    }
+    out
+}
+
+/// Default concrete Go error struct name for a failure enum variant.
+pub fn go_default_error_variant_struct(group_name: str, variant_name: str, extra: Vec<str>) -> str {
+    let vp = to_go_exported(variant_name, extra)
+    if group_name == "Error" {
+        return "${vp}Error"
+    }
+    if group_name.ends_with("Error") && group_name.len() > 5 {
+        let stem = group_name[..group_name.len() - 5].clone()
+        "${stem}${vp}Error"
+    } else {
+        "${group_name}${vp}Error"
+    }
+}
+
+priv fn go_discover_packages(d: bridge_core.Description, settings: GoSettings) -> Vec<GoPackage> {
+    let ns_list: Vec<str> = [d.package.clone()]
+    for entry in d.entries {
+        if entry.kind is .Callback { continue }
+        if entry.kind is .Client {
+            let ns = go_namespace_of(entry.origin, d.package)
+            if !ns_list.contains(ns) { ns_list.push(ns) }
+            continue
+        }
+        for op in entry.operations {
+            let ons = go_fn_namespace_of(op.origin, d.package)
+            if !ns_list.contains(ons) { ns_list.push(ons) }
+        }
+    }
+    for v in d.values {
+        if v.kind is .Record || v.kind is .Enum {
+            let vns = go_namespace_of(v.origin, d.package)
+            if !ns_list.contains(vns) { ns_list.push(vns) }
+        }
+    }
+    let packages: Vec<GoPackage> = []
+    for ns in ns_list {
+        let dir = go_dir_for_namespace(ns, d.package)
+        let exists = for p in packages { if p.dir == dir { break true } } else { false }
+        if !exists {
+            let pkg_name = go_pkg_name_for_namespace(ns, d.package, settings.package_name)
+            let import_path = if dir.is_empty() { settings.module_path.clone() } else { "${settings.module_path}/$dir" }
+            packages.push(GoPackage {
+                namespace_name: ns.clone(),
+                dir,
+                pkg_name,
+                import_path,
+                imports: [],
+            })
+        }
+    }
+    packages.sort_by { a, b => std.text.cmp(a.dir, b.dir) }
+    packages
+}
+
+priv fn go_plan_fields(
+    settings: GoSettings,
+    owner_origin: str,
+    fields: Vec<bridge_core.Field>,
+    is_failure: bool,
+    reserve_validate: bool,
+    mut names: Map<str, str>,
+    mut checks: Vec<bridge_core.Name>,
+) {
+    let f_scope = "fields:$owner_origin"
+    if is_failure {
+        push_reserved_names(mut checks, f_scope, "go", ["Error", "Unwrap"])
+    }
+    if reserve_validate {
+        push_reserved_names(mut checks, f_scope, "go", ["Validate"])
+    }
+    for f in fields {
+        let f_origin = "$owner_origin.${f.name}"
+        let f_name = bridge_core.lookup_rename(settings.renames, f_origin)
+            ?? to_go_exported(f.name, settings.initialisms)
+        names.insert(f_origin.clone(), f_name.clone())
+        checks.push(bridge_core.Name { origin: f_origin, scope: f_scope.clone(), spelling: f_name })
+    }
+}
+
+priv fn go_plan_client_entry(
+    d: bridge_core.Description,
+    settings: GoSettings,
+    entry: bridge_core.Declaration,
+    mut origin_pkg: Map<str, str>,
+    mut names: Map<str, str>,
+    mut checks: Vec<bridge_core.Name>,
+) {
+    let dir = go_dir_for_namespace(go_namespace_of(entry.origin, d.package), d.package)
+    origin_pkg.insert(entry.origin.clone(), dir.clone())
+    let client_name = bridge_core.lookup_rename(settings.renames, entry.origin)
+        ?? to_go_exported(bridge_core.last_segment(entry.origin), settings.initialisms)
+    names.insert(entry.origin.clone(), client_name.clone())
+    checks.push(bridge_core.Name { origin: entry.origin.clone(), scope: "pkg:$dir", spelling: client_name.clone() })
+
+    let default_open = if client_name == "Client" { "Open" } else { "Open$client_name" }
+    let cf_opt = bridge_core.find_client_facts(d, entry.origin)
+    let open_origin = if cf_opt is .Some(cf) { cf.open.origin.clone() } else { "${entry.origin}.open" }
+    let open_name = bridge_core.lookup_rename(settings.renames, open_origin) ?? default_open
+    names.insert("${entry.origin}#open", open_name.clone())
+    names.insert(open_origin.clone(), open_name.clone())
+    origin_pkg.insert(open_origin.clone(), dir.clone())
+    checks.push(bridge_core.Name { origin: open_origin, scope: "pkg:$dir", spelling: open_name })
+
+    let has_cbs = entry.client is .Some(b) && !b.callbacks.is_empty()
+    if cf_opt is .Some(cf) {
+        let open_scope = "params:${entry.origin}#open"
+        push_reserved_names(mut checks, open_scope, "go", if has_cbs { ["ctx", "callbacks"] } else { ["ctx"] })
+        for p in cf.open.params {
+            let p_origin = "${cf.open.origin}.${p.name}"
+            let p_name = bridge_core.lookup_rename(settings.renames, p_origin)
+                ?? to_go_unexported(p.name, settings.initialisms)
+            names.insert(p_origin.clone(), p_name.clone())
+            checks.push(bridge_core.Name { origin: p_origin, scope: open_scope.clone(), spelling: p_name })
+        }
+    }
+
+    if entry.client is .Some(binding) && !binding.callbacks.is_empty() {
+        let cb_struct = "${client_name}Callbacks"
+        names.insert("${entry.origin}#callbacks", cb_struct.clone())
+        checks.push(bridge_core.Name { origin: "${entry.origin}#callbacks", scope: "pkg:$dir", spelling: cb_struct })
+        let cbf_scope = "fields:${entry.origin}#callbacks"
+        for cb_op in bridge_core.collect_callback_ops(d, binding.callbacks) {
+            let fname = bridge_core.lookup_rename(settings.renames, cb_op.origin)
+                ?? to_go_exported(bridge_core.last_segment(cb_op.origin), settings.initialisms)
+            names.insert("${entry.origin}#cb.${cb_op.origin}", fname.clone())
+            checks.push(bridge_core.Name { origin: "${entry.origin}#cb.${cb_op.origin}", scope: cbf_scope.clone(), spelling: fname })
+        }
+    }
+
+    let method_scope = "methods:${entry.origin}"
+    push_reserved_names(mut checks, method_scope, "go", ["Close"])
+    for op in entry.operations {
+        go_plan_client_op(d, settings, dir, method_scope, op, mut origin_pkg, mut names, mut checks)
+    }
+}
+
+priv fn go_plan_client_op(
+    d: bridge_core.Description,
+    settings: GoSettings,
+    dir: str,
+    method_scope: str,
+    op: bridge_core.Operation,
+    mut origin_pkg: Map<str, str>,
+    mut names: Map<str, str>,
+    mut checks: Vec<bridge_core.Name>,
+) {
+    origin_pkg.insert(op.origin.clone(), dir.clone())
+    let mname = bridge_core.lookup_rename(settings.renames, op.origin)
+        ?? to_go_exported(bridge_core.last_segment(op.origin), settings.initialisms)
+    names.insert(op.origin.clone(), mname.clone())
+    checks.push(bridge_core.Name { origin: op.origin.clone(), scope: method_scope.clone(), spelling: mname.clone() })
+
+    let param_scope = "params:${op.origin}"
+    push_reserved_names(mut checks, param_scope, "go", if !op.callbacks.is_empty() { ["ctx", "opts"] } else { ["ctx"] })
+    if !op.callbacks.is_empty() {
+        let opt_struct = "${mname}Options"
+        names.insert("${op.origin}#options", opt_struct.clone())
+        checks.push(bridge_core.Name { origin: "${op.origin}#options", scope: "pkg:$dir", spelling: opt_struct })
+        let of_scope = "fields:${op.origin}#options"
+        for cb_op in bridge_core.collect_callback_ops(d, op.callbacks) {
+            let base_cb = bridge_core.lookup_rename(settings.renames, cb_op.origin)
+                ?? to_go_exported(bridge_core.last_segment(cb_op.origin), settings.initialisms)
+            let on_name = if base_cb.starts_with("On") { base_cb } else { "On$base_cb" }
+            names.insert("${op.origin}#cb.${cb_op.origin}", on_name.clone())
+            checks.push(bridge_core.Name { origin: "${op.origin}#cb.${cb_op.origin}", scope: of_scope.clone(), spelling: on_name })
+        }
+    }
+    go_plan_param_list(settings, op.origin, bridge_core.visible_params(op), param_scope, mut names, mut checks)
+}
+
+priv fn go_plan_param_list(
+    settings: GoSettings,
+    op_origin: str,
+    params: Vec<bridge_core.Field>,
+    param_scope: str,
+    mut names: Map<str, str>,
+    mut checks: Vec<bridge_core.Name>,
+) {
+    for p in params {
+        let p_origin = "$op_origin.${p.name}"
+        let p_name = bridge_core.lookup_rename(settings.renames, p_origin)
+            ?? to_go_unexported(p.name, settings.initialisms)
+        names.insert(p_origin.clone(), p_name.clone())
+        checks.push(bridge_core.Name { origin: p_origin, scope: param_scope.clone(), spelling: p_name })
+    }
+}
+
+priv fn go_plan_enum_value(
+    settings: GoSettings,
+    v: bridge_core.Value,
+    pkg_scope: str,
+    type_name: str,
+    is_failure: bool,
+    mut names: Map<str, str>,
+    mut error_variants: Map<str, str>,
+    mut plain_constructors: Map<str, str>,
+    mut checks: Vec<bridge_core.Name>,
+) {
+    if bridge_core.is_plain_enum(v) && !is_failure {
+        for vr in v.variants {
+            let vr_origin = "${v.origin}.${vr.name}"
+            let vr_name = bridge_core.lookup_rename(settings.renames, vr_origin)
+                ?? "${type_name}${to_go_exported(vr.name, settings.initialisms)}"
+            names.insert(vr_origin.clone(), vr_name.clone())
+            checks.push(bridge_core.Name { origin: vr_origin, scope: pkg_scope.clone(), spelling: vr_name })
+        }
+        return
+    }
+    for vr in v.variants {
+        let vr_origin = "${v.origin}.${vr.name}"
+        let vr_struct = if is_failure {
+            let es = bridge_core.lookup_rename(settings.renames, vr_origin)
+                ?? go_default_error_variant_struct(type_name, vr.name, settings.initialisms)
+            error_variants.insert(vr_origin.clone(), es.clone())
+            es
+        } else {
+            bridge_core.lookup_rename(settings.renames, vr_origin)
+                ?? "${type_name}${to_go_exported(vr.name, settings.initialisms)}"
+        }
+        names.insert(vr_origin.clone(), vr_struct.clone())
+        checks.push(bridge_core.Name { origin: vr_origin.clone(), scope: pkg_scope.clone(), spelling: vr_struct })
+        if !is_failure && bridge_core.is_plain_value_enum(v) {
+            let ctor = to_go_exported(vr.name, settings.initialisms)
+            plain_constructors.insert(vr_origin.clone(), ctor.clone())
+            checks.push(bridge_core.Name { origin: "$vr_origin#ctor", scope: pkg_scope.clone(), spelling: ctor })
+        }
+        go_plan_fields(settings, vr_origin, vr.fields, is_failure, false, mut names, mut checks)
+    }
+}
+
+priv fn go_collect_ref_origins(d: bridge_core.Description, ty: str, mut out: Vec<str>) {
+    let .Some(v) = bridge_core.find_value(d, ty) else { return }
+    match v.kind {
+        .Record | .Enum => {
+            if !out.contains(v.origin) { out.push(v.origin.clone()) }
+        }
+        .List | .Option | .Patch => {
+            if !v.args.is_empty() { go_collect_ref_origins(d, v.args[0], mut out) }
+        }
+        .Map | .Result => {
+            for a in v.args { go_collect_ref_origins(d, a, mut out) }
+        }
+        .Bytes | .Timestamp | .Duration | .ArrowBatch => {}
+    }
+}
+
+priv fn go_collect_op_refs(d: bridge_core.Description, op: bridge_core.Operation, mut refs: Vec<str>) {
+    for p in op.params { go_collect_ref_origins(d, p.ty, mut refs) }
+    go_collect_ref_origins(d, op.result, mut refs)
+    match op.delivery {
+        .Single => {}
+        .Page { item, .. } | .Stream { item, .. } => go_collect_ref_origins(d, item, mut refs)
+    }
+    for f in op.failures {
+        if !refs.contains(f) { refs.push(f.clone()) }
+    }
+    for cb_op in bridge_core.collect_callback_ops(d, op.callbacks) {
+        go_collect_op_refs(d, cb_op, mut refs)
+    }
+}
+
+priv fn go_collect_client_refs(d: bridge_core.Description, entry: bridge_core.Declaration, mut refs: Vec<str>) {
+    if bridge_core.find_client_facts(d, entry.origin) is .Some(cf) {
+        go_collect_op_refs(d, cf.open, mut refs)
+        if cf.close is .Some(cl) {
+            for f in cl.failures { if !refs.contains(f) { refs.push(f.clone()) } }
+        }
+    }
+    if entry.client is .Some(b) {
+        for cb_op in bridge_core.collect_callback_ops(d, b.callbacks) {
+            go_collect_op_refs(d, cb_op, mut refs)
+        }
+    }
+}
+
+priv fn go_collect_pkg_refs(d: bridge_core.Description, pkg_dir: str, origin_pkg: Map<str, str>) -> Vec<str> {
+    let refs: Vec<str> = []
+    for entry in d.entries {
+        if entry.kind is .Client && (origin_pkg.lookup(entry.origin) ?? "") == pkg_dir {
+            go_collect_client_refs(d, entry, mut refs)
+        }
+        for op in entry.operations {
+            if (origin_pkg.lookup(op.origin) ?? "") == pkg_dir {
+                go_collect_op_refs(d, op, mut refs)
+            }
+        }
+    }
+    for v in d.values {
+        if !(v.kind is .Record || v.kind is .Enum) { continue }
+        if (origin_pkg.lookup(v.origin) ?? "") != pkg_dir { continue }
+        for f in v.fields { go_collect_ref_origins(d, f.ty, mut refs) }
+        for vr in v.variants {
+            for f in vr.fields { go_collect_ref_origins(d, f.ty, mut refs) }
+        }
+    }
+    refs
+}
+
+priv fn go_compute_pkg_imports(d: bridge_core.Description, settings: GoSettings,
+        origin_pkg: Map<str, str>, mut packages: Vec<GoPackage>) {
+    for pkg in mut packages {
+        let refs = go_collect_pkg_refs(d, pkg.dir, origin_pkg)
+        let deps: Vec<str> = []
+        for r in refs {
+            let r_dir = origin_pkg.lookup(r) ?? ""
+            if r_dir != pkg.dir {
+                let r_imp = if r_dir.is_empty() { settings.module_path.clone() } else { "${settings.module_path}/$r_dir" }
+                if !deps.contains(r_imp) { deps.push(r_imp) }
+            }
+        }
+        deps.sort()
+        pkg.imports = deps
+    }
+}
+
+priv fn go_find_pkg_by_import(packages: Vec<GoPackage>, imp: str) -> Option<GoPackage> {
+    for p in packages {
+        if p.import_path == imp { return .Some(p.clone()) }
+    }
+    .None
+}
+
+priv fn go_dfs_cycle(packages: Vec<GoPackage>, cur: str, mut state: Map<str, u8>,
+        mut stack: Vec<str>) fails { bridge_core.Problem } {
+    state.insert(cur.clone(), 1)
+    stack.push(cur.clone())
+    if go_find_pkg_by_import(packages, cur) is .Some(pkg) {
+        for dep in pkg.imports {
+            let dst = state.lookup(dep) ?? 0
+            if dst == 1 {
+                let cycle: Vec<str> = []
+                let started = false
+                for item in stack {
+                    if item == dep { started = true }
+                    if started { cycle.push(item.clone()) }
+                }
+                cycle.push(dep.clone())
+                let chain = std.text.join(cycle, " -> ")
+                fail langs_error(LangIssue {
+                    code: "go_import_cycle",
+                    location: dep.clone(),
+                    message: "Go package import cycle detected: $chain.",
+                    fix: "Move shared types into a common Blood namespace with no back-reference, or exclude one cyclic entry point.",
+                })
+            } else if dst == 0 {
+                go_dfs_cycle(packages, dep, mut state, mut stack)?
+            }
+        }
+    }
+    if !stack.is_empty() {
+        stack = stack.slice(0, stack.len() - 1)
+    }
+    state.insert(cur.clone(), 2)
+}
+
+priv fn go_detect_import_cycles(packages: Vec<GoPackage>) fails { bridge_core.Problem } {
+    let state: Map<str, u8> = Map.new()
+    for pkg in packages { state.insert(pkg.import_path.clone(), 0) }
+    let stack: Vec<str> = []
+    for pkg in packages {
+        if (state.lookup(pkg.import_path) ?? 0) == 0 {
+            go_dfs_cycle(packages, pkg.import_path, mut state, mut stack)?
+        }
+    }
+}
+
+/// Build and validate the complete multi-package Go naming plan and import graph.
+pub fn go_plan_names(d: bridge_core.Description, settings: GoSettings) -> GoNaming fails { bridge_core.Problem } {
+    let failure_types = go_collect_failure_types(d)
+    let shape_models = bridge_core.collect_shape_models(d)
+    let packages = go_discover_packages(d, settings)
+    let origin_pkg: Map<str, str> = Map.new()
+    let names: Map<str, str> = Map.new()
+    let error_variants: Map<str, str> = Map.new()
+    let plain_constructors: Map<str, str> = Map.new()
+    let checks: Vec<bridge_core.Name> = []
+
+    for path in [
+        "go.mod", "README.md",
+        "internal/bridgeabi/abi.go", "internal/bridgeabi/callback_export.go",
+        "internal/bridgeabi/runtime.go", "internal/bridgeabi/types.go",
+        "internal/bridgeabi/wire.go",
+    ] {
+        checks.push(bridge_core.Name { origin: "sdk.$path", scope: "path", spelling: path.clone(), reserved: true, path: true })
+    }
+    for pkg in packages {
+        let file_path = if pkg.dir.is_empty() { "${pkg.pkg_name}.go" } else { "${pkg.dir}/${pkg.pkg_name}.go" }
+        checks.push(bridge_core.Name { origin: "package.${pkg.namespace_name}", scope: "path", spelling: file_path, path: true })
+        let reserved = if pkg.dir.is_empty() { go_reserved_root_names(settings.arrow) } else { go_predeclared_names() }
+        push_reserved_names(mut checks, "pkg:${pkg.dir}", "go", reserved)
+    }
+
+    for entry in d.entries {
+        if entry.kind is .Client {
+            go_plan_client_entry(d, settings, entry, mut origin_pkg, mut names, mut checks)
+            continue
+        }
+        if entry.kind is .Callback { continue }
+        for op in entry.operations {
+            let dir = go_dir_for_namespace(go_fn_namespace_of(op.origin, d.package), d.package)
+            origin_pkg.insert(op.origin.clone(), dir.clone())
+            let fn_name = bridge_core.lookup_rename(settings.renames, op.origin)
+                ?? to_go_exported(bridge_core.default_fn_stem(op.origin), settings.initialisms)
+            names.insert(op.origin.clone(), fn_name.clone())
+            checks.push(bridge_core.Name { origin: op.origin.clone(), scope: "pkg:$dir", spelling: fn_name })
+            let param_scope = "params:${op.origin}"
+            if op.uses_tasks { push_reserved_names(mut checks, param_scope, "go", ["ctx"]) }
+            go_plan_param_list(settings, op.origin, op.params, param_scope, mut names, mut checks)
+        }
+    }
+
+    for v in d.values {
+        if !(v.kind is .Record || v.kind is .Enum) { continue }
+        let dir = go_dir_for_namespace(go_namespace_of(v.origin, d.package), d.package)
+        origin_pkg.insert(v.origin.clone(), dir.clone())
+        let is_failure = failure_types.contains(v.origin)
+        let pkg_scope = "pkg:$dir"
+        let default_type = if is_failure && dir.is_empty() && bridge_core.last_segment(v.origin) == "Error" {
+            bridge_core.default_failure_type_name(v.origin)
+        } else {
+            to_go_exported(bridge_core.last_segment(v.origin), settings.initialisms)
+        }
+        let type_name = bridge_core.lookup_rename(settings.renames, v.origin) ?? default_type
+        names.insert(v.origin.clone(), type_name.clone())
+        checks.push(bridge_core.Name { origin: v.origin.clone(), scope: pkg_scope.clone(), spelling: type_name.clone() })
+        if v.kind is .Record {
+            let reserve_val = settings.models == "validate" && !is_failure
+            go_plan_fields(settings, v.origin, v.fields, is_failure, reserve_val, mut names, mut checks)
+        } else {
+            go_plan_enum_value(settings, v, pkg_scope, type_name, is_failure,
+                mut names, mut error_variants, mut plain_constructors, mut checks)
+        }
+    }
+
+    bridge_core.validate_names(checks)?
+    go_compute_pkg_imports(d, settings, origin_pkg, mut packages)
+    go_detect_import_cycles(packages)?
+
+    GoNaming {
+        packages,
+        origin_pkg,
+        names,
+        error_variants,
+        plain_constructors,
+        failure_types,
+        shape_models,
+    }
+}
+
+pub fn go_host_name(plan: GoNaming, origin: str) -> str {
+    plan.names.lookup(origin) ?? bridge_core.last_segment(origin)
+}
+
+pub fn go_pkg_dir(plan: GoNaming, origin: str) -> str {
+    plan.origin_pkg.lookup(origin) ?? ""
+}
+
+pub fn go_pkg_name_for_dir(plan: GoNaming, dir: str) -> str {
+    for p in plan.packages {
+        if p.dir == dir { return p.pkg_name.clone() }
+    }
+    ""
+}
+
+pub fn go_qualified_type(plan: GoNaming, current_dir: str, origin: str) -> str {
+    let name = go_host_name(plan, origin)
+    let dir = go_pkg_dir(plan, origin)
+    if dir == current_dir {
+        name
+    } else {
+        "${go_pkg_name_for_dir(plan, dir)}.$name"
+    }
+}

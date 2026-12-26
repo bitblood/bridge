@@ -1,0 +1,404 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Unit tests for Node.js per-function local-name allocation & argument hygiene
+// ---------------------------------------------------------------------------
+
+test "Node generated functions reserve parameters and allocate fresh locals per function" {
+    let d = bridge_core.Description {
+        versions: node_pack_test_versions([]),
+        package: "geom",
+        version: "0.1.0",
+        entries: [
+            bridge_core.Declaration {
+                origin: "geom.first",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "geom.first",
+                    params: [
+                        bridge_core.Field { name: "a", ty: "i32" },
+                        bridge_core.Field { name: "b", ty: "i32" },
+                        bridge_core.Field { name: "c", ty: "i32" },
+                    ],
+                    result: "i32",
+                    dispatch: 1,
+                }],
+            },
+            bridge_core.Declaration {
+                origin: "geom.second",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "geom.second",
+                    params: [
+                        bridge_core.Field { name: "a", ty: "i32" },
+                        bridge_core.Field { name: "b", ty: "i32" },
+                        bridge_core.Field { name: "c", ty: "i32" },
+                    ],
+                    result: "i32",
+                    dispatch: 2,
+                }],
+            },
+        ],
+    }
+
+    let cfg = bridge_build.TargetConfig {
+        target: .Node,
+        common: bridge_core.CommonSettings {
+            package_name: "geom",
+            renames: [
+                bridge_core.Rename { origin: "geom.first.a", name: "_bw" },
+                bridge_core.Rename { origin: "geom.first.b", name: "_bPayload" },
+                bridge_core.Rename { origin: "geom.first.c", name: "_bReply" },
+                bridge_core.Rename { origin: "geom.second.a", name: "_bw" },
+                bridge_core.Rename { origin: "geom.second.b", name: "_bPayload" },
+                bridge_core.Rename { origin: "geom.second.c", name: "_bReply" },
+            ],
+        },
+    }
+    let settings = node_configure(d, cfg) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    let plan = node_plan_names(d, settings) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    let js = ""
+    let needs = bridge_core.derive_runtime_needs(d, settings.arrow)
+    node_emit_js_operations_with_needs(mut js, d, plan, settings, needs)
+
+    // Public parameter spellings are preserved on both functions.
+    assert js.contains("export async function first(_bw, _bPayload, _bReply, options = undefined)")
+    assert js.contains("export async function second(_bw, _bPayload, _bReply, options = undefined)")
+
+    // Colliding local temporaries are renamed to fresh suffixes instead of shadowing parameters.
+    assert !js.contains("  const _bw = new _WireOut();")
+    assert !js.contains("  const _bPayload = ")
+    assert !js.contains("  const _bReply = await ")
+    assert js.contains("  const _bw_1 = new _WireOut();")
+    assert js.contains("  _bw_1.writeInt(_bw, -2147483648, 2147483647, 4, true, 1);")
+    assert js.contains("  _bw_1.writeInt(_bPayload, -2147483648, 2147483647, 4, true, 1);")
+    assert js.contains("  _bw_1.writeInt(_bReply, -2147483648, 2147483647, 4, true, 1);")
+    assert js.contains("  const _bPayload_1 = _bw_1.finish();")
+    assert js.contains("  const _bReply_1 = await _invokeAsyncDirect(1, _bPayload_1, _bSignal);")
+
+    // Second function gets its own fresh scope (reusing _bw_1, _bPayload_1, _bReply_1).
+    assert js.contains("  const _bReply_1 = await _invokeAsyncDirect(2, _bPayload_1, _bSignal);")
+}
+
+test "Node scalar-only SDK omits client, stream, page, and callback runtime helpers" {
+    provide { std.sys.Host } {
+        run_node_scalar_trim_render_test()
+    }
+}
+
+priv fn run_node_scalar_trim_render_test()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let d = bridge_core.Description {
+        versions: node_pack_test_versions([]),
+        package: "scalar_only",
+        version: "0.1.0",
+        entries: [
+            bridge_core.Declaration {
+                origin: "scalar_only.add",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "scalar_only.add",
+                    params: [
+                        bridge_core.Field { name: "a", ty: "i64" },
+                        bridge_core.Field { name: "b", ty: "i64" },
+                    ],
+                    result: "i64",
+                    dispatch: 1,
+                }],
+            },
+        ],
+    }
+    let cfg = bridge_build.TargetConfig {
+        target: .Node,
+        common: bridge_core.CommonSettings { package_name: "scalar-only" },
+    }
+    let rendered = node_render(d, cfg, node_pack_test_abi(false)) catch { _ => { assert false; return } }
+    let js = node_pack_test_find_file(rendered, "dist/index.js")
+    assert !js.is_empty()
+
+    // Client, stream, page, callback, and native-time helpers must be omitted.
+    assert !js.contains("_clientFinalizer")
+    assert !js.contains("_streamFinalizer")
+    assert !js.contains("FinalizationRegistry")
+    assert !js.contains("_closeClientNative")
+    assert !js.contains("_clientSecret")
+    assert !js.contains("_makeCallbackBridge")
+    assert !js.contains("_cbContext")
+    assert !js.contains("AsyncLocalStorage")
+    assert !js.contains("node:async_hooks")
+    assert !js.contains("_activeCallbacks")
+    assert !js.contains("_hostErrors")
+    assert !js.contains("_restoreHostError")
+    assert !js.contains("_createPageIterable")
+    assert !js.contains("_createStreamIterator")
+    assert !js.contains("_concatBytes")
+    assert !js.contains("_encodeCursorU64")
+    assert !js.contains("_encodeLimitU32")
+    assert !js.contains("_invokeAdmitted")
+    assert !js.contains("_floorDivNsToMs")
+    assert !js.contains("writeTimestampNative")
+    assert !js.contains("readTimestampNative")
+
+    // Shared async dispatch & cancellation must remain intact.
+    assert js.contains("const _pendingAsync = new Map();")
+    assert js.contains("function _dispatchAsyncDone(")
+    assert js.contains("function _invokeAsync(")
+    assert js.contains("function _invokeAsyncDirect(")
+    assert js.contains("addon.cancelCall(callId)")
+    assert js.contains("_makeAbortError()")
+
+    let check_res = try node_esm_syntax_check(rendered, "scalar-only")
+    assert check_res is .Ok(_)
+}
+
+priv const NODE_SCALAR_E2E_SOURCE: str = r#"
+namespace scalar_e2e
+
+pub struct NegativeInput {
+    pub value: i64
+}
+
+pub fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+pub fn echo(text: str) -> str {
+    text.clone()
+}
+
+pub fn check_positive(x: i64) -> i64 fails { NegativeInput } {
+    if x < 0 {
+        fail NegativeInput { value: x }
+    }
+    x
+}
+
+pub fn slow_add(a: i64, b: i64) -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 })
+    a + b
+}
+"#
+
+priv const NODE_SCALAR_E2E_TOML: str = r#"
+exports = ["scalar_e2e.*"]
+
+[targets.node]
+package = "scalar-e2e"
+models = "native"
+errors = "throw"
+formatter = "none"
+"#
+
+priv const NODE_SCALAR_E2E_SCRIPT: str = r#"
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import {
+  add,
+  addSync,
+  echo,
+  checkPositive,
+  slowAdd,
+  NegativeInput,
+  TooLargeError,
+} from "./dist/index.js";
+
+const src = readFileSync(new URL("./dist/index.js", import.meta.url), "utf8");
+for (const forbidden of [
+  "_clientFinalizer",
+  "_streamFinalizer",
+  "FinalizationRegistry",
+  "AsyncLocalStorage",
+  "_makeCallbackBridge",
+  "_createPageIterable",
+  "_createStreamIterator",
+]) {
+  assert.ok(!src.includes(forbidden), `unexpected symbol in scalar dist/index.js: ${forbidden}`);
+}
+
+// 1. Plain Promise call + sync companion + { signal: null } safety.
+assert.equal(await add(20n, 22n), 42n);
+assert.equal(await add(20n, 22n, { signal: null }), 42n);
+assert.equal(addSync(20n, 22n), 42n);
+assert.equal(await echo("hello"), "hello");
+
+// 2. Pre-aborted AbortSignal rejects with AbortError.
+{
+  const ac = new AbortController();
+  ac.abort();
+  await assert.rejects(
+    () => add(1n, 2n, { signal: ac.signal }),
+    (err) => err && err.name === "AbortError"
+  );
+}
+
+// 3. In-flight AbortSignal cancels and rejects with AbortError.
+{
+  const ac = new AbortController();
+  const p = slowAdd(10n, 32n, { signal: ac.signal });
+  ac.abort();
+  await assert.rejects(
+    () => p,
+    (err) => err && err.name === "AbortError"
+  );
+}
+
+// 4. Typed declared failure.
+await assert.rejects(
+  () => checkPositive(-7n),
+  (err) => err instanceof NegativeInput && err.value === -7n
+);
+
+// 5. Overflow rejects with TooLargeError.
+await assert.rejects(
+  () => echo("x".repeat(17 * 1024 * 1024)),
+  (err) => err instanceof TooLargeError
+);
+
+console.log("NODE_SCALAR_E2E_OK");
+"#
+
+test "Node scalar-only SDK executes Promise call, aborted request, typed error, and overflow" {
+    provide { std.sys.Host } {
+        run_node_scalar_e2e_test()
+    }
+}
+
+priv fn run_node_scalar_e2e_test()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-node-scalar-e2e-") catch { _ => { assert false; return } }
+    defer tmp.close_quiet()
+    let root = tmp.path()
+
+    let pkg_blood = "Package {\n    name: \"scalar_e2e\"\n    caps: [.Clock]\n}\n"
+    std.sys.write_text(std.path.join(root, "package.blood"), pkg_blood) catch { _ => { assert false; return } }
+    std.sys.write_text(std.path.join(root, "scalar_e2e.blood"), NODE_SCALAR_E2E_SOURCE) catch { _ => { assert false; return } }
+    std.sys.write_text(std.path.join(root, "bridge.toml"), NODE_SCALAR_E2E_TOML) catch { _ => { assert false; return } }
+
+    let req = bridge_build.CliRequest { action: .Generate, project_dir: root.clone() }
+    let project = bridge_build.open_project(req) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    defer project.close()
+
+    let info = target_info(.Node)
+    let config = project.config().target_config(.Node)
+    let full = project.description()
+    let sel = validate_target(.Node, full, config) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    let selected = bridge_core.select(full, sel) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    let built = bridge_build.build_library(project, selected, info.library_kind) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    let gen = pack_target(.Node, project, full, config, built) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    let out_dir = std.path.join(root, "bridge-out/node")
+    let published = bridge_build.publish_output(out_dir, move gen) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+
+    let script_path = std.path.join(published.root, "verify.mjs")
+    std.sys.write_text(script_path, NODE_SCALAR_E2E_SCRIPT) catch { _ => { assert false; return } }
+    let out = bridge_build.run_tool("node", [script_path], published.root, []) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    let ok = out.status is .Code { code } && code == 0
+    if !ok {
+        dbg(std.text.from_utf8_lossy(out.stdout))
+        dbg(std.text.from_utf8_lossy(out.stderr))
+    }
+    assert ok
+    assert std.text.from_utf8_lossy(out.stdout).contains("NODE_SCALAR_E2E_OK")
+}
+
+test "Node async runtime handles null signal, sync-throw cleanup, checked typedarray, lone-surrogate OOM, and native Duration ms sample" {
+    let d = bridge_core.Description {
+        versions: node_pack_test_versions([]),
+        package: "review_fixes",
+        version: "0.1.0",
+        entries: [
+            bridge_core.Declaration {
+                origin: "review_fixes.wait_for",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "review_fixes.wait_for",
+                    params: [bridge_core.Field { name: "delay", ty: "std.time.Duration" }],
+                    result: "str",
+                    dispatch: 1,
+                }],
+            },
+            bridge_core.Declaration {
+                origin: "review_fixes.Worker",
+                kind: .Client,
+                client: .Some(bridge_core.Binding {
+                    open: "review_fixes.open_worker",
+                    layer: "review_fixes.WorkerLayer",
+                    close: "",
+                    callbacks: [],
+                }),
+                operations: [
+                    bridge_core.Operation {
+                        origin: "review_fixes.Worker.events",
+                        params: [],
+                        result: "str",
+                        delivery: .Stream { sink: "review_fixes.Sink", item: "str", stop: "", demand: 16 },
+                        dispatch: 3,
+                    },
+                ],
+            },
+        ],
+        clients: [bridge_core.ClientFacts {
+            origin: "review_fixes.Worker",
+            layer: "review_fixes.WorkerLayer",
+            state: "review_fixes.WorkerState",
+            by_view: false,
+            shareable: true,
+            needs_cleanup: true,
+            open: bridge_core.Operation {
+                origin: "review_fixes.open_worker",
+                params: [],
+                result: "()",
+                dispatch: 2,
+            },
+            close: .None,
+        }],
+        values: [
+            bridge_core.Value { origin: "std.time.Duration", kind: .Duration },
+        ],
+    }
+
+    let abi = node_pack_test_abi(false)
+    let native_cfg = bridge_build.TargetConfig {
+        target: .Node,
+        common: bridge_core.CommonSettings { package_name: "review-fixes", types: .Native },
+    }
+    let rendered = node_render(d, native_cfg, abi) catch { _ => { assert false; return } }
+    let js = node_pack_test_find_file(rendered, "dist/index.js")
+    assert !js.contains("_bSignal !== undefined")
+    assert !js.contains("if (signal !== undefined)")
+    assert js.contains("if (_bSignal != null && _bSignal.aborted)")
+    assert js.contains("if (signal != null)")
+    assert js.contains("submitted = addon.admitCall(")
+    assert js.contains("st = addon.dispatchAsync(")
+    assert js.contains("addon.closeClient(handle, explicitCbId, keepAlive, reqId);")
+    assert js.contains("addon.streamDemand(streamHandle, depth, reqId);")
+    assert js.contains("} catch (err) {\n      _pendingAsync.delete(reqId);")
+    assert js.contains("} catch (err) {\n            _pendingAsync.delete(reqId);\n            reject(err);")
+
+    // Native Duration sample divides nanoseconds by 1_000_000 (1.5s -> 1500ms); exact preserves bigint ns.
+    let native_settings = node_configure(d, native_cfg) catch { _ => { assert false; return } }
+    let native_plan = node_plan_names(d, native_settings) catch { _ => { assert false; return } }
+    match node_render_sample_value(d, native_plan, native_settings, .Duration { nanos: 1_500_000_000 }) {
+        .Value { code } => assert code == "1500"
+        .Omit { .. } => { assert false }
+    }
+    let exact_cfg = bridge_build.TargetConfig {
+        target: .Node,
+        common: bridge_core.CommonSettings { package_name: "review-fixes", types: .Exact },
+    }
+    let exact_settings = node_configure(d, exact_cfg) catch { _ => { assert false; return } }
+    let exact_plan = node_plan_names(d, exact_settings) catch { _ => { assert false; return } }
+    match node_render_sample_value(d, exact_plan, exact_settings, .Duration { nanos: 1_500_000_000 }) {
+        .Value { code } => assert code == "1500000000n"
+        .Omit { .. } => { assert false }
+    }
+
+    // N-API C11 addon checks napi_create_typedarray and propagates -2 OOM from js_string_has_lone_surrogate.
+    let c_src = node_render_addon_c(abi, false)
+    assert c_src.contains("static int js_string_has_lone_surrogate(")
+    assert c_src.contains("if (!heap_u16) return -2;")
+    assert c_src.contains("int ls = js_string_has_lone_surrogate(env, val);\n        if (ls == -2) return -2;")
+    assert c_src.contains("napi_value argv[5] = {NULL, NULL, NULL, NULL, NULL};")
+    assert c_src.contains("napi_value argv[7] = {NULL, NULL, NULL, NULL, NULL, NULL, NULL};")
+    assert c_src.contains("if (napi_create_typedarray(env, napi_uint8_array, n, ab, 0, &ta) != napi_ok)")
+    assert c_src.contains("if (napi_create_typedarray(env, napi_uint8_array, rep_len, ab, 0, &out_bytes) != napi_ok)")
+}

@@ -1,0 +1,597 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Python SDK orchestrator, pyproject/README generation, formatting &
+// deterministic PEP 427 platform wheel (.whl) writer
+// ---------------------------------------------------------------------------
+
+priv enum PySample {
+    Value { code: str }
+    Omit { reason: str }
+}
+
+priv fn py_render_sample_fields(plan: PyNaming, settings: PySettings,
+        fields: Vec<bridge_core.SampleField>, mut uses_dt: bool) -> Vec<str> {
+    let args: Vec<str> = []
+    for f in fields {
+        let f_name = py_host_name(plan, f.origin)
+        let f_code = py_render_sample_value(plan, settings, f.value, mut uses_dt)
+        args.push("$f_name=$f_code")
+    }
+    args
+}
+
+priv fn py_render_sample_value(plan: PyNaming, settings: PySettings,
+        val: bridge_core.SampleValue, mut uses_dt: bool) -> str {
+    let m = settings.module_name
+    match val {
+        .Unit => "None"
+        .Bool { value } => if value { "True" } else { "False" }
+        .Int { value, .. } => "$value"
+        .Float { value, .. } => "$value"
+        .Str { value } => std.json.encode(value)
+        .Bytes { values } => {
+            let parts: Vec<str> = ["$b" for b in values]
+            "bytes([${std.text.join(parts, ", ")}])"
+        }
+        .Timestamp { epoch_nanos } => if settings.types == "exact" {
+            "$epoch_nanos"
+        } else {
+            uses_dt = true
+            "datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)"
+        }
+        .Duration { nanos } => if settings.types == "exact" {
+            "$nanos"
+        } else {
+            uses_dt = true
+            "datetime.timedelta(0)"
+        }
+        .EmptyList { .. } => "[]"
+        .EmptyMap { .. } => "{}"
+        .OptionNone { .. } => "None"
+        .PatchUnset { .. } => "$m.UNSET"
+        .ResultOk { value, .. } => "$m.Ok(${py_render_sample_value(plan, settings, value, mut uses_dt)})"
+        .Record { origin, fields } => {
+            let cls = py_host_type(plan, origin)
+            let args = py_render_sample_fields(plan, settings, fields, mut uses_dt)
+            "$m.$cls(${std.text.join(args, ", ")})"
+        }
+        .PlainEnum { origin, variant } => {
+            let cls = py_host_type(plan, origin)
+            let vr_name = py_host_name(plan, "$origin.$variant")
+            "$m.$cls.$vr_name"
+        }
+        .PlainValueEnum { value, .. } => py_render_sample_value(plan, settings, value, mut uses_dt)
+        .TaggedEnum { origin, variant, fields } => {
+            let cls = py_host_type(plan, origin)
+            let vr_origin = "$origin.$variant"
+            let vr_cls = if plan.failure_types.contains(origin) {
+                plan.error_variants.lookup(vr_origin) ?? cls
+            } else {
+                plan.data_variants.lookup(vr_origin) ?? cls
+            }
+            let args = py_render_sample_fields(plan, settings, fields, mut uses_dt)
+            "$m.$vr_cls(${std.text.join(args, ", ")})"
+        }
+    }
+}
+
+priv fn py_example_for_op(d: bridge_core.Description, plan: PyNaming,
+        settings: PySettings, op: bridge_core.Operation) -> PySample {
+    let call = match bridge_core.build_sample_call(d, op) {
+        .Call { call } => call
+        .Omit { reason } => return .Omit { reason }
+    }
+    let fn_name = py_host_name(plan, op.origin)
+    let args: Vec<str> = []
+    let uses_dt = false
+    for arg in call.args {
+        if !arg.required { continue }
+        if arg.value is .Some(v) {
+            args.push(py_render_sample_value(plan, settings, v, mut uses_dt))
+        }
+    }
+    let prefix = if uses_dt {
+        "import datetime\nimport ${settings.module_name}\n"
+    } else {
+        "import ${settings.module_name}\n"
+    }
+    .Value { code: "${prefix}out = ${settings.module_name}.$fn_name(${std.text.join(args, ", ")})" }
+}
+
+priv fn py_render_pyproject(settings: PySettings) -> str {
+    let out = "[project]\n"
+    out.push("name = ${std.json.encode(settings.package_name)}\n")
+    out.push("version = ${std.json.encode(settings.version)}\n")
+    out.push("requires-python = \">=3.11,<3.16\"\n")
+    if settings.models == "pydantic" {
+        out.push("dependencies = [\"pydantic>=2.0,<3.0\"]\n")
+    } else {
+        out.push("dependencies = []\n")
+    }
+    out
+}
+
+priv fn py_render_readme(d: bridge_core.Description, plan: PyNaming, settings: PySettings,
+        needs: bridge_core.RuntimeNeeds, examples: Vec<bridge_core.Example>,
+        omitted_reasons: Vec<str>, val_plan: bridge_core.ValidationPlan) -> str {
+    let install_cmd = if settings.models == "pydantic" {
+        "python3 -m pip install ./bridge-out/python/*.whl"
+    } else {
+        "python3 -m pip install --no-index --no-deps ./bridge-out/python/*.whl"
+    }
+    let sections: Vec<ReadmeSection> = []
+    if examples.is_empty() && !omitted_reasons.is_empty() {
+        sections.push(ReadmeSection {
+            heading: "Usage",
+            body: "Usage example omitted: ${omitted_reasons[0]}.",
+        })
+    }
+    if !plan.failure_types.is_empty() {
+        sections.push(ReadmeSection {
+            heading: "Error Handling",
+            body: "Declared failures raise typed exception classes with catchable group base classes, `Any*Error` unions for exhaustive matching, redacted `str`/`repr`, and full `pickle` support.",
+        })
+    }
+    let val_md = bridge_core.format_validation_markdown(val_plan)
+    if !val_md.is_empty() {
+        sections.push(ReadmeSection {
+            heading: "Validation",
+            body: val_md,
+        })
+    }
+    if needs.has_arrow {
+        sections.push(ReadmeSection {
+            heading: "Zero-Copy Arrow Interop",
+            body: "`ArrowBatch` implements the Arrow PyCapsule Interface (`__arrow_c_array__`), so PyArrow, Polars, DuckDB, and pandas can consume batches directly without copying.",
+        })
+    }
+    if settings.types == "native" {
+        sections.push(ReadmeSection {
+            heading: "Time Precision",
+            body: "In `types = \"native\"` mode, `Timestamp` maps to timezone-aware UTC `datetime.datetime` and `Duration` maps to `datetime.timedelta` (floor-divided from nanoseconds to microseconds). Naive datetimes are rejected. Use `types = \"exact\"` for signed 64-bit `int` nanoseconds.",
+        })
+    }
+    build_readme_shell(ReadmeSpec {
+        title: settings.package_name.clone(),
+        subtitle: "Generated Python SDK for Blood package `${d.package}` (version `${settings.version}`).",
+        install_note: "Install the generated wheel offline in Python 3.11–3.15 (including free-threaded builds) without Blood:",
+        install_cmd,
+        usage_lang: "python",
+        usage_code: if examples.is_empty() { "" } else { examples[0].code.clone() },
+        sections,
+        capabilities: d.capabilities.clone(),
+        deferred: val_plan.deferred.clone(),
+    })
+}
+
+priv fn py_collect_metadata(desc: bridge_core.Description, plan: PyNaming, settings: PySettings,
+        needs: bridge_core.RuntimeNeeds, mut signatures: Vec<bridge_core.Signature>,
+        mut examples: Vec<bridge_core.Example>, mut omitted_reasons: Vec<str>, mut imports: Vec<str>) {
+    for entry in desc.entries {
+        if entry.kind is .Client {
+            let sync_cls = py_host_type(plan, entry.origin)
+            let async_cls = py_async_client_name(plan, entry.origin)
+            imports.push(sync_cls.clone())
+            imports.push(async_cls.clone())
+            signatures.push(bridge_core.Signature {
+                origin: entry.origin.clone(), name: sync_cls.clone(),
+                signature: "class $sync_cls", docs: doc_of(desc, entry.origin, entry.doc),
+            })
+            signatures.push(bridge_core.Signature {
+                origin: "${entry.origin}#async", name: async_cls.clone(),
+                signature: "class $async_cls", docs: doc_of(desc, entry.origin, entry.doc),
+            })
+            for op in entry.operations {
+                let m_name = py_host_name(plan, op.origin)
+                signatures.push(bridge_core.Signature {
+                    origin: op.origin.clone(), name: "$sync_cls.$m_name",
+                    signature: py_method_signature_text(desc, plan, settings, op, false),
+                    docs: doc_of(desc, op.origin, op.doc),
+                })
+                signatures.push(bridge_core.Signature {
+                    origin: "${op.origin}#async", name: "$async_cls.$m_name",
+                    signature: py_method_signature_text(desc, plan, settings, op, true),
+                    docs: doc_of(desc, op.origin, op.doc),
+                })
+                if op.delivery is .Stream { .. } {
+                    examples.push(bridge_core.Example {
+                        origin: op.origin.clone(),
+                        code: "with c.$m_name(...) as it:\n    for item in it:\n        break  # context exit calls it.close()",
+                    })
+                }
+            }
+            examples.push(bridge_core.Example {
+                origin: entry.origin.clone(),
+                code: "with ${settings.module_name}.$sync_cls(...) as c:\n    pass",
+            })
+            continue
+        }
+        if entry.kind is .Callback { continue }
+        let is_quick = entry.kind is .Quick
+        for op in entry.operations {
+            let host_name = py_host_name(plan, op.origin)
+            imports.push(host_name.clone())
+            signatures.push(bridge_core.Signature {
+                origin: op.origin.clone(), name: host_name.clone(),
+                signature: py_op_signature_text(desc, plan, settings, op, false),
+                docs: doc_of(desc, op.origin, op.doc),
+            })
+            if !is_quick {
+                let async_name = "${host_name}_async"
+                imports.push(async_name.clone())
+                signatures.push(bridge_core.Signature {
+                    origin: "${op.origin}#async", name: async_name,
+                    signature: py_op_signature_text(desc, plan, settings, op, true),
+                    docs: doc_of(desc, op.origin, op.doc),
+                })
+            }
+            match py_example_for_op(desc, plan, settings, op) {
+                .Value { code } => examples.push(bridge_core.Example {
+                    origin: op.origin.clone(),
+                    code,
+                })
+                .Omit { reason } => omitted_reasons.push("${op.origin}: $reason")
+            }
+        }
+    }
+    py_collect_value_metadata(desc, plan, needs, mut signatures, mut imports)
+}
+
+priv fn py_collect_value_metadata(desc: bridge_core.Description, plan: PyNaming,
+        needs: bridge_core.RuntimeNeeds, mut signatures: Vec<bridge_core.Signature>,
+        mut imports: Vec<str>) {
+    if needs.has_arrow { imports.push("ArrowBatch") }
+    for v in desc.values {
+        if !(v.kind is .Record || v.kind is .Enum) { continue }
+        let name = py_host_type(plan, v.origin)
+        imports.push(name.clone())
+        let kind_str = if plan.failure_types.contains(v.origin) { "error" }
+            else if v.kind is .Record { "class" }
+            else if bridge_core.is_plain_enum(v) { "enum" }
+            else { "type" }
+        signatures.push(bridge_core.Signature {
+            origin: v.origin.clone(),
+            name: name.clone(),
+            signature: "$kind_str $name",
+            docs: doc_of(desc, v.origin, v.doc),
+        })
+    }
+}
+
+/// Pure, deterministic in-memory renderer for the Python SDK.
+pub fn py_render(d: bridge_core.Description, config: bridge_build.TargetConfig,
+        abi: bridge_core.Interface) -> bridge_core.Rendered fails { bridge_core.Problem } {
+    let plan = prepare_target_plan(.Python, d, config)?
+    render_target_plan(plan, abi)?
+}
+
+pub fn py_render_with_settings(d: bridge_core.Description, settings: PySettings,
+        needs: bridge_core.RuntimeNeeds, abi: bridge_core.Interface)
+        -> bridge_core.Rendered fails { bridge_core.Problem } {
+    let desc = prepare_render_description(d, abi)?
+
+    let plan = py_plan_names(desc, settings)?
+    let init_py = py_render_init(desc, plan, settings)
+    let runtime_py = py_render_runtime(settings, needs, abi)
+    let pyproject = py_render_pyproject(settings)
+
+    let signatures: Vec<bridge_core.Signature> = []
+    let examples: Vec<bridge_core.Example> = []
+    let omitted_reasons: Vec<str> = []
+    let imports: Vec<str> = []
+    py_collect_metadata(desc, plan, settings, needs, mut signatures, mut examples, mut omitted_reasons, mut imports)
+
+    bridge_core.canonicalize_rendered_metadata(mut signatures, mut examples, mut omitted_reasons, mut imports)
+    let model_style: bridge_core.ModelStyle = if settings.models == "pydantic" { .Validated } else { .Native }
+    let val_plan = bridge_core.plan_validation(desc, .Python, model_style, plan.names)
+    let deferred = val_plan.deferred.clone()
+    let readme = py_render_readme(desc, plan, settings, needs, examples, omitted_reasons, val_plan)
+
+    let m = settings.module_name
+    let preview = "Python SDK: ${settings.package_name}==${settings.version} (module=$m, models=${settings.models}, types=${settings.types})\nImport: from $m import ${std.text.join(imports, ", ")}"
+    let val_preview = bridge_core.format_validation_preview(val_plan)
+    if !val_preview.is_empty() {
+        preview.push("\n$val_preview")
+    }
+
+    let py_paths: Vec<str> = ["$m/__init__.py", "$m/_runtime.py"]
+    let files: Vec<bridge_core.File> = [
+        bridge_core.File { path: "README.md", bytes: std.bytes.of_str(readme) },
+        bridge_core.File { path: "pyproject.toml", bytes: std.bytes.of_str(pyproject) },
+        bridge_core.File { path: "$m/__init__.py", bytes: std.bytes.of_str(init_py) },
+        bridge_core.File { path: "$m/_runtime.py", bytes: std.bytes.of_str(runtime_py) },
+        bridge_core.File { path: "$m/py.typed", bytes: [] },
+    ]
+    if needs.has_clients {
+        let clients_py = py_render_clients(desc, plan, settings)
+        files.push(bridge_core.File { path: "$m/_clients.py", bytes: std.bytes.of_str(clients_py) })
+        py_paths.push("$m/_clients.py")
+    }
+    files.sort_by { a, b => std.text.cmp(a.path, b.path) }
+
+    let formatting: Vec<bridge_core.Formatting> = if settings.formatter == "none" {
+        []
+    } else {
+        [bridge_core.Formatting { formatter: settings.formatter.clone(), paths: py_paths }]
+    }
+
+    bridge_core.Rendered { files, signatures, examples, deferred, formatting, preview }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic PEP 427 Platform Wheel (.whl) Writer (pure Blood STORE ZIP)
+// ---------------------------------------------------------------------------
+
+/// Normalize a PEP 508 distribution name per PEP 427.
+pub fn py_wheel_dist_name(package_name: str) -> str {
+    let out = ""
+    let last_us = false
+    for ch in package_name.chars() {
+        let lower = bridge_core.to_ascii_lower(ch)
+        if bridge_core.is_ascii_lower(lower) || bridge_core.is_ascii_digit(lower) {
+            py_push_char(mut out, lower)
+            last_us = false
+        } else if lower == 45 || lower == 95 || lower == 46 {
+            if !out.is_empty() && !last_us {
+                out.push("_")
+                last_us = true
+            }
+        }
+    }
+    while out.ends_with("_") {
+        out = out[..out.len() - 1].clone()
+    }
+    if out.is_empty() { "blood_sdk" } else { out }
+}
+
+/// Derive the exact PEP 425 platform tag from verified native target facts.
+pub fn py_wheel_platform_tag(target: bridge_build.Target) -> str {
+    if target.os == "darwin" {
+        let min_os = if target.minimum_os.is_empty() { "15.0" } else { target.minimum_os.clone() }
+        let parts = min_os.split(".")
+        let major = parts.get_cloned(0) ?? "15"
+        let minor = parts.get_cloned(1) ?? "0"
+        return "macosx_${major}_${minor}_${target.arch}"
+    }
+    let min_rt = if target.minimum_runtime.is_empty() { "2.28" } else { target.minimum_runtime.clone() }
+    let parts = min_rt.split(".")
+    let major = parts.get_cloned(0) ?? "2"
+    let minor = parts.get_cloned(1) ?? "28"
+    let arch = if target.arch == "arm64" { "aarch64" } else { target.arch.clone() }
+    "manylinux_${major}_${minor}_${arch}"
+}
+
+/// Normalize a Blood/SemVer version string to a PEP 440 / PEP 427-safe wheel version.
+pub fn py_wheel_version(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "0.0.0" }
+    let base = if (try trimmed.split_once("+")) is .Ok(pair) { pair.before.clone() } else { trimmed.clone() }
+    if (try base.split_once("-")) is .Ok(pair) {
+        let rel = pair.before
+        let pre = pair.after
+        if pre == "dev" { return "${rel}.dev0" }
+        if (try pre.strip_prefix("dev.")) is .Ok(n) && !n.is_empty() { return "${rel}.dev$n" }
+        if (try pre.strip_prefix("rc.")) is .Ok(n) && !n.is_empty() { return "${rel}rc$n" }
+        if (try pre.strip_prefix("rc")) is .Ok(n) && !n.is_empty() { return "${rel}rc$n" }
+        if (try pre.strip_prefix("alpha.")) is .Ok(n) && !n.is_empty() { return "${rel}a$n" }
+        if (try pre.strip_prefix("beta.")) is .Ok(n) && !n.is_empty() { return "${rel}b$n" }
+        let safe_pre = pre.replace("-", ".").replace("_", ".")
+        return "${rel}.dev0+$safe_pre"
+    }
+    base
+}
+
+/// Exact PEP 427 wheel filename: `<dist>-<ver>-py3-none-<platform_tag>.whl`.
+pub fn py_wheel_filename(settings: PySettings, target: bridge_build.Target) -> str {
+    let dist = py_wheel_dist_name(settings.package_name)
+    let ver = py_wheel_version(settings.version)
+    let tag = py_wheel_platform_tag(target)
+    "${dist}-${ver}-py3-none-${tag}.whl"
+}
+
+priv struct PyZipEntry {
+    path: str
+    bytes: Vec<u8>
+    executable: bool
+}
+
+priv struct PyCentralRecord {
+    path: str
+    crc: u32
+    size: u32
+    offset: u32
+    external_attr: u32
+}
+
+/// Deterministic STORE ZIP writer (fixed DOS timestamp 1980-01-01 00:00:00).
+priv fn py_build_zip(entries: Vec<PyZipEntry>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let records: Vec<PyCentralRecord> = []
+    for e in entries {
+        let offset = out.len().to_u32()
+        let crc = std.hash.crc32(e.bytes.view_of())
+        let size = e.bytes.len().to_u32()
+        let name_bytes = std.bytes.of_str(e.path)
+        let name_len = name_bytes.len().to_u16()
+        let mode: u32 = if e.executable { 0o100755 } else { 0o100644 }
+        let ext_attr: u32 = mode << 16
+
+        out.push_u32_le(0x04034b50)
+        out.push_u16_le(20)
+        out.push_u16_le(0x0800)
+        out.push_u16_le(0)
+        out.push_u16_le(0x0000)
+        out.push_u16_le(0x0021)
+        out.push_u32_le(crc)
+        out.push_u32_le(size)
+        out.push_u32_le(size)
+        out.push_u16_le(name_len)
+        out.push_u16_le(0)
+        out.push_bytes(name_bytes.view_of())
+        out.push_bytes(e.bytes.view_of())
+
+        records.push(PyCentralRecord { path: e.path.clone(), crc, size, offset, external_attr: ext_attr })
+    }
+
+    let cd_offset = out.len().to_u32()
+    for r in records {
+        let name_bytes = std.bytes.of_str(r.path)
+        out.push_u32_le(0x02014b50)
+        out.push_u16_le(0x0314)
+        out.push_u16_le(20)
+        out.push_u16_le(0x0800)
+        out.push_u16_le(0)
+        out.push_u16_le(0x0000)
+        out.push_u16_le(0x0021)
+        out.push_u32_le(r.crc)
+        out.push_u32_le(r.size)
+        out.push_u32_le(r.size)
+        out.push_u16_le(name_bytes.len().to_u16())
+        out.push_u16_le(0)
+        out.push_u16_le(0)
+        out.push_u16_le(0)
+        out.push_u16_le(0)
+        out.push_u32_le(r.external_attr)
+        out.push_u32_le(r.offset)
+        out.push_bytes(name_bytes.view_of())
+    }
+    let cd_size = out.len().to_u32() - cd_offset
+    let count = records.len().to_u16()
+    out.push_u32_le(0x06054b50)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u16_le(count)
+    out.push_u16_le(count)
+    out.push_u32_le(cd_size)
+    out.push_u32_le(cd_offset)
+    out.push_u16_le(0)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn py_record_hash_line(path: str, data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    let b64 = std.enc.base64_str(digest, .UrlNoPad)
+    "$path,sha256=$b64,${data.len()}\n"
+}
+
+/// Assemble a complete deterministic PEP 427 platform wheel bundling the
+/// rendered Python package, native shared library, optional `abi3` accelerator,
+/// and `.dist-info/{METADATA,WHEEL,RECORD}`.
+pub fn py_build_wheel_with_accel(settings: PySettings, rendered_files: Vec<bridge_core.File>,
+        art: bridge_build.Artifact, accel_so: Option<Vec<u8>>) -> bridge_core.File fails { bridge_core.Problem } {
+    if art.files.is_empty() {
+        fail langs_error(LangIssue {
+            code: "missing_artifact",
+            location: art.identity.target.clone(),
+            message: "Expected a compiled shared library for Python wheel packaging.",
+            fix: "Rerun bridge generate --target python.",
+        })
+    }
+    let dist = py_wheel_dist_name(settings.package_name)
+    let ver = py_wheel_version(settings.version)
+    let tag = py_wheel_platform_tag(art.target)
+    let dist_info = "${dist}-${ver}.dist-info"
+    let mod_prefix = "${settings.module_name}/"
+
+    let entries: Vec<PyZipEntry> = []
+    for f in rendered_files {
+        if f.path.starts_with(mod_prefix) {
+            entries.push(PyZipEntry { path: f.path.clone(), bytes: f.bytes.clone(), executable: false })
+        }
+    }
+    let native_file = art.files[0]
+    let native_base = last_path_segment(native_file.path)
+    entries.push(PyZipEntry {
+        path: "${settings.module_name}/_native/$native_base",
+        bytes: native_file.bytes.clone(),
+        executable: true,
+    })
+    if accel_so is .Some(so_bytes) && !so_bytes.is_empty() {
+        entries.push(PyZipEntry {
+            path: "${settings.module_name}/_bridge_accel.abi3.so",
+            bytes: so_bytes.clone(),
+            executable: true,
+        })
+    }
+
+    let meta = "Metadata-Version: 2.1\nName: ${settings.package_name}\nVersion: $ver\n"
+    meta.push("Summary: Generated Blood Bridge Python SDK for ${settings.package_name}\n")
+    meta.push("Requires-Python: >=3.11,<3.16\n")
+    if settings.models == "pydantic" {
+        meta.push("Requires-Dist: pydantic>=2.0,<3.0\n")
+    }
+    entries.push(PyZipEntry { path: "$dist_info/METADATA", bytes: std.bytes.of_str(meta), executable: false })
+
+    let wheel_meta = "Wheel-Version: 1.0\nGenerator: bridge (${bridge_core.VERSION})\nRoot-Is-Purelib: false\nTag: py3-none-$tag\n"
+    entries.push(PyZipEntry { path: "$dist_info/WHEEL", bytes: std.bytes.of_str(wheel_meta), executable: false })
+
+    entries.sort_by { a, b => std.text.cmp(a.path, b.path) }
+
+    let record_path = "$dist_info/RECORD"
+    let record = ""
+    for e in entries {
+        record.push(py_record_hash_line(e.path, e.bytes.view_of()))
+    }
+    record.push("$record_path,,\n")
+    entries.push(PyZipEntry { path: record_path, bytes: std.bytes.of_str(record), executable: false })
+
+    bridge_core.File { path: py_wheel_filename(settings, art.target), bytes: py_build_zip(entries) }
+}
+
+/// Assemble a complete deterministic PEP 427 platform wheel without an `abi3` accelerator.
+pub fn py_build_wheel(settings: PySettings, rendered_files: Vec<bridge_core.File>,
+        art: bridge_build.Artifact) -> bridge_core.File fails { bridge_core.Problem } {
+    py_build_wheel_with_accel(settings, rendered_files, art, .None)?
+}
+
+pub fn py_format_rendered(
+    p: bridge_build.Project,
+    settings: PySettings,
+    mut rendered: bridge_core.Rendered,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    apply_optional_formatter(
+        p.work, p.folder, "ruff", ["format"], settings.formatter_mode,
+        ["ruff.toml", ".ruff.toml", "pyproject.toml:[tool.ruff"],
+        mut rendered,
+    )?
+}
+
+/// Render, optionally format with `ruff`, compile the optional `abi3` native
+/// accelerator, and package the Python SDK + wheel into a `bridge_build.Generation`
+/// using an already-prepared selection and settings plan.
+pub fn py_pack_plan(
+    p: bridge_build.Project,
+    selected: bridge_core.Description,
+    settings: PySettings,
+    needs: bridge_core.RuntimeNeeds,
+    surface: str,
+    built: bridge_build.BuiltLibrary,
+) -> bridge_build.Generation
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let rendered = py_render_with_settings(selected, settings, needs, built.interface)?
+    py_format_rendered(p, settings, mut rendered)?
+    let art = built.to_artifact()
+    let accel_so = py_try_compile_accel(
+        selected,
+        built.interface,
+        art.target,
+        p.work,
+        p.request.verbose,
+    )
+    let wheel_file = py_build_wheel_with_accel(settings, rendered.files, art, accel_so)?
+    let final_artifact = bridge_build.Artifact {
+        library: art.library,
+        target: art.target.clone(),
+        identity: art.identity.clone(),
+        files: [wheel_file],
+    }
+    bridge_build.Generation {
+        language: "python",
+        description: selected.clone(),
+        inputs: p.inputs.clone(),
+        rendered,
+        artifact: final_artifact,
+        surface: surface.clone(),
+    }
+}

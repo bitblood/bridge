@@ -1,0 +1,663 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// CPython Stable ABI (`abi3`) Specialized Record Codec
+// - Eligibility classification for direct-sync record-returning operations
+// - Shared C11 helpers for `Option<str>`, `Vec<str>`, and wire field readers
+// - Specialized `METH_FASTCALL` `op_<dispatch>(cls, ...)` C emitter
+// ---------------------------------------------------------------------------
+
+/// Wire type supported by the specialized Python `abi3` record codec.
+@derive(Copy, std.Eq)
+pub enum PyAccelValueType {
+    Prim { prim: bridge_core.PrimitiveWireType }
+    OptStr
+    ListStr
+}
+
+/// One decoded field of a record returned by a specialized `abi3` record op.
+pub struct PyAccelRecordField {
+    pub raw_name: str
+    pub py_name: str
+    pub ty: PyAccelValueType
+}
+
+/// Typed signature of a direct-sync record-returning operation eligible for
+/// specialized Python `abi3` `METH_FASTCALL` codegen.
+pub struct PyAccelRecordSignature {
+    pub record_origin: str
+    pub params: Vec<PyAccelValueType>
+    pub fields: Vec<PyAccelRecordField>
+}
+
+/// Classify a Blood wire type key for the specialized Python record codec.
+pub fn py_classify_accel_value_type(
+    d: bridge_core.Description,
+    ty: str,
+) -> Option<PyAccelValueType> {
+    if bridge_core.classify_primitive_wire_type(d, ty) is .Some(prim) {
+        return .Some(.Prim { prim })
+    }
+    let .Some(v) = bridge_core.find_value(d, ty) else { return .None }
+    if v.kind is .Option && v.args.len() == 1 && v.args[0] == "str" {
+        return .Some(.OptStr)
+    }
+    if v.kind is .List && v.args.len() == 1 && v.args[0] == "str" {
+        return .Some(.ListStr)
+    }
+    .None
+}
+
+/// Return the specialized record signature when `op` is eligible for a direct
+/// C `METH_FASTCALL` record codec (`op_<dispatch>(cls, ...)`).
+pub fn py_accel_record_signature(
+    d: bridge_core.Description,
+    kind: bridge_core.Kind,
+    op: bridge_core.Operation,
+) -> Option<PyAccelRecordSignature> {
+    if !bridge_core.is_direct_sync_op(kind, op) { return .None }
+    if !op.failures.is_empty() { return .None }
+    if bridge_core.trailing_defaulted_record(d, op).is_some() { return .None }
+
+    let .Some(rec) = bridge_core.find_value(d, op.result) else { return .None }
+    if !(rec.kind is .Record) { return .None }
+    if bridge_core.collect_failure_types(d).contains(rec.origin) { return .None }
+
+    let params: Vec<PyAccelValueType> = []
+    for p in op.params {
+        if !(p.fallback is .Required) { return .None }
+        let .Some(vt) = py_classify_accel_value_type(d, p.ty) else { return .None }
+        params.push(vt)
+    }
+
+    let fields: Vec<PyAccelRecordField> = []
+    for f in rec.fields {
+        let .Some(vt) = py_classify_accel_value_type(d, f.ty) else { return .None }
+        let py_name = bridge_core.to_snake_case(f.name)
+        if py_name.is_empty() { return .None }
+        fields.push(PyAccelRecordField {
+            raw_name: f.name.clone(),
+            py_name,
+            ty: vt,
+        })
+    }
+
+    .Some(PyAccelRecordSignature {
+        record_origin: rec.origin.clone(),
+        params,
+        fields,
+    })
+}
+
+/// True when `op` should call `_accel.op_<dispatch>(cls, ...)` in generated Python.
+/// Restricted to `models = "native"` (`"dataclass"`), unrenamed record fields,
+/// and non-shadowed return class names so Pydantic validation and renames stay
+/// on the generic codec path.
+pub fn py_is_accel_record_op_for_model(
+    d: bridge_core.Description,
+    plan: PyNaming,
+    settings: PySettings,
+    kind: bridge_core.Kind,
+    op: bridge_core.Operation,
+    enc_params: Vec<str>,
+) -> bool {
+    if settings.models != "dataclass" { return false }
+    let .Some(sig) = py_accel_record_signature(d, kind, op) else { return false }
+    let rec_cls = py_host_type(plan, sig.record_origin)
+    if enc_params.contains(rec_cls) { return false }
+    for f in sig.fields {
+        let resolved = py_host_name(plan, "${sig.record_origin}.${f.raw_name}")
+        if resolved != f.py_name { return false }
+    }
+    true
+}
+
+priv fn py_accel_rec_value_tag(vt: PyAccelValueType) -> str {
+    match vt {
+        .Prim { prim } => bridge_core.PrimitiveWireType.tag(prim)
+        .OptStr => "opt_str"
+        .ListStr => "list_str"
+    }
+}
+
+priv fn py_accel_find_key_idx(keys: Vec<str>, target: str) -> u64 {
+    for i in 0..keys.len() {
+        if keys[i] == target { return i }
+    }
+    0
+}
+
+/// Collect sorted, deduplicated Python field names across all eligible record ops.
+pub fn py_accel_collect_record_keys(sigs: Vec<PyAccelRecordSignature>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for sig in sigs {
+        for f in sig.fields {
+            if !keys.contains(f.py_name) {
+                keys.push(f.py_name.clone())
+            }
+        }
+    }
+    keys.sort()
+    keys
+}
+
+/// Emit static interned key declarations for specialized record ops.
+pub fn py_accel_emit_record_key_decls(mut out: str, keys: Vec<str>) {
+    out.push("static PyObject *g_empty_tuple = NULL;\n")
+    for i in 0..keys.len() {
+        out.push("static PyObject *g_rk_$i = NULL; /* ${keys[i]} */\n")
+    }
+    out.push("\n")
+}
+
+/// Emit module-init initialization of `g_empty_tuple` and interned field keys.
+pub fn py_accel_emit_record_key_init(mut out: str, keys: Vec<str>) {
+    out.push("    if (!g_empty_tuple) {\n")
+    out.push("        g_empty_tuple = PyTuple_New(0);\n")
+    out.push("        if (!g_empty_tuple) return NULL;\n")
+    out.push("    }\n")
+    for i in 0..keys.len() {
+        out.push("    if (!g_rk_$i) {\n")
+        out.push("        g_rk_$i = PyUnicode_InternFromString(${std.json.encode(keys[i])});\n")
+        out.push("        if (!g_rk_$i) return NULL;\n")
+        out.push("    }\n")
+    }
+}
+
+priv fn py_accel_emit_rec_param_parse(
+    mut out: str,
+    disp: u32,
+    idx: u64,
+    vt: PyAccelValueType,
+) {
+    let arg_expr = "args[${idx + 1}]"
+    match vt {
+        .Prim { prim } => {
+            py_accel_emit_param_parse_ex(mut out, disp, idx, arg_expr, "goto cleanup_in;", prim)
+            if prim is .Str || prim is .Bytes {
+                out.push("    total_in += 4u + (uint64_t)l$idx;\n")
+                out.push("    if (total_in > MAX_FRAME_BYTES) {\n")
+                out.push("        raise_bridge_error(${disp}u, ST_TOO_LARGE, NULL, 0, 0);\n")
+                out.push("        goto cleanup_in;\n")
+                out.push("    }\n")
+            }
+        }
+        .OptStr => {
+            out.push("    uint8_t has$idx = 0;\n")
+            out.push("    const char *p$idx = NULL;\n")
+            out.push("    uint32_t l$idx = 0;\n")
+            out.push("    if (!parse_arg_opt_str($arg_expr, ${disp}u, &in_nodes, &total_in, &has$idx, &p$idx, &l$idx)) goto cleanup_in;\n")
+        }
+        .ListStr => {
+            out.push("    if (!parse_arg_str_list($arg_expr, ${disp}u, &in_nodes, &total_in, &sl$idx)) goto cleanup_in;\n")
+        }
+    }
+}
+
+priv fn py_accel_emit_rec_param_pack(
+    mut out: str,
+    idx: u64,
+    vt: PyAccelValueType,
+    buf_name: str,
+) {
+    match vt {
+        .Prim { prim } => py_accel_emit_pack_param(mut out, idx, prim, buf_name)
+        .OptStr => {
+            out.push("    $buf_name[pos++] = has$idx;\n")
+            out.push("    if (has$idx) {\n")
+            out.push("        memcpy($buf_name + pos, &l$idx, 4); pos += 4;\n")
+            out.push("        if (l$idx > 0) { memcpy($buf_name + pos, p$idx, l$idx); pos += l$idx; }\n")
+            out.push("    }\n")
+        }
+        .ListStr => {
+            out.push("    pack_str_list($buf_name, &pos, &sl$idx);\n")
+        }
+    }
+}
+
+priv fn py_accel_emit_rec_decode(
+    mut out: str,
+    disp: u32,
+    sig: PyAccelRecordSignature,
+    all_keys: Vec<str>,
+) {
+    let nf = sig.fields.len()
+    if nf == 0 {
+        out.push("        free(heap_out);\n")
+        out.push("        if (out_len != 0) {\n")
+        out.push("            return raise_bridge_error(${disp}u, ST_PROTOCOL_ERROR, NULL, 0, 0);\n")
+        out.push("        }\n")
+        out.push("        return PyObject_Call(args[0], g_empty_tuple, NULL);\n")
+        return
+    }
+
+    out.push("        uint32_t rpos = 0;\n")
+    out.push("        uint64_t dec_nodes = 1u;\n")
+    out.push("        PyObject *fvals[$nf];\n")
+    out.push("        memset(fvals, 0, sizeof(fvals));\n")
+    for fi in 0..nf {
+        let tag = py_accel_rec_value_tag(sig.fields[fi].ty)
+        let call = "rec_read_$tag(${disp}u, out_data, out_len, &rpos, &dec_nodes)"
+        if fi == 0 {
+            out.push("        fvals[0] = $call;\n")
+        } else {
+            out.push("        if (fvals[${fi - 1}]) fvals[$fi] = $call;\n")
+        }
+    }
+    out.push("        free(heap_out);\n")
+    out.push("        if (fvals[${nf - 1}]) {\n")
+    out.push("            if (rpos != out_len) {\n")
+    out.push("                ret = raise_bridge_error(${disp}u, ST_PROTOCOL_ERROR, NULL, 0, 0);\n")
+    out.push("            } else {\n")
+    let key_refs: Vec<str> = [
+        "g_rk_${py_accel_find_key_idx(all_keys, f.py_name)}" for f in sig.fields
+    ]
+    out.push("                PyObject *fkeys[$nf] = { ${std.text.join(key_refs, ", ")} };\n")
+    out.push("                ret = rec_build_obj(args[0], fkeys, fvals, ${nf}u);\n")
+    out.push("            }\n")
+    out.push("        }\n")
+    out.push("        for (size_t fi = 0; fi < ${nf}u; fi++) Py_XDECREF(fvals[fi]);\n")
+    out.push("        return ret;\n")
+}
+
+/// Emit one specialized C `METH_FASTCALL` function `op_<dispatch>(cls, ...)`
+/// for a direct-sync record-returning operation.
+pub fn py_accel_emit_rec_op(
+    mut out: str,
+    op: bridge_core.Operation,
+    is_quick: bool,
+    sig: PyAccelRecordSignature,
+    all_keys: Vec<str>,
+) {
+    let disp = op.dispatch
+    let sel = if is_quick { "SEL_QUICK" } else { "SEL_DISPATCH" }
+    let nparams = sig.params.len()
+    let fixed_bytes: u32 = 0
+    let prim_count: u64 = 0
+    let list_indices: Vec<u64> = []
+    for i in 0..nparams {
+        match sig.params[i] {
+            .Prim { prim } => {
+                prim_count += 1
+                if bridge_core.PrimitiveWireType.fixed_wire_width(prim) is .Some(w) {
+                    fixed_bytes += w
+                }
+            }
+            .OptStr => ()
+            .ListStr => list_indices.push(i)
+        }
+    }
+
+    out.push("static PyObject *op_$disp(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {\n")
+    out.push("    (void)self;\n")
+    out.push("    if (!accel_ready()) {\n")
+    out.push("        return raise_bridge_error(${disp}u, ST_CRASHED, NULL, 0, 0);\n")
+    out.push("    }\n")
+    out.push("    if (nargs != ${nparams + 1}) {\n")
+    out.push("        PyErr_Format(PyExc_TypeError, \"expected ${nparams + 1} argument(s), got %zd\", nargs);\n")
+    out.push("        return NULL;\n")
+    out.push("    }\n")
+    out.push("    if (!PyCallable_Check(args[0])) {\n")
+    out.push("        PyErr_SetString(PyExc_TypeError, \"record class must be callable\");\n")
+    out.push("        return NULL;\n")
+    out.push("    }\n")
+    for li in list_indices {
+        out.push("    py_str_list_buf sl$li;\n")
+        out.push("    memset(&sl$li, 0, sizeof(sl$li));\n")
+    }
+    out.push("    uint64_t in_nodes = ${prim_count}u;\n")
+    out.push("    uint64_t total_in = ${fixed_bytes}u;\n")
+    for i in 0..nparams {
+        py_accel_emit_rec_param_parse(mut out, disp, i, sig.params[i])
+    }
+    out.push("    if (total_in > MAX_FRAME_BYTES) {\n")
+    out.push("        raise_bridge_error(${disp}u, ST_TOO_LARGE, NULL, 0, 0);\n")
+    out.push("        goto cleanup_in;\n")
+    out.push("    }\n")
+    out.push("    uint8_t stack_in[INLINE_IN_CAP];\n")
+    out.push("    uint8_t *heap_in = NULL;\n")
+    out.push("    uint8_t *in_ptr = stack_in;\n")
+    out.push("    if (total_in > INLINE_IN_CAP) {\n")
+    out.push("        heap_in = (uint8_t *)malloc((size_t)total_in);\n")
+    out.push("        if (!heap_in) { PyErr_NoMemory(); goto cleanup_in; }\n")
+    out.push("        in_ptr = heap_in;\n")
+    out.push("    }\n")
+    out.push("    size_t pos = 0;\n")
+    for i in 0..nparams {
+        py_accel_emit_rec_param_pack(mut out, i, sig.params[i], "in_ptr")
+    }
+    for li in list_indices {
+        out.push("    py_str_list_free(&sl$li);\n")
+    }
+    out.push("    const uint8_t *call_in = total_in > 0 ? in_ptr : NULL;\n")
+    out.push("    uint32_t call_in_len = (uint32_t)total_in;\n")
+    py_accel_emit_invoke_nogil(mut out, sel, disp)
+    out.push("    free(heap_in);\n")
+    out.push("    PyObject *ret = NULL;\n")
+    out.push("    if (st == ST_SUCCESS) {\n")
+    py_accel_emit_rec_decode(mut out, disp, sig, all_keys)
+    out.push("    }\n")
+    out.push("    ret = raise_bridge_error(${disp}u, st, out_data, out_len, trap_code);\n")
+    out.push("    free(heap_out);\n")
+    out.push("    return ret;\n")
+    out.push("cleanup_in:\n")
+    for li in list_indices {
+        out.push("    py_str_list_free(&sl$li);\n")
+    }
+    out.push("    return NULL;\n")
+    out.push("}\n\n")
+}
+
+/// Shared C11 helpers for specialized record-returning ops (emitted only when
+/// at least one record op is specialized).
+pub const PY_ACCEL_RECORD_HELPERS_C: str = r#"enum {
+    REC_MAX_NODES = 1048576,
+    REC_INLINE_LIST_CAP = 64
+};
+
+typedef struct py_str_list_buf {
+    const char **ptrs;
+    uint32_t *lens;
+    const char **ptrs_heap;
+    uint32_t *lens_heap;
+    const char *ptrs_stack[REC_INLINE_LIST_CAP];
+    uint32_t lens_stack[REC_INLINE_LIST_CAP];
+    uint32_t count;
+} py_str_list_buf;
+
+static inline void py_str_list_free(py_str_list_buf *b) {
+    free(b->ptrs_heap);
+    free(b->lens_heap);
+    b->ptrs_heap = NULL;
+    b->lens_heap = NULL;
+}
+
+static int parse_arg_opt_str(
+    PyObject *o,
+    uint32_t disp,
+    uint64_t *nodes,
+    uint64_t *total_in,
+    uint8_t *has_out,
+    const char **ptr_out,
+    uint32_t *len_out
+) {
+    *nodes += 1u;
+    if (*nodes > REC_MAX_NODES) {
+        raise_bridge_error(disp, ST_TOO_LARGE, NULL, 0, 0);
+        return 0;
+    }
+    if (o == Py_None) {
+        *has_out = 0;
+        *ptr_out = NULL;
+        *len_out = 0;
+        *total_in += 1u;
+        return 1;
+    }
+    *has_out = 1;
+    *nodes += 1u;
+    if (*nodes > REC_MAX_NODES) {
+        raise_bridge_error(disp, ST_TOO_LARGE, NULL, 0, 0);
+        return 0;
+    }
+    int r = parse_arg_str(o, ptr_out, len_out);
+    if (r < 0) {
+        raise_bridge_error(disp, ST_TOO_LARGE, NULL, 0, 0);
+        return 0;
+    }
+    if (r == 0) return 0;
+    *total_in += 1u + 4u + (uint64_t)(*len_out);
+    if (*total_in > MAX_FRAME_BYTES) {
+        raise_bridge_error(disp, ST_TOO_LARGE, NULL, 0, 0);
+        return 0;
+    }
+    return 1;
+}
+
+static int parse_arg_str_list(
+    PyObject *o,
+    uint32_t disp,
+    uint64_t *nodes,
+    uint64_t *total_in,
+    py_str_list_buf *out
+) {
+    if (!PyList_Check(o)) {
+        set_arg_err("Expected list.");
+        return 0;
+    }
+    Py_ssize_t n_ss = PyList_Size(o);
+    if (n_ss < 0) return 0;
+    uint64_t n = (uint64_t)n_ss;
+    *nodes += 1u + n;
+    if (*nodes > REC_MAX_NODES) {
+        raise_bridge_error(disp, ST_TOO_LARGE, NULL, 0, 0);
+        return 0;
+    }
+    *total_in += 4u;
+    if (*total_in > MAX_FRAME_BYTES) {
+        raise_bridge_error(disp, ST_TOO_LARGE, NULL, 0, 0);
+        return 0;
+    }
+    out->ptrs = out->ptrs_stack;
+    out->lens = out->lens_stack;
+    out->count = 0;
+    if (n > REC_INLINE_LIST_CAP) {
+        out->ptrs_heap = (const char **)malloc((size_t)n * sizeof(const char *));
+        out->lens_heap = (uint32_t *)malloc((size_t)n * sizeof(uint32_t));
+        if (!out->ptrs_heap || !out->lens_heap) {
+            py_str_list_free(out);
+            PyErr_NoMemory();
+            return 0;
+        }
+        out->ptrs = out->ptrs_heap;
+        out->lens = out->lens_heap;
+    }
+    for (Py_ssize_t i = 0; i < n_ss; i++) {
+        PyObject *item = PyList_GetItem(o, i);
+        if (!item) {
+            py_str_list_free(out);
+            return 0;
+        }
+        int r = parse_arg_str(item, &out->ptrs[i], &out->lens[i]);
+        if (r < 0) {
+            py_str_list_free(out);
+            raise_bridge_error(disp, ST_TOO_LARGE, NULL, 0, 0);
+            return 0;
+        }
+        if (r == 0) {
+            py_str_list_free(out);
+            return 0;
+        }
+        *total_in += 4u + (uint64_t)out->lens[i];
+        if (*total_in > MAX_FRAME_BYTES) {
+            py_str_list_free(out);
+            raise_bridge_error(disp, ST_TOO_LARGE, NULL, 0, 0);
+            return 0;
+        }
+    }
+    out->count = (uint32_t)n;
+    return 1;
+}
+
+static inline void pack_str_list(uint8_t *buf, size_t *pos, const py_str_list_buf *b) {
+    memcpy(buf + *pos, &b->count, 4u);
+    *pos += 4u;
+    for (uint32_t i = 0; i < b->count; i++) {
+        uint32_t sl = b->lens[i];
+        memcpy(buf + *pos, &sl, 4u);
+        *pos += 4u;
+        if (sl > 0) {
+            memcpy(buf + *pos, b->ptrs[i], sl);
+            *pos += sl;
+        }
+    }
+}
+
+static inline int rec_bump_node(uint32_t disp, uint64_t *nodes, uint64_t add) {
+    *nodes += add;
+    if (*nodes > REC_MAX_NODES) {
+        raise_bridge_error(disp, ST_TOO_LARGE, NULL, 0, 0);
+        return 0;
+    }
+    return 1;
+}
+
+static inline PyObject *rec_read_unit(uint32_t disp, const uint8_t *b, uint32_t len, uint32_t *pos, uint64_t *nodes) {
+    (void)b; (void)len; (void)pos;
+    if (!rec_bump_node(disp, nodes, 1u)) return NULL;
+    Py_RETURN_NONE;
+}
+
+static inline PyObject *rec_read_bool(uint32_t disp, const uint8_t *b, uint32_t len, uint32_t *pos, uint64_t *nodes) {
+    if (!rec_bump_node(disp, nodes, 1u)) return NULL;
+    if (*pos + 1u > len || b[*pos] > 1u) return raise_bridge_error(disp, ST_PROTOCOL_ERROR, NULL, 0, 0);
+    return PyBool_FromLong((long)b[(*pos)++]);
+}
+
+static inline PyObject *rec_read_i8(uint32_t disp, const uint8_t *b, uint32_t len, uint32_t *pos, uint64_t *nodes) {
+    if (!rec_bump_node(disp, nodes, 1u)) return NULL;
+    if (*pos + 1u > len) return raise_bridge_error(disp, ST_PROTOCOL_ERROR, NULL, 0, 0);
+    int8_t v = 0; memcpy(&v, b + *pos, 1u); *pos += 1u;
+    return PyLong_FromLongLong((long long)v);
+}
+
+static inline PyObject *rec_read_u8(uint32_t disp, const uint8_t *b, uint32_t len, uint32_t *pos, uint64_t *nodes) {
+    if (!rec_bump_node(disp, nodes, 1u)) return NULL;
+    if (*pos + 1u > len) return raise_bridge_error(disp, ST_PROTOCOL_ERROR, NULL, 0, 0);
+    return PyLong_FromUnsignedLongLong((unsigned long long)b[(*pos)++]);
+}
+
+static inline PyObject *rec_read_i16(uint32_t disp, const uint8_t *b, uint32_t len, uint32_t *pos, uint64_t *nodes) {
+    if (!rec_bump_node(disp, nodes, 1u)) return NULL;
+    if (*pos + 2u > len) return raise_bridge_error(disp, ST_PROTOCOL_ERROR, NULL, 0, 0);
+    int16_t v = 0; memcpy(&v, b + *pos, 2u); *pos += 2u;
+    return PyLong_FromLongLong((long long)v);
+}
+
+static inline PyObject *rec_read_u16(uint32_t disp, const uint8_t *b, uint32_t len, uint32_t *pos, uint64_t *nodes) {
+    if (!rec_bump_node(disp, nodes, 1u)) return NULL;
+    if (*pos + 2u > len) return raise_bridge_error(disp, ST_PROTOCOL_ERROR, NULL, 0, 0);
+    uint16_t v = 0; memcpy(&v, b + *pos, 2u); *pos += 2u;
+    return PyLong_FromUnsignedLongLong((unsigned long long)v);
+}
+
+static inline PyObject *rec_read_i32(uint32_t disp, const uint8_t *b, uint32_t len, uint32_t *pos, uint64_t *nodes) {
+    if (!rec_bump_node(disp, nodes, 1u)) return NULL;
+    if (*pos + 4u > len) return raise_bridge_error(disp, ST_PROTOCOL_ERROR, NULL, 0, 0);
+    int32_t v = 0; memcpy(&v, b + *pos, 4u); *pos += 4u;
+    return PyLong_FromLongLong((long long)v);
+}
+
+static inline PyObject *rec_read_u32(uint32_t disp, const uint8_t *b, uint32_t len, uint32_t *pos, uint64_t *nodes) {
+    if (!rec_bump_node(disp, nodes, 1u)) return NULL;
+    if (*pos + 4u > len) return raise_bridge_error(disp, ST_PROTOCOL_ERROR, NULL, 0, 0);
+    uint32_t v = 0; memcpy(&v, b + *pos, 4u); *pos += 4u;
+    return PyLong_FromUnsignedLongLong((unsigned long long)v);
+}
+
+static inline PyObject *rec_read_i64(uint32_t disp, const uint8_t *b, uint32_t len, uint32_t *pos, uint64_t *nodes) {
+    if (!rec_bump_node(disp, nodes, 1u)) return NULL;
+    if (*pos + 8u > len) return raise_bridge_error(disp, ST_PROTOCOL_ERROR, NULL, 0, 0);
+    int64_t v = 0; memcpy(&v, b + *pos, 8u); *pos += 8u;
+    return PyLong_FromLongLong((long long)v);
+}
+
+static inline PyObject *rec_read_u64(uint32_t disp, const uint8_t *b, uint32_t len, uint32_t *pos, uint64_t *nodes) {
+    if (!rec_bump_node(disp, nodes, 1u)) return NULL;
+    if (*pos + 8u > len) return raise_bridge_error(disp, ST_PROTOCOL_ERROR, NULL, 0, 0);
+    uint64_t v = 0; memcpy(&v, b + *pos, 8u); *pos += 8u;
+    return PyLong_FromUnsignedLongLong((unsigned long long)v);
+}
+
+static inline PyObject *rec_read_f32(uint32_t disp, const uint8_t *b, uint32_t len, uint32_t *pos, uint64_t *nodes) {
+    if (!rec_bump_node(disp, nodes, 1u)) return NULL;
+    if (*pos + 4u > len) return raise_bridge_error(disp, ST_PROTOCOL_ERROR, NULL, 0, 0);
+    float v = 0.0f; memcpy(&v, b + *pos, 4u); *pos += 4u;
+    return PyFloat_FromDouble((double)v);
+}
+
+static inline PyObject *rec_read_f64(uint32_t disp, const uint8_t *b, uint32_t len, uint32_t *pos, uint64_t *nodes) {
+    if (!rec_bump_node(disp, nodes, 1u)) return NULL;
+    if (*pos + 8u > len) return raise_bridge_error(disp, ST_PROTOCOL_ERROR, NULL, 0, 0);
+    double v = 0.0; memcpy(&v, b + *pos, 8u); *pos += 8u;
+    return PyFloat_FromDouble(v);
+}
+
+static inline PyObject *rec_read_str(uint32_t disp, const uint8_t *b, uint32_t len, uint32_t *pos, uint64_t *nodes) {
+    if (!rec_bump_node(disp, nodes, 1u)) return NULL;
+    if (*pos + 4u > len) return raise_bridge_error(disp, ST_PROTOCOL_ERROR, NULL, 0, 0);
+    uint32_t n = 0; memcpy(&n, b + *pos, 4u); *pos += 4u;
+    if (n > len - *pos) return raise_bridge_error(disp, ST_PROTOCOL_ERROR, NULL, 0, 0);
+    PyObject *s = PyUnicode_DecodeUTF8((const char *)(b + *pos), (Py_ssize_t)n, "strict");
+    *pos += n;
+    if (!s) {
+        if (PyErr_ExceptionMatches(PyExc_UnicodeDecodeError)) {
+            PyErr_Clear();
+            return raise_bridge_error(disp, ST_PROTOCOL_ERROR, NULL, 0, 0);
+        }
+        return NULL;
+    }
+    return s;
+}
+
+static inline PyObject *rec_read_bytes(uint32_t disp, const uint8_t *b, uint32_t len, uint32_t *pos, uint64_t *nodes) {
+    if (!rec_bump_node(disp, nodes, 1u)) return NULL;
+    if (*pos + 4u > len) return raise_bridge_error(disp, ST_PROTOCOL_ERROR, NULL, 0, 0);
+    uint32_t n = 0; memcpy(&n, b + *pos, 4u); *pos += 4u;
+    if (n > len - *pos) return raise_bridge_error(disp, ST_PROTOCOL_ERROR, NULL, 0, 0);
+    PyObject *out = PyBytes_FromStringAndSize((const char *)(b + *pos), (Py_ssize_t)n);
+    *pos += n;
+    return out;
+}
+
+static inline PyObject *rec_read_opt_str(uint32_t disp, const uint8_t *b, uint32_t len, uint32_t *pos, uint64_t *nodes) {
+    if (!rec_bump_node(disp, nodes, 1u)) return NULL;
+    if (*pos + 1u > len) return raise_bridge_error(disp, ST_PROTOCOL_ERROR, NULL, 0, 0);
+    uint8_t tag = b[(*pos)++];
+    if (tag == 0u) { Py_RETURN_NONE; }
+    if (tag == 1u) return rec_read_str(disp, b, len, pos, nodes);
+    return raise_bridge_error(disp, ST_PROTOCOL_ERROR, NULL, 0, 0);
+}
+
+static inline PyObject *rec_read_list_str(uint32_t disp, const uint8_t *b, uint32_t len, uint32_t *pos, uint64_t *nodes) {
+    if (!rec_bump_node(disp, nodes, 1u)) return NULL;
+    if (*pos + 4u > len) return raise_bridge_error(disp, ST_PROTOCOL_ERROR, NULL, 0, 0);
+    uint32_t n = 0; memcpy(&n, b + *pos, 4u); *pos += 4u;
+    if ((uint64_t)n > (uint64_t)REC_MAX_NODES - *nodes) {
+        return raise_bridge_error(disp, ST_TOO_LARGE, NULL, 0, 0);
+    }
+    if ((uint64_t)n * 4u > (uint64_t)(len - *pos)) {
+        return raise_bridge_error(disp, ST_PROTOCOL_ERROR, NULL, 0, 0);
+    }
+    PyObject *lst = PyList_New((Py_ssize_t)n);
+    if (!lst) return NULL;
+    for (uint32_t i = 0; i < n; i++) {
+        PyObject *item = rec_read_str(disp, b, len, pos, nodes);
+        if (!item) {
+            Py_DECREF(lst);
+            return NULL;
+        }
+        PyList_SetItem(lst, (Py_ssize_t)i, item);
+    }
+    return lst;
+}
+
+static PyObject *rec_build_obj(
+    PyObject *cls,
+    PyObject *const *keys,
+    PyObject *const *vals,
+    size_t n
+) {
+    PyObject *kw = PyDict_New();
+    if (!kw) return NULL;
+    for (size_t i = 0; i < n; i++) {
+        if (PyDict_SetItem(kw, keys[i], vals[i]) < 0) {
+            Py_DECREF(kw);
+            return NULL;
+        }
+    }
+    PyObject *res = PyObject_Call(cls, g_empty_tuple, kw);
+    Py_DECREF(kw);
+    return res;
+}
+
+"#

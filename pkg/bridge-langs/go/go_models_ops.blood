@@ -1,0 +1,1060 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Go per-package operations, stateful clients, callbacks, iter.Seq2 pages &
+// streams, minimal stdlib import computation & package file assembly
+// ---------------------------------------------------------------------------
+
+priv fn go_ty_mentions_time(d: bridge_core.Description, settings: GoSettings, ty: str) -> bool {
+    if settings.types == "exact" { return false }
+    let .Some(v) = bridge_core.find_value(d, ty) else { return false }
+    match v.kind {
+        .Timestamp | .Duration => true
+        .List | .Option | .Patch => !v.args.is_empty() && go_ty_mentions_time(d, settings, v.args[0])
+        .Map | .Result => {
+            for a in v.args { if go_ty_mentions_time(d, settings, a) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn go_ty_uses_bridgeabi(d: bridge_core.Description, ty: str) -> bool {
+    let .Some(v) = bridge_core.find_value(d, ty) else { return false }
+    match v.kind {
+        .Patch | .Result | .ArrowBatch => true
+        .Option => !v.args.is_empty() && (go_is_ambig_option_inner(d, v.args[0]) || go_ty_uses_bridgeabi(d, v.args[0]))
+        .List => !v.args.is_empty() && go_ty_uses_bridgeabi(d, v.args[0])
+        .Map => v.args.len() >= 2 && go_ty_uses_bridgeabi(d, v.args[1])
+        _ => false
+    }
+}
+
+priv fn go_collect_needed_ty(d: bridge_core.Description, ty: str, mut out: Vec<str>) {
+    let .Some(v) = bridge_core.find_value(d, ty) else { return }
+    if out.contains(v.origin) { return }
+    out.push(v.origin.clone())
+    for a in v.args { go_collect_needed_ty(d, a, mut out) }
+    for f in v.fields { go_collect_needed_ty(d, f.ty, mut out) }
+    for vr in v.variants {
+        for f in vr.fields { go_collect_needed_ty(d, f.ty, mut out) }
+    }
+}
+
+priv fn go_collect_needed_op(d: bridge_core.Description, op: bridge_core.Operation, mut out: Vec<str>) {
+    for p in op.params { go_collect_needed_ty(d, p.ty, mut out) }
+    go_collect_needed_ty(d, op.result, mut out)
+    match op.delivery {
+        .Single => {}
+        .Page { item, .. } | .Stream { item, .. } => go_collect_needed_ty(d, item, mut out)
+    }
+    for f in op.failures { go_collect_needed_ty(d, f, mut out) }
+    for cb_op in bridge_core.collect_callback_ops(d, op.callbacks) {
+        go_collect_needed_op(d, cb_op, mut out)
+    }
+}
+
+priv fn go_collect_pkg_ops(d: bridge_core.Description, plan: GoNaming, dir: str) -> Vec<bridge_core.Operation> {
+    let ops: Vec<bridge_core.Operation> = []
+    for entry in d.entries {
+        if entry.kind is .Client || entry.kind is .Callback { continue }
+        for op in entry.operations {
+            if go_pkg_dir(plan, op.origin) == dir {
+                let copy = op.clone()
+                if copy.doc.is_empty() && op.origin == entry.origin { copy.doc = entry.doc.clone() }
+                ops.push(copy)
+            }
+        }
+    }
+    ops
+}
+
+priv fn go_collect_pkg_clients(d: bridge_core.Description, plan: GoNaming, dir: str) -> Vec<bridge_core.Declaration> {
+    let out: Vec<bridge_core.Declaration> = []
+    for entry in d.entries {
+        if entry.kind is .Client && go_pkg_dir(plan, entry.origin) == dir {
+            out.push(entry.clone())
+        }
+    }
+    out
+}
+
+priv fn go_collect_pkg_values(d: bridge_core.Description, plan: GoNaming, dir: str) -> Vec<bridge_core.Value> {
+    let vals: Vec<bridge_core.Value> = []
+    for v in d.values {
+        if (v.kind is .Record || v.kind is .Enum) && go_pkg_dir(plan, v.origin) == dir {
+            vals.push(v.clone())
+        }
+    }
+    vals
+}
+
+priv fn go_is_quick_op(d: bridge_core.Description, op_origin: str) -> bool {
+    for entry in d.entries {
+        for op in entry.operations {
+            if op.origin == op_origin { return entry.kind is .Quick }
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Hygiene-safe local variable allocator for Go operation bodies
+// ---------------------------------------------------------------------------
+
+priv fn go_local_suffix_style() -> bridge_core.LocalSuffixStyle {
+    bridge_core.LocalSuffixStyle { leading_underscore: true, sep: "", start: 1 }
+}
+
+priv fn go_new_local_alloc(initial: Vec<str>) -> bridge_core.LocalNameAlloc {
+    let alloc = bridge_core.LocalNameAlloc.with_reserved(go_hard_keywords())
+    bridge_core.LocalNameAlloc.reserve_all(mut alloc, [
+        "bridgeabi", "context", "iter", "runtime", "atomic", "slices", "cmp", "time",
+        "error", "byte", "bool", "string", "uint64", "uint32", "int",
+        "len", "append", "make", "copy", "nil", "true", "false",
+    ])
+    bridge_core.LocalNameAlloc.reserve_all(mut alloc, initial)
+    alloc
+}
+
+priv fn go_alloc_local(mut alloc: bridge_core.LocalNameAlloc, preferred: str) -> str {
+    bridge_core.LocalNameAlloc.claim_styled(mut alloc, preferred, go_local_suffix_style())
+}
+
+priv fn go_alloc_scratch_prefix(alloc: bridge_core.LocalNameAlloc) -> str {
+    bridge_core.LocalNameAlloc.scratch_prefix(alloc)
+}
+
+priv struct GoOpVars {
+    zero_var: str
+    w_var: str
+    buf_var: str
+    status_var: str
+    reply_var: str
+    err_var: str
+    r_var: str
+    res_var: str
+    fe_var: str
+    fidx_var: str
+    scratch: str
+}
+
+priv fn go_alloc_op_vars(mut alloc: bridge_core.LocalNameAlloc) -> GoOpVars {
+    let zero_var = go_alloc_local(mut alloc, "_zero")
+    let w_var = go_alloc_local(mut alloc, "w")
+    let buf_var = go_alloc_local(mut alloc, "outBuf")
+    let status_var = go_alloc_local(mut alloc, "_status")
+    let reply_var = go_alloc_local(mut alloc, "_reply")
+    let err_var = go_alloc_local(mut alloc, "err")
+    let r_var = go_alloc_local(mut alloc, "r")
+    let res_var = go_alloc_local(mut alloc, "_res")
+    let fe_var = go_alloc_local(mut alloc, "_fe")
+    let fidx_var = go_alloc_local(mut alloc, "_fidx")
+    let scratch = go_alloc_scratch_prefix(alloc)
+    GoOpVars {
+        zero_var, w_var, buf_var, status_var, reply_var,
+        err_var, r_var, res_var, fe_var, fidx_var, scratch,
+    }
+}
+
+priv struct GoFailDecSite {
+    reply_var: str
+    zero_ret: str
+    indent: str
+    is_yield: bool
+    r_var: str = "r"
+    err_var: str = "err"
+    fe_var: str = "_fe"
+    fidx_var: str = "_fidx"
+    zero_var: str = "_zero"
+    yield_var: str = "yield"
+}
+
+// ---------------------------------------------------------------------------
+// Declared failure decoders (return & iter.Seq2 yield variants)
+// ---------------------------------------------------------------------------
+
+priv fn go_err_stmt(expr: str, site: GoFailDecSite, ind: str) -> str {
+    if site.is_yield { "${ind}${site.yield_var}(${site.zero_var}, $expr)\n${ind}return\n" }
+    else { "${ind}return ${site.zero_ret}$expr\n" }
+}
+
+priv fn go_emit_failure_decode(mut out: str, d: bridge_core.Description, op_origin: str,
+        failures: Vec<str>, site: GoFailDecSite) {
+    let indent = site.indent
+    let rv = site.r_var
+    let ev = site.err_var
+    let fe = site.fe_var
+    let fidx = site.fidx_var
+    if failures.is_empty() {
+        out.push(go_err_stmt("&bridgeabi.ProtocolError{Operation: ${std.json.encode(op_origin)}, Reason: \"unexpected declared failure\"}", site, indent))
+        return
+    }
+    out.push("${indent}$rv := bridgeabi.WireInFrom(${site.reply_var})\n")
+    if failures.len() == 1 {
+        let f0 = failures[0]
+        let fid = go_codec_ident(f0)
+        out.push("${indent}$fe, $ev := decode_${fid}(&$rv, 1)\n")
+        if site.is_yield {
+            out.push("${indent}if $ev != nil { ${site.yield_var}(${site.zero_var}, $ev); return }\n")
+            out.push("${indent}if $ev := $rv.CheckEnd(); $ev != nil { ${site.yield_var}(${site.zero_var}, $ev); return }\n")
+        } else {
+            out.push("${indent}if $ev != nil { return ${site.zero_ret}$ev }\n")
+            out.push("${indent}if $ev := $rv.CheckEnd(); $ev != nil { return ${site.zero_ret}$ev }\n")
+        }
+        let val_ex = if bridge_core.find_value(d, f0) is .Some(fv) && fv.kind is .Record { "&$fe" } else { fe.clone() }
+        out.push(go_err_stmt(val_ex, site, indent))
+        return
+    }
+    out.push("${indent}$fidx, $ev := $rv.RawU32()\n")
+    if site.is_yield {
+        out.push("${indent}if $ev != nil { ${site.yield_var}(${site.zero_var}, $ev); return }\n")
+    } else {
+        out.push("${indent}if $ev != nil { return ${site.zero_ret}$ev }\n")
+    }
+    out.push("${indent}switch $fidx {\n")
+    for i in 0..failures.len() {
+        let fi = failures[i]
+        let fid = go_codec_ident(fi)
+        out.push("${indent}case $i:\n")
+        out.push("${indent}\t$fe, $ev := decode_${fid}(&$rv, 1)\n")
+        if site.is_yield {
+            out.push("${indent}\tif $ev != nil { ${site.yield_var}(${site.zero_var}, $ev); return }\n")
+            out.push("${indent}\tif $ev := $rv.CheckEnd(); $ev != nil { ${site.yield_var}(${site.zero_var}, $ev); return }\n")
+        } else {
+            out.push("${indent}\tif $ev != nil { return ${site.zero_ret}$ev }\n")
+            out.push("${indent}\tif $ev := $rv.CheckEnd(); $ev != nil { return ${site.zero_ret}$ev }\n")
+        }
+        if bridge_core.find_value(d, fi) is .Some(fv) && fv.kind is .Record {
+            out.push(go_err_stmt("&$fe", site, "$indent\t"))
+        } else {
+            out.push(go_err_stmt(fe, site, "$indent\t"))
+        }
+    }
+    out.push("${indent}default:\n")
+    out.push(go_err_stmt("&bridgeabi.ProtocolError{Operation: ${std.json.encode(op_origin)}, Reason: \"unknown failure index\"}", site, "$indent\t"))
+    out.push("${indent}}\n")
+}
+
+// ---------------------------------------------------------------------------
+// Callback structs & trampoline dispatchers
+// ---------------------------------------------------------------------------
+
+priv fn go_cb_func_type(d: bridge_core.Description, plan: GoNaming, settings: GoSettings,
+        current_dir: str, cb_op: bridge_core.Operation) -> str {
+    let params: Vec<str> = ["ctx context.Context"]
+    for p in cb_op.params {
+        let pname = to_go_unexported(p.name, settings.initialisms)
+        let pty = go_field_type(d, plan, settings, current_dir, p)
+        params.push("$pname $pty")
+    }
+    if cb_op.result == "()" {
+        "func(${std.text.join(params, ", ")}) error"
+    } else {
+        "func(${std.text.join(params, ", ")}) (${go_type(d, plan, settings, current_dir, cb_op.result)}, error)"
+    }
+}
+
+priv fn go_emit_callback_case_errors(mut out: str, d: bridge_core.Description, plan: GoNaming,
+        settings: GoSettings, current_dir: str, cb_op: bridge_core.Operation, indent: str) {
+    out.push("${indent}if _cbErr != nil {\n")
+    for fi in 0..cb_op.failures.len() {
+        let f_origin = cb_op.failures[fi]
+        let qf = go_qualified_type(plan, current_dir, f_origin)
+        let is_rec = bridge_core.find_value(d, f_origin) is .Some(fv) && fv.kind is .Record
+        let decl = if is_rec { "*$qf" } else { qf.clone() }
+        let enc_ex = if is_rec { "*_fe" } else { "_fe" }
+        out.push("${indent}\t{\n${indent}\t\tvar _fe $decl\n")
+        out.push("${indent}\t\tif errors.As(_cbErr, &_fe) && _fe != nil {\n")
+        out.push("${indent}\t\t\tvar w bridgeabi.WireOut\n${indent}\t\t\tw.Init()\n")
+        if cb_op.failures.len() > 1 {
+            out.push("${indent}\t\t\tif err := w.RawU32($fi); err != nil { return bridgeabi.StatusTooLarge, nil, nil }\n")
+        }
+        out.push("${indent}\t\t\tif err := func() error {\n")
+        go_emit_encode_expr(mut out, d, plan, settings, f_origin,
+            GoEncTarget { current_dir: current_dir.clone(), expr: enc_ex, depth: "1", indent: "$indent\t\t\t\t", run_val: "true", w_ptr: "&w" })
+        out.push("${indent}\t\t\t\treturn nil\n${indent}\t\t\t}(); err != nil { return bridgeabi.StatusTooLarge, nil, nil }\n")
+        out.push("${indent}\t\t\treturn bridgeabi.StatusDeclaredFailure, w.Bytes(), nil\n${indent}\t\t}\n${indent}\t}\n")
+    }
+    out.push("${indent}\treturn 0, nil, _cbErr\n${indent}}\n")
+}
+
+priv fn go_emit_callback_dispatcher(mut out: str, d: bridge_core.Description, plan: GoNaming,
+        settings: GoSettings, current_dir: str, cb_services: Vec<str>,
+        field_key_prefix: str, struct_var: str, handler_var: str, optional: bool, indent: str) {
+    out.push("${indent}$handler_var := func(_cbCtx context.Context, _cbOp uint32, _cbInput []byte) (uint32, []byte, error) {\n")
+    out.push("${indent}\tswitch _cbOp {\n")
+    for cb_op in bridge_core.collect_callback_ops(d, cb_services) {
+        let fname = go_host_name(plan, "$field_key_prefix.${cb_op.origin}")
+        out.push("${indent}\tcase ${cb_op.dispatch}:\n")
+        let nil_ret = if optional { "bridgeabi.StatusSuccess" } else { "bridgeabi.StatusProtocolError" }
+        out.push("${indent}\t\tif $struct_var.$fname == nil { return $nil_ret, nil, nil }\n")
+        let call_args: Vec<str> = ["_cbCtx"]
+        for i in 0..cb_op.params.len() {
+            let pty = go_field_type(d, plan, settings, current_dir, cb_op.params[i])
+            out.push("${indent}\t\tvar _p$i $pty\n")
+            call_args.push("_p$i")
+        }
+        out.push("${indent}\t\tif _decErr := func() error {\n${indent}\t\t\tr := bridgeabi.WireInFrom(_cbInput)\n")
+        for i in 0..cb_op.params.len() {
+            go_emit_decode_expr(mut out, d, plan, settings, cb_op.params[i].ty,
+                GoDecTarget { current_dir: current_dir.clone(), target: "_p$i", depth: "1", indent: "$indent\t\t\t", zero_ret: "", r_ptr: "&r" })
+        }
+        out.push("${indent}\t\t\treturn r.CheckEnd()\n${indent}\t\t}(); _decErr != nil { return bridgeabi.StatusProtocolError, nil, nil }\n")
+        if cb_op.result == "()" {
+            out.push("${indent}\t\t_cbErr := $struct_var.$fname(${std.text.join(call_args, ", ")})\n")
+        } else {
+            out.push("${indent}\t\t_cbRes, _cbErr := $struct_var.$fname(${std.text.join(call_args, ", ")})\n")
+        }
+        go_emit_callback_case_errors(mut out, d, plan, settings, current_dir, cb_op, "$indent\t\t")
+        out.push("${indent}\t\tvar w bridgeabi.WireOut\n${indent}\t\tw.Init()\n")
+        if cb_op.result == "()" {
+            out.push("${indent}\t\tif err := w.WriteUnit(1); err != nil { return bridgeabi.StatusTooLarge, nil, nil }\n")
+        } else {
+            out.push("${indent}\t\tif err := func() error {\n")
+            go_emit_encode_expr(mut out, d, plan, settings, cb_op.result,
+                GoEncTarget { current_dir: current_dir.clone(), expr: "_cbRes", depth: "1", indent: "$indent\t\t\t", run_val: "true", w_ptr: "&w" })
+            out.push("${indent}\t\t\treturn nil\n${indent}\t\t}(); err != nil { return bridgeabi.StatusTooLarge, nil, nil }\n")
+        }
+        out.push("${indent}\t\treturn bridgeabi.StatusSuccess, w.Bytes(), nil\n")
+    }
+    out.push("${indent}\tdefault:\n${indent}\t\treturn bridgeabi.StatusProtocolError, nil, nil\n${indent}\t}\n${indent}}\n")
+}
+
+// ---------------------------------------------------------------------------
+// Stateful clients: Open, Close, Single, Page (iter.Seq2), Stream (iter.Seq2)
+// ---------------------------------------------------------------------------
+
+priv fn go_emit_client_open_and_close(mut out: str, d: bridge_core.Description, plan: GoNaming,
+        settings: GoSettings, pkg: GoPackage, entry: bridge_core.Declaration,
+        cf: bridge_core.ClientFacts, client_name: str, client_cbs: Vec<str>) {
+    let open_name = go_host_name(plan, "${entry.origin}#open")
+    let has_cbs = !client_cbs.is_empty()
+    let open_params: Vec<str> = ["ctx context.Context"]
+    let used: Vec<str> = ["ctx"]
+    for p in cf.open.params {
+        let pname = go_host_name(plan, "${cf.open.origin}.${p.name}")
+        open_params.push("$pname ${go_field_type(d, plan, settings, pkg.dir, p)}")
+        used.push(pname)
+    }
+    if has_cbs {
+        open_params.push("callbacks ${go_host_name(plan, "${entry.origin}#callbacks")}")
+        used.push("callbacks")
+    }
+    let alloc = go_new_local_alloc(used)
+    let w_var = go_alloc_local(mut alloc, "w")
+    let cbs_var = go_alloc_local(mut alloc, "_cbs")
+    let cb_handler_var = go_alloc_local(mut alloc, "_cbHandler")
+    let handle_var = go_alloc_local(mut alloc, "_handle")
+    let status_var = go_alloc_local(mut alloc, "_status")
+    let reply_var = go_alloc_local(mut alloc, "_reply")
+    let err_var = go_alloc_local(mut alloc, "err")
+    let client_var = go_alloc_local(mut alloc, "c")
+    let r_var = go_alloc_local(mut alloc, "r")
+    let fe_var = go_alloc_local(mut alloc, "_fe")
+    let fidx_var = go_alloc_local(mut alloc, "_fidx")
+    let scratch = go_alloc_scratch_prefix(alloc)
+
+    let open_extra: Vec<str> = if cf.open.failures.is_empty() { [] } else {
+        ["Possible failures: ${std.text.join([go_qualified_type(plan, pkg.dir, f) for f in cf.open.failures], ", ")}."]
+    }
+    go_push_doc(mut out, "", doc_of(d, cf.open.origin, cf.open.doc), open_extra)
+    out.push("func $open_name(${std.text.join(open_params, ", ")}) (*$client_name, error) {\n")
+    if has_cbs {
+        for cb_op in bridge_core.collect_callback_ops(d, client_cbs) {
+            let fname = go_host_name(plan, "${entry.origin}#cb.${cb_op.origin}")
+            out.push("\tif callbacks.$fname == nil {\n")
+            out.push("\t\treturn nil, &bridgeabi.ArgumentError{Operation: ${std.json.encode(cf.open.origin)}, Reason: \"required callback $fname is nil\"}\n\t}\n")
+        }
+    }
+    out.push("\tvar $w_var bridgeabi.WireOut\n\t$w_var.Init()\n")
+    for p in cf.open.params {
+        let pname = go_host_name(plan, "${cf.open.origin}.${p.name}")
+        go_emit_encode_param(mut out, d, plan, settings, p, GoEncParamSite {
+            current_dir: pkg.dir.clone(), expr: pname, depth_base: "1",
+            zero_ret: "nil, ", indent: "\t", run_val: "true", w_ptr: "&$w_var",
+            w_var: w_var.clone(), err_var: err_var.clone(), scratch: scratch.clone(),
+        })
+    }
+    if has_cbs {
+        out.push("\t$cbs_var := callbacks\n")
+        go_emit_callback_dispatcher(mut out, d, plan, settings, pkg.dir, client_cbs, "${entry.origin}#cb", cbs_var, cb_handler_var, false, "\t")
+        out.push("\t$handle_var, $status_var, $reply_var, $err_var := bridgeabi.OpenClient(ctx, ${std.json.encode(cf.open.origin)}, ${cf.open.dispatch}, $w_var.Bytes(), $cb_handler_var)\n")
+    } else {
+        out.push("\t$handle_var, $status_var, $reply_var, $err_var := bridgeabi.OpenClient(ctx, ${std.json.encode(cf.open.origin)}, ${cf.open.dispatch}, $w_var.Bytes(), nil)\n")
+    }
+    out.push("\tif $err_var != nil { return nil, $err_var }\n\tswitch $status_var {\n\tcase bridgeabi.StatusSuccess:\n")
+    out.push("\t\t$client_var := &$client_name{handle: $handle_var}\n\t\t$client_var.cleanup = runtime.AddCleanup($client_var, bridgeabi.CloseClientBestEffort, $handle_var)\n\t\treturn $client_var, nil\n")
+    out.push("\tcase bridgeabi.StatusValidationFailure:\n\t\treturn nil, bridgeabi.DecodeValidationError($reply_var)\n")
+    out.push("\tcase bridgeabi.StatusDeclaredFailure:\n")
+    go_emit_failure_decode(mut out, d, cf.open.origin, cf.open.failures, GoFailDecSite {
+        reply_var, zero_ret: "nil, ", indent: "\t\t", is_yield: false,
+        r_var, err_var, fe_var, fidx_var,
+    })
+    out.push("\tdefault:\n\t\treturn nil, bridgeabi.StatusToError(${std.json.encode(cf.open.origin)}, $status_var, 0)\n\t}\n}\n\n")
+
+    let close_origin = if cf.close is .Some(cl) { cl.origin.clone() } else { "${entry.origin}.close" }
+    let close_failures: Vec<str> = if cf.close is .Some(cl) { cl.failures.clone() } else { [] }
+    let close_reply = if close_failures.is_empty() { "_" } else { "_reply" }
+    out.push("// Close closes the client, draining active calls and streams and running cleanup once.\n")
+    out.push("func (c *$client_name) Close() error {\n\tif c == nil { return bridgeabi.ErrClosed }\n")
+    out.push("\t_status, $close_reply, err := bridgeabi.CloseClient(c.handle, ${std.json.encode(close_origin)})\n")
+    out.push("\tif err != nil {\n\t\tif err != bridgeabi.ErrReentrant { c.cleanup.Stop() }\n\t\treturn err\n\t}\n")
+    out.push("\tc.cleanup.Stop()\n\tswitch _status {\n\tcase bridgeabi.StatusSuccess:\n\t\treturn nil\n")
+    out.push("\tcase bridgeabi.StatusDeclaredFailure:\n")
+    go_emit_failure_decode(mut out, d, close_origin, close_failures, GoFailDecSite {
+        reply_var: close_reply, zero_ret: "", indent: "\t\t", is_yield: false,
+    })
+    out.push("\tdefault:\n\t\treturn bridgeabi.StatusToError(${std.json.encode(close_origin)}, _status, 0)\n\t}\n}\n\n")
+}
+
+priv fn go_collect_op_params(d: bridge_core.Description, plan: GoNaming, settings: GoSettings,
+        dir: str, op: bridge_core.Operation, include_ctx: bool) -> (Vec<str>, Vec<str>) {
+    let param_parts: Vec<str> = []
+    let used: Vec<str> = []
+    if include_ctx {
+        param_parts.push("ctx context.Context")
+        used.push("ctx")
+    }
+    for p in op.params {
+        let pname = go_host_name(plan, "${op.origin}.${p.name}")
+        param_parts.push("$pname ${go_field_type(d, plan, settings, dir, p)}")
+        used.push(pname)
+    }
+    (param_parts, used)
+}
+
+priv fn go_op_return_info(d: bridge_core.Description, plan: GoNaming, settings: GoSettings,
+        dir: str, result: str, zero_var: str) -> (bool, str, str, str) {
+    let is_unit = result == "()"
+    let ret_go = go_type(d, plan, settings, dir, result)
+    let ret_sig = if is_unit { "error" } else { "($ret_go, error)" }
+    let zero_ret = if is_unit { "" } else { "$zero_var, " }
+    (is_unit, ret_go, ret_sig, zero_ret)
+}
+
+priv fn go_emit_wire_out_params(mut out: str, d: bridge_core.Description, plan: GoNaming,
+        settings: GoSettings, dir: str, op: bridge_core.Operation, zero_ret: str, vars: GoOpVars) {
+    out.push("\tvar ${vars.w_var} bridgeabi.WireOut\n\t${vars.w_var}.Init()\n")
+    for p in op.params {
+        let pname = go_host_name(plan, "${op.origin}.${p.name}")
+        go_emit_encode_param(mut out, d, plan, settings, p, GoEncParamSite {
+            current_dir: dir.clone(), expr: pname, depth_base: "1",
+            zero_ret: zero_ret.clone(), indent: "\t", run_val: "true", w_ptr: "&${vars.w_var}",
+            w_var: vars.w_var.clone(), err_var: vars.err_var.clone(), scratch: vars.scratch.clone(),
+        })
+    }
+}
+
+priv fn go_emit_client_single_op(mut out: str, d: bridge_core.Description, plan: GoNaming,
+        settings: GoSettings, pkg: GoPackage, client_name: str, mname: str, op: bridge_core.Operation) {
+    let (param_parts, used) = go_collect_op_params(d, plan, settings, pkg.dir, op, true)
+    if !op.callbacks.is_empty() {
+        let opt_struct = go_host_name(plan, "${op.origin}#options")
+        param_parts.push(if op.optional { "opts ...$opt_struct" } else { "opts $opt_struct" })
+        used.push("opts")
+    }
+    let alloc = go_new_local_alloc(used)
+    let recv_var = go_alloc_local(mut alloc, "c")
+    let opts_var = go_alloc_local(mut alloc, "_opts")
+    let per_call_cb_var = go_alloc_local(mut alloc, "_perCallCB")
+    let cb_handler_var = go_alloc_local(mut alloc, "_cbHandler")
+    let vars = go_alloc_op_vars(mut alloc)
+
+    let (is_unit, ret_go, ret_sig, zero_ret) = go_op_return_info(d, plan, settings, pkg.dir, op.result, vars.zero_var)
+
+    out.push("func ($recv_var *$client_name) $mname(${std.text.join(param_parts, ", ")}) $ret_sig {\n")
+    if !is_unit { out.push("\tvar ${vars.zero_var} $ret_go\n") }
+    out.push("\tif $recv_var == nil { return ${zero_ret}bridgeabi.ErrClosed }\n")
+    if !op.callbacks.is_empty() {
+        let opt_struct = go_host_name(plan, "${op.origin}#options")
+        if op.optional {
+            out.push("\tvar $opts_var $opt_struct\n\tif len(opts) > 1 {\n")
+            out.push("\t\treturn ${zero_ret}&bridgeabi.ArgumentError{Operation: ${std.json.encode(op.origin)}, Reason: \"at most one options struct may be provided\"}\n\t}\n")
+            out.push("\tif len(opts) == 1 { $opts_var = opts[0] }\n")
+        } else {
+            out.push("\t$opts_var := opts\n")
+            for cb_op in bridge_core.collect_callback_ops(d, op.callbacks) {
+                let fname = go_host_name(plan, "${op.origin}#cb.${cb_op.origin}")
+                out.push("\tif $opts_var.$fname == nil {\n")
+                out.push("\t\treturn ${zero_ret}&bridgeabi.ArgumentError{Operation: ${std.json.encode(op.origin)}, Reason: \"required callback $fname is nil\"}\n\t}\n")
+            }
+        }
+    }
+    go_emit_wire_out_params(mut out, d, plan, settings, pkg.dir, op, zero_ret, vars)
+    out.push("\tvar ${vars.buf_var} [4096]byte\n")
+    if !op.callbacks.is_empty() {
+        if op.optional {
+            let conds: Vec<str> = ["$opts_var.${go_host_name(plan, "${op.origin}#cb.${cb_op.origin}")} != nil"
+                for cb_op in bridge_core.collect_callback_ops(d, op.callbacks)]
+            out.push("\tvar $per_call_cb_var bridgeabi.CallbackHandler\n")
+            if !conds.is_empty() {
+                out.push("\tif ${std.text.join(conds, " || ")} {\n")
+                go_emit_callback_dispatcher(mut out, d, plan, settings, pkg.dir, op.callbacks, "${op.origin}#cb", opts_var, cb_handler_var, true, "\t\t")
+                out.push("\t\t$per_call_cb_var = $cb_handler_var\n\t}\n")
+            }
+        } else {
+            go_emit_callback_dispatcher(mut out, d, plan, settings, pkg.dir, op.callbacks, "${op.origin}#cb", opts_var, cb_handler_var, false, "\t")
+            out.push("\t$per_call_cb_var := $cb_handler_var\n")
+        }
+        out.push("\t${vars.status_var}, ${vars.reply_var}, ${vars.err_var} := bridgeabi.CallAdmittedInto(ctx, $recv_var.handle, ${std.json.encode(op.origin)}, ${op.dispatch}, ${vars.w_var}.Bytes(), $per_call_cb_var, ${vars.buf_var}[:])\n")
+    } else {
+        out.push("\t${vars.status_var}, ${vars.reply_var}, ${vars.err_var} := bridgeabi.CallAdmittedInto(ctx, $recv_var.handle, ${std.json.encode(op.origin)}, ${op.dispatch}, ${vars.w_var}.Bytes(), nil, ${vars.buf_var}[:])\n")
+    }
+    go_emit_op_reply_switch(mut out, d, plan, settings, pkg.dir, op, is_unit, ret_go, zero_ret, vars)
+    out.push("}\n\n")
+}
+
+priv fn go_emit_client_page_op(mut out: str, d: bridge_core.Description, plan: GoNaming,
+        settings: GoSettings, pkg: GoPackage, client_name: str, mname: str,
+        op: bridge_core.Operation, after: str, limit: str, size: u32, item: str) {
+    let param_parts: Vec<str> = ["ctx context.Context"]
+    let used: Vec<str> = ["ctx"]
+    for p in bridge_core.visible_params(op) {
+        let pname = go_host_name(plan, "${op.origin}.${p.name}")
+        param_parts.push("$pname ${go_field_type(d, plan, settings, pkg.dir, p)}")
+        used.push(pname)
+    }
+    let alloc = go_new_local_alloc(used)
+    let recv_var = go_alloc_local(mut alloc, "c")
+    let snap_err_var = go_alloc_local(mut alloc, "_snapErr")
+    let w_var = go_alloc_local(mut alloc, "_w")
+    let enc_w_var = go_alloc_local(mut alloc, "w")
+    let err_var = go_alloc_local(mut alloc, "err")
+    let used_var = go_alloc_local(mut alloc, "_used")
+    let yield_var = go_alloc_local(mut alloc, "yield")
+    let zero_var = go_alloc_local(mut alloc, "_zero")
+    let after_var = go_alloc_local(mut alloc, "_after")
+    let prev_var = go_alloc_local(mut alloc, "_prev")
+    let has_prev_var = go_alloc_local(mut alloc, "_hasPrev")
+    let page_size_var = go_alloc_local(mut alloc, "_pageSize")
+    let req_var = go_alloc_local(mut alloc, "_req")
+    let aw_var = go_alloc_local(mut alloc, "_aw")
+    let lw_var = go_alloc_local(mut alloc, "_lw")
+    let buf_var = go_alloc_local(mut alloc, "_outBuf")
+    let status_var = go_alloc_local(mut alloc, "_status")
+    let reply_var = go_alloc_local(mut alloc, "_reply")
+    let r_var = go_alloc_local(mut alloc, "r")
+    let page_var = go_alloc_local(mut alloc, "_page")
+    let it_var = go_alloc_local(mut alloc, "_it")
+    let fe_var = go_alloc_local(mut alloc, "_fe")
+    let fidx_var = go_alloc_local(mut alloc, "_fidx")
+    let snap_vars: Vec<str> = []
+    for i in 0..op.params.len() {
+        snap_vars.push(go_alloc_local(mut alloc, "_snap$i"))
+    }
+    let scratch = go_alloc_scratch_prefix(alloc)
+
+    let item_go = go_type(d, plan, settings, pkg.dir, item)
+    let page_id = go_codec_ident(op.result)
+    let items_field = "Items"
+    let next_field = "Next"
+    if bridge_core.find_value(d, op.result) is .Some(pv) {
+        for pf in pv.fields {
+            if pf.name == "items" { items_field = go_host_name(plan, "${pv.origin}.${pf.name}") }
+            if pf.name == "next" { next_field = go_host_name(plan, "${pv.origin}.${pf.name}") }
+        }
+    }
+    out.push("func ($recv_var *$client_name) $mname(${std.text.join(param_parts, ", ")}) iter.Seq2[$item_go, error] {\n")
+    out.push("\tvar $snap_err_var error\n")
+    for i in 0..op.params.len() {
+        let p = op.params[i]
+        if p.name == after || p.name == limit { continue }
+        let pname = go_host_name(plan, "${op.origin}.${p.name}")
+        let sv = snap_vars[i]
+        out.push("\tvar $sv []byte\n\tif $snap_err_var == nil {\n\t\t$w_var := bridgeabi.NewWireOut()\n\t\t$snap_err_var = func($enc_w_var *bridgeabi.WireOut) error {\n")
+        go_emit_encode_param(mut out, d, plan, settings, p, GoEncParamSite {
+            current_dir: pkg.dir.clone(), expr: pname, depth_base: "1",
+            zero_ret: "", indent: "\t\t\t", run_val: "true",
+            w_ptr: enc_w_var.clone(), w_var: enc_w_var.clone(), err_var: err_var.clone(), scratch: scratch.clone(),
+        })
+        out.push("\t\t\treturn nil\n\t\t}($w_var)\n\t\t$sv = $w_var.Bytes()\n\t}\n")
+    }
+    out.push("\tvar $used_var atomic.Bool\n\treturn func($yield_var func($item_go, error) bool) {\n")
+    out.push("\t\tif !$used_var.CompareAndSwap(false, true) { return }\n\t\tvar $zero_var $item_go\n")
+    out.push("\t\tif $recv_var == nil { $yield_var($zero_var, bridgeabi.ErrClosed); return }\n\t\tif $snap_err_var != nil { $yield_var($zero_var, $snap_err_var); return }\n")
+    out.push("\t\tvar $after_var *uint64\n\t\tvar $prev_var uint64\n\t\t$has_prev_var := false\n\t\tconst $page_size_var uint32 = $size\n\t\tfor {\n")
+    out.push("\t\t\tif ctx != nil && ctx.Err() != nil { $yield_var($zero_var, ctx.Err()); return }\n\t\t\tvar $req_var []byte\n")
+    for i in 0..op.params.len() {
+        let p = op.params[i]
+        if p.name == after {
+            out.push("\t\t\t{\n\t\t\t\tvar $aw_var bridgeabi.WireOut\n\t\t\t\t$aw_var.Init()\n\t\t\t\tif $err_var := $aw_var.Node(1); $err_var != nil { $yield_var($zero_var, $err_var); return }\n")
+            out.push("\t\t\t\tif $after_var == nil {\n\t\t\t\t\tif $err_var := $aw_var.RawU8(0); $err_var != nil { $yield_var($zero_var, $err_var); return }\n\t\t\t\t} else {\n")
+            out.push("\t\t\t\t\tif $err_var := $aw_var.RawU8(1); $err_var != nil { $yield_var($zero_var, $err_var); return }\n")
+            out.push("\t\t\t\t\tif $err_var := $aw_var.WriteU64(*$after_var, 2); $err_var != nil { $yield_var($zero_var, $err_var); return }\n\t\t\t\t}\n\t\t\t\t$req_var = append($req_var, $aw_var.Bytes()...)\n\t\t\t}\n")
+        } else if p.name == limit {
+            out.push("\t\t\t{\n\t\t\t\tvar $lw_var bridgeabi.WireOut\n\t\t\t\t$lw_var.Init()\n\t\t\t\tif $err_var := $lw_var.WriteU32($page_size_var, 1); $err_var != nil { $yield_var($zero_var, $err_var); return }\n\t\t\t\t$req_var = append($req_var, $lw_var.Bytes()...)\n\t\t\t}\n")
+        } else {
+            out.push("\t\t\t$req_var = append($req_var, ${snap_vars[i]}...)\n")
+        }
+    }
+    out.push("\t\t\tvar $buf_var [4096]byte\n")
+    out.push("\t\t\t$status_var, $reply_var, $err_var := bridgeabi.CallAdmittedInto(ctx, $recv_var.handle, ${std.json.encode(op.origin)}, ${op.dispatch}, $req_var, nil, $buf_var[:])\n")
+    out.push("\t\t\tif $err_var != nil { $yield_var($zero_var, $err_var); return }\n\t\t\tswitch $status_var {\n\t\t\tcase bridgeabi.StatusSuccess:\n")
+    out.push("\t\t\t\t$r_var := bridgeabi.WireInFrom($reply_var)\n\t\t\t\t$page_var, $err_var := decode_${page_id}(&$r_var, 1)\n\t\t\t\tif $err_var != nil { $yield_var($zero_var, $err_var); return }\n")
+    out.push("\t\t\t\tif $err_var := $r_var.CheckEnd(); $err_var != nil { $yield_var($zero_var, $err_var); return }\n")
+    out.push("\t\t\t\tif uint64(len($page_var.$items_field)) > uint64($page_size_var) {\n\t\t\t\t\t$yield_var($zero_var, &bridgeabi.ProtocolError{Operation: ${std.json.encode(op.origin)}, Reason: \"page exceeded requested limit\"})\n\t\t\t\t\treturn\n\t\t\t\t}\n")
+    out.push("\t\t\t\tif $page_var.$next_field != nil && len($page_var.$items_field) == 0 {\n\t\t\t\t\t$yield_var($zero_var, &bridgeabi.ProtocolError{Operation: ${std.json.encode(op.origin)}, Reason: \"nonfinal page was empty\"})\n\t\t\t\t\treturn\n\t\t\t\t}\n")
+    out.push("\t\t\t\tif $has_prev_var && $page_var.$next_field != nil && *$page_var.$next_field <= $prev_var {\n\t\t\t\t\t$yield_var($zero_var, &bridgeabi.ProtocolError{Operation: ${std.json.encode(op.origin)}, Reason: \"page cursor did not advance\"})\n\t\t\t\t\treturn\n\t\t\t\t}\n")
+    out.push("\t\t\t\tfor _, $it_var := range $page_var.$items_field {\n\t\t\t\t\tif ctx != nil && ctx.Err() != nil { $yield_var($zero_var, ctx.Err()); return }\n\t\t\t\t\tif !$yield_var($it_var, nil) { return }\n\t\t\t\t}\n")
+    out.push("\t\t\t\tif $page_var.$next_field == nil { return }\n\t\t\t\t$prev_var = *$page_var.$next_field\n\t\t\t\t$has_prev_var = true\n\t\t\t\t$after_var = $page_var.$next_field\n")
+    out.push("\t\t\tcase bridgeabi.StatusValidationFailure:\n\t\t\t\t$yield_var($zero_var, bridgeabi.DecodeValidationError($reply_var))\n\t\t\t\treturn\n")
+    out.push("\t\t\tcase bridgeabi.StatusDeclaredFailure:\n")
+    go_emit_failure_decode(mut out, d, op.origin, op.failures, GoFailDecSite {
+        reply_var, zero_ret: "", indent: "\t\t\t\t", is_yield: true,
+        r_var, err_var, fe_var, fidx_var, zero_var: zero_var.clone(), yield_var: yield_var.clone(),
+    })
+    out.push("\t\t\tdefault:\n\t\t\t\t$yield_var($zero_var, bridgeabi.StatusToError(${std.json.encode(op.origin)}, $status_var, 0))\n\t\t\t\treturn\n\t\t\t}\n\t\t}\n\t}\n}\n\n")
+}
+
+priv fn go_emit_client_stream_op(mut out: str, d: bridge_core.Description, plan: GoNaming,
+        settings: GoSettings, pkg: GoPackage, client_name: str, mname: str,
+        op: bridge_core.Operation, item: str) {
+    let (param_parts, used) = go_collect_op_params(d, plan, settings, pkg.dir, op, true)
+    let alloc = go_new_local_alloc(used)
+    let recv_var = go_alloc_local(mut alloc, "c")
+    let w_var = go_alloc_local(mut alloc, "_w")
+    let enc_w_var = go_alloc_local(mut alloc, "w")
+    let snap_err_var = go_alloc_local(mut alloc, "_snapErr")
+    let req_var = go_alloc_local(mut alloc, "_req")
+    let used_var = go_alloc_local(mut alloc, "_used")
+    let yield_var = go_alloc_local(mut alloc, "yield")
+    let zero_var = go_alloc_local(mut alloc, "_zero")
+    let stream_var = go_alloc_local(mut alloc, "_stream")
+    let err_var = go_alloc_local(mut alloc, "err")
+    let stop_watch_var = go_alloc_local(mut alloc, "_stopWatch")
+    let watch_done_var = go_alloc_local(mut alloc, "_watchDone")
+    let st_var = go_alloc_local(mut alloc, "_st")
+    let payload_var = go_alloc_local(mut alloc, "_payload")
+    let item_var = go_alloc_local(mut alloc, "_item")
+    let dec_err_var = go_alloc_local(mut alloc, "_decErr")
+    let buf_var = go_alloc_local(mut alloc, "buf")
+    let it_var = go_alloc_local(mut alloc, "_it")
+    let r_var = go_alloc_local(mut alloc, "r")
+    let cst_var = go_alloc_local(mut alloc, "_cst")
+    let cpayload_var = go_alloc_local(mut alloc, "_cpayload")
+    let cerr_var = go_alloc_local(mut alloc, "cerr")
+    let fe_var = go_alloc_local(mut alloc, "_fe")
+    let fidx_var = go_alloc_local(mut alloc, "_fidx")
+    let scratch = go_alloc_scratch_prefix(alloc)
+
+    let item_go = go_type(d, plan, settings, pkg.dir, item)
+    out.push("func ($recv_var *$client_name) $mname(${std.text.join(param_parts, ", ")}) iter.Seq2[$item_go, error] {\n")
+    out.push("\t$w_var := bridgeabi.NewWireOut()\n\t$snap_err_var := func($enc_w_var *bridgeabi.WireOut) error {\n")
+    for p in op.params {
+        let pname = go_host_name(plan, "${op.origin}.${p.name}")
+        go_emit_encode_param(mut out, d, plan, settings, p, GoEncParamSite {
+            current_dir: pkg.dir.clone(), expr: pname, depth_base: "1",
+            zero_ret: "", indent: "\t\t", run_val: "true",
+            w_ptr: enc_w_var.clone(), w_var: enc_w_var.clone(), err_var: err_var.clone(), scratch: scratch.clone(),
+        })
+    }
+    out.push("\t\treturn nil\n\t}($w_var)\n\t$req_var := $w_var.Bytes()\n\tvar $used_var atomic.Bool\n")
+    out.push("\treturn func($yield_var func($item_go, error) bool) {\n\t\tif !$used_var.CompareAndSwap(false, true) { return }\n")
+    out.push("\t\tvar $zero_var $item_go\n\t\tif $recv_var == nil { $yield_var($zero_var, bridgeabi.ErrClosed); return }\n")
+    out.push("\t\tif $snap_err_var != nil { $yield_var($zero_var, $snap_err_var); return }\n\t\tif ctx != nil && ctx.Err() != nil { $yield_var($zero_var, ctx.Err()); return }\n")
+    out.push("\t\t$stream_var, $err_var := bridgeabi.StreamStart(ctx, $recv_var.handle, ${std.json.encode(op.origin)}, ${op.dispatch}, $req_var)\n")
+    out.push("\t\tif $err_var != nil { $yield_var($zero_var, $err_var); return }\n\t\tdefer bridgeabi.StreamRelease($stream_var)\n")
+    out.push("\t\tif ctx != nil && ctx.Done() != nil {\n\t\t\t$stop_watch_var := make(chan struct{})\n\t\t\t$watch_done_var := make(chan struct{})\n")
+    out.push("\t\t\tgo func() {\n\t\t\t\tdefer close($watch_done_var)\n\t\t\t\tselect {\n\t\t\t\tcase <-ctx.Done():\n\t\t\t\t\tbridgeabi.StreamStopCancel($stream_var)\n")
+    out.push("\t\t\t\tcase <-$stop_watch_var:\n\t\t\t\t}\n\t\t\t}()\n\t\t\tdefer func() {\n\t\t\t\tclose($stop_watch_var)\n\t\t\t\t<-$watch_done_var\n\t\t\t}()\n\t\t}\n")
+    out.push("\t\tfor {\n\t\t\t$st_var, $payload_var, $err_var := bridgeabi.StreamDemand(ctx, $stream_var, ${std.json.encode(op.origin)})\n")
+    out.push("\t\t\tif $err_var != nil { $yield_var($zero_var, $err_var); return }\n\t\t\tswitch $st_var {\n\t\t\tcase bridgeabi.StatusStreamEnd:\n\t\t\t\treturn\n")
+    out.push("\t\t\tcase bridgeabi.StatusStreamItem:\n\t\t\t\t$item_var, $dec_err_var := func($buf_var []byte) ($item_go, error) {\n\t\t\t\t\tvar $it_var $item_go\n\t\t\t\t\t$r_var := bridgeabi.WireInFrom($buf_var)\n")
+    go_emit_decode_expr(mut out, d, plan, settings, item,
+        GoDecTarget {
+            current_dir: pkg.dir.clone(), target: it_var.clone(), depth: "1",
+            indent: "\t\t\t\t\t", zero_ret: "$it_var, ", r_ptr: "&$r_var",
+            r_var: r_var.clone(), err_var: err_var.clone(), scratch: scratch.clone(),
+        })
+    out.push("\t\t\t\t\tif $err_var := $r_var.CheckEnd(); $err_var != nil { return $it_var, $err_var }\n\t\t\t\t\treturn $it_var, nil\n\t\t\t\t}($payload_var)\n")
+    out.push("\t\t\t\tif $dec_err_var != nil {\n\t\t\t\t\tbridgeabi.StreamStopDispose($stream_var)\n\t\t\t\t\t$yield_var($zero_var, $dec_err_var)\n\t\t\t\t\treturn\n\t\t\t\t}\n")
+    out.push("\t\t\t\t$cst_var, $cpayload_var, $cerr_var := bridgeabi.StreamCommit(ctx, $stream_var, ${std.json.encode(op.origin)})\n")
+    out.push("\t\t\t\tif $cerr_var != nil { $yield_var($zero_var, $cerr_var); return }\n\t\t\t\tswitch $cst_var {\n\t\t\t\tcase bridgeabi.StatusSuccess:\n")
+    out.push("\t\t\t\t\tif !$yield_var($item_var, nil) {\n\t\t\t\t\t\tbridgeabi.StreamStopDispose($stream_var)\n\t\t\t\t\t\treturn\n\t\t\t\t\t}\n")
+    out.push("\t\t\t\tcase bridgeabi.StatusStreamEnd:\n\t\t\t\t\treturn\n")
+    out.push("\t\t\t\tcase bridgeabi.StatusValidationFailure:\n\t\t\t\t\t$yield_var($zero_var, bridgeabi.DecodeValidationError($cpayload_var))\n\t\t\t\t\treturn\n")
+    out.push("\t\t\t\tcase bridgeabi.StatusDeclaredFailure:\n")
+    go_emit_failure_decode(mut out, d, op.origin, op.failures, GoFailDecSite {
+        reply_var: cpayload_var, zero_ret: "", indent: "\t\t\t\t\t", is_yield: true,
+        r_var: r_var.clone(), err_var: err_var.clone(), fe_var: fe_var.clone(),
+        fidx_var: fidx_var.clone(), zero_var: zero_var.clone(), yield_var: yield_var.clone(),
+    })
+    out.push("\t\t\t\tdefault:\n\t\t\t\t\t$yield_var($zero_var, bridgeabi.StatusToError(${std.json.encode(op.origin)}, $cst_var, 0))\n\t\t\t\t\treturn\n\t\t\t\t}\n")
+    out.push("\t\t\tcase bridgeabi.StatusValidationFailure:\n\t\t\t\t$yield_var($zero_var, bridgeabi.DecodeValidationError($payload_var))\n\t\t\t\treturn\n")
+    out.push("\t\t\tcase bridgeabi.StatusDeclaredFailure:\n")
+    go_emit_failure_decode(mut out, d, op.origin, op.failures, GoFailDecSite {
+        reply_var: payload_var, zero_ret: "", indent: "\t\t\t\t", is_yield: true,
+        r_var, err_var, fe_var, fidx_var, zero_var: zero_var.clone(), yield_var: yield_var.clone(),
+    })
+    out.push("\t\t\tdefault:\n\t\t\t\t$yield_var($zero_var, bridgeabi.StatusToError(${std.json.encode(op.origin)}, $st_var, 0))\n\t\t\t\treturn\n\t\t\t}\n\t\t}\n\t}\n}\n\n")
+}
+
+priv fn go_emit_client_decls(mut out: str, d: bridge_core.Description, plan: GoNaming,
+        settings: GoSettings, pkg: GoPackage, clients: Vec<bridge_core.Declaration>) {
+    for entry in clients {
+        let client_name = go_host_name(plan, entry.origin)
+        let .Some(cf) = bridge_core.find_client_facts(d, entry.origin) else { continue }
+        let client_cbs: Vec<str> = if entry.client is .Some(b) { b.callbacks.clone() } else { [] }
+
+        if !client_cbs.is_empty() {
+            let cb_struct = go_host_name(plan, "${entry.origin}#callbacks")
+            out.push("// $cb_struct binds host callback functions for $client_name.\ntype $cb_struct struct {\n")
+            for cb_op in bridge_core.collect_callback_ops(d, client_cbs) {
+                let fname = go_host_name(plan, "${entry.origin}#cb.${cb_op.origin}")
+                go_push_doc(mut out, "\t", doc_of(d, cb_op.origin, cb_op.doc), [])
+                out.push("\t$fname ${go_cb_func_type(d, plan, settings, pkg.dir, cb_op)}\n")
+            }
+            out.push("}\n\n")
+        }
+        for op in entry.operations {
+            if op.callbacks.is_empty() { continue }
+            let opt_struct = go_host_name(plan, "${op.origin}#options")
+            let mname = go_host_name(plan, op.origin)
+            out.push("// $opt_struct configures per-call callbacks for $client_name.$mname.\ntype $opt_struct struct {\n")
+            for cb_op in bridge_core.collect_callback_ops(d, op.callbacks) {
+                let fname = go_host_name(plan, "${op.origin}#cb.${cb_op.origin}")
+                go_push_doc(mut out, "\t", doc_of(d, cb_op.origin, cb_op.doc), [])
+                out.push("\t$fname ${go_cb_func_type(d, plan, settings, pkg.dir, cb_op)}\n")
+            }
+            out.push("}\n\n")
+        }
+
+        go_push_doc(mut out, "", doc_of(d, entry.origin, entry.doc), [])
+        out.push("type $client_name struct {\n\thandle  bridgeabi.ClientHandle\n\tcleanup runtime.Cleanup\n}\n\n")
+        go_emit_client_open_and_close(mut out, d, plan, settings, pkg, entry, cf, client_name, client_cbs)
+
+        for op in entry.operations {
+            let mname = go_host_name(plan, op.origin)
+            let extra_doc: Vec<str> = if op.failures.is_empty() { [] } else {
+                ["Possible failures: ${std.text.join([go_qualified_type(plan, pkg.dir, f) for f in op.failures], ", ")}."]
+            }
+            go_push_doc(mut out, "", doc_of(d, op.origin, op.doc), extra_doc)
+            match op.delivery {
+                .Single => go_emit_client_single_op(mut out, d, plan, settings, pkg, client_name, mname, op)
+                .Page { after, limit, size, item } =>
+                    go_emit_client_page_op(mut out, d, plan, settings, pkg, client_name, mname, op, after, limit, size, item)
+                .Stream { item, .. } =>
+                    go_emit_client_stream_op(mut out, d, plan, settings, pkg, client_name, mname, op, item)
+            }
+        }
+    }
+}
+
+priv fn go_emit_op_reply_switch(mut out: str, d: bridge_core.Description, plan: GoNaming,
+        settings: GoSettings, current_dir: str, op: bridge_core.Operation,
+        is_unit: bool, ret_go: str, zero_ret: str, vars: GoOpVars) {
+    let ev = vars.err_var
+    let rv = vars.r_var
+    out.push("\tif $ev != nil { return ${zero_ret}$ev }\n\tswitch ${vars.status_var} {\n\tcase bridgeabi.StatusSuccess:\n")
+    out.push("\t\t$rv := bridgeabi.WireInFrom(${vars.reply_var})\n")
+    if is_unit {
+        out.push("\t\tif $ev := $rv.ReadUnit(1); $ev != nil { return $ev }\n\t\tif $ev := $rv.CheckEnd(); $ev != nil { return $ev }\n\t\treturn nil\n")
+    } else {
+        out.push("\t\tvar ${vars.res_var} $ret_go\n")
+        go_emit_decode_expr(mut out, d, plan, settings, op.result,
+            GoDecTarget {
+                current_dir: current_dir.clone(), target: vars.res_var.clone(), depth: "1",
+                indent: "\t\t", zero_ret: zero_ret.clone(), r_ptr: "&$rv",
+                r_var: rv.clone(), err_var: ev.clone(), scratch: vars.scratch.clone(),
+            })
+        out.push("\t\tif $ev := $rv.CheckEnd(); $ev != nil { return ${zero_ret}$ev }\n\t\treturn ${vars.res_var}, nil\n")
+    }
+    out.push("\tcase bridgeabi.StatusValidationFailure:\n\t\treturn ${zero_ret}bridgeabi.DecodeValidationError(${vars.reply_var})\n")
+    out.push("\tcase bridgeabi.StatusDeclaredFailure:\n")
+    go_emit_failure_decode(mut out, d, op.origin, op.failures, GoFailDecSite {
+        reply_var: vars.reply_var.clone(), zero_ret: zero_ret.clone(), indent: "\t\t", is_yield: false,
+        r_var: rv.clone(), err_var: ev.clone(), fe_var: vars.fe_var.clone(), fidx_var: vars.fidx_var.clone(),
+    })
+    out.push("\tdefault:\n\t\treturn ${zero_ret}bridgeabi.StatusToError(${std.json.encode(op.origin)}, ${vars.status_var}, 0)\n\t}\n")
+}
+
+priv fn go_emit_top_level_ops(mut out: str, d: bridge_core.Description, plan: GoNaming,
+        settings: GoSettings, pkg: GoPackage, ops: Vec<bridge_core.Operation>) {
+    for op in ops {
+        let fn_name = go_host_name(plan, op.origin)
+        let is_quick = go_is_quick_op(d, op.origin)
+        let extra_doc: Vec<str> = if op.failures.is_empty() { [] } else {
+            ["Possible failures: ${std.text.join([go_qualified_type(plan, pkg.dir, f) for f in op.failures], ", ")}."]
+        }
+        go_push_doc(mut out, "", doc_of(d, op.origin, op.doc), extra_doc)
+        let (param_parts, used) = go_collect_op_params(d, plan, settings, pkg.dir, op, op.uses_tasks)
+        let alloc = go_new_local_alloc(used)
+        let vars = go_alloc_op_vars(mut alloc)
+        let (is_unit, ret_go, ret_sig, zero_ret) = go_op_return_info(d, plan, settings, pkg.dir, op.result, vars.zero_var)
+
+        out.push("func $fn_name(${std.text.join(param_parts, ", ")}) $ret_sig {\n")
+        if !is_unit { out.push("\tvar ${vars.zero_var} $ret_go\n") }
+        go_emit_wire_out_params(mut out, d, plan, settings, pkg.dir, op, zero_ret, vars)
+        let ctx_arg = if op.uses_tasks { "ctx" } else { "nil" }
+        let quick_lit = if is_quick { "true" } else { "false" }
+        out.push("\tvar ${vars.buf_var} [4096]byte\n")
+        out.push("\t${vars.status_var}, ${vars.reply_var}, ${vars.err_var} := bridgeabi.CallInto($ctx_arg, ${std.json.encode(op.origin)}, ${op.dispatch}, $quick_lit, ${vars.w_var}.Bytes(), ${vars.buf_var}[:])\n")
+        go_emit_op_reply_switch(mut out, d, plan, settings, pkg.dir, op, is_unit, ret_go, zero_ret, vars)
+        out.push("}\n\n")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exact minimal stdlib & module import calculation + package assembly
+// ---------------------------------------------------------------------------
+
+priv fn go_op_mentions_time(d: bridge_core.Description, settings: GoSettings, op: bridge_core.Operation) -> bool {
+    for p in op.params { if go_ty_mentions_time(d, settings, p.ty) { return true } }
+    if go_ty_mentions_time(d, settings, op.result) { return true }
+    match op.delivery {
+        .Page { item, .. } | .Stream { item, .. } => if go_ty_mentions_time(d, settings, item) { return true }
+        .Single => {}
+    }
+    for cb_op in bridge_core.collect_callback_ops(d, op.callbacks) {
+        if go_op_mentions_time(d, settings, cb_op) { return true }
+    }
+    false
+}
+
+priv fn go_clients_need_time(d: bridge_core.Description, settings: GoSettings,
+        clients: Vec<bridge_core.Declaration>) -> bool {
+    for entry in clients {
+        if bridge_core.find_client_facts(d, entry.origin) is .Some(cf) && go_op_mentions_time(d, settings, cf.open) {
+            return true
+        }
+        if entry.client is .Some(b) {
+            for cb_op in bridge_core.collect_callback_ops(d, b.callbacks) {
+                if go_op_mentions_time(d, settings, cb_op) { return true }
+            }
+        }
+        for op in entry.operations {
+            if go_op_mentions_time(d, settings, op) { return true }
+        }
+    }
+    false
+}
+
+priv fn go_field_codec_needs_time(d: bridge_core.Description, settings: GoSettings, f: bridge_core.Field) -> bool {
+    if !go_ty_mentions_time(d, settings, f.ty) { return false }
+    if go_field_uses_ptr_presence(d, f) { return true }
+    bridge_core.find_value(d, f.ty) is .Some(fv) && !(fv.kind is .Timestamp || fv.kind is .Duration)
+}
+
+priv fn go_values_need_time(d: bridge_core.Description, settings: GoSettings,
+        vals: Vec<bridge_core.Value>, needed_codecs: Vec<str>) -> bool {
+    for v in vals {
+        for f in v.fields { if go_ty_mentions_time(d, settings, f.ty) { return true } }
+        for vr in v.variants {
+            for f in vr.fields { if go_ty_mentions_time(d, settings, f.ty) { return true } }
+        }
+    }
+    for origin in needed_codecs {
+        let .Some(v) = bridge_core.find_value(d, origin) else { continue }
+        for f in v.fields { if go_field_codec_needs_time(d, settings, f) { return true } }
+        for vr in v.variants {
+            for f in vr.fields { if go_field_codec_needs_time(d, settings, f) { return true } }
+        }
+    }
+    false
+}
+
+priv fn go_file_needs_time(d: bridge_core.Description, settings: GoSettings,
+        ops: Vec<bridge_core.Operation>, clients: Vec<bridge_core.Declaration>,
+        vals: Vec<bridge_core.Value>, needed_codecs: Vec<str>) -> bool {
+    if settings.types == "exact" { return false }
+    for op in ops { if go_op_mentions_time(d, settings, op) { return true } }
+    if go_clients_need_time(d, settings, clients) { return true }
+    go_values_need_time(d, settings, vals, needed_codecs)
+}
+
+@derive(Copy)
+priv struct GoClientImportFlags {
+    need_iter: bool = false
+    need_errors: bool = false
+}
+
+priv fn go_client_import_flags(d: bridge_core.Description,
+        clients: Vec<bridge_core.Declaration>) -> GoClientImportFlags {
+    let flags = GoClientImportFlags {}
+    for entry in clients {
+        if entry.client is .Some(b) {
+            for cb_op in bridge_core.collect_callback_ops(d, b.callbacks) {
+                if !cb_op.failures.is_empty() { flags.need_errors = true }
+            }
+        }
+        for op in entry.operations {
+            if op.delivery is .Page { .. } || op.delivery is .Stream { .. } { flags.need_iter = true }
+            for cb_op in bridge_core.collect_callback_ops(d, op.callbacks) {
+                if !cb_op.failures.is_empty() { flags.need_errors = true }
+            }
+        }
+    }
+    flags
+}
+
+priv fn go_needs_bridgeabi_import(d: bridge_core.Description, plan: GoNaming, settings: GoSettings,
+        pkg: GoPackage, ops: Vec<bridge_core.Operation>, clients: Vec<bridge_core.Declaration>,
+        vals: Vec<bridge_core.Value>, needed_codecs: Vec<str>) -> bool {
+    if pkg.dir.is_empty() || !ops.is_empty() || !clients.is_empty() || !needed_codecs.is_empty() {
+        return true
+    }
+    for v in vals {
+        if settings.models == "validate" && v.kind is .Record && !plan.failure_types.contains(v.origin) {
+            return true
+        }
+        for f in v.fields {
+            if go_nested_option_patch(d, f).is_some() || go_ty_uses_bridgeabi(d, f.ty) { return true }
+        }
+        for vr in v.variants {
+            for f in vr.fields {
+                if go_nested_option_patch(d, f).is_some() || go_ty_uses_bridgeabi(d, f.ty) { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn go_collect_mod_imports(d: bridge_core.Description, plan: GoNaming, settings: GoSettings,
+        pkg: GoPackage, needed_codecs: Vec<str>, need_bridgeabi: bool) -> Vec<str> {
+    let mod_imps: Vec<str> = []
+    if need_bridgeabi { mod_imps.push("\"${settings.module_path}/internal/bridgeabi\"") }
+    for imp in pkg.imports {
+        let q = "\"$imp\""
+        if !mod_imps.contains(q) { mod_imps.push(q) }
+    }
+    for origin in needed_codecs {
+        let .Some(v) = bridge_core.find_value(d, origin) else { continue }
+        if !(v.kind is .Record || v.kind is .Enum) { continue }
+        let v_dir = go_pkg_dir(plan, v.origin)
+        if v_dir == pkg.dir { continue }
+        let q = if v_dir.is_empty() { "\"${settings.module_path}\"" } else { "\"${settings.module_path}/$v_dir\"" }
+        if !mod_imps.contains(q) { mod_imps.push(q) }
+    }
+    mod_imps.sort()
+    mod_imps
+}
+
+priv fn go_emit_imports(mut out: str, d: bridge_core.Description, plan: GoNaming,
+        settings: GoSettings, pkg: GoPackage, ops: Vec<bridge_core.Operation>,
+        clients: Vec<bridge_core.Declaration>, vals: Vec<bridge_core.Value>, needed_codecs: Vec<str>) {
+    let need_context = !clients.is_empty() || (for op in ops { if op.uses_tasks { break true } } else { false })
+    let cflags = go_client_import_flags(d, clients)
+    let val_imps = go_validate_needed_imports(d, plan, settings, vals)
+    let need_time = val_imps.need_time || go_file_needs_time(d, settings, ops, clients, vals, needed_codecs)
+    let need_unsafe = for origin in needed_codecs {
+        if bridge_core.find_value(d, origin) is .Some(v)
+            && v.kind is .Enum && (!bridge_core.is_plain_enum(v) || plan.failure_types.contains(v.origin)) {
+            break true
+        }
+    } else { false }
+
+    let std_imps: Vec<str> = []
+    if need_context { std_imps.push("\"context\"") }
+    if cflags.need_errors { std_imps.push("\"errors\"") }
+    if cflags.need_iter { std_imps.push("\"iter\"") }
+    if !clients.is_empty() { std_imps.push("\"runtime\"") }
+    if val_imps.need_strings { std_imps.push("\"strings\"") }
+    if cflags.need_iter { std_imps.push("\"sync/atomic\"") }
+    if need_time { std_imps.push("\"time\"") }
+    if val_imps.need_utf8 { std_imps.push("\"unicode/utf8\"") }
+    if need_unsafe { std_imps.push("\"unsafe\"") }
+    std_imps.sort()
+
+    let need_bridgeabi = go_needs_bridgeabi_import(d, plan, settings, pkg, ops, clients, vals, needed_codecs)
+    let mod_imps = go_collect_mod_imports(d, plan, settings, pkg, needed_codecs, need_bridgeabi)
+
+    if !std_imps.is_empty() || !mod_imps.is_empty() {
+        out.push("import (\n")
+        for s in std_imps { out.push("\t$s\n") }
+        if !std_imps.is_empty() && !mod_imps.is_empty() { out.push("\n") }
+        for m in mod_imps { out.push("\t$m\n") }
+        out.push(")\n\n")
+    }
+}
+
+priv const GO_ROOT_REEXPORTS: str = r#"// Change represents a three-state patch field: unchanged (zero), Set(v), or Clear().
+type Change[T any] = bridgeabi.Change[T]
+
+// Set creates a Change holding an explicit replacement value.
+func Set[T any](value T) Change[T] { return bridgeabi.Set(value) }
+
+// Clear creates a Change requesting explicit removal / null.
+func Clear[T any]() Change[T] { return bridgeabi.Clear[T]() }
+
+// Option represents an explicit tagged optional value for ambiguous payloads.
+type Option[T any] = bridgeabi.Option[T]
+
+// Some wraps a present value in Option[T].
+func Some[T any](value T) Option[T] { return bridgeabi.SomeVal(value) }
+
+// None returns an absent Option[T].
+func None[T any]() Option[T] { return bridgeabi.NoneVal[T]() }
+
+// Result represents a tagged Blood Result[T, E] value.
+type Result[T any, E any] = bridgeabi.Result[T, E]
+
+// Ok constructs a successful Result[T, E].
+func Ok[T any, E any](value T) Result[T, E] { return bridgeabi.Ok[T, E](value) }
+
+// Err constructs a failed Result[T, E].
+func Err[T any, E any](errValue E) Result[T, E] { return bridgeabi.Err[T, E](errValue) }
+
+// Val returns a pointer to a copy of v (useful for defaulted scalar fields).
+func Val[T any](v T) *T { return bridgeabi.Val(v) }
+
+// Infrastructure error types and sentinels.
+type ValidationIssue = bridgeabi.ValidationIssue
+type ValidationError = bridgeabi.ValidationError
+type ArgumentError = bridgeabi.ArgumentError
+type CrashedError = bridgeabi.CrashedError
+type ProtocolError = bridgeabi.ProtocolError
+
+var (
+	ErrClosed       = bridgeabi.ErrClosed
+	ErrBusy         = bridgeabi.ErrBusy
+	ErrTooLarge     = bridgeabi.ErrTooLarge
+	ErrWrongLibrary = bridgeabi.ErrWrongLibrary
+	ErrReentrant    = bridgeabi.ErrReentrant
+)
+
+"#
+
+/// Render one complete Go package source file (`<pkg>.go` or `<dir>/<pkg>.go`).
+pub fn go_render_package_file(d: bridge_core.Description, plan: GoNaming,
+        settings: GoSettings, pkg: GoPackage) -> str {
+    let ops = go_collect_pkg_ops(d, plan, pkg.dir)
+    let clients = go_collect_pkg_clients(d, plan, pkg.dir)
+    let vals = go_collect_pkg_values(d, plan, pkg.dir)
+
+    let needed_codecs: Vec<str> = []
+    for op in ops { go_collect_needed_op(d, op, mut needed_codecs) }
+    for entry in clients {
+        if bridge_core.find_client_facts(d, entry.origin) is .Some(cf) {
+            go_collect_needed_op(d, cf.open, mut needed_codecs)
+            if cf.close is .Some(cl) {
+                for f in cl.failures { go_collect_needed_ty(d, f, mut needed_codecs) }
+            }
+        }
+        if entry.client is .Some(b) {
+            for cb_op in bridge_core.collect_callback_ops(d, b.callbacks) {
+                go_collect_needed_op(d, cb_op, mut needed_codecs)
+            }
+        }
+        for op in entry.operations { go_collect_needed_op(d, op, mut needed_codecs) }
+    }
+    needed_codecs.sort()
+
+    let out = "// Code generated by bridge (go). DO NOT EDIT.\n\n"
+    out.push("package ${pkg.pkg_name}\n\n")
+    go_emit_imports(mut out, d, plan, settings, pkg, ops, clients, vals, needed_codecs)
+
+    if pkg.dir.is_empty() {
+        out.push(GO_ROOT_REEXPORTS)
+        if settings.arrow {
+            out.push("// ArrowBatch holds a zero-copy Apache Arrow C Data Interface batch exported from Blood.\n")
+            out.push("type ArrowBatch = bridgeabi.ArrowBatch\n\n")
+        }
+    }
+
+    go_emit_pkg_types(mut out, d, plan, settings, pkg, vals)
+    go_emit_top_level_ops(mut out, d, plan, settings, pkg, ops)
+    go_emit_client_decls(mut out, d, plan, settings, pkg, clients)
+    go_emit_value_codecs(mut out, d, plan, settings, pkg.dir, needed_codecs)
+    out
+}

@@ -1,0 +1,199 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Unit tests for Python local variable hygiene & argument name preservation
+// ---------------------------------------------------------------------------
+
+test "py_fresh_local allocates base when unused and increments on collision" {
+    let used: Vec<str> = ["w", "_payload"]
+    assert py_fresh_local(mut used, "_bridge_acc") == "_bridge_acc"
+    assert py_fresh_local(mut used, "_bridge_acc") == "_bridge_acc_0"
+    assert py_fresh_local(mut used, "_payload") == "_payload_0"
+    assert py_fresh_local(mut used, "_payload") == "_payload_1"
+    assert py_fresh_local(mut used, "w") == "w_0"
+}
+
+test "py_render_init preserves w and helper-named keyword parameters without shadowing" {
+    let d = bridge_core.Description {
+        package: "geom",
+        version: "0.1.0",
+        versions: bridge_core.Versions {
+            blood: bridge_core.BLOOD_VERSION,
+            producer: bridge_core.VERSION,
+            schema: 1,
+            abi: 1,
+            features: [],
+        },
+        entries: [
+            bridge_core.Declaration {
+                origin: "geom.area",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "geom.area",
+                    params: [
+                        bridge_core.Field { name: "w", ty: "i32" },
+                        bridge_core.Field { name: "h", ty: "i32" },
+                    ],
+                    result: "i32",
+                    dispatch: 1,
+                }],
+            },
+            bridge_core.Declaration {
+                origin: "geom.scale_box",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "geom.scale_box",
+                    params: [
+                        bridge_core.Field { name: "w", ty: "i32" },
+                        bridge_core.Field { name: "acc", ty: "i32" },
+                        bridge_core.Field { name: "payload", ty: "i32" },
+                    ],
+                    result: "i32",
+                    dispatch: 2,
+                }],
+            },
+        ],
+    }
+
+    let cfg = bridge_build.TargetConfig {
+        target: .Python,
+        common: bridge_core.CommonSettings {
+            package_name: "geom",
+            renames: [
+                bridge_core.Rename { origin: "geom.scale_box.acc", name: "_bridge_acc" },
+                bridge_core.Rename { origin: "geom.scale_box.payload", name: "_payload" },
+            ],
+        },
+    }
+    let settings = py_configure(d, cfg) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    let plan = py_plan_names(d, settings) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    let init_py = py_render_init(d, plan, settings)
+
+    // Public keyword signatures stay intact.
+    assert init_py.contains("def area(w: int, h: int) -> int:")
+    assert init_py.contains("async def area_async(w: int, h: int) -> int:")
+    assert init_py.contains("def scale_box(w: int, _bridge_acc: int, _payload: int) -> int:")
+    assert init_py.contains("async def scale_box_async(w: int, _bridge_acc: int, _payload: int) -> int:")
+
+    // Internal encoders never shadow parameter `w` with `w = _WireWriter()`.
+    assert !init_py.contains("    w = _WireWriter()")
+    assert init_py.contains("def _encode_op_1(_a0, _a1) -> bytes:")
+    assert init_py.contains("    _w = _WireWriter()")
+    assert init_py.contains("    _w.write_i32(_a0, 1)")
+    assert init_py.contains("    _w.write_i32(_a1, 1)")
+
+    // Colliding local names in sync & async wrappers are freshly allocated.
+    assert init_py.contains("    _bridge_acc_0 = _runtime._accel")
+    assert init_py.contains("    if _bridge_acc_0 is not None:")
+    assert init_py.contains("        return _bridge_acc_0.op_2(w, _bridge_acc, _payload)")
+    assert init_py.contains("    _payload_0 = _encode_op_2(w, _bridge_acc, _payload)")
+    assert init_py.contains("    return _call_sync_direct(2, _payload_0, _decode_ok_2, None)")
+    assert init_py.contains("    return await _call_ordinary_async(2, _payload_0, _decode_ok_2, None, uses_tasks=False)")
+}
+
+test "py_render_clients avoids shadowing w and helper locals in client methods and page builders" {
+    let page_val = bridge_core.Value {
+        origin: "store.ItemPage",
+        kind: .Record,
+        fields: [
+            bridge_core.Field { name: "items", ty: "list<str>" },
+            bridge_core.Field { name: "next", ty: "opt<u64>" },
+        ],
+    }
+    let d = bridge_core.Description {
+        package: "store",
+        version: "0.1.0",
+        versions: bridge_core.Versions {
+            blood: bridge_core.BLOOD_VERSION,
+            producer: bridge_core.VERSION,
+            schema: 1,
+            abi: 1,
+            features: ["clients", "pages"],
+        },
+        values: [
+            bridge_core.Value { origin: "list<str>", kind: .List, args: ["str"] },
+            bridge_core.Value { origin: "opt<u64>", kind: .Option, args: ["u64"] },
+            page_val,
+        ],
+        entries: [
+            bridge_core.Declaration {
+                origin: "store.Client",
+                kind: .Client,
+                operations: [
+                    bridge_core.Operation {
+                        origin: "store.Client.get",
+                        params: [
+                            bridge_core.Field { name: "w", ty: "str" },
+                            bridge_core.Field { name: "payload", ty: "str" },
+                        ],
+                        result: "str",
+                        dispatch: 3,
+                    },
+                    bridge_core.Operation {
+                        origin: "store.Client.list_items",
+                        params: [
+                            bridge_core.Field { name: "w", ty: "str" },
+                            bridge_core.Field { name: "after", ty: "opt<u64>" },
+                            bridge_core.Field { name: "limit", ty: "u32" },
+                        ],
+                        result: "store.ItemPage",
+                        delivery: .Page {
+                            item: "str",
+                            after: "after",
+                            limit: "limit",
+                            size: 20,
+                        },
+                        dispatch: 2,
+                    },
+                ],
+            },
+        ],
+        clients: [
+            bridge_core.ClientFacts {
+                origin: "store.Client",
+                layer: "store.Client",
+                state: "store.State",
+                by_view: false,
+                shareable: true,
+                needs_cleanup: false,
+                open: bridge_core.Operation {
+                    origin: "store.Client.open",
+                    params: [
+                        bridge_core.Field { name: "w", ty: "str" },
+                    ],
+                    result: "()",
+                    dispatch: 1,
+                },
+            },
+        ],
+    }
+
+    let cfg = bridge_build.TargetConfig {
+        target: .Python,
+        common: bridge_core.CommonSettings {
+            package_name: "store",
+            renames: [
+                bridge_core.Rename { origin: "store.Client.get.payload", name: "_payload" },
+                bridge_core.Rename { origin: "store.Client.list_items.w", name: "_build" },
+            ],
+        },
+    }
+    let settings = py_configure(d, cfg) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    let plan = py_plan_names(d, settings) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    let clients_py = py_render_clients(d, plan, settings)
+
+    // Public parameter names preserved.
+    assert clients_py.contains("def __init__(self, w: str) -> None:")
+    assert clients_py.contains("def get(self, w: str, _payload: str) -> str:")
+    assert clients_py.contains("def list_items(self, _build: str) -> _PageIterator[str]:")
+
+    // No `w = _WireWriter()` or `w = _w_` aliasing in encoders/page builders,
+    // and fresh locals allocated in methods.
+    assert !clients_py.contains("    w = _WireWriter()")
+    assert !clients_py.contains("    w = _w_")
+    assert clients_py.contains("def _encode_open_1(_a0) -> bytes:")
+    assert clients_py.contains("def _encode_op_3(_a0, _a1) -> bytes:")
+    assert clients_py.contains("def _encode_page_2(_a0) -> Callable[[int | None, int], bytes]:")
+    assert clients_py.contains("        _payload_0 = _encode_op_3(w, _payload)")
+    assert clients_py.contains("        _build_0 = _encode_page_2(_build)")
+}

@@ -1,0 +1,475 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Comprehensive unit, Node 24 ESM syntax (`node --check`) & N-API C11 tests
+// ---------------------------------------------------------------------------
+
+priv fn node_esm_syntax_check(rendered: bridge_core.Rendered, label: str)
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let js = find_rendered_text(rendered, "dist/index.js")
+    if js.is_empty() {
+        fail langs_error(LangIssue {
+            code: "missing_js", location: label.clone(),
+            message: "Rendered Node SDK is missing dist/index.js.",
+            fix: "Ensure node_render emits dist/index.js.",
+        })
+    }
+    let tmp = std.r#test.TempDir.with_prefix("bridge-node-check-") catch {
+        _ => fail langs_error(LangIssue { code: "test_io", location: "tmp", message: "Failed to create temp dir.", fix: "Check TMPDIR." })
+    }
+    defer tmp.close_quiet()
+    let dir = tmp.path()
+    let mjs_path = std.path.join(dir, "index.mjs")
+    std.sys.write_text(mjs_path, js) catch {
+        _ => fail langs_error(LangIssue { code: "test_io", location: mjs_path.clone(), message: "Failed to write temp .mjs file.", fix: "Check disk." })
+    }
+    let out = bridge_build.run_tool("node", ["--check", mjs_path], dir, [])?
+    let ok = match out.status { .Code { code } => code == 0, _ => false }
+    if !ok {
+        let err_txt = std.text.from_utf8_lossy(out.stderr)
+        fail langs_error(LangIssue {
+            code: "node_syntax_failed", location: label.clone(),
+            message: "node --check failed for $label: $err_txt",
+            fix: "Fix generated ESM JavaScript syntax.",
+        })
+    }
+}
+
+priv fn node_addon_c_syntax_check_src(c_src: str, label: str)
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let node_inc = node_check_toolchain(".")?
+    let tmp = std.r#test.TempDir.with_prefix("bridge-addon-c-") catch {
+        _ => fail langs_error(LangIssue { code: "test_io", location: "tmp", message: "Failed to create temp dir.", fix: "Check TMPDIR." })
+    }
+    defer tmp.close_quiet()
+    let dir = tmp.path()
+    let c_path = std.path.join(dir, "addon.c")
+    std.sys.write_text(c_path, c_src) catch {
+        _ => fail langs_error(LangIssue { code: "test_io", location: c_path.clone(), message: "Failed to write addon.c.", fix: "Check disk." })
+    }
+    let extra_env: Vec<str> = []
+    if std.sys.Env.var_non_empty("SDKROOT") is .Some(sdk) {
+        extra_env.push("SDKROOT=$sdk")
+    }
+    let out = bridge_build.run_tool("clang", ["-std=c11", "-fsyntax-only", "-I$node_inc", c_path], dir, extra_env)?
+    let ok = match out.status { .Code { code } => code == 0, _ => false }
+    if !ok {
+        let err_txt = std.text.from_utf8_lossy(out.stderr)
+        fail langs_error(LangIssue {
+            code: "addon_c_syntax_failed", location: label.clone(),
+            message: "clang -fsyntax-only failed for $label: $err_txt",
+            fix: "Fix generated N-API C11 addon syntax.",
+        })
+    }
+}
+
+priv fn node_addon_c_syntax_check(abi: bridge_core.Interface, include_arrow: bool, label: str)
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    node_addon_c_syntax_check_src(node_render_addon_c(abi, include_arrow), label)?
+}
+
+test "node default types mode has zero deps, no zod or arrow, and passes node --check" {
+    provide { std.sys.Host } {
+        run_node_default_test()
+    }
+}
+
+priv fn run_node_default_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let d = sample_rich_description(false, false)
+    let config = bridge_build.TargetConfig { target: .Node }
+    let abi = sample_abi(false)
+    let rendered = render_target(.Node, d, config, abi) catch { _ => { assert false; return } }
+
+    let dts = find_rendered_text(rendered, "dist/index.d.ts")
+    let js = find_rendered_text(rendered, "dist/index.js")
+    let pkg = find_rendered_text(rendered, "package.json")
+
+    // package.json ESM + Node >=24 + zero dependencies
+    assert pkg.contains("\"name\": \"demo-pkg\"")
+    assert pkg.contains("\"type\": \"module\"")
+    assert pkg.contains("\"node\": \">=24.0.0\"")
+    assert !pkg.contains("\"dependencies\"")
+    assert !pkg.contains("zod")
+
+    // TypeScript declarations
+    assert dts.contains("export interface User {")
+    assert dts.contains("export type Role = \"Admin\" | \"Member\";")
+    assert dts.contains("export type Atom = string | boolean | number | bigint;")
+    assert dts.contains("export class DemoError extends Error {")
+    assert dts.contains("export class DemoNotFoundError extends DemoError {")
+    assert dts.contains("export interface CallOptions {")
+    assert dts.contains("export type Change<T> = T | null | undefined;")
+    assert dts.contains("export declare function createUser(")
+    assert dts.contains("export declare function createUserSync(")
+    assert dts.contains("export declare function ping(")
+    assert !dts.contains("zod")
+    assert !dts.contains("ArrowBatch")
+
+    // JS runtime has zero Zod / Arrow code and emits *Sync + zero-copy subarray
+    assert js.contains("export async function createUser(")
+    assert js.contains("export function createUserSync(")
+    assert js.contains("export function ping(")
+    assert js.contains("callSyncInline(2,")
+    assert js.contains("_invokeAsyncDirect(")
+    assert js.contains("this.#buf.subarray(0, this.#len)")
+    assert js.contains("export class DemoNotFoundError extends DemoError {")
+    assert !js.contains("from \"zod\"")
+    assert !js.contains("ArrowBatch")
+    assert !js.contains("arrowTake")
+
+    // Real Node 24 ESM syntax check
+    let check = try node_esm_syntax_check(rendered, "default-types")
+    assert check is .Ok(_)
+}
+
+test "node zod v4 strict mode enforces primitive bounds and shape rules and passes node --check" {
+    provide { std.sys.Host } {
+        run_node_zod_test()
+    }
+}
+
+priv fn run_node_zod_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let config = bridge_build.TargetConfig {
+        target: .Node,
+        common: bridge_core.CommonSettings { models: .Validated },
+    }
+
+    // 1. Zod mode WITHOUT Shape still enforces Blood primitive integer bounds (u8, i16) & z.strictObject
+    let d_plain = sample_rich_description(false, false)
+    let r_plain = render_target(.Node, d_plain, config, sample_abi(false)) catch { _ => { assert false; return } }
+    let js_plain = find_rendered_text(r_plain, "dist/index.js")
+    let dts_plain = find_rendered_text(r_plain, "dist/index.d.ts")
+    let pkg_plain = find_rendered_text(r_plain, "package.json")
+
+    assert pkg_plain.contains("\"zod\": \"^4.0.0\"")
+    assert dts_plain.contains("import type { z } from \"zod\";")
+    assert dts_plain.contains("export declare const UserSchema: z.ZodType<User>;")
+    assert js_plain.contains("import { z } from \"zod\";")
+    assert js_plain.contains("z.strictObject({")
+    assert js_plain.contains("age: z.number().int().min(0).max(255)")
+    assert js_plain.contains("score: z.number().int().min(-32768).max(32767)")
+
+    // 2. Zod mode WITH Shape narrows u8 + min:18 -> min(18).max(255).multipleOf(2) + Unicode scalar length + startsWith/endsWith + unique_items + email
+    let d_shape = sample_rich_description(true, false)
+    let r_shape = render_target(.Node, d_shape, config, sample_abi(false)) catch { _ => { assert false; return } }
+    let js_shape = find_rendered_text(r_shape, "dist/index.js")
+    let readme_shape = find_rendered_text(r_shape, "README.md")
+
+    assert js_shape.contains("age: z.number().int().min(18).max(255).multipleOf(2)")
+    assert js_shape.contains(".startsWith(\"user_\")")
+    assert js_shape.contains(".endsWith(\".com\")")
+    assert js_shape.contains(".refine((value) => [...value].length >= 5)")
+    assert js_shape.contains(".refine((value) => [...value].length <= 120)")
+    assert js_shape.contains("_RE_EMAIL.test(value)")
+    assert js_shape.contains("tags: z.array(z.string()).min(1).refine((items) => _hasUniqueItems(items)")
+    assert readme_shape.contains("Deferred Validation Rules")
+    assert readme_shape.contains("model_check")
+
+    // Verify valid Node 24 ESM syntax on both Zod outputs
+    let c1 = try node_esm_syntax_check(r_plain, "zod-plain")
+    assert c1 is .Ok(_)
+    let c2 = try node_esm_syntax_check(r_shape, "zod-shape")
+    assert c2 is .Ok(_)
+}
+
+test "node result error mode, renames, exclusions, and validation checks" {
+    provide { std.sys.Host } {
+        run_node_modes_and_validation_test()
+    }
+}
+
+priv fn run_node_modes_and_validation_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let d = sample_rich_description(true, false)
+    let config = bridge_build.TargetConfig {
+        target: .Node,
+        common: bridge_core.CommonSettings {
+            package_name: "@acme/demo-sdk",
+            types: .Exact,
+            exclude: ["demo.ping"],
+            renames: [bridge_core.Rename { origin: "demo.create_user", name: "registerUser" }],
+        },
+        errors: .Result,
+    }
+    let rendered = render_target(.Node, d, config, sample_abi(false)) catch { _ => { assert false; return } }
+    let dts = find_rendered_text(rendered, "dist/index.d.ts")
+    let js = find_rendered_text(rendered, "dist/index.js")
+    let pkg = find_rendered_text(rendered, "package.json")
+
+    assert pkg.contains("\"name\": \"@acme/demo-sdk\"")
+    assert dts.contains("function registerUser(")
+    assert dts.contains("function registerUserSync(")
+    assert dts.contains("Promise<Result<User, DemoNotFoundError | DemoForbiddenError | ValidationError>>")
+    assert dts.contains("): Result<User, DemoNotFoundError | DemoForbiddenError | ValidationError>;")
+    assert !dts.contains("function ping(")
+    assert js.contains("export async function registerUser(")
+    assert js.contains("export function registerUserSync(")
+    assert js.contains("return { ok: true, value: _bVal };")
+    assert js.contains("return { ok: false, error: _bErr };")
+    assert js.contains("return { ok: false, error: _bVErr };")
+
+    let c = try node_esm_syntax_check(rendered, "result-mode")
+    assert c is .Ok(_)
+
+    // Reject invalid npm package name
+    let bad_pkg = bridge_build.TargetConfig {
+        target: .Node,
+        common: bridge_core.CommonSettings { package_name: "Bad_Upper_Name" },
+    }
+    let bad_pkg_res = try validate_target(.Node, d, bad_pkg)
+    assert bad_pkg_res is .Err(p) && p.diagnostics[0].code == "invalid_package_name"
+
+    // Reject JS/TS reserved keywords
+    for kw in ["class", "default", "export", "import", "await", "eval", "arguments"] {
+        let bad_kw = bridge_build.TargetConfig {
+            target: .Node,
+            common: bridge_core.CommonSettings {
+                renames: [bridge_core.Rename { origin: "demo.create_user", name: kw.clone() }],
+            },
+        }
+        let res = try validate_target(.Node, d, bad_kw)
+        assert res is .Err(p) && p.diagnostics[0].code == "invalid_rename"
+    }
+
+    // Reject `name` field collision on Error subclass
+    let bad_err_field = bridge_build.TargetConfig {
+        target: .Node,
+        common: bridge_core.CommonSettings {
+            renames: [bridge_core.Rename { origin: "demo.Error.NotFound.id", name: "name" }],
+        },
+    }
+    let bad_ef_res = try validate_target(.Node, d, bad_err_field)
+    assert bad_ef_res is .Err(p) && p.diagnostics[0].code == "name_collision"
+}
+
+test "node clients, callbacks, pages, streams, and Symbol.asyncDispose pass node --check" {
+    provide { std.sys.Host } {
+        run_node_clients_test()
+    }
+}
+
+priv fn run_node_clients_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let d = sample_client_description()
+    let config = bridge_build.TargetConfig {
+        target: .Node,
+        common: bridge_core.CommonSettings {
+            package_name: "kv-client",
+            renames: [bridge_core.Rename { origin: "svc.Store.get", name: "fetchKey" }],
+        },
+    }
+    let rendered = render_target(.Node, d, config, sample_abi(false)) catch { _ => { assert false; return } }
+    let dts = find_rendered_text(rendered, "dist/index.d.ts")
+    let js = find_rendered_text(rendered, "dist/index.js")
+
+    assert dts.contains("export declare class Store implements AsyncDisposable {")
+    assert dts.contains("static open(dsn: string, options: StoreOpenOptions): Promise<Store>;")
+    assert dts.contains("fetchKey(key: string, options?: StoreFetchKeyOptions): Promise<string | undefined>;")
+    assert dts.contains("list(prefix: string, options?: StoreListOptions): AsyncIterable<string>;")
+    assert dts.contains("watch(topic: string, options?: StoreWatchOptions): AsyncIterableIterator<string> & AsyncDisposable;")
+    assert dts.contains("[Symbol.asyncDispose](): Promise<void>;")
+    assert dts.contains("readonly onEvent: (msg: string, options: { readonly signal: AbortSignal }) => boolean | Promise<boolean>;")
+
+    assert js.contains("export class Store {")
+    assert js.contains("static async open(dsn, options = undefined)")
+    assert js.contains("async fetchKey(key, options = undefined)")
+    assert js.contains("_createPageIterable(")
+    assert js.contains("_createStreamIterator(")
+    assert js.contains("async [Symbol.asyncDispose]()")
+    assert js.contains("_makeCallbackBridge(")
+
+    let c = try node_esm_syntax_check(rendered, "clients-streams")
+    assert c is .Ok(_)
+}
+
+test "node arrow batch bindings emit in JS, DTS, and addon.c only when active and pass syntax checks" {
+    provide { std.sys.Host } {
+        run_node_arrow_and_addon_test()
+    }
+}
+
+priv fn run_node_arrow_and_addon_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let d_arrow = sample_rich_description(false, true)
+    let config = bridge_build.TargetConfig { target: .Node }
+    let abi_arrow = sample_abi(true)
+    let rendered = render_target(.Node, d_arrow, config, abi_arrow) catch { _ => { assert false; return } }
+
+    let dts = find_rendered_text(rendered, "dist/index.d.ts")
+    let js = find_rendered_text(rendered, "dist/index.js")
+    let readme = find_rendered_text(rendered, "README.md")
+
+    assert dts.contains("export interface ArrowCDataPointers {")
+    assert dts.contains("export declare class ArrowBatch implements Disposable {")
+    assert dts.contains("takeCData(): ArrowCDataPointers;")
+    assert dts.contains("function queryBatch(sql: string, options?: QueryBatchOptions): Promise<ArrowBatch>;")
+    assert js.contains("export class ArrowBatch {")
+    assert js.contains("takeCData() {")
+    assert js.contains("_loader.get().arrowTake(handle)")
+    assert js.contains("_loader.get().arrowRelease(handle)")
+    assert js.contains("[Symbol.dispose]()")
+    assert js.contains("_br.readArrowBatch(1)")
+    assert readme.contains("Zero-Copy Arrow Interop")
+
+    // Verify N-API addon.c conditional Arrow emission
+    let abi_plain = sample_abi(false)
+    let c_plain = node_render_addon_c(abi_plain, false)
+    let c_arrow = node_render_addon_c(abi_arrow, true)
+
+    assert !c_plain.contains("CMD_ARROW_TAKE")
+    assert !c_plain.contains("CMD_ARROW_RELEASE")
+    assert !c_plain.contains("arrowTake")
+    assert !c_plain.contains("arrowRelease")
+    assert c_plain.contains("napi_add_env_cleanup_hook")
+    assert c_plain.contains("napi_create_threadsafe_function")
+
+    assert c_arrow.contains("CMD_ARROW_TAKE = 23")
+    assert c_arrow.contains("CMD_ARROW_RELEASE = 24")
+    assert c_arrow.contains("HANDLE_ARROW_BATCH = 7")
+    assert c_arrow.contains("js_arrow_take")
+    assert c_arrow.contains("js_arrow_release")
+    assert c_arrow.contains("\"arrowTake\"")
+    assert c_arrow.contains("\"arrowRelease\"")
+    assert c_arrow.contains("schemaPtr")
+    assert c_arrow.contains("arrayPtr")
+
+    // Verify real Node 24 ESM syntax AND real Clang C11 N-API syntax on both variants!
+    let js_ok = try node_esm_syntax_check(rendered, "arrow")
+    assert js_ok is .Ok(_)
+    let c1_ok = try node_addon_c_syntax_check(abi_plain, false, "addon-plain")
+    assert c1_ok is .Ok(_)
+    let c2_ok = try node_addon_c_syntax_check(abi_arrow, true, "addon-arrow")
+    assert c2_ok is .Ok(_)
+}
+
+test "node type-associated functions avoid default keyword collision, submodules unchanged, renames win" {
+    let d = sample_assoc_and_submodule_description()
+    let cfg = bridge_build.TargetConfig { target: .Node }
+    let rendered = render_target(.Node, d, cfg, sample_abi(false)) catch { _ => { assert false; return } }
+    let dts = find_rendered_text(rendered, "dist/index.d.ts")
+    let js = find_rendered_text(rendered, "dist/index.js")
+
+    assert dts.contains("export declare function limitsDefault(")
+    assert dts.contains("export declare function limitsValidate(")
+    assert dts.contains("export declare function errorSingle(")
+    assert dts.contains("export declare function parse(")
+    assert !dts.contains("function dialectParse(")
+    assert js.contains("export async function limitsDefault(")
+    assert js.contains("export async function limitsValidate(")
+    assert js.contains("export async function errorSingle(")
+    assert js.contains("export async function parse(")
+
+    // Explicit rename still takes precedence
+    let renamed_cfg = bridge_build.TargetConfig {
+        target: .Node,
+        common: bridge_core.CommonSettings {
+            renames: [bridge_core.Rename { origin: "shape.Limits.default", name: "defaultLimits" }],
+        },
+    }
+    let r2 = render_target(.Node, d, renamed_cfg, sample_abi(false)) catch { _ => { assert false; return } }
+    let dts2 = find_rendered_text(r2, "dist/index.d.ts")
+    assert dts2.contains("export declare function defaultLimits(")
+    assert dts2.contains("export declare function defaultLimitsSync(")
+    assert !dts2.contains("export declare function limitsDefault(")
+}
+
+test "node fast path emits fastOp_<dispatch>, callSyncInline, persistent done_tsfn and passes clang + node --check" {
+    provide { std.sys.Host } {
+        run_node_fast_path_test()
+    }
+}
+
+priv fn run_node_fast_path_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let d = sample_rich_description(false, false)
+    d.values.push(bridge_core.Value { origin: "demo.Buf", kind: .Bytes })
+    d.entries.push(bridge_core.Declaration {
+        origin: "demo.add",
+        kind: .Function,
+        operations: [bridge_core.Operation {
+            origin: "demo.add",
+            params: [
+                bridge_core.Field { name: "a", ty: "i64" },
+                bridge_core.Field { name: "b", ty: "i64" },
+            ],
+            result: "i64",
+            failures: ["demo.Error"],
+            dispatch: 10,
+        }],
+    })
+    d.entries.push(bridge_core.Declaration {
+        origin: "demo.check_email",
+        kind: .Function,
+        operations: [bridge_core.Operation {
+            origin: "demo.check_email",
+            params: [bridge_core.Field { name: "email", ty: "str" }],
+            result: "bool",
+            dispatch: 11,
+        }],
+    })
+    d.entries.push(bridge_core.Declaration {
+        origin: "demo.echo_bytes",
+        kind: .Quick,
+        operations: [bridge_core.Operation {
+            origin: "demo.echo_bytes",
+            params: [bridge_core.Field { name: "data", ty: "demo.Buf" }],
+            result: "demo.Buf",
+            dispatch: 12,
+        }],
+    })
+    let selected = bridge_core.select(d, bridge_core.Selection {}) catch { _ => { assert false; return } }
+    let abi = sample_abi(false)
+    let cfg_throw = bridge_build.TargetConfig { target: .Node, errors: .Throw }
+    let settings_throw = node_configure(selected, cfg_throw) catch { _ => { assert false; return } }
+    let c_throw = node_render_addon_c_for(selected, abi, settings_throw)
+
+    // Pointer-cached identity, persistent done_tsfn, Tier A fastOp_*, Tier B callSyncInline, direct dispatchAsync
+    assert c_throw.contains("init_cached_identity")
+    assert c_throw.contains("call_js_done_persistent")
+    assert c_throw.contains("js_init_runtime")
+    assert c_throw.contains("js_call_sync_inline")
+    assert c_throw.contains("js_dispatch_async")
+    assert c_throw.contains("INLINE_OUT_CAP")
+    assert !c_throw.contains("fastOp_1(")
+    assert !c_throw.contains("fastOp_2(")
+    assert c_throw.contains("fastOp_3")
+    assert c_throw.contains("fastOp_4")
+    assert c_throw.contains("fastOp_5")
+    assert c_throw.contains("{ \"fastOp_3\", fastOp_3 }")
+    assert c_throw.contains("{ \"fastOp_5\", fastOp_5 }")
+    assert c_throw.contains("{ \"callSyncInline\", js_call_sync_inline }")
+    assert c_throw.contains("{ \"dispatchAsync\", js_dispatch_async }")
+
+    // Result mode with declared failure primitive op emits wrap_ok_result
+    let cfg_res = bridge_build.TargetConfig { target: .Node, errors: .Result }
+    let settings_res = node_configure(selected, cfg_res) catch { _ => { assert false; return } }
+    let c_res = node_render_addon_c_for(selected, abi, settings_res)
+    assert c_res.contains("fastOp_3")
+    assert c_res.contains("wrap_ok_result(env, ret)")
+
+    let c1_ok = try node_addon_c_syntax_check_src(c_throw, "addon-fast-throw")
+    assert c1_ok is .Ok(_)
+    let c2_ok = try node_addon_c_syntax_check_src(c_res, "addon-fast-result")
+    assert c2_ok is .Ok(_)
+
+    // Check JS + DTS bindings emit Tier A fastOp_* + Tier B callSyncInline + *Sync declarations
+    let rendered = render_target(.Node, selected, cfg_throw, abi) catch { _ => { assert false; return } }
+    let js = find_rendered_text(rendered, "dist/index.js")
+    let dts = find_rendered_text(rendered, "dist/index.d.ts")
+    assert js.contains("export function addSync(a, b)")
+    assert js.contains("_loader.get().fastOp_3")
+    assert js.contains("export function checkEmailSync(email)")
+    assert js.contains("_loader.get().fastOp_4")
+    assert js.contains("export function echoBytes(data)")
+    assert js.contains("_loader.get().fastOp_5")
+    assert js.contains("export function createUserSync(")
+    assert js.contains("callSyncInline(2, 1, _bPayload)")
+    assert js.contains("initRuntime(_mapFastError, ArgumentError, _dispatchAsyncDone)")
+    assert dts.contains("export declare function addSync(a: number | bigint, b: number | bigint): bigint;")
+    assert dts.contains("export declare function checkEmailSync(email: string): boolean;")
+    assert dts.contains("export declare function echoBytes(data: Uint8Array): Uint8Array;")
+    let js_ok = try node_esm_syntax_check(rendered, "fast-path")
+    assert js_ok is .Ok(_)
+
+    let rendered_res = render_target(.Node, selected, cfg_res, abi) catch { _ => { assert false; return } }
+    let dts_res = find_rendered_text(rendered_res, "dist/index.d.ts")
+    assert dts_res.contains("export declare function addSync(a: number | bigint, b: number | bigint): Result<bigint, DemoNotFoundError | DemoForbiddenError>;")
+    let js_res_ok = try node_esm_syntax_check(rendered_res, "fast-path-result")
+    assert js_res_ok is .Ok(_)
+}

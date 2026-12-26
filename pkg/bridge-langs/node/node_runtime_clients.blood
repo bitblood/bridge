@@ -1,0 +1,1164 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Node.js ESM async runtime, callbacks, pages, streams, top-level functions
+// & stateful clients (`Symbol.asyncDispose`, `AbortSignal`, `throw` vs `result`)
+// ---------------------------------------------------------------------------
+
+priv const NODE_JS_ASYNC_DISPATCH_CORE: str = r#"const _pendingAsync = new Map();
+let _nextReqId = 1;
+
+function _dispatchAsyncDone(reqId, status, bytes, trapCode, handleOrToken) {
+  const cb = _pendingAsync.get(reqId);
+  if (cb === undefined) return;
+  _pendingAsync.delete(reqId);
+  cb(status, bytes, trapCode, handleOrToken ?? 0n);
+}
+
+"#
+
+priv const NODE_JS_ASYNC_SIMPLE_DISPATCH: str = r#"function _invokeAsync(operation, payload, signal) {
+  if (signal && signal.aborted) {
+    return Promise.reject(_makeAbortError());
+  }
+  const addon = _loader.get();
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let callId = 0n;
+    const reqId = _nextReqId++;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      if (callId !== 0n) addon.cancelCall(callId);
+      reject(_makeAbortError());
+    };
+    const cleanup = () => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+    };
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+    _pendingAsync.set(reqId, (status, bytes, trapCode, handleOrToken) => {
+      cleanup();
+      if (settled) return;
+      settled = true;
+      resolve({ status, bytes, trapCode, handleOrToken });
+    });
+    let submitted;
+    try {
+      submitted = addon.admitCall(operation, payload, 0n, 0, false, null, reqId);
+    } catch (err) {
+      _pendingAsync.delete(reqId);
+      cleanup();
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+      return;
+    }
+    if (!submitted || submitted.status !== 1) {
+      _pendingAsync.delete(reqId);
+      cleanup();
+      if (!settled) {
+        settled = true;
+        reject(_statusToError(submitted ? submitted.status : 11));
+      }
+      return;
+    }
+    callId = submitted.callId;
+    if (signal && signal.aborted) onAbort();
+  });
+}
+
+function _invokeAsyncDirect(operation, payload, signal) {
+  if (signal != null) {
+    return _invokeAsync(operation, payload, signal);
+  }
+  const addon = _loader.get();
+  return new Promise((resolve, reject) => {
+    const reqId = _nextReqId++;
+    _pendingAsync.set(reqId, (status, bytes, trapCode, handleOrToken) => {
+      resolve({ status, bytes, trapCode, handleOrToken });
+    });
+    let st;
+    try {
+      st = addon.dispatchAsync(operation, payload, reqId);
+    } catch (err) {
+      _pendingAsync.delete(reqId);
+      reject(err);
+      return;
+    }
+    if (st !== 1) {
+      _pendingAsync.delete(reqId);
+      reject(_statusToError(st));
+    }
+  });
+}
+
+"#
+
+priv const NODE_JS_CALLBACK_RUNTIME: str = r#"const _cbContext = new AsyncLocalStorage();
+const _activeCallbacks = new Map();
+const _hostErrors = new Map();
+
+function _restoreHostError(token) {
+  if (token !== 0n && _hostErrors.has(token)) {
+    const orig = _hostErrors.get(token);
+    _hostErrors.delete(token);
+    return orig;
+  }
+  return new ProtocolError("Unknown or expired HostError token");
+}
+
+function _makeCallbackBridge(fixedClientHandle, dispatchTable) {
+  return (isCancel, cbId, opDispatch, scopeId, _isPerCall, argsBytes, cbDepth) => {
+    if (isCancel) {
+      const ac = _activeCallbacks.get(cbId);
+      if (ac) ac.abort();
+      return;
+    }
+    const addon = _loader.get();
+    const entry = dispatchTable[opDispatch];
+    if (!entry) {
+      addon.completeCallback(cbId, 11, null);
+      return;
+    }
+    const ac = new AbortController();
+    _activeCallbacks.set(cbId, ac);
+    const parentCtx = _cbContext.getStore();
+    const clientHandle = fixedClientHandle !== 0n ? fixedClientHandle : scopeId;
+    const ancestors = new Set(parentCtx ? parentCtx.ancestors : []);
+    if (clientHandle !== 0n) ancestors.add(clientHandle);
+    const computedDepth = Math.max(cbDepth || 1, parentCtx ? parentCtx.depth + 1 : 1);
+    const nextCtx = { cbId, clientHandle, depth: computedDepth, ancestors };
+    _cbContext.run(nextCtx, async () => {
+      let decodedArgs;
+      try {
+        decodedArgs = entry.decodeArgs(argsBytes);
+      } catch {
+        _activeCallbacks.delete(cbId);
+        addon.completeCallback(cbId, 11, null);
+        return;
+      }
+      try {
+        const result = await entry.fn(...decodedArgs, { signal: ac.signal });
+        const outBytes = entry.encodeResult(result);
+        addon.completeCallback(cbId, 1, outBytes);
+      } catch (err) {
+        try {
+          const failBytes = entry.tryEncodeFailure(err);
+          if (failBytes !== null) {
+            addon.completeCallback(cbId, 2, failBytes);
+            return;
+          }
+        } catch {
+          addon.completeCallback(cbId, 11, null);
+          return;
+        }
+        const rep = addon.completeCallback(cbId, 13, null);
+        if (rep && rep.status === 1 && rep.hostErrorToken !== 0n) {
+          _hostErrors.set(rep.hostErrorToken, err);
+        }
+      } finally {
+        _activeCallbacks.delete(cbId);
+      }
+    });
+  };
+}
+
+"#
+
+priv const NODE_JS_CLIENT_FINALIZER: str = r#"const _clientSecret = Symbol("bridgeClient");
+const _clientFinalizer = new FinalizationRegistry((handle) => {
+  try {
+    _loader.get().closeClient(handle, 0n, false, 0);
+  } catch {
+    // Best-effort abandonment cleanup.
+  }
+});
+
+"#
+
+priv const NODE_JS_PAGE_CODEC_HELPERS: str = r#"function _concatBytes(parts) {
+  let total = 0;
+  for (let i = 0; i < parts.length; i++) total += parts[i].byteLength;
+  if (total > _MAX_BYTES) throw new TooLargeError("Encoded request exceeds 16 MiB limit");
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (let i = 0; i < parts.length; i++) {
+    out.set(parts[i], off);
+    off += parts[i].byteLength;
+  }
+  return out;
+}
+
+function _encodeCursorU64(cursor) {
+  const w = new _WireOut();
+  w.node(1);
+  if (cursor === undefined) {
+    w.rawU8(0);
+  } else {
+    w.rawU8(1);
+    w.writeInt64(cursor, false, 2);
+  }
+  return w.finish();
+}
+
+function _encodeLimitU32(limit) {
+  const w = new _WireOut();
+  w.writeInt(limit, 0, 4294967295, 4, false, 1);
+  return w.finish();
+}
+
+"#
+
+priv const NODE_JS_PAGE_ITERABLE_HEAD: str = r#"function _createPageIterable(
+  clientHandle, dispatch, buildPayload, limit, decodePage, decodeFail, cbFn, signal, isResultMode
+) {
+  let started = false;
+  return {
+    [Symbol.asyncIterator]() {
+      if (started) throw new ReentrancyError("Page iterable is single-pass and already started");
+      started = true;
+      let exhausted = false;
+      let reachedEnd = false;
+      let prevCursor = undefined;
+      let buffer = [];
+      let bufIdx = 0;
+      return {
+        async next() {
+          if (exhausted) return { value: undefined, done: true };
+          if (signal && signal.aborted) {
+            exhausted = true;
+            buffer = [];
+            throw _makeAbortError();
+          }
+          if (bufIdx < buffer.length) {
+            const item = buffer[bufIdx++];
+            if (bufIdx >= buffer.length) { buffer = []; bufIdx = 0; }
+            return { value: isResultMode ? { ok: true, value: item } : item, done: false };
+          }
+          if (reachedEnd) { exhausted = true; return { value: undefined, done: true }; }
+          const payload = buildPayload(prevCursor, limit);
+          let reply;
+          try {
+            reply = await _invokeAdmitted(dispatch, payload, clientHandle, false, cbFn, signal);
+          } catch (err) {
+            exhausted = true;
+            throw err;
+          }
+          if (reply.status === 1) {
+            let page;
+            try { page = decodePage(reply.bytes); } catch (err) { exhausted = true; throw err; }
+            const items = page.items;
+            const nextCursor = page.next;
+            if (!Array.isArray(items) || items.length > limit) {
+              exhausted = true;
+              throw new ProtocolError("Page item count exceeds requested limit");
+            }
+            if (nextCursor !== undefined) {
+              if (items.length === 0) {
+                exhausted = true;
+                throw new ProtocolError("Nonfinal page must not be empty");
+              }
+              if (prevCursor !== undefined && nextCursor <= prevCursor) {
+                exhausted = true;
+                throw new ProtocolError("Page cursor did not advance strictly");
+              }
+            }
+            prevCursor = nextCursor;
+            if (nextCursor === undefined) reachedEnd = true;
+            if (items.length === 0) { exhausted = true; return { value: undefined, done: true }; }
+            buffer = items;
+            bufIdx = 1;
+            const first = items[0];
+            if (bufIdx >= buffer.length) { buffer = []; bufIdx = 0; }
+            return { value: isResultMode ? { ok: true, value: first } : first, done: false };
+          }
+          exhausted = true;
+          if (reply.status === 2 && decodeFail) {
+            const err = decodeFail(reply.bytes);
+            if (isResultMode) return { value: { ok: false, error: err }, done: false };
+            throw err;
+          }
+          if (reply.status === 3) {
+            const verr = _decodeValidationError(reply.bytes);
+            if (isResultMode) return { value: { ok: false, error: verr }, done: false };
+            throw verr;
+          }
+"#
+
+priv const NODE_JS_PAGE_ITERABLE_TAIL: str = r#"          throw _statusToError(reply.status);
+        },
+        async return() {
+          exhausted = true;
+          buffer = [];
+          bufIdx = 0;
+          return { value: undefined, done: true };
+        },
+      };
+    },
+  };
+}
+
+"#
+
+priv const NODE_JS_STREAM_HEAD: str = r#"const _streamFinalizer = new FinalizationRegistry((handle) => {
+  try {
+    _loader.get().streamRelease(handle);
+  } catch {
+    // Best-effort abandonment cleanup.
+  }
+});
+
+function _createStreamIterator(
+  clientHandle, dispatch, payload, decodeItem, decodeFail, cbFn, signal, isResultMode
+) {
+  let streamHandle = 0n;
+  let started = false;
+  let exhausted = false;
+  let disposed = false;
+  let readInFlight = false;
+  let iterConsumed = false;
+  const finToken = {};
+
+  const detachSignal = () => {
+    if (signal) signal.removeEventListener("abort", onAbort);
+  };
+  const releaseNative = () => {
+    if (streamHandle !== 0n) {
+      const h = streamHandle;
+      streamHandle = 0n;
+      _streamFinalizer.unregister(finToken);
+      try { _loader.get().streamRelease(h); } catch {}
+    }
+  };
+  const onAbort = () => {
+    if (streamHandle !== 0n) {
+      try { _loader.get().streamStop(streamHandle, 5); } catch {}
+    }
+  };
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    exhausted = true;
+    detachSignal();
+    if (streamHandle !== 0n) {
+      const h = streamHandle;
+      try { _loader.get().streamStop(h, 0); } catch {}
+      releaseNative();
+    }
+  };
+
+  const iterator = {
+    [Symbol.asyncIterator]() {
+      if (iterConsumed) throw new ReentrancyError("Stream reader is single-pass");
+      iterConsumed = true;
+      return iterator;
+    },
+    async next() {
+      if (exhausted || disposed) return { value: undefined, done: true };
+      if (readInFlight) throw new ReentrancyError("Overlapping stream read is not allowed");
+"#
+
+priv const NODE_JS_STREAM_MID: str = r#"      if (signal && signal.aborted) {
+        exhausted = true;
+        detachSignal();
+        releaseNative();
+        throw _makeAbortError();
+      }
+      const addon = _loader.get();
+      if (!started) {
+        started = true;
+        const st = addon.streamStart(clientHandle, dispatch, payload, depth, cbFn);
+        if (!st || st.status !== 1 || st.streamHandle === 0n) {
+          exhausted = true;
+          throw _statusToError(st ? st.status : 11);
+        }
+        streamHandle = st.streamHandle;
+        _streamFinalizer.register(iterator, streamHandle, finToken);
+        if (signal) {
+          signal.addEventListener("abort", onAbort, { once: true });
+          if (signal.aborted) onAbort();
+        }
+      }
+      readInFlight = true;
+      let reply;
+      try {
+        reply = await new Promise((resolve, reject) => {
+          const reqId = _nextReqId++;
+          _pendingAsync.set(reqId, (status, bytes, trapCode, handleOrToken) => {
+            resolve({ status, bytes, trapCode, handleOrToken });
+          });
+          try {
+            addon.streamDemand(streamHandle, depth, reqId);
+          } catch (err) {
+            _pendingAsync.delete(reqId);
+            reject(err);
+          }
+        });
+      } finally {
+        readInFlight = false;
+      }
+      if (disposed) {
+"#
+
+priv const NODE_JS_STREAM_BODY: str = r#"        return { value: undefined, done: true };
+      }
+      if (reply.status === 21) {
+        let item;
+        try {
+          item = decodeItem(reply.bytes);
+        } catch (err) {
+          exhausted = true;
+          detachSignal();
+          if (streamHandle !== 0n) { try { addon.streamStop(streamHandle, 5); } catch {} }
+          releaseNative();
+          throw err;
+        }
+        if (streamHandle === 0n || disposed) return { value: undefined, done: true };
+        const commitSt = addon.streamCommit(streamHandle);
+        if (commitSt === 1) {
+          return { value: isResultMode ? { ok: true, value: item } : item, done: false };
+        }
+        exhausted = true;
+        detachSignal();
+        releaseNative();
+        if (commitSt === 22) return { value: undefined, done: true };
+        throw _statusToError(commitSt);
+      }
+      exhausted = true;
+      detachSignal();
+      releaseNative();
+      if (reply.status === 22) return { value: undefined, done: true };
+      if (reply.status === 2 && decodeFail) {
+        const err = decodeFail(reply.bytes);
+        if (isResultMode) return { value: { ok: false, error: err }, done: false };
+        throw err;
+      }
+      if (reply.status === 3) {
+        const verr = _decodeValidationError(reply.bytes);
+        if (isResultMode) return { value: { ok: false, error: verr }, done: false };
+        throw verr;
+      }
+"#
+
+priv const NODE_JS_STREAM_TAIL: str = r#"      throw _statusToError(reply.status);
+    },
+    async return() {
+      dispose();
+      return { value: undefined, done: true };
+    },
+    async [Symbol.asyncDispose]() {
+      dispose();
+    },
+  };
+  return iterator;
+}
+
+"#
+
+priv fn node_emit_js_admitted_dispatch(mut out: str, needs: bridge_core.RuntimeNeeds) {
+    out.push("function _invokeAdmitted(operation, payload, clientHandle, isOpen, cbFn, signal) {\n")
+    out.push("  if (signal && signal.aborted) {\n")
+    out.push("    return Promise.reject(_makeAbortError());\n  }\n")
+    if needs.has_callbacks {
+        out.push("  const ctx = _cbContext.getStore();\n")
+        out.push("  const depth = ctx ? ctx.depth : 0;\n")
+        out.push("  if (depth > 1) {\n")
+        out.push("    return Promise.reject(new ReentrancyError(\"Callback nesting depth exceeded\"));\n  }\n")
+    } else {
+        out.push("  const depth = 0;\n")
+    }
+    out.push("  const addon = _loader.get();\n")
+    out.push("  return new Promise((resolve, reject) => {\n")
+    out.push("    let settled = false;\n    let callId = 0n;\n    const reqId = _nextReqId++;\n")
+    out.push("    const onAbort = () => {\n      if (settled) return;\n      settled = true;\n")
+    out.push("      if (callId !== 0n) addon.cancelCall(callId);\n      reject(_makeAbortError());\n    };\n")
+    out.push("    const cleanup = () => {\n      if (signal) signal.removeEventListener(\"abort\", onAbort);\n    };\n")
+    out.push("    if (signal) signal.addEventListener(\"abort\", onAbort, { once: true });\n")
+    out.push("    _pendingAsync.set(reqId, (status, bytes, trapCode, handleOrToken) => {\n")
+    out.push("      cleanup();\n      if (settled) {\n")
+    if needs.has_clients {
+        out.push("        if (isOpen && status === 1 && handleOrToken !== 0n) {\n")
+        out.push("          try { addon.closeClient(handleOrToken, 0n, false, 0); } catch {}\n        }\n")
+    }
+    if needs.has_callbacks {
+        out.push("        if (status === 13 && handleOrToken !== 0n) {\n          _hostErrors.delete(handleOrToken);\n        }\n")
+    }
+    out.push("        return;\n      }\n      settled = true;\n      resolve({ status, bytes, trapCode, handleOrToken });\n    });\n")
+    out.push("    let submitted;\n    try {\n")
+    out.push("      submitted = addon.admitCall(operation, payload, clientHandle, depth, isOpen, cbFn, reqId);\n")
+    out.push("    } catch (err) {\n      _pendingAsync.delete(reqId);\n      cleanup();\n")
+    out.push("      if (!settled) {\n        settled = true;\n        reject(err);\n      }\n      return;\n    }\n")
+    out.push("    if (!submitted || submitted.status !== 1) {\n")
+    out.push("      _pendingAsync.delete(reqId);\n      cleanup();\n")
+    out.push("      if (!settled) {\n        settled = true;\n        reject(_statusToError(submitted ? submitted.status : 11));\n      }\n      return;\n    }\n")
+    out.push("    callId = submitted.callId;\n    if (signal && signal.aborted) onAbort();\n  });\n}\n\n")
+
+    out.push("function _invokeAsyncDirect(operation, payload, signal) {\n")
+    out.push("  if (signal != null) {\n    return _invokeAdmitted(operation, payload, 0n, false, null, signal);\n  }\n")
+    if needs.has_callbacks {
+        out.push("  const ctx = _cbContext.getStore();\n")
+        out.push("  if (ctx !== undefined) {\n    return _invokeAdmitted(operation, payload, 0n, false, null, undefined);\n  }\n")
+    }
+    out.push("  const addon = _loader.get();\n")
+    out.push("  return new Promise((resolve, reject) => {\n    const reqId = _nextReqId++;\n")
+    out.push("    _pendingAsync.set(reqId, (status, bytes, trapCode, handleOrToken) => {\n")
+    out.push("      resolve({ status, bytes, trapCode, handleOrToken });\n    });\n")
+    out.push("    let st;\n    try {\n      st = addon.dispatchAsync(operation, payload, reqId);\n")
+    out.push("    } catch (err) {\n      _pendingAsync.delete(reqId);\n      reject(err);\n      return;\n    }\n")
+    out.push("    if (st !== 1) {\n      _pendingAsync.delete(reqId);\n      reject(_statusToError(st));\n    }\n  });\n}\n\n")
+
+    out.push("function _invokeAsync(operation, payload, signal) {\n")
+    out.push("  return _invokeAdmitted(operation, payload, 0n, false, null, signal);\n}\n\n")
+}
+
+priv fn node_emit_js_client_helpers(mut out: str, has_callbacks: bool) {
+    out.push(NODE_JS_CLIENT_FINALIZER)
+    out.push("function _closeClientNative(handle, keepAlive) {\n")
+    if has_callbacks {
+        out.push("  const ctx = _cbContext.getStore();\n")
+        out.push("  if (ctx && ctx.ancestors.has(handle)) {\n")
+        out.push("    return Promise.reject(\n      new ReentrancyError(\"Cannot close a client from inside its own or descendant callback\")\n    );\n  }\n")
+        out.push("  const explicitCbId = ctx ? ctx.cbId : 0n;\n")
+    } else {
+        out.push("  const explicitCbId = 0n;\n")
+    }
+    out.push("  const addon = _loader.get();\n")
+    out.push("  return new Promise((resolve, reject) => {\n    const reqId = _nextReqId++;\n")
+    out.push("    _pendingAsync.set(reqId, (status, bytes, trapCode) => {\n      resolve({ status, bytes, trapCode });\n    });\n")
+    out.push("    try {\n      addon.closeClient(handle, explicitCbId, keepAlive, reqId);\n")
+    out.push("    } catch (err) {\n      _pendingAsync.delete(reqId);\n      reject(err);\n    }\n  });\n}\n\n")
+}
+
+priv fn node_emit_js_page_helpers(mut out: str, has_callbacks: bool) {
+    out.push(NODE_JS_PAGE_CODEC_HELPERS)
+    out.push(NODE_JS_PAGE_ITERABLE_HEAD)
+    if has_callbacks {
+        out.push("          if (reply.status === 13) throw _restoreHostError(reply.handleOrToken);\n")
+    }
+    out.push(NODE_JS_PAGE_ITERABLE_TAIL)
+}
+
+priv fn node_emit_js_stream_helpers(mut out: str, has_callbacks: bool) {
+    out.push(NODE_JS_STREAM_HEAD)
+    if has_callbacks {
+        out.push("      const ctx = _cbContext.getStore();\n")
+        out.push("      const depth = ctx ? ctx.depth : 0;\n")
+        out.push("      if (depth > 0) throw new ReentrancyError(\"Cannot read a live stream from inside a callback\");\n")
+    } else {
+        out.push("      const depth = 0;\n")
+    }
+    out.push(NODE_JS_STREAM_MID)
+    if has_callbacks {
+        out.push("        if (reply.status === 13 && reply.handleOrToken !== 0n) _hostErrors.delete(reply.handleOrToken);\n")
+    }
+    out.push(NODE_JS_STREAM_BODY)
+    if has_callbacks {
+        out.push("      if (reply.status === 13) throw _restoreHostError(reply.handleOrToken);\n")
+    }
+    out.push(NODE_JS_STREAM_TAIL)
+}
+
+/// Emit shared async dispatch plus only the optional client, callback, page, and
+/// stream runtime helpers required by `needs`.
+priv fn node_emit_js_async_and_client_runtime(mut out: str, needs: bridge_core.RuntimeNeeds) {
+    out.push(NODE_JS_ASYNC_DISPATCH_CORE)
+    if needs.has_callbacks {
+        out.push(NODE_JS_CALLBACK_RUNTIME)
+    }
+    if needs.has_clients || needs.has_callbacks || needs.has_pages {
+        node_emit_js_admitted_dispatch(mut out, needs)
+    } else {
+        out.push(NODE_JS_ASYNC_SIMPLE_DISPATCH)
+    }
+    if needs.has_clients {
+        node_emit_js_client_helpers(mut out, needs.has_callbacks)
+    }
+    if needs.has_pages {
+        node_emit_js_page_helpers(mut out, needs.has_callbacks)
+    }
+    if needs.has_streams {
+        node_emit_js_stream_helpers(mut out, needs.has_callbacks)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Operation & Client Method Code Generation Helpers
+// ---------------------------------------------------------------------------
+
+priv struct NodeOpVars {
+    opts: str = "_bOpts"
+    signal: str = "_bSignal"
+    cb: str = "_bCb"
+    has_any_cb: str = "_bHasAnyCb"
+    cb_table: str = "_bCbTable"
+    bw: str = "_bw"
+    payload: str = "_bPayload"
+    reply: str = "_bReply"
+    br: str = "_br"
+    val: str = "_bVal"
+    err: str = "_bErr"
+    fi: str = "_bFi"
+    verr: str = "_bVErr"
+    client: str = "_bClient"
+    ctor_err: str = "_bCtorErr"
+    snaps: str = "_bSnaps"
+    build_payload: str = "_bBuildPayload"
+    decode_page: str = "_bDecodePage"
+    page: str = "_bPage"
+    decode_fail: str = "_bDecodeFail"
+    decode_item: str = "_bDecodeItem"
+    item: str = "_bItem"
+}
+
+priv fn node_new_local_alloc(params: Vec<str>, extra_reserved: Vec<str>) -> bridge_core.LocalNameAlloc {
+    let alloc = bridge_core.LocalNameAlloc.with_reserved(js_hard_keywords())
+    bridge_core.LocalNameAlloc.reserve_all(mut alloc, [
+        "Object", "Array", "Error", "TypeError", "Symbol", "undefined", "null",
+        "ArgumentError", "ProtocolError", "_WireOut", "_WireIn", "_loader",
+        "_invokeAsync", "_invokeAsyncDirect", "_invokeAdmitted", "_closeClientNative",
+        "_clientSecret", "_clientFinalizer", "_makeCallbackBridge",
+        "_createPageIterable", "_createStreamIterator", "_concatBytes",
+        "_encodeCursorU64", "_encodeLimitU32", "_decodeValidationError",
+        "_statusToError", "_makeAbortError", "_restoreHostError",
+    ])
+    bridge_core.LocalNameAlloc.reserve_all(mut alloc, extra_reserved)
+    bridge_core.LocalNameAlloc.reserve_all(mut alloc, params)
+    alloc
+}
+
+priv fn node_alloc_op_vars(mut alloc: bridge_core.LocalNameAlloc) -> NodeOpVars {
+    let opts = bridge_core.LocalNameAlloc.claim(mut alloc, "_bOpts")
+    let signal = bridge_core.LocalNameAlloc.claim(mut alloc, "_bSignal")
+    let cb = bridge_core.LocalNameAlloc.claim(mut alloc, "_bCb")
+    let has_any_cb = bridge_core.LocalNameAlloc.claim(mut alloc, "_bHasAnyCb")
+    let cb_table = bridge_core.LocalNameAlloc.claim(mut alloc, "_bCbTable")
+    let bw = bridge_core.LocalNameAlloc.claim(mut alloc, "_bw")
+    let payload = bridge_core.LocalNameAlloc.claim(mut alloc, "_bPayload")
+    let reply = bridge_core.LocalNameAlloc.claim(mut alloc, "_bReply")
+    let br = bridge_core.LocalNameAlloc.claim(mut alloc, "_br")
+    let val = bridge_core.LocalNameAlloc.claim(mut alloc, "_bVal")
+    let err = bridge_core.LocalNameAlloc.claim(mut alloc, "_bErr")
+    let fi = bridge_core.LocalNameAlloc.claim(mut alloc, "_bFi")
+    let verr = bridge_core.LocalNameAlloc.claim(mut alloc, "_bVErr")
+    let client = bridge_core.LocalNameAlloc.claim(mut alloc, "_bClient")
+    let ctor_err = bridge_core.LocalNameAlloc.claim(mut alloc, "_bCtorErr")
+    let snaps = bridge_core.LocalNameAlloc.claim(mut alloc, "_bSnaps")
+    let build_payload = bridge_core.LocalNameAlloc.claim(mut alloc, "_bBuildPayload")
+    let decode_page = bridge_core.LocalNameAlloc.claim(mut alloc, "_bDecodePage")
+    let page = bridge_core.LocalNameAlloc.claim(mut alloc, "_bPage")
+    let decode_fail = bridge_core.LocalNameAlloc.claim(mut alloc, "_bDecodeFail")
+    let decode_item = bridge_core.LocalNameAlloc.claim(mut alloc, "_bDecodeItem")
+    let item = bridge_core.LocalNameAlloc.claim(mut alloc, "_bItem")
+    NodeOpVars {
+        opts, signal, cb, has_any_cb, cb_table, bw, payload, reply, br,
+        val, err, fi, verr, client, ctor_err, snaps, build_payload,
+        decode_page, page, decode_fail, decode_item, item,
+    }
+}
+
+priv fn node_emit_js_decode_failure(mut out: str, d: bridge_core.Description,
+        settings: NodeSettings, failures: Vec<str>, bytes_expr: str, vars: NodeOpVars, indent: str) {
+    out.push("${indent}const ${vars.br} = new _WireIn($bytes_expr);\n")
+    if failures.len() == 1 {
+        out.push("${indent}const ${vars.err} = ${node_js_decode_call_with(d, settings, failures[0], "1", vars.br)};\n")
+        out.push("${indent}${vars.br}.checkEnd();\n")
+        return
+    }
+    out.push("${indent}const ${vars.fi} = ${vars.br}.rawU32();\n")
+    out.push("${indent}let ${vars.err};\n")
+    out.push("${indent}switch (${vars.fi}) {\n")
+    for fi in 0..failures.len() {
+        out.push("${indent}  case $fi: ${vars.err} = ${node_js_decode_call_with(d, settings, failures[fi], "1", vars.br)}; break;\n")
+    }
+    out.push("${indent}  default: throw new ProtocolError(\"Invalid declared failure index\");\n")
+    out.push("${indent}}\n${indent}${vars.br}.checkEnd();\n")
+}
+
+priv fn node_emit_js_cb_entry(mut out: str, d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, cb_op: bridge_core.Operation, fn_expr: str, indent: str) {
+    out.push("${indent}${cb_op.dispatch}: {\n")
+    out.push("${indent}  fn: $fn_expr,\n")
+    out.push("${indent}  decodeArgs(bytes) {\n")
+    out.push("${indent}    const _br = new _WireIn(bytes);\n")
+    let arg_vars: Vec<str> = []
+    for i in 0..cb_op.params.len() {
+        out.push("${indent}    const _a$i = ${node_js_decode_call(d, settings, cb_op.params[i].ty, "1")};\n")
+        arg_vars.push("_a$i")
+    }
+    out.push("${indent}    _br.checkEnd();\n")
+    out.push("${indent}    return [${std.text.join(arg_vars, ", ")}];\n")
+    out.push("${indent}  },\n")
+    out.push("${indent}  encodeResult(val) {\n")
+    out.push("${indent}    const _bw = new _WireOut();\n")
+    if cb_op.result != "()" {
+        out.push("${indent}    ${node_js_encode_call(d, settings, cb_op.result, NodeEncSite { expr: "val", depth: "1", run_val: "true" })};\n")
+    }
+    out.push("${indent}    return _bw.finish();\n")
+    out.push("${indent}  },\n")
+    out.push("${indent}  tryEncodeFailure(err) {\n")
+    for fi in 0..cb_op.failures.len() {
+        let f_origin = cb_op.failures[fi]
+        let f_cls = node_host_type(plan, f_origin)
+        out.push("${indent}    if (err instanceof $f_cls) {\n")
+        out.push("${indent}      const _bw = new _WireOut();\n")
+        if cb_op.failures.len() > 1 { out.push("${indent}      _bw.rawU32($fi);\n") }
+        out.push("${indent}      ${node_js_encode_call(d, settings, f_origin, NodeEncSite { expr: "err", depth: "1", run_val: "false" })};\n")
+        out.push("${indent}      return _bw.finish();\n")
+        out.push("${indent}    }\n")
+    }
+    out.push("${indent}    return null;\n${indent}  },\n${indent}},\n")
+}
+
+priv fn node_js_required_param_names(d: bridge_core.Description, plan: NodeNaming,
+        op: bridge_core.Operation) -> Vec<str> {
+    let trailing = bridge_core.trailing_defaulted_record(d, op)
+    let vp = bridge_core.visible_params(op)
+    let count = if trailing.is_some() { vp.len() - 1 } else { vp.len() }
+    let out: Vec<str> = []
+    for i in 0..count {
+        if vp[i].fallback is .Required {
+            out.push(node_host_name(plan, "${op.origin}.${vp[i].name}"))
+        }
+    }
+    out
+}
+
+priv fn node_emit_js_options_prelude(mut out: str, opt_required: bool,
+        check_aborted: bool, vars: NodeOpVars, indent: str) {
+    if opt_required {
+        out.push("${indent}if (typeof options !== \"object\" || options === null) {\n")
+        out.push("${indent}  throw new ArgumentError(\"Expected options object with required callbacks\");\n")
+        out.push("${indent}}\n${indent}const ${vars.opts} = options;\n")
+    } else {
+        out.push("${indent}if (options !== undefined && (typeof options !== \"object\" || options === null)) {\n")
+        out.push("${indent}  throw new ArgumentError(\"Expected options object\");\n")
+        out.push("${indent}}\n${indent}const ${vars.opts} = options ?? {};\n")
+    }
+    out.push("${indent}const ${vars.signal} = ${vars.opts}.signal;\n")
+    if check_aborted {
+        out.push("${indent}if (${vars.signal} != null && ${vars.signal}.aborted) throw _makeAbortError();\n")
+    }
+}
+
+priv fn node_emit_js_call_cb_setup(mut out: str, d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, op: bridge_core.Operation, call_cb_ops: Vec<bridge_core.Operation>,
+        vars: NodeOpVars) {
+    if call_cb_ops.is_empty() {
+        out.push("    const ${vars.cb} = null;\n")
+        return
+    }
+    if !op.optional {
+        for cb_op in call_cb_ops {
+            let prop = plan.names.lookup("call:${op.origin}:${cb_op.origin}")
+                ?? node_call_cb_prop(settings, cb_op.origin)
+            let k = std.json.encode(prop)
+            out.push("    if (typeof ${vars.opts}[$k] !== \"function\") {\n")
+            out.push("      throw new ArgumentError(\"Missing required callback function\");\n    }\n")
+        }
+        out.push("    const ${vars.cb} = _makeCallbackBridge(this.#handle, {\n")
+        for cb_op in call_cb_ops {
+            let prop = plan.names.lookup("call:${op.origin}:${cb_op.origin}")
+                ?? node_call_cb_prop(settings, cb_op.origin)
+            let k = std.json.encode(prop)
+            node_emit_js_cb_entry(mut out, d, plan, settings, cb_op, "${vars.opts}[$k]", "      ")
+        }
+        out.push("    });\n")
+        return
+    }
+    out.push("    let ${vars.has_any_cb} = false;\n    const ${vars.cb_table} = {};\n")
+    for cb_op in call_cb_ops {
+        let prop = plan.names.lookup("call:${op.origin}:${cb_op.origin}")
+            ?? node_call_cb_prop(settings, cb_op.origin)
+        let k = std.json.encode(prop)
+        out.push("    if (${vars.opts}[$k] !== undefined) {\n")
+        out.push("      if (typeof ${vars.opts}[$k] !== \"function\") throw new ArgumentError(\"Callback must be a function\");\n")
+        out.push("      ${vars.has_any_cb} = true;\n      Object.assign(${vars.cb_table}, {\n")
+        node_emit_js_cb_entry(mut out, d, plan, settings, cb_op, "${vars.opts}[$k]", "        ")
+        out.push("      });\n    }\n")
+    }
+    out.push("    const ${vars.cb} = ${vars.has_any_cb} ? _makeCallbackBridge(this.#handle, ${vars.cb_table}) : null;\n")
+}
+
+priv fn node_emit_js_encode_params_body(mut out: str, d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, op: bridge_core.Operation, vars: NodeOpVars, indent: str) {
+    let trailing = bridge_core.trailing_defaulted_record(d, op)
+    let vp = bridge_core.visible_params(op)
+    let count = if trailing.is_some() { vp.len() - 1 } else { vp.len() }
+    for i in 0..count {
+        let p = vp[i]
+        let p_name = node_host_name(plan, "${op.origin}.${p.name}")
+        if p.fallback is .Required {
+            out.push("${indent}${node_js_encode_call(d, settings, p.ty, NodeEncSite { expr: p_name, depth: "1", run_val: "true", writer: vars.bw.clone() })};\n")
+        } else {
+            let k = std.json.encode(p_name)
+            out.push("${indent}if (!Object.prototype.hasOwnProperty.call(${vars.opts}, $k) || ${vars.opts}[$k] === undefined) {\n")
+            out.push("${indent}  ${vars.bw}.rawU8(0);\n${indent}} else {\n${indent}  ${vars.bw}.rawU8(1);\n")
+            out.push("${indent}  ${node_js_encode_call(d, settings, p.ty, NodeEncSite { expr: "${vars.opts}[$k]", depth: "1", run_val: "true", writer: vars.bw.clone() })};\n${indent}}\n")
+        }
+    }
+    if trailing is .Some(rec) {
+        out.push("${indent}${node_js_encode_call(d, settings, rec.origin, NodeEncSite { expr: vars.opts.clone(), depth: "1", run_val: "true", writer: vars.bw.clone() })};\n")
+    }
+    out.push("${indent}const ${vars.payload} = ${vars.bw}.finish();\n")
+}
+
+priv fn node_emit_js_encode_params(mut out: str, d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, op: bridge_core.Operation, vars: NodeOpVars, indent: str) {
+    out.push("${indent}const ${vars.bw} = new _WireOut();\n")
+    node_emit_js_encode_params_body(mut out, d, plan, settings, op, vars, indent)
+}
+
+priv fn node_emit_js_reply_dispatch(mut out: str, d: bridge_core.Description,
+        settings: NodeSettings, op: bridge_core.Operation, has_result_wrapper: bool,
+        include_host_err: bool, vars: NodeOpVars, indent: str) {
+    out.push("${indent}if (${vars.reply}.status === 1) {\n")
+    out.push("${indent}  const ${vars.br} = new _WireIn(${vars.reply}.bytes);\n")
+    if op.result == "()" {
+        out.push("${indent}  ${vars.br}.checkEnd();\n")
+        if has_result_wrapper { out.push("${indent}  return { ok: true, value: undefined };\n") }
+        else { out.push("${indent}  return;\n") }
+    } else {
+        out.push("${indent}  const ${vars.val} = ${node_js_decode_call_with(d, settings, op.result, "1", vars.br)};\n")
+        out.push("${indent}  ${vars.br}.checkEnd();\n")
+        if has_result_wrapper { out.push("${indent}  return { ok: true, value: ${vars.val} };\n") }
+        else { out.push("${indent}  return ${vars.val};\n") }
+    }
+    out.push("${indent}}\n")
+    if !op.failures.is_empty() {
+        out.push("${indent}if (${vars.reply}.status === 2) {\n")
+        node_emit_js_decode_failure(mut out, d, settings, op.failures, "${vars.reply}.bytes", vars, "$indent  ")
+        if has_result_wrapper { out.push("${indent}  return { ok: false, error: ${vars.err} };\n") }
+        else { out.push("${indent}  throw ${vars.err};\n") }
+        out.push("${indent}}\n")
+    }
+    out.push("${indent}if (${vars.reply}.status === 3) {\n")
+    out.push("${indent}  const ${vars.verr} = _decodeValidationError(${vars.reply}.bytes);\n")
+    if has_result_wrapper { out.push("${indent}  return { ok: false, error: ${vars.verr} };\n") }
+    else { out.push("${indent}  throw ${vars.verr};\n") }
+    out.push("${indent}}\n")
+    if include_host_err {
+        out.push("${indent}if (${vars.reply}.status === 13) throw _restoreHostError(${vars.reply}.handleOrToken);\n")
+    }
+    out.push("${indent}throw _statusToError(${vars.reply}.status);\n")
+}
+
+priv fn node_emit_js_client_open(mut out: str, d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, entry: bridge_core.Declaration, cf: bridge_core.ClientFacts,
+        cls_name: str) {
+    let open_op = cf.open
+    let client_cb_ops = if entry.client is .Some(b) { bridge_core.collect_callback_ops(d, b.callbacks) } else { [] }
+    let req_params = node_js_required_param_names(d, plan, open_op)
+    let open_params = req_params.clone()
+    open_params.push("options = undefined")
+    let alloc = node_new_local_alloc(req_params, ["options", cls_name.clone()])
+    let vars = node_alloc_op_vars(mut alloc)
+    let open_has_result = settings.errors == "result" && node_op_error_union(d, plan, settings, open_op) != "never"
+
+    out.push("  static async open(${std.text.join(open_params, ", ")}) {\n")
+    node_emit_js_options_prelude(mut out, !client_cb_ops.is_empty(), true, vars, "    ")
+    for cb_op in client_cb_ops {
+        let k = std.json.encode(node_host_name(plan, cb_op.origin))
+        out.push("    if (typeof ${vars.opts}[$k] !== \"function\") {\n")
+        out.push("      throw new ArgumentError(\"Missing required callback function\");\n    }\n")
+    }
+    node_emit_js_encode_params(mut out, d, plan, settings, open_op, vars, "    ")
+    if client_cb_ops.is_empty() {
+        out.push("    const ${vars.cb} = null;\n")
+    } else {
+        out.push("    const ${vars.cb} = _makeCallbackBridge(0n, {\n")
+        for cb_op in client_cb_ops {
+            let k = std.json.encode(node_host_name(plan, cb_op.origin))
+            node_emit_js_cb_entry(mut out, d, plan, settings, cb_op, "${vars.opts}[$k]", "      ")
+        }
+        out.push("    });\n")
+    }
+    out.push("    const ${vars.reply} = await _invokeAdmitted(${open_op.dispatch}, ${vars.payload}, 0n, true, ${vars.cb}, ${vars.signal});\n")
+    out.push("    if (${vars.reply}.status === 1) {\n      try {\n")
+    out.push("        const ${vars.client} = new $cls_name(_clientSecret, ${vars.reply}.handleOrToken);\n")
+    if open_has_result { out.push("        return { ok: true, value: ${vars.client} };\n") }
+    else { out.push("        return ${vars.client};\n") }
+    out.push("      } catch (${vars.ctor_err}) {\n")
+    out.push("        try { _loader.get().closeClient(${vars.reply}.handleOrToken, 0n, false, 0); } catch {}\n")
+    out.push("        throw ${vars.ctor_err};\n      }\n    }\n")
+    if !open_op.failures.is_empty() {
+        out.push("    if (${vars.reply}.status === 2) {\n")
+        node_emit_js_decode_failure(mut out, d, settings, open_op.failures, "${vars.reply}.bytes", vars, "      ")
+        if open_has_result { out.push("      return { ok: false, error: ${vars.err} };\n") }
+        else { out.push("      throw ${vars.err};\n") }
+        out.push("    }\n")
+    }
+    out.push("    if (${vars.reply}.status === 3) {\n      const ${vars.verr} = _decodeValidationError(${vars.reply}.bytes);\n")
+    if open_has_result { out.push("      return { ok: false, error: ${vars.verr} };\n") }
+    else { out.push("      throw ${vars.verr};\n") }
+    out.push("    }\n    throw _statusToError(${vars.reply}.status);\n  }\n\n")
+}
+
+priv fn node_emit_js_client_page(mut out: str, d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, op: bridge_core.Operation, after: str, limit: str, size: u32,
+        vars: NodeOpVars) {
+    let trailing = bridge_core.trailing_defaulted_record(d, op)
+    let vp = bridge_core.visible_params(op)
+    let param_count = if trailing.is_some() { vp.len() - 1 } else { vp.len() }
+    out.push("    const ${vars.snaps} = [];\n")
+    let visible_idx: u64 = 0
+    for pi in 0..op.params.len() {
+        let p = op.params[pi]
+        if p.name == after {
+            out.push("    ${vars.snaps}.push(\"__AFTER__\");\n")
+        } else if p.name == limit {
+            out.push("    ${vars.snaps}.push(\"__LIMIT__\");\n")
+        } else {
+            out.push("    {\n      const ${vars.bw} = new _WireOut();\n")
+            if trailing is .Some(rec) && visible_idx == param_count {
+                out.push("      ${node_js_encode_call(d, settings, rec.origin, NodeEncSite { expr: vars.opts.clone(), depth: "1", run_val: "true", writer: vars.bw.clone() })};\n")
+            } else {
+                let p_name = node_host_name(plan, "${op.origin}.${p.name}")
+                if p.fallback is .Required {
+                    out.push("      ${node_js_encode_call(d, settings, p.ty, NodeEncSite { expr: p_name, depth: "1", run_val: "true", writer: vars.bw.clone() })};\n")
+                } else {
+                    let k = std.json.encode(p_name)
+                    out.push("      if (!Object.prototype.hasOwnProperty.call(${vars.opts}, $k) || ${vars.opts}[$k] === undefined) ${vars.bw}.rawU8(0);\n")
+                    out.push("      else { ${vars.bw}.rawU8(1); ${node_js_encode_call(d, settings, p.ty, NodeEncSite { expr: "${vars.opts}[$k]", depth: "1", run_val: "true", writer: vars.bw.clone() })}; }\n")
+                }
+            }
+            out.push("      ${vars.snaps}.push(${vars.bw}.finish());\n    }\n")
+            visible_idx += 1
+        }
+    }
+    out.push("    const ${vars.build_payload} = (cursor, lim) => _concatBytes(\n")
+    out.push("      ${vars.snaps}.map((s) => s === \"__AFTER__\" ? _encodeCursorU64(cursor) : (s === \"__LIMIT__\" ? _encodeLimitU32(lim) : s))\n    );\n")
+    out.push("    const ${vars.decode_page} = (bytes) => {\n      const ${vars.br} = new _WireIn(bytes);\n")
+    out.push("      const ${vars.page} = ${node_js_decode_call_with(d, settings, op.result, "1", vars.br)};\n      ${vars.br}.checkEnd();\n      return ${vars.page};\n    };\n")
+    node_emit_js_decode_fail_fn(mut out, d, settings, op.failures, vars)
+    let res_flag = if settings.errors == "result" { "true" } else { "false" }
+    out.push("    return _createPageIterable(this.#handle, ${op.dispatch}, ${vars.build_payload}, $size, ${vars.decode_page}, ${vars.decode_fail}, ${vars.cb}, ${vars.signal}, $res_flag);\n")
+}
+
+priv fn node_emit_js_decode_fail_fn(mut out: str, d: bridge_core.Description,
+        settings: NodeSettings, failures: Vec<str>, vars: NodeOpVars) {
+    if failures.is_empty() {
+        out.push("    const ${vars.decode_fail} = null;\n")
+    } else {
+        out.push("    const ${vars.decode_fail} = (bytes) => {\n")
+        node_emit_js_decode_failure(mut out, d, settings, failures, "bytes", vars, "      ")
+        out.push("      return ${vars.err};\n    };\n")
+    }
+}
+
+priv fn node_emit_js_client_method(mut out: str, d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, needs: bridge_core.RuntimeNeeds,
+        entry: bridge_core.Declaration, op: bridge_core.Operation) {
+    let m_name = node_host_name(plan, op.origin)
+    let req_params = node_js_required_param_names(d, plan, op)
+    let js_params = req_params.clone()
+    js_params.push("options = undefined")
+    let alloc = node_new_local_alloc(req_params, ["options"])
+    let vars = node_alloc_op_vars(mut alloc)
+    let call_cb_ops = bridge_core.collect_callback_ops(d, op.callbacks)
+    let opt_required = !call_cb_ops.is_empty() && !op.optional
+    let is_result_mode = settings.errors == "result"
+    let has_result_wrapper = is_result_mode && node_client_op_error_union(d, plan, settings, entry, op) != "never"
+
+    match op.delivery {
+        .Single => {
+            out.push("  async $m_name(${std.text.join(js_params, ", ")}) {\n")
+            node_emit_js_options_prelude(mut out, opt_required, true, vars, "    ")
+            node_emit_js_call_cb_setup(mut out, d, plan, settings, op, call_cb_ops, vars)
+            node_emit_js_encode_params(mut out, d, plan, settings, op, vars, "    ")
+            out.push("    const ${vars.reply} = await _invokeAdmitted(${op.dispatch}, ${vars.payload}, this.#handle, false, ${vars.cb}, ${vars.signal});\n")
+            node_emit_js_reply_dispatch(mut out, d, settings, op, has_result_wrapper, needs.has_callbacks, vars, "    ")
+            out.push("  }\n\n")
+        }
+        .Page { after, limit, size, .. } => {
+            out.push("  $m_name(${std.text.join(js_params, ", ")}) {\n")
+            node_emit_js_options_prelude(mut out, opt_required, false, vars, "    ")
+            node_emit_js_call_cb_setup(mut out, d, plan, settings, op, call_cb_ops, vars)
+            node_emit_js_client_page(mut out, d, plan, settings, op, after, limit, size, vars)
+            out.push("  }\n\n")
+        }
+        .Stream { item, .. } => {
+            out.push("  $m_name(${std.text.join(js_params, ", ")}) {\n")
+            node_emit_js_options_prelude(mut out, opt_required, false, vars, "    ")
+            node_emit_js_call_cb_setup(mut out, d, plan, settings, op, call_cb_ops, vars)
+            node_emit_js_encode_params(mut out, d, plan, settings, op, vars, "    ")
+            out.push("    const ${vars.decode_item} = (bytes) => {\n      const ${vars.br} = new _WireIn(bytes);\n")
+            out.push("      const ${vars.item} = ${node_js_decode_call_with(d, settings, item, "1", vars.br)};\n      ${vars.br}.checkEnd();\n      return ${vars.item};\n    };\n")
+            node_emit_js_decode_fail_fn(mut out, d, settings, op.failures, vars)
+            let res_flag = if is_result_mode { "true" } else { "false" }
+            out.push("    return _createStreamIterator(this.#handle, ${op.dispatch}, ${vars.payload}, ${vars.decode_item}, ${vars.decode_fail}, ${vars.cb}, ${vars.signal}, $res_flag);\n")
+            out.push("  }\n\n")
+        }
+    }
+}
+
+priv fn node_emit_js_client(mut out: str, d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, needs: bridge_core.RuntimeNeeds, entry: bridge_core.Declaration) {
+    let cls_name = node_host_type(plan, entry.origin)
+    let .Some(cf) = bridge_core.find_client_facts(d, entry.origin) else { return }
+
+    out.push("export class $cls_name {\n  #handle;\n  #finToken;\n\n")
+    out.push("  constructor(secret, handle) {\n")
+    out.push("    if (secret !== _clientSecret) throw new TypeError(\"Use ${cls_name}.open() to construct ${cls_name}\");\n")
+    out.push("    this.#handle = handle;\n    this.#finToken = {};\n")
+    out.push("    _clientFinalizer.register(this, handle, this.#finToken);\n  }\n\n")
+
+    node_emit_js_client_open(mut out, d, plan, settings, entry, cf, cls_name)
+    for op in entry.operations {
+        node_emit_js_client_method(mut out, d, plan, settings, needs, entry, op)
+    }
+
+    let close_failures: Vec<str> = if cf.close is .Some(cl) { cl.failures.clone() } else { [] }
+    let close_has_result = settings.errors == "result" && !close_failures.is_empty()
+    let default_vars = NodeOpVars {}
+    out.push("  async close() {\n")
+    out.push("    const _bReply = await _closeClientNative(this.#handle, true);\n")
+    out.push("    if (_bReply.status !== 12) _clientFinalizer.unregister(this.#finToken);\n")
+    out.push("    if (_bReply.status === 1) return${if close_has_result { " { ok: true, value: undefined }" } else { "" }};\n")
+    if !close_failures.is_empty() {
+        out.push("    if (_bReply.status === 2) {\n")
+        node_emit_js_decode_failure(mut out, d, settings, close_failures, "_bReply.bytes", default_vars, "      ")
+        if close_has_result { out.push("      return { ok: false, error: _bErr };\n") }
+        else { out.push("      throw _bErr;\n") }
+        out.push("    }\n")
+    }
+    out.push("    throw _statusToError(_bReply.status);\n  }\n\n")
+    out.push("  async [Symbol.asyncDispose]() {\n")
+    out.push("    const _bReply = await _closeClientNative(this.#handle, true);\n")
+    out.push("    if (_bReply.status !== 12) _clientFinalizer.unregister(this.#finToken);\n")
+    out.push("    if (_bReply.status === 1) return;\n")
+    if !close_failures.is_empty() {
+        out.push("    if (_bReply.status === 2) {\n")
+        node_emit_js_decode_failure(mut out, d, settings, close_failures, "_bReply.bytes", default_vars, "      ")
+        out.push("      throw _bErr;\n    }\n")
+    }
+    out.push("    throw _statusToError(_bReply.status);\n  }\n}\n\n")
+}
+
+priv fn node_emit_js_fast_error_mapper(mut out: str, d: bridge_core.Description,
+        settings: NodeSettings) {
+    let default_vars = NodeOpVars {}
+    out.push("const _FAST_FAIL_DECODERS = {\n")
+    for entry in d.entries {
+        if !(entry.kind is .Function || entry.kind is .Quick) { continue }
+        for op in entry.operations {
+            if !op.failures.is_empty() && node_is_fast_primitive_op(d, entry.kind, op) {
+                out.push("  ${op.dispatch}(bytes) {\n")
+                node_emit_js_decode_failure(mut out, d, settings, op.failures, "bytes", default_vars, "    ")
+                out.push("    return _bErr;\n  },\n")
+            }
+        }
+    }
+    out.push("};\n\n")
+    out.push("function _mapFastError(opId, status, bytes, _trapCode, resultMode) {\n")
+    out.push("  if (status === 2) {\n")
+    out.push("    const dec = _FAST_FAIL_DECODERS[opId];\n")
+    out.push("    if (dec !== undefined) {\n")
+    out.push("      const err = dec(bytes);\n")
+    out.push("      if (resultMode) return { ok: false, error: err };\n")
+    out.push("      throw err;\n")
+    out.push("    }\n")
+    out.push("  }\n")
+    out.push("  if (status === 3) {\n")
+    out.push("    const verr = _decodeValidationError(bytes);\n")
+    out.push("    if (resultMode) return { ok: false, error: verr };\n")
+    out.push("    throw verr;\n")
+    out.push("  }\n")
+    out.push("  throw _statusToError(status);\n")
+    out.push("}\n\n")
+}
+
+priv fn node_emit_js_sync_companion(mut out: str, d: bridge_core.Description,
+        plan: NodeNaming, settings: NodeSettings, op: bridge_core.Operation,
+        has_result_wrapper: bool) {
+    let sync_name = plan.names.lookup("${op.origin}#sync") ?? "${node_host_name(plan, op.origin)}Sync"
+    let req_params = node_js_required_param_names(d, plan, op)
+    if node_is_fast_primitive_op(d, .Function, op) {
+        let param_list = std.text.join(req_params, ", ")
+        out.push("let _fast_${op.dispatch} = null;\n")
+        out.push("export function $sync_name($param_list) {\n")
+        out.push("  return (_fast_${op.dispatch} ??= _loader.get().fastOp_${op.dispatch})($param_list);\n")
+        out.push("}\n\n")
+        return
+    }
+    let has_sync_opt = node_op_has_options(d, op, true)
+    let sync_params = req_params.clone()
+    let extra_reserved: Vec<str> = if has_sync_opt { ["options"] } else { [] }
+    let alloc = node_new_local_alloc(req_params, extra_reserved)
+    let vars = node_alloc_op_vars(mut alloc)
+    if has_sync_opt { sync_params.push("options = undefined") }
+    out.push("export function $sync_name(${std.text.join(sync_params, ", ")}) {\n")
+    if has_sync_opt {
+        out.push("  if (options !== undefined && (typeof options !== \"object\" || options === null)) {\n")
+        out.push("    throw new ArgumentError(\"Expected options object\");\n  }\n  const ${vars.opts} = options ?? {};\n")
+    }
+    out.push("  const ${vars.bw} = _WireOut.acquire();\n  let ${vars.reply};\n  try {\n")
+    node_emit_js_encode_params_body(mut out, d, plan, settings, op, vars, "    ")
+    out.push("    ${vars.reply} = _loader.get().callSyncInline(2, ${op.dispatch}, ${vars.payload});\n")
+    out.push("  } finally {\n    ${vars.bw}.release();\n  }\n")
+    node_emit_js_reply_dispatch(mut out, d, settings, op, has_result_wrapper, false, vars, "  ")
+    out.push("}\n\n")
+}
+
+/// Emit all top-level exported functions and stateful client classes into `dist/index.js`
+/// using precomputed `RuntimeNeeds`.
+priv fn node_emit_js_operations_with_needs(mut out: str, d: bridge_core.Description,
+        plan: NodeNaming, settings: NodeSettings, needs: bridge_core.RuntimeNeeds) {
+    node_emit_js_fast_error_mapper(mut out, d, settings)
+    for entry in d.entries {
+        if entry.kind is .Client {
+            node_emit_js_client(mut out, d, plan, settings, needs, entry)
+            continue
+        }
+        if entry.kind is .Callback { continue }
+        let is_quick = entry.kind is .Quick
+        for op in entry.operations {
+            let fn_name = node_host_name(plan, op.origin)
+            let has_opt = plan.options_types.lookup(op.origin).is_some()
+            let req_params = node_js_required_param_names(d, plan, op)
+            let has_result_wrapper = settings.errors == "result"
+                && node_op_error_union(d, plan, settings, op) != "never"
+            if is_quick && node_is_fast_primitive_op(d, .Quick, op) {
+                let param_list = std.text.join(req_params, ", ")
+                out.push("let _fast_${op.dispatch} = null;\n")
+                out.push("export function $fn_name($param_list) {\n")
+                out.push("  return (_fast_${op.dispatch} ??= _loader.get().fastOp_${op.dispatch})($param_list);\n")
+                out.push("}\n\n")
+                continue
+            }
+            let js_params = req_params.clone()
+            let extra_reserved: Vec<str> = if has_opt { ["options"] } else { [] }
+            let alloc = node_new_local_alloc(req_params, extra_reserved)
+            let vars = node_alloc_op_vars(mut alloc)
+            if has_opt { js_params.push("options = undefined") }
+            let async_kw = if is_quick { "" } else { "async " }
+            out.push("export ${async_kw}function $fn_name(${std.text.join(js_params, ", ")}) {\n")
+            if has_opt {
+                out.push("  if (options !== undefined && (typeof options !== \"object\" || options === null)) {\n")
+                out.push("    throw new ArgumentError(\"Expected options object\");\n  }\n  const ${vars.opts} = options ?? {};\n")
+                if !is_quick {
+                    out.push("  const ${vars.signal} = ${vars.opts}.signal;\n")
+                    out.push("  if (${vars.signal} != null && ${vars.signal}.aborted) throw _makeAbortError();\n")
+                }
+            }
+            if is_quick {
+                out.push("  const ${vars.bw} = _WireOut.acquire();\n  let ${vars.reply};\n  try {\n")
+                node_emit_js_encode_params_body(mut out, d, plan, settings, op, vars, "    ")
+                out.push("    ${vars.reply} = _loader.get().callQuick(${op.dispatch}, ${vars.payload});\n")
+                out.push("  } finally {\n    ${vars.bw}.release();\n  }\n")
+            } else {
+                node_emit_js_encode_params(mut out, d, plan, settings, op, vars, "  ")
+                if node_is_pure_sync_op(entry.kind, op) {
+                    out.push("  const ${vars.reply} = await _invokeAsyncDirect(${op.dispatch}, ${vars.payload}, ${vars.signal});\n")
+                } else {
+                    out.push("  const ${vars.reply} = await _invokeAsync(${op.dispatch}, ${vars.payload}, ${vars.signal});\n")
+                }
+            }
+            node_emit_js_reply_dispatch(mut out, d, settings, op, has_result_wrapper, false, vars, "  ")
+            out.push("}\n\n")
+            if !is_quick && node_is_pure_sync_op(entry.kind, op) {
+                node_emit_js_sync_companion(mut out, d, plan, settings, op, has_result_wrapper)
+            }
+        }
+    }
+}

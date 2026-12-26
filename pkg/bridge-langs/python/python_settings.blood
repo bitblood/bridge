@@ -1,0 +1,511 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Python backend settings validation & collision-free host naming plan
+// ---------------------------------------------------------------------------
+
+/// Validated, normalized Python SDK settings.
+@derive(std.Json, std.Eq)
+pub struct PySettings {
+    pub package_name: str
+    pub module_name: str
+    pub version: str
+    pub models: str
+    pub types: str
+    pub formatter: str
+    pub formatter_mode: bridge_core.FormatterMode
+    pub renames: Vec<bridge_core.Rename> = []
+    pub exclude: Vec<str> = []
+    pub arrow: bool = false
+}
+
+/// Resolved Python host names for every reachable symbol in the selected API.
+pub struct PyNaming {
+    pub names: Map<str, str>
+    pub async_clients: Map<str, str>
+    pub error_variants: Map<str, str>
+    pub error_unions: Map<str, str>
+    pub data_variants: Map<str, str>
+    pub failure_types: Vec<str>
+    pub shape_models: Vec<str>
+}
+
+priv fn py_push_char(mut out: str, code: u32) {
+    if std.text.Char.check(code) is .Some(c) {
+        std.text.push_char(mut out, c)
+    }
+}
+
+priv fn py_default_package_name(blood_pkg: str) -> str {
+    let out = ""
+    let last_dash = false
+    for ch in blood_pkg.chars() {
+        let lower = bridge_core.to_ascii_lower(ch)
+        if bridge_core.is_ascii_lower(lower) || bridge_core.is_ascii_digit(lower) {
+            py_push_char(mut out, lower)
+            last_dash = false
+        } else if lower == 45 || lower == 95 || lower == 46 {
+            if !out.is_empty() && !last_dash {
+                out.push("-")
+                last_dash = true
+            }
+        }
+    }
+    while out.ends_with("-") {
+        out = out[..out.len() - 1].clone()
+    }
+    if out.is_empty() { "blood-sdk" } else { out }
+}
+
+priv fn py_default_module_name(pkg_name: str) -> str {
+    let out = ""
+    let last_us = false
+    for ch in pkg_name.chars() {
+        let lower = bridge_core.to_ascii_lower(ch)
+        if bridge_core.is_ascii_lower(lower) || bridge_core.is_ascii_digit(lower) {
+            if out.is_empty() && bridge_core.is_ascii_digit(lower) {
+                out.push("_")
+            }
+            py_push_char(mut out, lower)
+            last_us = false
+        } else if lower == 45 || lower == 95 || lower == 46 {
+            if !out.is_empty() && !last_us {
+                out.push("_")
+                last_us = true
+            }
+        }
+    }
+    while out.ends_with("_") {
+        out = out[..out.len() - 1].clone()
+    }
+    if out.is_empty() { "blood_sdk" } else { out }
+}
+
+/// PEP 508 distribution name: starts and ends with ASCII alphanumeric,
+/// interior characters may be ASCII alphanumeric, '.', '_', or '-'.
+pub fn valid_pep508_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 214 { return false }
+    let first: u32 = name.byte(0).to_u32()
+    let last: u32 = name.byte(name.len() - 1).to_u32()
+    if !is_ascii_alnum(first) || !is_ascii_alnum(last) { return false }
+    for ch in name.chars() {
+        let code: u32 = ch
+        let ok = is_ascii_alnum(code) || code == 45 || code == 95 || code == 46
+        if !ok { return false }
+    }
+    true
+}
+
+/// ASCII Python identifier check (`[A-Za-z_][A-Za-z0-9_]*`).
+pub fn valid_py_identifier(name: str) -> bool {
+    is_ascii_ident(name)
+}
+
+pub fn py_hard_keywords() -> Vec<str> {
+    [
+        "False", "None", "True", "and", "as", "assert", "async", "await",
+        "break", "class", "continue", "def", "del", "elif", "else", "except",
+        "finally", "for", "from", "global", "if", "import", "in", "is",
+        "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try",
+        "while", "with", "yield",
+    ]
+}
+
+priv fn py_reserved_module_words(arrow: bool) -> Vec<str> {
+    let out = py_hard_keywords()
+    for w in [
+        "Exception", "BaseException", "ValueError", "TypeError", "RuntimeError",
+        "Enum", "Generic", "TypeVar", "TypeAlias", "Final", "Any", "Union", "Optional",
+        "Annotated", "Protocol", "dataclass", "datetime", "timedelta", "timezone",
+        "BaseModel", "ConfigDict", "Field", "field_validator",
+        "BridgeError", "ValidationError", "ValidationIssue", "ClosedError",
+        "BusyError", "TooLargeError", "WrongLibraryError", "CrashedError",
+        "ProtocolError", "ReentrancyError", "ArgumentError",
+        "UNSET", "UnsetType", "Some", "Ok", "Err",
+        "_runtime", "_clients", "_bridge_accel",
+    ] {
+        out.push(w.clone())
+    }
+    if arrow {
+        out.push("ArrowBatch")
+    }
+    out
+}
+
+priv fn py_error_reserved_members() -> Vec<str> {
+    [
+        "args", "with_traceback", "add_note",
+        "__cause__", "__context__", "__traceback__", "__notes__",
+        "__reduce__", "__reduce_ex__", "__setstate__", "__str__", "__repr__",
+    ]
+}
+
+priv fn py_client_reserved_methods() -> Vec<str> {
+    [
+        "close", "aclose", "__init__", "__enter__", "__exit__",
+        "__aenter__", "__aexit__", "__del__",
+    ]
+}
+
+priv fn py_validate_renames(selected: bridge_core.Description,
+        renames: Vec<bridge_core.Rename>, fallback_loc: str) -> Vec<bridge_core.Rename> fails { bridge_core.Problem } {
+    let out: Vec<bridge_core.Rename> = []
+    for r in renames {
+        let loc = if r.location.is_empty() { fallback_loc } else { r.location }
+        if !valid_py_identifier(r.name) || py_hard_keywords().contains(r.name) {
+            fail langs_error(LangIssue {
+                code: "invalid_rename",
+                location: loc.clone(),
+                message: "Invalid Python identifier '${r.name}' for '${r.origin}'.",
+                fix: "Use an ASCII identifier starting with a letter or '_' that is not a Python keyword.",
+            })
+        }
+        check_rename_origin(selected, r, loc)?
+        out.push(r.clone())
+    }
+    out.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
+    out
+}
+
+priv fn py_configure_with_plan(
+    sel_plan: bridge_core.SelectionPlan,
+    config: bridge_build.TargetConfig,
+    loc: str,
+) -> PySettings fails { bridge_core.Problem } {
+    let package_name = if config.common.package_name.is_empty() {
+        py_default_package_name(sel_plan.selected.package)
+    } else {
+        if !valid_pep508_name(config.common.package_name) {
+            fail langs_error(LangIssue {
+                code: "invalid_package_name",
+                location: loc.clone(),
+                message: "Invalid Python distribution package name '${config.common.package_name}'.",
+                fix: "Use ASCII letters, digits, hyphens, dots, or underscores, starting and ending with a letter or digit.",
+            })
+        }
+        config.common.package_name.clone()
+    }
+
+    let module_name = if config.module_path.is_empty() {
+        py_default_module_name(package_name)
+    } else {
+        config.module_path.clone()
+    }
+    if !valid_py_identifier(module_name) || py_hard_keywords().contains(module_name) {
+        fail langs_error(LangIssue {
+            code: "invalid_module_name",
+            location: loc.clone(),
+            message: "Invalid Python module name '$module_name'.",
+            fix: "Set module = \"my_sdk\" to a valid Python identifier that is not a Python keyword.",
+        })
+    }
+
+    let models = match config.common.models {
+        .Native => "dataclass"
+        .Validated => "pydantic"
+    }
+    let types = match config.common.types {
+        .Native => "native"
+        .Exact => "exact"
+    }
+    let formatter = validate_formatter_mode(.Python, config.common.formatter, loc)?
+    let renames = py_validate_renames(sel_plan.selected, config.common.renames, loc)?
+    let version = if sel_plan.selected.version.is_empty() { "0.0.0" } else { sel_plan.selected.version.clone() }
+
+    PySettings {
+        package_name,
+        module_name,
+        version,
+        models,
+        types,
+        formatter,
+        formatter_mode: config.common.formatter.clone(),
+        renames,
+        exclude: sel_plan.selection.exclude.clone(),
+        arrow: sel_plan.arrow,
+    }
+}
+
+/// Validate a `TargetConfig` for Python against `d` and produce normalized `PySettings`.
+pub fn py_configure(d: bridge_core.Description, config: bridge_build.TargetConfig)
+        -> PySettings fails { bridge_core.Problem } {
+    let loc = if config.location.is_empty() { "bridge.toml" } else { config.location.clone() }
+    let sel_plan = bridge_core.prepare_selection(d, config.common.exclude, config.common.arrow, loc)?
+    py_configure_with_plan(sel_plan, config, loc)?
+}
+
+/// Prepare Python selection, settings, and full host naming plan in one pass.
+pub fn py_prepare(d: bridge_core.Description, config: bridge_build.TargetConfig)
+        -> (bridge_core.SelectionPlan, PySettings) fails { bridge_core.Problem } {
+    let loc = if config.location.is_empty() { "bridge.toml" } else { config.location.clone() }
+    let sel_plan = bridge_core.prepare_selection(d, config.common.exclude, config.common.arrow, loc)?
+    let settings = py_configure_with_plan(sel_plan, config, loc)?
+    let _ = py_plan_names(sel_plan.selected, settings)?
+    (sel_plan, settings)
+}
+
+/// Deterministic settings digest for `bridge_build.Generation.surface`.
+pub fn py_settings_surface(settings: PySettings) -> str {
+    let normalized = settings.clone()
+    for r in mut normalized.renames { r.location = "" }
+    settings_surface_digest(normalized)
+}
+
+// ---------------------------------------------------------------------------
+// Collision-free Python Name Plan
+// ---------------------------------------------------------------------------
+
+priv fn py_default_error_variant_class(group_name: str, variant_name: str) -> str {
+    let vp = bridge_core.to_pascal_case(variant_name)
+    if group_name.ends_with("Error") && group_name.len() > 5 {
+        let stem = group_name[..group_name.len() - 5].clone()
+        "${stem}${vp}Error"
+    } else {
+        "${group_name}${vp}Error"
+    }
+}
+
+priv fn py_plan_op_params(
+    d: bridge_core.Description,
+    settings: PySettings,
+    op: bridge_core.Operation,
+    scope: str,
+    mut names: Map<str, str>,
+    mut checks: Vec<bridge_core.Name>,
+) {
+    push_reserved_names(mut checks, scope, "python", py_hard_keywords())
+    let vis = bridge_core.visible_params(op)
+    let trailing = bridge_core.trailing_defaulted_record(d, op)
+    let count = if trailing.is_some() { vis.len() - 1 } else { vis.len() }
+    for i in 0..count {
+        let p = vis[i]
+        let p_origin = "${op.origin}.${p.name}"
+        let p_name = bridge_core.lookup_rename(settings.renames, p_origin)
+            ?? bridge_core.to_snake_case(p.name)
+        names.insert(p_origin.clone(), p_name.clone())
+        checks.push(bridge_core.Name { origin: p_origin, scope: scope.clone(), spelling: p_name })
+    }
+    if trailing is .Some(rec) {
+        for f in rec.fields {
+            let f_origin = "${rec.origin}.${f.name}"
+            let f_name = bridge_core.lookup_rename(settings.renames, f_origin)
+                ?? bridge_core.to_snake_case(f.name)
+            checks.push(bridge_core.Name { origin: f_origin, scope: scope.clone(), spelling: f_name })
+        }
+    }
+}
+
+priv fn py_plan_client_entry(
+    d: bridge_core.Description,
+    settings: PySettings,
+    entry: bridge_core.Declaration,
+    mut names: Map<str, str>,
+    mut async_clients: Map<str, str>,
+    mut checks: Vec<bridge_core.Name>,
+) {
+    let sync_cls = bridge_core.lookup_rename(settings.renames, entry.origin)
+        ?? bridge_core.to_pascal_case(bridge_core.last_segment(entry.origin))
+    let async_cls = "Async$sync_cls"
+    names.insert(entry.origin.clone(), sync_cls.clone())
+    async_clients.insert(entry.origin.clone(), async_cls.clone())
+    checks.push(bridge_core.Name { origin: entry.origin.clone(), scope: "module", spelling: sync_cls })
+    checks.push(bridge_core.Name { origin: "${entry.origin}#async", scope: "module", spelling: async_cls })
+
+    let method_scope = "methods:${entry.origin}"
+    push_reserved_names(mut checks, method_scope, "python", py_hard_keywords())
+    push_reserved_names(mut checks, method_scope, "Client", py_client_reserved_methods())
+
+    if bridge_core.find_client_facts(d, entry.origin) is .Some(cf) {
+        let open_scope = "params:${cf.open.origin}"
+        py_plan_op_params(d, settings, cf.open, open_scope, mut names, mut checks)
+        if entry.client is .Some(binding) {
+            for cb_op in bridge_core.collect_callback_ops(d, binding.callbacks) {
+                let cb_name = bridge_core.lookup_rename(settings.renames, cb_op.origin)
+                    ?? bridge_core.to_snake_case(bridge_core.last_segment(cb_op.origin))
+                names.insert(cb_op.origin.clone(), cb_name.clone())
+                checks.push(bridge_core.Name {
+                    origin: cb_op.origin.clone(),
+                    scope: open_scope.clone(),
+                    spelling: cb_name,
+                })
+            }
+        }
+    }
+
+    for op in entry.operations {
+        let m_name = bridge_core.lookup_rename(settings.renames, op.origin)
+            ?? bridge_core.to_snake_case(bridge_core.last_segment(op.origin))
+        names.insert(op.origin.clone(), m_name.clone())
+        checks.push(bridge_core.Name { origin: op.origin.clone(), scope: method_scope.clone(), spelling: m_name })
+        let param_scope = "params:${op.origin}"
+        py_plan_op_params(d, settings, op, param_scope, mut names, mut checks)
+        for cb_op in bridge_core.collect_callback_ops(d, op.callbacks) {
+            let base_cb = bridge_core.lookup_rename(settings.renames, cb_op.origin)
+                ?? bridge_core.to_snake_case(bridge_core.last_segment(cb_op.origin))
+            names.insert(cb_op.origin.clone(), base_cb.clone())
+            checks.push(bridge_core.Name {
+                origin: "${op.origin}#cb:${cb_op.origin}",
+                scope: param_scope.clone(),
+                spelling: "on_$base_cb",
+            })
+        }
+    }
+}
+
+priv fn py_plan_fields(
+    settings: PySettings,
+    owner_origin: str,
+    fields: Vec<bridge_core.Field>,
+    is_fail: bool,
+    mut names: Map<str, str>,
+    mut checks: Vec<bridge_core.Name>,
+) {
+    let field_scope = "fields:$owner_origin"
+    push_reserved_names(mut checks, field_scope, "python", py_hard_keywords())
+    if is_fail {
+        push_reserved_names(mut checks, field_scope, "Exception", py_error_reserved_members())
+    }
+    for f in fields {
+        let f_origin = "$owner_origin.${f.name}"
+        let f_name = bridge_core.lookup_rename(settings.renames, f_origin)
+            ?? bridge_core.to_snake_case(f.name)
+        names.insert(f_origin.clone(), f_name.clone())
+        checks.push(bridge_core.Name { origin: f_origin, scope: field_scope.clone(), spelling: f_name })
+    }
+}
+
+priv fn py_plan_enum_value(
+    settings: PySettings,
+    v: bridge_core.Value,
+    type_name: str,
+    is_fail: bool,
+    mut names: Map<str, str>,
+    mut error_variants: Map<str, str>,
+    mut error_unions: Map<str, str>,
+    mut data_variants: Map<str, str>,
+    mut checks: Vec<bridge_core.Name>,
+) {
+    if is_fail {
+        let union_name = "Any$type_name"
+        error_unions.insert(v.origin.clone(), union_name.clone())
+        checks.push(bridge_core.Name { origin: "${v.origin}#union", scope: "module", spelling: union_name })
+        for vr in v.variants {
+            let vr_origin = "${v.origin}.${vr.name}"
+            let vr_cls = bridge_core.lookup_rename(settings.renames, vr_origin)
+                ?? py_default_error_variant_class(type_name, vr.name)
+            error_variants.insert(vr_origin.clone(), vr_cls.clone())
+            checks.push(bridge_core.Name { origin: vr_origin.clone(), scope: "module", spelling: vr_cls })
+            py_plan_fields(settings, vr_origin, vr.fields, true, mut names, mut checks)
+        }
+    } else if bridge_core.is_plain_enum(v) {
+        let vr_scope = "variants:${v.origin}"
+        push_reserved_names(mut checks, vr_scope, "python", py_hard_keywords())
+        for vr in v.variants {
+            let vr_origin = "${v.origin}.${vr.name}"
+            let vr_name = bridge_core.lookup_rename(settings.renames, vr_origin)
+                ?? bridge_core.to_pascal_case(vr.name)
+            names.insert(vr_origin.clone(), vr_name.clone())
+            checks.push(bridge_core.Name { origin: vr_origin, scope: vr_scope.clone(), spelling: vr_name })
+        }
+    } else if !bridge_core.is_plain_value_enum(v) {
+        for vr in v.variants {
+            let vr_origin = "${v.origin}.${vr.name}"
+            let vr_cls = bridge_core.lookup_rename(settings.renames, vr_origin)
+                ?? "${type_name}${bridge_core.to_pascal_case(vr.name)}"
+            data_variants.insert(vr_origin.clone(), vr_cls.clone())
+            checks.push(bridge_core.Name { origin: vr_origin.clone(), scope: "module", spelling: vr_cls })
+            py_plan_fields(settings, vr_origin, vr.fields, false, mut names, mut checks)
+        }
+    }
+}
+
+/// Build and validate the complete collision-free Python naming plan.
+pub fn py_plan_names(d: bridge_core.Description, settings: PySettings) -> PyNaming fails { bridge_core.Problem } {
+    let failure_types = bridge_core.collect_failure_types(d)
+    let shape_models = bridge_core.collect_shape_models(d)
+    let names: Map<str, str> = Map.new()
+    let async_clients: Map<str, str> = Map.new()
+    let error_variants: Map<str, str> = Map.new()
+    let error_unions: Map<str, str> = Map.new()
+    let data_variants: Map<str, str> = Map.new()
+    let checks: Vec<bridge_core.Name> = []
+
+    push_reserved_names(mut checks, "module", "python", py_reserved_module_words(settings.arrow))
+
+    let m = settings.module_name
+    let reserved_paths: Vec<str> = [
+        "README.md", "pyproject.toml", "$m/__init__.py", "$m/_runtime.py",
+        "$m/_bridge_accel.abi3.so", "$m/py.typed",
+    ]
+    if !d.clients.is_empty() {
+        reserved_paths.push("$m/_clients.py")
+    }
+    for path in reserved_paths {
+        checks.push(bridge_core.Name {
+            origin: "sdk.$path",
+            scope: "path",
+            spelling: path.clone(),
+            reserved: true,
+            path: true,
+        })
+    }
+
+    for entry in d.entries {
+        if entry.kind is .Client {
+            py_plan_client_entry(d, settings, entry, mut names, mut async_clients, mut checks)
+            continue
+        }
+        if entry.kind is .Callback { continue }
+        let is_quick = entry.kind is .Quick
+        for op in entry.operations {
+            let fn_name = bridge_core.lookup_rename(settings.renames, op.origin)
+                ?? bridge_core.to_snake_case(bridge_core.default_fn_stem(op.origin))
+            names.insert(op.origin.clone(), fn_name.clone())
+            checks.push(bridge_core.Name { origin: op.origin.clone(), scope: "module", spelling: fn_name.clone() })
+            if !is_quick {
+                checks.push(bridge_core.Name {
+                    origin: "${op.origin}#async",
+                    scope: "module",
+                    spelling: "${fn_name}_async",
+                })
+            }
+            py_plan_op_params(d, settings, op, "params:${op.origin}", mut names, mut checks)
+        }
+    }
+
+    for v in d.values {
+        if !(v.kind is .Record || v.kind is .Enum) { continue }
+        let is_fail = failure_types.contains(v.origin)
+        let type_name = plan_pascal_value_type_name(settings.renames, v, is_fail, mut names, mut checks)
+        if v.kind is .Record {
+            py_plan_fields(settings, v.origin, v.fields, is_fail, mut names, mut checks)
+        } else {
+            py_plan_enum_value(settings, v, type_name, is_fail, mut names,
+                mut error_variants, mut error_unions, mut data_variants, mut checks)
+        }
+    }
+
+    bridge_core.validate_names(checks)?
+
+    PyNaming {
+        names,
+        async_clients,
+        error_variants,
+        error_unions,
+        data_variants,
+        failure_types,
+        shape_models,
+    }
+}
+
+pub fn py_async_client_name(plan: PyNaming, origin: str) -> str {
+    plan.async_clients.lookup(origin) ?? "Async${py_host_type(plan, origin)}"
+}
+
+pub fn py_host_name(plan: PyNaming, origin: str) -> str {
+    plan.names.lookup(origin) ?? bridge_core.to_snake_case(bridge_core.last_segment(origin))
+}
+
+pub fn py_host_type(plan: PyNaming, origin: str) -> str {
+    plan.names.lookup(origin) ?? bridge_core.to_pascal_case(bridge_core.last_segment(origin))
+}

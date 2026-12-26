@@ -1,0 +1,1277 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Node.js ESM runtime (`dist/index.js`): addon loader, error hierarchy,
+// compact binary wire codec, optional ArrowBatch, and value codecs
+// ---------------------------------------------------------------------------
+
+priv fn node_value_idx(d: bridge_core.Description, origin: str) -> Option<u64> {
+    for i in 0..d.values.len() {
+        if d.values[i].origin == origin { return .Some(i) }
+    }
+    .None
+}
+
+priv const NODE_JS_ERRORS_AND_LOADER: str = r#"const _textEncoder = new TextEncoder();
+const _textDecoder = new TextDecoder("utf-8", { fatal: true });
+
+export class BridgeError extends Error {
+  constructor(code, message, options) {
+    super(message, options);
+    this.name = "BridgeError";
+    this.code = code;
+  }
+}
+
+export class ValidationError extends Error {
+  constructor(fields) {
+    super("Validation failed");
+    this.name = "ValidationError";
+    this.code = "validation_error";
+    this.issues = Object.freeze(fields.issues.map((item) => Object.freeze({ ...item })));
+    this.truncated = Boolean(fields.truncated);
+  }
+}
+
+export class ArgumentError extends Error {
+  constructor(message = "Invalid argument") {
+    super(message);
+    this.name = "ArgumentError";
+    this.code = "argument_error";
+  }
+}
+
+export class ClosedError extends BridgeError {
+  constructor(message = "Client is closed") {
+    super("closed", message);
+    this.name = "ClosedError";
+  }
+}
+
+export class BusyError extends BridgeError {
+  constructor(message = "Bridge call queue is full") {
+    super("busy", message);
+    this.name = "BusyError";
+  }
+}
+
+export class TooLargeError extends BridgeError {
+  constructor(message = "Value exceeds Bridge resource bounds") {
+    super("too_large", message);
+    this.name = "TooLargeError";
+  }
+}
+
+export class WrongLibraryError extends BridgeError {
+  constructor(message = "Incompatible or missing native library") {
+    super("wrong_library", message);
+    this.name = "WrongLibraryError";
+  }
+}
+
+export class CrashedError extends BridgeError {
+  constructor(message = "Native operation trapped") {
+    super("crashed", message);
+    this.name = "CrashedError";
+  }
+}
+
+export class ProtocolError extends BridgeError {
+  constructor(message = "Malformed native protocol reply") {
+    super("protocol_error", message);
+    this.name = "ProtocolError";
+  }
+}
+
+export class ReentrancyError extends BridgeError {
+  constructor(message = "Forbidden reentrant Bridge operation") {
+    super("reentrancy", message);
+    this.name = "ReentrancyError";
+  }
+}
+
+class _AddonLoader {
+  #addon = null;
+
+  #detectTarget() {
+    if (process.platform === "darwin" && process.arch === "arm64") return "darwin-arm64";
+    if (process.platform === "linux" && process.arch === "arm64") return "linux-arm64";
+    if (process.platform === "linux" && process.arch === "x64") return "linux-x86_64";
+    throw new WrongLibraryError(
+      `Unsupported platform ${process.platform}-${process.arch}; run \`bridge generate --target node\` for this target.`
+    );
+  }
+
+  get() {
+    if (this.#addon !== null) return this.#addon;
+    const target = this.#detectTarget();
+    const here = dirname(fileURLToPath(import.meta.url));
+    const addonPath = join(here, "..", "native", target, "addon.node");
+    const req = createRequire(import.meta.url);
+    let mod;
+    try {
+      mod = req(addonPath);
+    } catch {
+      throw new WrongLibraryError(
+        `Missing native addon for ${target}; run \`bridge generate --target node\` for this target.`
+      );
+    }
+    if (!mod || typeof mod.identity !== "function") {
+      throw new WrongLibraryError(
+        "Loaded native addon is missing required Bridge exports; run `bridge generate --target node`."
+      );
+    }
+    const id = mod.identity();
+    if (
+      !id ||
+      id.status !== 1 ||
+      !id.ok ||
+      id.version !== _EXPECTED_IDENTITY.version ||
+      id.target !== target ||
+      id.api !== _EXPECTED_IDENTITY.api ||
+      id.implementation !== _EXPECTED_IDENTITY.implementation ||
+      id.build !== _EXPECTED_IDENTITY.build
+    ) {
+      const actualTarget = id && typeof id.target === "string" ? id.target : "<unknown>";
+      const actualApi = id && typeof id.api === "string" ? id.api : "<unknown>";
+      const actualImpl = id && typeof id.implementation === "string" ? id.implementation : "<unknown>";
+      const actualBuild = id && typeof id.build === "string" ? id.build : "<unknown>";
+      throw new WrongLibraryError(
+        `Native library identity mismatch for ${target}: ` +
+        `expected (target=${target}, api=${_EXPECTED_IDENTITY.api}, implementation=${_EXPECTED_IDENTITY.implementation}, build=${_EXPECTED_IDENTITY.build}), ` +
+        `actual (target=${actualTarget}, api=${actualApi}, implementation=${actualImpl}, build=${actualBuild}). ` +
+        `Run \`bridge generate --target node\` to rebuild the SDK.`
+      );
+    }
+    if (typeof mod.initRuntime === "function") {
+      mod.initRuntime(_mapFastError, ArgumentError, _dispatchAsyncDone);
+    }
+    this.#addon = mod;
+    return mod;
+  }
+}
+
+const _loader = new _AddonLoader();
+
+function _makeAbortError() {
+  if (typeof DOMException === "function") {
+    return new DOMException("The operation was aborted", "AbortError");
+  }
+  const err = new Error("The operation was aborted");
+  err.name = "AbortError";
+  return err;
+}
+
+function _hasLoneSurrogate(s) {
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 >= s.length) return true;
+      const next = s.charCodeAt(i + 1);
+      if (next < 0xdc00 || next > 0xdfff) return true;
+      i++;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function _compareUtf8Bytes(a, b) {
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) {
+    if (a[i] !== b[i]) return a[i] - b[i];
+  }
+  return a.length - b.length;
+}
+
+function _setOwnProp(obj, key, value) {
+  Object.defineProperty(obj, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+"#
+
+priv const NODE_JS_TIME_HELPERS: str = r#"const _NS_PER_MS = 1000000n;
+
+function _floorDivNsToMs(ns) {
+  if (ns >= 0n) return ns / _NS_PER_MS;
+  return -((-ns + (_NS_PER_MS - 1n)) / _NS_PER_MS);
+}
+
+"#
+
+priv const NODE_JS_ARROW_BATCH: str = r#"const _arrowSecret = Symbol("bridgeArrowBatch");
+const _arrowFinalizer = new FinalizationRegistry((handle) => {
+  try {
+    _loader.get().arrowRelease(handle);
+  } catch {
+    // Best-effort abandonment cleanup.
+  }
+});
+
+export class ArrowBatch {
+  #handle;
+  #consumed = false;
+  #closed = false;
+  #finToken;
+
+  constructor(secret, handle) {
+    if (secret !== _arrowSecret) {
+      throw new TypeError("ArrowBatch instances can only be returned from native Bridge calls");
+    }
+    this.#handle = handle;
+    this.#finToken = {};
+    _arrowFinalizer.register(this, handle, this.#finToken);
+  }
+
+  _borrowHandle() {
+    if (this.#closed || this.#consumed || this.#handle === 0n) {
+      throw new ClosedError("ArrowBatch has already been consumed or closed");
+    }
+    return this.#handle;
+  }
+
+  takeCData() {
+    if (this.#closed || this.#consumed || this.#handle === 0n) {
+      throw new ClosedError("ArrowBatch has already been consumed or closed");
+    }
+    const handle = this.#handle;
+    this.#consumed = true;
+    this.#handle = 0n;
+    _arrowFinalizer.unregister(this.#finToken);
+    const reply = _loader.get().arrowTake(handle);
+    if (!reply || reply.status !== 1 || reply.schemaPtr === 0n || reply.arrayPtr === 0n) {
+      throw _statusToError(reply ? reply.status : 11);
+    }
+    return { schemaPtr: reply.schemaPtr, arrayPtr: reply.arrayPtr };
+  }
+
+  close() {
+    if (this.#closed) return;
+    this.#closed = true;
+    const handle = this.#handle;
+    this.#handle = 0n;
+    _arrowFinalizer.unregister(this.#finToken);
+    if (handle !== 0n && !this.#consumed) {
+      _loader.get().arrowRelease(handle);
+    }
+  }
+
+  [Symbol.dispose]() {
+    this.close();
+  }
+}
+
+"#
+
+priv const NODE_JS_WIRE_OUT_BODY: str = r#"const _SCRATCH_U8 = new Uint8Array(4096);
+const _SCRATCH_DV = new DataView(_SCRATCH_U8.buffer);
+let _scratchInUse = false;
+let _scratchWireOut = null;
+
+class _WireOut {
+  #buf;
+  #view;
+  #len = 0;
+  #nodes = 0;
+  #isScratch;
+  #seen0 = null;
+  #seen1 = null;
+  #seen2 = null;
+  #seen3 = null;
+  #seenN = 0;
+  #active = null;
+
+  constructor(scratch = false) {
+    if (scratch) {
+      this.#buf = _SCRATCH_U8;
+      this.#view = _SCRATCH_DV;
+      this.#isScratch = true;
+    } else {
+      this.#buf = new Uint8Array(256);
+      this.#view = new DataView(this.#buf.buffer);
+      this.#isScratch = false;
+    }
+  }
+
+  static acquire() {
+    if (!_scratchInUse) {
+      _scratchInUse = true;
+      if (_scratchWireOut === null) _scratchWireOut = new _WireOut(true);
+      else _scratchWireOut.#resetScratch();
+      return _scratchWireOut;
+    }
+    return new _WireOut(false);
+  }
+
+  #resetScratch() {
+    if (this.#buf !== _SCRATCH_U8) {
+      this.#buf = _SCRATCH_U8;
+      this.#view = _SCRATCH_DV;
+    }
+    this.#len = 0;
+    this.#nodes = 0;
+    this.#seen0 = null;
+    this.#seen1 = null;
+    this.#seen2 = null;
+    this.#seen3 = null;
+    this.#seenN = 0;
+    this.#active = null;
+  }
+
+  release() {
+    if (this.#isScratch) {
+      this.#seen0 = null;
+      this.#seen1 = null;
+      this.#seen2 = null;
+      this.#seen3 = null;
+      this.#seenN = 0;
+      this.#active = null;
+      _scratchInUse = false;
+    }
+  }
+
+  #grow(extra) {
+    const need = this.#len + extra;
+    if (need > _MAX_BYTES) throw new TooLargeError("Encoded request exceeds 16 MiB limit");
+    if (need <= this.#buf.length) return;
+    let nextCap = this.#buf.length;
+    while (nextCap < need) nextCap = Math.min(nextCap * 2, _MAX_BYTES);
+    const next = new Uint8Array(nextCap);
+    next.set(this.#buf.subarray(0, this.#len));
+    this.#buf = next;
+    this.#view = new DataView(this.#buf.buffer);
+  }
+
+  node(depth) {
+    if (depth > _MAX_DEPTH) throw new TooLargeError("Value exceeds maximum nesting depth");
+    this.#nodes++;
+    if (this.#nodes > _MAX_NODES) throw new TooLargeError("Value exceeds maximum node count");
+  }
+
+  enter(obj) {
+    const n = this.#seenN;
+    if (n === 0) {
+      this.#seen0 = obj;
+      this.#seenN = 1;
+      return;
+    }
+    if (this.#active !== null) {
+      if (this.#active.has(obj)) throw new ArgumentError("Cyclic object reference is not allowed");
+      this.#active.add(obj);
+      return;
+    }
+    if (
+      this.#seen0 === obj ||
+      (n > 1 && this.#seen1 === obj) ||
+      (n > 2 && this.#seen2 === obj) ||
+      (n > 3 && this.#seen3 === obj)
+    ) {
+      throw new ArgumentError("Cyclic object reference is not allowed");
+    }
+    if (n === 1) { this.#seen1 = obj; this.#seenN = 2; return; }
+    if (n === 2) { this.#seen2 = obj; this.#seenN = 3; return; }
+    if (n === 3) { this.#seen3 = obj; this.#seenN = 4; return; }
+    const s = new Set();
+    s.add(this.#seen0);
+    s.add(this.#seen1);
+    s.add(this.#seen2);
+    s.add(this.#seen3);
+    s.add(obj);
+    this.#active = s;
+    this.#seenN = 5;
+  }
+
+  leave(obj) {
+    if (this.#active !== null) {
+      this.#active.delete(obj);
+      if (this.#active.size === 0) {
+        this.#active = null;
+        this.#seen0 = null;
+        this.#seen1 = null;
+        this.#seen2 = null;
+        this.#seen3 = null;
+        this.#seenN = 0;
+      }
+      return;
+    }
+    const n = this.#seenN;
+    if (n === 1 && this.#seen0 === obj) { this.#seen0 = null; this.#seenN = 0; }
+    else if (n === 2 && this.#seen1 === obj) { this.#seen1 = null; this.#seenN = 1; }
+    else if (n === 3 && this.#seen2 === obj) { this.#seen2 = null; this.#seenN = 2; }
+    else if (n === 4 && this.#seen3 === obj) { this.#seen3 = null; this.#seenN = 3; }
+  }
+
+  rawU8(v) {
+    this.#grow(1);
+    this.#buf[this.#len++] = v & 0xff;
+  }
+
+  rawU32(v) {
+    this.#grow(4);
+    this.#view.setUint32(this.#len, v >>> 0, true);
+    this.#len += 4;
+  }
+
+  writeUnit(v, depth) {
+    if (v !== undefined) throw new ArgumentError("Expected undefined for unit value");
+    this.node(depth);
+  }
+
+  writeBool(v, depth) {
+    if (typeof v !== "boolean") throw new ArgumentError("Expected boolean");
+    this.node(depth);
+    this.rawU8(v ? 1 : 0);
+  }
+
+  writeInt(v, min, max, width, signed, depth) {
+    if (typeof v !== "number" || !Number.isInteger(v) || v < min || v > max) {
+      throw new ArgumentError("Expected integer in range");
+    }
+    this.node(depth);
+    this.#grow(width);
+    if (width === 1) {
+      this.#buf[this.#len] = v & 0xff;
+    } else if (width === 2) {
+      if (signed) this.#view.setInt16(this.#len, v, true);
+      else this.#view.setUint16(this.#len, v, true);
+    } else {
+      if (signed) this.#view.setInt32(this.#len, v, true);
+      else this.#view.setUint32(this.#len, v, true);
+    }
+    this.#len += width;
+  }
+
+  writeInt64(v, signed, depth) {
+    let bi;
+    if (typeof v === "bigint") {
+      bi = v;
+    } else if (typeof v === "number") {
+      if (!Number.isSafeInteger(v)) throw new ArgumentError("Expected safe integer or bigint");
+      bi = BigInt(v);
+    } else {
+      throw new ArgumentError("Expected safe integer or bigint");
+    }
+    if (signed) {
+      if (bi < _I64_MIN || bi > _I64_MAX) throw new ArgumentError("Signed 64-bit integer out of range");
+    } else {
+      if (bi < 0n || bi > _U64_MAX) throw new ArgumentError("Unsigned 64-bit integer out of range");
+    }
+    this.node(depth);
+    this.#grow(8);
+    if (signed) this.#view.setBigInt64(this.#len, bi, true);
+    else this.#view.setBigUint64(this.#len, bi, true);
+    this.#len += 8;
+  }
+
+  writeF32(v, depth) {
+    if (typeof v !== "number") throw new ArgumentError("Expected number for f32");
+    if (Number.isFinite(v) && (v > _F32_MAX || v < -_F32_MAX)) {
+      throw new ArgumentError("Finite number overflows f32 range");
+    }
+    this.node(depth);
+    this.#grow(4);
+    this.#view.setFloat32(this.#len, v, true);
+    this.#len += 4;
+  }
+
+  writeF64(v, depth) {
+    if (typeof v !== "number") throw new ArgumentError("Expected number for f64");
+    this.node(depth);
+    this.#grow(8);
+    this.#view.setFloat64(this.#len, v, true);
+    this.#len += 8;
+  }
+
+  writeStr(v, depth) {
+    if (typeof v !== "string") throw new ArgumentError("Expected string");
+    this.node(depth);
+    const slen = v.length;
+    if (slen <= 128) {
+      this.#grow(4 + slen);
+      const start = this.#len + 4;
+      const buf = this.#buf;
+      let ascii = true;
+      for (let i = 0; i < slen; i++) {
+        const c = v.charCodeAt(i);
+        if (c >= 0x80) {
+          ascii = false;
+          break;
+        }
+        buf[start + i] = c;
+      }
+      if (ascii) {
+        this.#view.setUint32(this.#len, slen, true);
+        this.#len = start + slen;
+        return;
+      }
+    }
+    if (_hasLoneSurrogate(v)) throw new ArgumentError("String contains lone UTF-16 surrogate");
+    const bytes = _textEncoder.encode(v);
+    this.#grow(4 + bytes.length);
+    this.#view.setUint32(this.#len, bytes.length, true);
+    this.#len += 4;
+    this.#buf.set(bytes, this.#len);
+    this.#len += bytes.length;
+  }
+
+  writeBytes(v, depth) {
+    if (!(v instanceof Uint8Array)) throw new ArgumentError("Expected Uint8Array");
+    this.node(depth);
+    this.#grow(4 + v.byteLength);
+    this.#view.setUint32(this.#len, v.byteLength, true);
+    this.#len += 4;
+    this.#buf.set(v, this.#len);
+    this.#len += v.byteLength;
+  }
+"#
+
+priv const NODE_JS_WIRE_OUT_TIME: str = r#"
+  writeTimestampNative(v, depth) {
+    if (!(v instanceof Date) || Number.isNaN(v.getTime())) {
+      throw new ArgumentError("Expected valid Date for Timestamp");
+    }
+    const ns = BigInt(v.getTime()) * _NS_PER_MS;
+    if (ns < _I64_MIN || ns > _I64_MAX) throw new ArgumentError("Timestamp out of 64-bit range");
+    this.writeInt64(ns, true, depth);
+  }
+
+  writeDurationNative(v, depth) {
+    if (typeof v !== "number" || !Number.isSafeInteger(v)) {
+      throw new ArgumentError("Expected safe whole integer milliseconds for Duration");
+    }
+    const ns = BigInt(v) * _NS_PER_MS;
+    if (ns < _I64_MIN || ns > _I64_MAX) throw new ArgumentError("Duration out of 64-bit range");
+    this.writeInt64(ns, true, depth);
+  }
+"#
+
+priv const NODE_JS_WIRE_OUT_ARROW: str = r#"
+  writeArrowBatch(v, depth) {
+    if (!(v instanceof ArrowBatch)) throw new ArgumentError("Expected ArrowBatch");
+    this.writeInt64(v._borrowHandle(), false, depth);
+  }
+"#
+
+priv const NODE_JS_WIRE_IN_BODY: str = r#"
+  finish() {
+    return this.#buf.subarray(0, this.#len);
+  }
+}
+
+class _WireIn {
+  #buf;
+  #view = null;
+  #pos = 0;
+  #end;
+  #nodes = 0;
+
+  constructor(bytes) {
+    if (!(bytes instanceof Uint8Array)) throw new ProtocolError("Missing reply bytes");
+    const len = bytes.byteLength;
+    if (len > _MAX_BYTES) throw new TooLargeError("Reply exceeds 16 MiB limit");
+    this.#buf = bytes;
+    this.#end = len;
+  }
+
+  #dv() {
+    let v = this.#view;
+    if (v === null) {
+      const b = this.#buf;
+      v = (b.byteOffset === 0 && b.byteLength === b.buffer.byteLength)
+        ? new DataView(b.buffer)
+        : new DataView(b.buffer, b.byteOffset, b.byteLength);
+      this.#view = v;
+    }
+    return v;
+  }
+
+  #need(n) {
+    if (n < 0 || this.#pos + n > this.#end) {
+      throw new ProtocolError("Truncated native reply");
+    }
+  }
+
+  node(depth) {
+    if (depth > _MAX_DEPTH) throw new TooLargeError("Reply exceeds maximum nesting depth");
+    this.#nodes++;
+    if (this.#nodes > _MAX_NODES) throw new TooLargeError("Reply exceeds maximum node count");
+  }
+
+  checkEnd() {
+    if (this.#pos !== this.#end) {
+      throw new ProtocolError("Unexpected trailing bytes in native reply");
+    }
+  }
+
+  readTag() {
+    const p = this.#pos;
+    if (p >= this.#end) throw new ProtocolError("Truncated native reply");
+    const t = this.#buf[p];
+    this.#pos = p + 1;
+    if (t > 1) throw new ProtocolError("Invalid tag byte in native reply");
+    return t;
+  }
+
+  rawU32() {
+    const p = this.#pos;
+    if (p + 4 > this.#end) throw new ProtocolError("Truncated native reply");
+    const b = this.#buf;
+    this.#pos = p + 4;
+    return (b[p] | (b[p + 1] << 8) | (b[p + 2] << 16) | (b[p + 3] << 24)) >>> 0;
+  }
+
+  readUnit(depth) {
+    this.node(depth);
+    return undefined;
+  }
+
+  readBool(depth) {
+    this.node(depth);
+    return this.readTag() === 1;
+  }
+
+  readInt(width, signed, depth) {
+    this.node(depth);
+    const p = this.#pos;
+    if (p + width > this.#end) throw new ProtocolError("Truncated native reply");
+    const b = this.#buf;
+    this.#pos = p + width;
+    if (width === 1) {
+      const u = b[p];
+      return signed ? ((u << 24) >> 24) : u;
+    }
+    if (width === 2) {
+      const u = b[p] | (b[p + 1] << 8);
+      return signed ? ((u << 16) >> 16) : u;
+    }
+    const i = b[p] | (b[p + 1] << 8) | (b[p + 2] << 16) | (b[p + 3] << 24);
+    return signed ? i : (i >>> 0);
+  }
+
+  readInt64(signed, depth) {
+    this.node(depth);
+    const p = this.#pos;
+    if (p + 8 > this.#end) throw new ProtocolError("Truncated native reply");
+    const b = this.#buf;
+    this.#pos = p + 8;
+    const lo = (b[p] | (b[p + 1] << 8) | (b[p + 2] << 16) | (b[p + 3] << 24)) >>> 0;
+    const hiRaw = b[p + 4] | (b[p + 5] << 8) | (b[p + 6] << 16) | (b[p + 7] << 24);
+    const hi = signed ? hiRaw : (hiRaw >>> 0);
+    return (BigInt(hi) << 32n) | BigInt(lo);
+  }
+
+  readF32(depth) {
+    this.node(depth);
+    this.#need(4);
+    const v = this.#dv().getFloat32(this.#pos, true);
+    this.#pos += 4;
+    return v;
+  }
+
+  readF64(depth) {
+    this.node(depth);
+    this.#need(8);
+    const v = this.#dv().getFloat64(this.#pos, true);
+    this.#pos += 8;
+    return v;
+  }
+
+  readStr(depth) {
+    this.node(depth);
+    const len = this.rawU32();
+    const pos = this.#pos;
+    const end = pos + len;
+    if (end > this.#end) throw new ProtocolError("Truncated native reply");
+    this.#pos = end;
+    if (len === 0) return "";
+    const b = this.#buf;
+    if (len <= 64) {
+      let acc = 0;
+      for (let i = pos; i < end; i++) acc |= b[i];
+      if (acc < 0x80) {
+        if (len <= 12) {
+          let s = "";
+          for (let i = pos; i < end; i++) s += String.fromCharCode(b[i]);
+          return s;
+        }
+        return String.fromCharCode.apply(null, b.subarray(pos, end));
+      }
+    }
+    try {
+      return _textDecoder.decode(b.subarray(pos, end));
+    } catch {
+      throw new ProtocolError("Invalid UTF-8 string in native reply");
+    }
+  }
+
+  readBytes(depth) {
+    this.node(depth);
+    const len = this.rawU32();
+    this.#need(len);
+    const copy = this.#buf.slice(this.#pos, this.#pos + len);
+    this.#pos += len;
+    return copy;
+  }
+"#
+
+priv const NODE_JS_WIRE_IN_TIME: str = r#"
+  readTimestampNative(depth) {
+    const ns = this.readInt64(true, depth);
+    const dt = new Date(Number(_floorDivNsToMs(ns)));
+    if (Number.isNaN(dt.getTime())) throw new ProtocolError("Timestamp outside JS Date range");
+    return dt;
+  }
+
+  readDurationNative(depth) {
+    return Number(_floorDivNsToMs(this.readInt64(true, depth)));
+  }
+"#
+
+priv const NODE_JS_WIRE_IN_ARROW: str = r#"
+  readArrowBatch(depth) {
+    const handle = this.readInt64(false, depth);
+    if (handle === 0n) throw new ProtocolError("Invalid zero ArrowBatch handle in native reply");
+    return new ArrowBatch(_arrowSecret, handle);
+  }
+"#
+
+priv const NODE_JS_VALIDATION_AND_STATUS: str = r#"}
+
+function _decodeValidationError(bytes) {
+  const r = new _WireIn(bytes);
+  r.node(1);
+  const count = r.rawU32();
+  const issues = [];
+  for (let i = 0; i < count; i++) {
+    r.node(2);
+    const path = r.readStr(3);
+    const code = r.readStr(3);
+    const message = r.readStr(3);
+    r.node(3);
+    const at = r.readTag() === 1 ? r.readInt64(false, 4) : undefined;
+    r.node(3);
+    const field = r.readTag() === 1 ? r.readStr(4) : undefined;
+    const issue = { path, code, message };
+    if (at !== undefined) issue.at = at;
+    if (field !== undefined) issue.field = field;
+    issues.push(issue);
+  }
+  const truncated = r.readBool(2);
+  r.checkEnd();
+  return new ValidationError({ issues, truncated });
+}
+
+function _statusToError(status) {
+  switch (status) {
+    case 0: return new CrashedError("Native operation trapped");
+    case 4: return new ArgumentError("Rejected by native argument validation");
+    case 5: return _makeAbortError();
+    case 6: return new ClosedError();
+    case 7: return new BusyError();
+    case 8: return new TooLargeError();
+    case 9: return new WrongLibraryError();
+    case 10: return new CrashedError();
+    case 11: return new ProtocolError();
+    case 12: return new ReentrancyError();
+    default: return new ProtocolError("Unexpected native status");
+  }
+}
+
+"#
+
+priv fn node_emit_js_header(mut out: str, settings: NodeSettings,
+        needs: bridge_core.RuntimeNeeds, abi: bridge_core.Interface) {
+    out.push("// Generated by bridge (node). Do not edit manually.\n")
+    if needs.has_callbacks {
+        out.push("import { AsyncLocalStorage } from \"node:async_hooks\";\n")
+    }
+    out.push("import { createRequire } from \"node:module\";\n")
+    out.push("import { fileURLToPath } from \"node:url\";\n")
+    out.push("import { dirname, join } from \"node:path\";\n")
+    if settings.models == "zod" {
+        out.push("import { z } from \"zod\";\n")
+    }
+    out.push("\n")
+    out.push("const _MAX_BYTES = 16777216;\n")
+    out.push("const _MAX_DEPTH = 128;\n")
+    out.push("const _MAX_NODES = 1048576;\n")
+    out.push("const _I64_MIN = -9223372036854775808n;\n")
+    out.push("const _I64_MAX = 9223372036854775807n;\n")
+    out.push("const _U64_MAX = 18446744073709551615n;\n")
+    out.push("const _F32_MAX = 3.4028234663852886e+38;\n")
+    out.push("const _EXPECTED_IDENTITY = Object.freeze({\n")
+    out.push("  version: 1,\n")
+    out.push("  api: ${std.json.encode(abi.identity.api)},\n")
+    out.push("  implementation: ${std.json.encode(abi.identity.implementation)},\n")
+    out.push("  build: ${std.json.encode(abi.identity.build)},\n")
+    out.push("});\n\n")
+    let include_native_time = settings.types != "exact" && (needs.has_datetime || needs.has_duration)
+    let include_arrow = settings.arrow || needs.has_arrow
+    out.push(NODE_JS_ERRORS_AND_LOADER)
+    if include_native_time {
+        out.push(NODE_JS_TIME_HELPERS)
+    }
+    if include_arrow {
+        out.push(NODE_JS_ARROW_BATCH)
+    }
+    out.push(NODE_JS_WIRE_OUT_BODY)
+    if include_native_time {
+        out.push(NODE_JS_WIRE_OUT_TIME)
+    }
+    if include_arrow {
+        out.push(NODE_JS_WIRE_OUT_ARROW)
+    }
+    out.push(NODE_JS_WIRE_IN_BODY)
+    if include_native_time {
+        out.push(NODE_JS_WIRE_IN_TIME)
+    }
+    if include_arrow {
+        out.push(NODE_JS_WIRE_IN_ARROW)
+    }
+    out.push(NODE_JS_VALIDATION_AND_STATUS)
+    node_emit_js_async_and_client_runtime(mut out, needs)
+}
+
+// ---------------------------------------------------------------------------
+// Wire encode / decode call builders & per-value codecs
+// ---------------------------------------------------------------------------
+
+pub struct NodeEncSite {
+    pub expr: str
+    pub depth: str
+    pub run_val: str
+    pub writer: str = "_bw"
+}
+
+pub fn node_js_encode_call(d: bridge_core.Description, settings: NodeSettings,
+        ty: str, site: NodeEncSite) -> str {
+    let bw = site.writer
+    let expr = site.expr
+    let depth = site.depth
+    let rv = site.run_val
+    match ty {
+        "()" => "$bw.writeUnit($expr, $depth)"
+        "bool" => "$bw.writeBool($expr, $depth)"
+        "i8" => "$bw.writeInt($expr, -128, 127, 1, true, $depth)"
+        "u8" => "$bw.writeInt($expr, 0, 255, 1, false, $depth)"
+        "i16" => "$bw.writeInt($expr, -32768, 32767, 2, true, $depth)"
+        "u16" => "$bw.writeInt($expr, 0, 65535, 2, false, $depth)"
+        "i32" => "$bw.writeInt($expr, -2147483648, 2147483647, 4, true, $depth)"
+        "u32" => "$bw.writeInt($expr, 0, 4294967295, 4, false, $depth)"
+        "i64" => "$bw.writeInt64($expr, true, $depth)"
+        "u64" => "$bw.writeInt64($expr, false, $depth)"
+        "f32" => "$bw.writeF32($expr, $depth)"
+        "f64" => "$bw.writeF64($expr, $depth)"
+        "str" => "$bw.writeStr($expr, $depth)"
+        _ => {
+            let .Some(idx) = node_value_idx(d, ty) else {
+                return "(() => { throw new ProtocolError(\"Unknown type\"); })()"
+            }
+            match d.values[idx].kind {
+                .Bytes => "$bw.writeBytes($expr, $depth)"
+                .ArrowBatch => "$bw.writeArrowBatch($expr, $depth)"
+                .Timestamp => if settings.types == "exact" { "$bw.writeInt64($expr, true, $depth)" } else { "$bw.writeTimestampNative($expr, $depth)" }
+                .Duration => if settings.types == "exact" { "$bw.writeInt64($expr, true, $depth)" } else { "$bw.writeDurationNative($expr, $depth)" }
+                _ => "_enc_$idx($bw, $expr, $depth, $rv)"
+            }
+        }
+    }
+}
+
+pub fn node_js_decode_call(d: bridge_core.Description, settings: NodeSettings,
+        ty: str, depth: str) -> str {
+    node_js_decode_call_with(d, settings, ty, depth, "_br")
+}
+
+pub fn node_js_decode_call_with(d: bridge_core.Description, settings: NodeSettings,
+        ty: str, depth: str, br: str) -> str {
+    match ty {
+        "()" => "$br.readUnit($depth)"
+        "bool" => "$br.readBool($depth)"
+        "i8" => "$br.readInt(1, true, $depth)"
+        "u8" => "$br.readInt(1, false, $depth)"
+        "i16" => "$br.readInt(2, true, $depth)"
+        "u16" => "$br.readInt(2, false, $depth)"
+        "i32" => "$br.readInt(4, true, $depth)"
+        "u32" => "$br.readInt(4, false, $depth)"
+        "i64" => "$br.readInt64(true, $depth)"
+        "u64" => "$br.readInt64(false, $depth)"
+        "f32" => "$br.readF32($depth)"
+        "f64" => "$br.readF64($depth)"
+        "str" => "$br.readStr($depth)"
+        _ => {
+            let .Some(idx) = node_value_idx(d, ty) else {
+                return "(() => { throw new ProtocolError(\"Unknown type\"); })()"
+            }
+            match d.values[idx].kind {
+                .Bytes => "$br.readBytes($depth)"
+                .ArrowBatch => "$br.readArrowBatch($depth)"
+                .Timestamp => if settings.types == "exact" { "$br.readInt64(true, $depth)" } else { "$br.readTimestampNative($depth)" }
+                .Duration => if settings.types == "exact" { "$br.readInt64(true, $depth)" } else { "$br.readDurationNative($depth)" }
+                _ => "_dec_$idx($br, $depth)"
+            }
+        }
+    }
+}
+
+priv fn node_emit_js_error_classes(mut out: str, d: bridge_core.Description, plan: NodeNaming) {
+    for v in d.values {
+        if !plan.failure_types.contains(v.origin) { continue }
+        let type_name = node_host_type(plan, v.origin)
+        if v.kind is .Record {
+            out.push("export class $type_name extends Error {\n")
+            out.push("  constructor(fields) {\n")
+            out.push("    if (typeof fields !== \"object\" || fields === null) throw new ArgumentError(\"Expected fields object\");\n")
+            out.push("    super(${std.json.encode(type_name)});\n")
+            out.push("    this.name = ${std.json.encode(type_name)};\n")
+            for f in v.fields {
+                let fn_m = node_host_name(plan, "${v.origin}.${f.name}")
+                out.push("    this.$fn_m = fields.$fn_m;\n")
+            }
+            out.push("  }\n}\n\n")
+        } else if v.kind is .Enum {
+            out.push("export class $type_name extends Error {\n")
+            out.push("  constructor(message = ${std.json.encode(type_name)}, options) {\n")
+            out.push("    super(message, options);\n")
+            out.push("    this.name = ${std.json.encode(type_name)};\n")
+            out.push("  }\n}\n\n")
+            for vr in v.variants {
+                let vr_origin = "${v.origin}.${vr.name}"
+                let cls = plan.error_variants.lookup(vr_origin)
+                    ?? node_default_error_variant_class(type_name, vr.name)
+                out.push("export class $cls extends $type_name {\n")
+                out.push("  constructor(fields = {}) {\n")
+                out.push("    if (typeof fields !== \"object\" || fields === null) throw new ArgumentError(\"Expected fields object\");\n")
+                out.push("    super(${std.json.encode(cls)});\n")
+                out.push("    this.name = ${std.json.encode(cls)};\n")
+                for f in vr.fields {
+                    let fn_m = node_host_name(plan, "$vr_origin.${f.name}")
+                    out.push("    this.$fn_m = fields.$fn_m;\n")
+                }
+                out.push("  }\n}\n\n")
+            }
+        }
+    }
+}
+
+priv fn node_plain_enum_js_guard(ty: str) -> str {
+    match ty {
+        "str" => "typeof val === \"string\""
+        "bool" => "typeof val === \"boolean\""
+        "i64" | "u64" => "typeof val === \"number\" || typeof val === \"bigint\""
+        "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "f32" | "f64" => "typeof val === \"number\""
+        _ => "val instanceof Uint8Array"
+    }
+}
+
+priv fn node_emit_js_field_enc(mut out: str, d: bridge_core.Description, settings: NodeSettings,
+        f: bridge_core.Field, key_json: str, child_run: str, indent: str) {
+    if node_nested_option_patch(d, f) is .Some(inner) {
+        out.push("${indent}if (!Object.prototype.hasOwnProperty.call(val, $key_json) || val[$key_json] === undefined) {\n")
+        out.push("${indent}  _bw.rawU8(0);\n")
+        out.push("${indent}} else if (val[$key_json] === null) {\n")
+        out.push("${indent}  _bw.rawU8(1); _bw.node(depth + 1); _bw.rawU8(1); _bw.node(depth + 2); _bw.rawU8(0);\n")
+        out.push("${indent}} else {\n")
+        out.push("${indent}  _bw.rawU8(1); _bw.node(depth + 1); _bw.rawU8(1); _bw.node(depth + 2); _bw.rawU8(1);\n")
+        out.push("${indent}  ${node_js_encode_call(d, settings, inner, NodeEncSite { expr: "val[$key_json]", depth: "depth + 3", run_val: child_run.clone() })};\n")
+        out.push("${indent}}\n")
+        return
+    }
+    if f.fallback is .Required {
+        out.push("${indent}if (!Object.prototype.hasOwnProperty.call(val, $key_json)) {\n")
+        if bridge_core.find_value(d, f.ty) is .Some(fv) && (fv.kind is .Option || fv.kind is .Patch) {
+            out.push("${indent}  ${node_js_encode_call(d, settings, f.ty, NodeEncSite { expr: "undefined", depth: "depth + 1", run_val: child_run.clone() })};\n")
+        } else {
+            out.push("${indent}  throw new ArgumentError(\"Missing required field\");\n")
+        }
+        out.push("${indent}} else {\n")
+        out.push("${indent}  ${node_js_encode_call(d, settings, f.ty, NodeEncSite { expr: "val[$key_json]", depth: "depth + 1", run_val: child_run.clone() })};\n")
+        out.push("${indent}}\n")
+    } else {
+        out.push("${indent}if (!Object.prototype.hasOwnProperty.call(val, $key_json) || val[$key_json] === undefined) {\n")
+        out.push("${indent}  _bw.rawU8(0);\n")
+        out.push("${indent}} else {\n")
+        out.push("${indent}  _bw.rawU8(1);\n")
+        out.push("${indent}  ${node_js_encode_call(d, settings, f.ty, NodeEncSite { expr: "val[$key_json]", depth: "depth + 1", run_val: child_run.clone() })};\n")
+        out.push("${indent}}\n")
+    }
+}
+
+priv fn node_emit_js_enum_encoder(mut out: str, d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, v: bridge_core.Value, is_fail: bool) {
+    if is_fail {
+        out.push("  if (typeof val !== \"object\" || val === null) throw new ArgumentError(\"Expected error instance\");\n")
+        out.push("  _bw.enter(val);\n  try {\n    _bw.node(depth);\n    switch (val.name) {\n")
+        for vi in 0..v.variants.len() {
+            let vr = v.variants[vi]
+            let vr_origin = "${v.origin}.${vr.name}"
+            let cls = plan.error_variants.lookup(vr_origin)
+                ?? node_default_error_variant_class(node_host_type(plan, v.origin), vr.name)
+            out.push("      case ${std.json.encode(cls)}: {\n        _bw.rawU32($vi);\n")
+            for f in vr.fields {
+                let k = std.json.encode(node_host_name(plan, "$vr_origin.${f.name}"))
+                out.push("        ${node_js_encode_call(d, settings, f.ty, NodeEncSite { expr: "val[$k]", depth: "depth + 1", run_val: "runVal" })};\n")
+            }
+            out.push("        break;\n      }\n")
+        }
+        out.push("      default: throw new ArgumentError(\"Unknown error variant\");\n    }\n  } finally { _bw.leave(val); }\n")
+        return
+    }
+    if bridge_core.is_plain_enum(v) {
+        out.push("  if (typeof val !== \"string\") throw new ArgumentError(\"Expected enum string\");\n")
+        out.push("  _bw.node(depth);\n  switch (val) {\n")
+        for vi in 0..v.variants.len() {
+            let tag = node_host_name(plan, "${v.origin}.${v.variants[vi].name}")
+            out.push("    case ${std.json.encode(tag)}: _bw.rawU32($vi); break;\n")
+        }
+        out.push("    default: throw new ArgumentError(\"Unknown enum variant\");\n  }\n")
+        return
+    }
+    if bridge_core.is_plain_value_enum(v) {
+        let type_name = node_host_type(plan, v.origin)
+        out.push("  _bw.node(depth);\n")
+        let first = true
+        for vi in 0..v.variants.len() {
+            let vr = v.variants[vi]
+            if vr.fields.is_empty() { continue }
+            let f = vr.fields[0]
+            let kw = if first { "if" } else { "else if" }
+            first = false
+            out.push("  $kw (${node_plain_enum_js_guard(f.ty)}) {\n    _bw.rawU32($vi);\n")
+            if !(f.fallback is .Required) { out.push("    _bw.rawU8(1);\n") }
+            out.push("    ${node_js_encode_call(d, settings, f.ty, NodeEncSite { expr: "val", depth: "depth + 1", run_val: "runVal" })};\n  }\n")
+        }
+        let tail = if first { "  " } else { "  else " }
+        out.push("${tail}{\n    throw new ArgumentError(${std.json.encode("Invalid value for $type_name")});\n  }\n")
+        return
+    }
+    out.push("  if (typeof val !== \"object\" || val === null) throw new ArgumentError(\"Expected enum object\");\n")
+    out.push("  _bw.enter(val);\n  try {\n    _bw.node(depth);\n    switch (val.type) {\n")
+    for vi in 0..v.variants.len() {
+        let vr = v.variants[vi]
+        let vr_origin = "${v.origin}.${vr.name}"
+        let tag = node_host_name(plan, vr_origin)
+        out.push("      case ${std.json.encode(tag)}: {\n        _bw.rawU32($vi);\n")
+        for f in vr.fields {
+            let k = std.json.encode(node_host_name(plan, "$vr_origin.${f.name}"))
+            node_emit_js_field_enc(mut out, d, settings, f, k, "runVal", "        ")
+        }
+        out.push("        break;\n      }\n")
+    }
+    out.push("      default: throw new ArgumentError(\"Unknown enum variant\");\n    }\n  } finally { _bw.leave(val); }\n")
+}
+
+priv fn node_emit_js_encoder_body(mut out: str, d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, v: bridge_core.Value, is_fail: bool, is_shape: bool) {
+    match v.kind {
+        .List => {
+            out.push("  if (!Array.isArray(val)) throw new ArgumentError(\"Expected array\");\n")
+            out.push("  _bw.enter(val);\n  try {\n    _bw.node(depth);\n    _bw.rawU32(val.length);\n")
+            out.push("    for (let i = 0; i < val.length; i++) {\n")
+            out.push("      ${node_js_encode_call(d, settings, v.args[0], NodeEncSite { expr: "val[i]", depth: "depth + 1", run_val: "runVal" })};\n")
+            out.push("    }\n  } finally { _bw.leave(val); }\n")
+        }
+        .Map => {
+            out.push("  if (typeof val !== \"object\" || val === null || Array.isArray(val)) throw new ArgumentError(\"Expected object map\");\n")
+            out.push("  _bw.enter(val);\n  try {\n    _bw.node(depth);\n")
+            out.push("    const encoded = Object.keys(val).map((k) => {\n")
+            out.push("      if (_hasLoneSurrogate(k)) throw new ArgumentError(\"Map key contains lone surrogate\");\n")
+            out.push("      return { k, b: _textEncoder.encode(k) };\n    });\n")
+            out.push("    encoded.sort((a, b) => _compareUtf8Bytes(a.b, b.b));\n    _bw.rawU32(encoded.length);\n")
+            out.push("    for (const item of encoded) {\n      _bw.writeStr(item.k, depth + 1);\n")
+            out.push("      ${node_js_encode_call(d, settings, v.args[1], NodeEncSite { expr: "val[item.k]", depth: "depth + 1", run_val: "runVal" })};\n")
+            out.push("    }\n  } finally { _bw.leave(val); }\n")
+        }
+        .Option => {
+            let inner = v.args[0]
+            out.push("  _bw.node(depth);\n")
+            if node_is_ambig_option_inner(d, inner) {
+                out.push("  if (typeof val !== \"object\" || val === null) throw new ArgumentError(\"Expected TaggedOption\");\n")
+                out.push("  if (val.tag === \"None\") { _bw.rawU8(0); return; }\n")
+                out.push("  if (val.tag !== \"Some\") throw new ArgumentError(\"Invalid TaggedOption tag\");\n  _bw.rawU8(1);\n")
+                out.push("  ${node_js_encode_call(d, settings, inner, NodeEncSite { expr: "val.value", depth: "depth + 1", run_val: "runVal" })};\n")
+            } else {
+                out.push("  if (val === undefined) { _bw.rawU8(0); return; }\n  _bw.rawU8(1);\n")
+                out.push("  ${node_js_encode_call(d, settings, inner, NodeEncSite { expr: "val", depth: "depth + 1", run_val: "runVal" })};\n")
+            }
+        }
+        .Patch => {
+            out.push("  _bw.node(depth);\n  if (val === undefined) { _bw.rawU8(0); return; }\n")
+            out.push("  _bw.rawU8(1);\n  if (val === null) { _bw.rawU8(0); return; }\n  _bw.rawU8(1);\n")
+            out.push("  ${node_js_encode_call(d, settings, v.args[0], NodeEncSite { expr: "val", depth: "depth + 1", run_val: "runVal" })};\n")
+        }
+        .Result => {
+            out.push("  if (typeof val !== \"object\" || val === null) throw new ArgumentError(\"Expected TaggedResult\");\n")
+            out.push("  _bw.enter(val);\n  try {\n    _bw.node(depth);\n    if (val.tag === \"Ok\") {\n      _bw.rawU8(0);\n")
+            out.push("      ${node_js_encode_call(d, settings, v.args[0], NodeEncSite { expr: "val.value", depth: "depth + 1", run_val: "runVal" })};\n")
+            out.push("    } else if (val.tag === \"Err\") {\n      _bw.rawU8(1);\n")
+            out.push("      ${node_js_encode_call(d, settings, v.args[1], NodeEncSite { expr: "val.error", depth: "depth + 1", run_val: "runVal" })};\n")
+            out.push("    } else { throw new ArgumentError(\"Invalid TaggedResult tag\"); }\n  } finally { _bw.leave(val); }\n")
+        }
+        .Record => {
+            out.push("  if (typeof val !== \"object\" || val === null) throw new ArgumentError(\"Expected record object\");\n")
+            out.push("  _bw.enter(val);\n  try {\n")
+            if is_shape { out.push("    if (runVal) { _bw.rawU8(0); }\n") }
+            out.push("    _bw.node(depth);\n")
+            let child_run = if is_shape { "false" } else { "runVal" }
+            for f in v.fields {
+                let k = std.json.encode(node_host_name(plan, "${v.origin}.${f.name}"))
+                node_emit_js_field_enc(mut out, d, settings, f, k, child_run, "    ")
+            }
+            out.push("  } finally { _bw.leave(val); }\n")
+        }
+        .Enum => node_emit_js_enum_encoder(mut out, d, plan, settings, v, is_fail)
+        .Bytes | .Timestamp | .Duration | .ArrowBatch => ()
+    }
+}
+
+priv fn node_emit_js_enum_decoder(mut out: str, d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, v: bridge_core.Value, is_fail: bool) {
+    out.push("  _br.node(depth);\n  const idx = _br.rawU32();\n  switch (idx) {\n")
+    for vi in 0..v.variants.len() {
+        let vr = v.variants[vi]
+        let vr_origin = "${v.origin}.${vr.name}"
+        out.push("    case $vi: {\n")
+        if is_fail {
+            let cls = plan.error_variants.lookup(vr_origin)
+                ?? node_default_error_variant_class(node_host_type(plan, v.origin), vr.name)
+            out.push("      const fields = {};\n")
+            for f in vr.fields {
+                let k = std.json.encode(node_host_name(plan, "$vr_origin.${f.name}"))
+                out.push("      _setOwnProp(fields, $k, ${node_js_decode_call(d, settings, f.ty, "depth + 1")});\n")
+            }
+            out.push("      return new $cls(fields);\n")
+        } else if bridge_core.is_plain_enum(v) {
+            out.push("      return ${std.json.encode(node_host_name(plan, vr_origin))};\n")
+        } else if bridge_core.is_plain_value_enum(v) {
+            if !vr.fields.is_empty() {
+                out.push("      return ${node_js_decode_call(d, settings, vr.fields[0].ty, "depth + 1")};\n")
+            } else {
+                out.push("      throw new ProtocolError(\"Invalid plain enum variant\");\n")
+            }
+        } else {
+            let tag = node_host_name(plan, vr_origin)
+            out.push("      const obj = { type: ${std.json.encode(tag)} };\n")
+            for f in vr.fields {
+                let k = std.json.encode(node_host_name(plan, "$vr_origin.${f.name}"))
+                out.push("      _setOwnProp(obj, $k, ${node_js_decode_call(d, settings, f.ty, "depth + 1")});\n")
+            }
+            out.push("      return obj;\n")
+        }
+        out.push("    }\n")
+    }
+    out.push("    default: throw new ProtocolError(\"Invalid enum variant index in native reply\");\n  }\n")
+}
+
+priv fn node_emit_js_decoder_body(mut out: str, d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, v: bridge_core.Value, is_fail: bool) {
+    match v.kind {
+        .List => {
+            out.push("  _br.node(depth);\n  const count = _br.rawU32();\n  const items = [];\n")
+            out.push("  for (let i = 0; i < count; i++) {\n    items.push(${node_js_decode_call(d, settings, v.args[0], "depth + 1")});\n  }\n  return items;\n")
+        }
+        .Map => {
+            out.push("  _br.node(depth);\n  const count = _br.rawU32();\n  const obj = {};\n  const seen = new Set();\n")
+            out.push("  for (let i = 0; i < count; i++) {\n    const k = _br.readStr(depth + 1);\n")
+            out.push("    if (seen.has(k)) throw new ProtocolError(\"Duplicate map key in native reply\");\n    seen.add(k);\n")
+            out.push("    _setOwnProp(obj, k, ${node_js_decode_call(d, settings, v.args[1], "depth + 1")});\n  }\n  return obj;\n")
+        }
+        .Option => {
+            let inner = v.args[0]
+            out.push("  _br.node(depth);\n  const tag = _br.readTag();\n")
+            if node_is_ambig_option_inner(d, inner) {
+                out.push("  if (tag === 0) return { tag: \"None\" };\n")
+                out.push("  return { tag: \"Some\", value: ${node_js_decode_call(d, settings, inner, "depth + 1")} };\n")
+            } else {
+                out.push("  if (tag === 0) return undefined;\n  return ${node_js_decode_call(d, settings, inner, "depth + 1")};\n")
+            }
+        }
+        .Patch => {
+            out.push("  _br.node(depth);\n  if (_br.readTag() === 0) return undefined;\n")
+            out.push("  if (_br.readTag() === 0) return null;\n  return ${node_js_decode_call(d, settings, v.args[0], "depth + 1")};\n")
+        }
+        .Result => {
+            out.push("  _br.node(depth);\n  if (_br.readTag() === 0) {\n")
+            out.push("    return { tag: \"Ok\", value: ${node_js_decode_call(d, settings, v.args[0], "depth + 1")} };\n  }\n")
+            out.push("  return { tag: \"Err\", error: ${node_js_decode_call(d, settings, v.args[1], "depth + 1")} };\n")
+        }
+        .Record => {
+            out.push("  _br.node(depth);\n")
+            let can_literal = !is_fail
+            if can_literal {
+                for f in v.fields {
+                    let hname = node_host_name(plan, "${v.origin}.${f.name}")
+                    if hname == "__proto__" || node_nested_option_patch(d, f).is_some() {
+                        can_literal = false
+                        break
+                    }
+                }
+            }
+            if can_literal {
+                out.push("  return {\n")
+                for f in v.fields {
+                    let k = std.json.encode(node_host_name(plan, "${v.origin}.${f.name}"))
+                    out.push("    $k: ${node_js_decode_call(d, settings, f.ty, "depth + 1")},\n")
+                }
+                out.push("  };\n")
+            } else {
+                out.push("  const fields = {};\n")
+                for f in v.fields {
+                    let hname = node_host_name(plan, "${v.origin}.${f.name}")
+                    let k = std.json.encode(hname)
+                    if node_nested_option_patch(d, f) is .Some(inner) {
+                        out.push("  _br.node(depth + 1);\n  if (_br.readTag() === 1) {\n    _br.node(depth + 2);\n")
+                        if hname == "__proto__" {
+                            out.push("    if (_br.readTag() === 0) _setOwnProp(fields, $k, null);\n")
+                            out.push("    else _setOwnProp(fields, $k, ${node_js_decode_call(d, settings, inner, "depth + 3")});\n  }\n")
+                        } else {
+                            out.push("    if (_br.readTag() === 0) fields[$k] = null;\n")
+                            out.push("    else fields[$k] = ${node_js_decode_call(d, settings, inner, "depth + 3")};\n  }\n")
+                        }
+                    } else if hname == "__proto__" {
+                        out.push("  _setOwnProp(fields, $k, ${node_js_decode_call(d, settings, f.ty, "depth + 1")});\n")
+                    } else {
+                        out.push("  fields[$k] = ${node_js_decode_call(d, settings, f.ty, "depth + 1")};\n")
+                    }
+                }
+                if is_fail {
+                    out.push("  return new ${node_host_type(plan, v.origin)}(fields);\n")
+                } else {
+                    out.push("  return fields;\n")
+                }
+            }
+        }
+        .Enum => node_emit_js_enum_decoder(mut out, d, plan, settings, v, is_fail)
+        .Bytes | .Timestamp | .Duration | .ArrowBatch => ()
+    }
+}
+
+priv fn node_emit_js_codecs(mut out: str, d: bridge_core.Description, plan: NodeNaming, settings: NodeSettings) {
+    for entry in collect_codec_entries(d, plan.shape_models, plan.failure_types) {
+        out.push("function _enc_${entry.idx}(_bw, val, depth, runVal) {\n")
+        node_emit_js_encoder_body(mut out, d, plan, settings, entry.value, entry.is_fail, entry.is_shape)
+        out.push("}\n\n")
+        out.push("function _dec_${entry.idx}(_br, depth) {\n")
+        node_emit_js_decoder_body(mut out, d, plan, settings, entry.value, entry.is_fail)
+        out.push("}\n\n")
+    }
+}
+
+/// Render the complete `dist/index.js` ESM module.
+pub fn node_render_js(d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, needs: bridge_core.RuntimeNeeds,
+        abi: bridge_core.Interface) -> str {
+    let out = ""
+    node_emit_js_header(mut out, settings, needs, abi)
+    node_emit_js_error_classes(mut out, d, plan)
+    node_emit_js_codecs(mut out, d, plan, settings)
+    node_emit_js_zod_schemas(mut out, d, plan, settings)
+    node_emit_js_operations_with_needs(mut out, d, plan, settings, needs)
+    out
+}

@@ -1,0 +1,627 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Node.js / TypeScript SDK orchestrator, package.json & README rendering,
+// Prettier formatting, and N-API C11 `addon.node` compilation
+// ---------------------------------------------------------------------------
+
+priv enum NodeSample {
+    Value { code: str }
+    Omit { reason: str }
+}
+
+priv enum NodeSampleArgs {
+    Values { args: Vec<str> }
+    Omit { reason: str }
+}
+
+priv fn node_render_sample_fields(d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, fields: Vec<bridge_core.SampleField>) -> NodeSampleArgs {
+    let parts: Vec<str> = []
+    for f in fields {
+        let f_name = node_host_name(plan, f.origin)
+        match node_render_sample_value(d, plan, settings, f.value) {
+            .Value { code } => parts.push("$f_name: $code")
+            .Omit { reason } => return .Omit { reason }
+        }
+    }
+    .Values { args: parts }
+}
+
+priv fn node_render_sample_value(d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, val: bridge_core.SampleValue) -> NodeSample {
+    match val {
+        .Unit => .Value { code: "undefined" }
+        .Bool { value } => .Value { code: if value { "true" } else { "false" } }
+        .Int { ty, value } => .Value { code: if ty == "i64" || ty == "u64" { "${value}n" } else { "$value" } }
+        .Float { value, .. } => .Value { code: "$value" }
+        .Str { value } => .Value { code: std.json.encode(value) }
+        .Bytes { values } => {
+            let parts: Vec<str> = ["$b" for b in values]
+            .Value { code: "new Uint8Array([${std.text.join(parts, ", ")}])" }
+        }
+        .Timestamp { epoch_nanos } =>
+            .Value { code: if settings.types == "exact" { "${epoch_nanos}n" } else { "new Date(0)" } }
+        .Duration { nanos } =>
+            .Value { code: if settings.types == "exact" { "${nanos}n" } else { "${nanos / 1_000_000}" } }
+        .EmptyList { .. } => .Value { code: "[]" }
+        .EmptyMap { .. } => .Value { code: "{}" }
+        .OptionNone { inner_ty } => if node_is_ambig_option_inner(d, inner_ty) {
+            .Value { code: "{ tag: \"None\" }" }
+        } else {
+            .Value { code: "undefined" }
+        }
+        .PatchUnset { .. } => .Value { code: "undefined" }
+        .ResultOk { value, .. } => match node_render_sample_value(d, plan, settings, value) {
+            .Value { code } => .Value { code: "{ tag: \"Ok\", value: $code }" }
+            .Omit { reason } => .Omit { reason }
+        }
+        .Record { fields, .. } => match node_render_sample_fields(d, plan, settings, fields) {
+            .Values { args } => if args.is_empty() {
+                .Value { code: "{}" }
+            } else {
+                .Value { code: "{ ${std.text.join(args, ", ")} }" }
+            }
+            .Omit { reason } => .Omit { reason }
+        }
+        .PlainEnum { origin, variant } => {
+            if plan.failure_types.contains(origin) {
+                return .Omit { reason: "cannot synthesize error enum `${node_host_type(plan, origin)}`" }
+            }
+            .Value { code: std.json.encode(node_host_name(plan, "$origin.$variant")) }
+        }
+        .PlainValueEnum { origin, value, .. } => {
+            if plan.failure_types.contains(origin) {
+                return .Omit { reason: "cannot synthesize error enum `${node_host_type(plan, origin)}`" }
+            }
+            node_render_sample_value(d, plan, settings, value)
+        }
+        .TaggedEnum { origin, variant, fields } => {
+            if plan.failure_types.contains(origin) {
+                return .Omit { reason: "cannot synthesize error enum `${node_host_type(plan, origin)}`" }
+            }
+            let tag = node_host_name(plan, "$origin.$variant")
+            let parts: Vec<str> = ["type: ${std.json.encode(tag)}"]
+            match node_render_sample_fields(d, plan, settings, fields) {
+                .Values { args } => {
+                    for a in args { parts.push(a.clone()) }
+                    .Value { code: "{ ${std.text.join(parts, ", ")} }" }
+                }
+                .Omit { reason } => .Omit { reason }
+            }
+        }
+    }
+}
+
+priv fn node_sample_arg(d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, ty: str) -> NodeSample {
+    match bridge_core.build_sample_value(d, ty) {
+        .Value { value } => node_render_sample_value(d, plan, settings, value)
+        .Omit { reason } => .Omit { reason }
+    }
+}
+
+priv fn node_required_sample_args(d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, op: bridge_core.Operation) -> NodeSampleArgs {
+    let call = match bridge_core.build_sample_call(d, op) {
+        .Call { call } => call
+        .Omit { reason } => return .Omit { reason }
+    }
+    let args: Vec<str> = []
+    for arg in call.args {
+        if !arg.required { continue }
+        if arg.value is .Some(v) {
+            match node_render_sample_value(d, plan, settings, v) {
+                .Value { code } => args.push(code)
+                .Omit { reason } => return .Omit { reason }
+            }
+        }
+    }
+    .Values { args }
+}
+
+priv fn node_example_for_op(d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, op: bridge_core.Operation, is_quick: bool) -> NodeSample {
+    let fn_name = node_host_name(plan, op.origin)
+    let args = match node_required_sample_args(d, plan, settings, op) {
+        .Values { args } => args
+        .Omit { reason } => return .Omit { reason }
+    }
+    let call = "$fn_name(${std.text.join(args, ", ")})"
+    let pkg = std.json.encode(settings.package_name)
+    let code = if is_quick {
+        "import { $fn_name } from $pkg; const out = $call;"
+    } else {
+        "import { $fn_name } from $pkg; const out = await $call;"
+    }
+    .Value { code }
+}
+
+priv fn node_example_for_client_op(d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, entry: bridge_core.Declaration,
+        cf: bridge_core.ClientFacts, op: bridge_core.Operation) -> NodeSample {
+    let cls_name = node_host_type(plan, entry.origin)
+    let open_args = match node_required_sample_args(d, plan, settings, cf.open) {
+        .Values { args } => args
+        .Omit { reason } => return .Omit { reason }
+    }
+    if entry.client is .Some(b) && !b.callbacks.is_empty() {
+        let cb_parts: Vec<str> = []
+        for cb_op in bridge_core.collect_callback_ops(d, b.callbacks) {
+            let prop = node_host_name(plan, cb_op.origin)
+            let ret = match node_sample_arg(d, plan, settings, cb_op.result) {
+                .Value { code } => code
+                .Omit { reason } => return .Omit { reason }
+            }
+            cb_parts.push("$prop: async () => $ret")
+        }
+        open_args.push("{ ${std.text.join(cb_parts, ", ")} }")
+    }
+    let m_name = node_host_name(plan, op.origin)
+    let args = match node_required_sample_args(d, plan, settings, op) {
+        .Values { args } => args
+        .Omit { reason } => return .Omit { reason }
+    }
+    if !op.callbacks.is_empty() && !op.optional {
+        let cb_parts: Vec<str> = []
+        for cb_op in bridge_core.collect_callback_ops(d, op.callbacks) {
+            let prop = plan.names.lookup("call:${op.origin}:${cb_op.origin}")
+                ?? node_call_cb_prop(settings, cb_op.origin)
+            let ret = match node_sample_arg(d, plan, settings, cb_op.result) {
+                .Value { code } => code
+                .Omit { reason } => return .Omit { reason }
+            }
+            cb_parts.push("$prop: async () => $ret")
+        }
+        args.push("{ ${std.text.join(cb_parts, ", ")} }")
+    }
+    let call_expr = "c.$m_name(${std.text.join(args, ", ")})"
+    let pkg = std.json.encode(settings.package_name)
+    let prefix = "import { $cls_name } from $pkg; await using c = await $cls_name.open(${std.text.join(open_args, ", ")});"
+    let code = match op.delivery {
+        .Single => "$prefix const out = await $call_expr;"
+        .Page { .. } | .Stream { .. } => "$prefix for await (const item of $call_expr) { void item; break; }"
+    }
+    .Value { code }
+}
+
+priv fn node_render_package_json(settings: NodeSettings) -> str {
+    let out = "{\n"
+    out.push("  \"name\": ${std.json.encode(settings.package_name)},\n")
+    out.push("  \"version\": ${std.json.encode(settings.version)},\n")
+    out.push("  \"type\": \"module\",\n")
+    out.push("  \"main\": \"./dist/index.js\",\n")
+    out.push("  \"types\": \"./dist/index.d.ts\",\n")
+    out.push("  \"exports\": {\n")
+    out.push("    \".\": {\n")
+    out.push("      \"types\": \"./dist/index.d.ts\",\n")
+    out.push("      \"import\": \"./dist/index.js\"\n")
+    out.push("    }\n")
+    out.push("  },\n")
+    out.push("  \"engines\": {\n")
+    out.push("    \"node\": \">=24.0.0\"\n")
+    out.push("  },\n")
+    out.push("  \"files\": [\n")
+    out.push("    \"dist\",\n")
+    out.push("    \"native\",\n")
+    out.push("    \"README.md\"\n")
+    out.push("  ]")
+    if settings.models == "zod" {
+        out.push(",\n  \"dependencies\": {\n")
+        out.push("    \"zod\": \"^4.0.0\"\n")
+        out.push("  }\n")
+    } else {
+        out.push("\n")
+    }
+    out.push("}\n")
+    out
+}
+
+priv fn node_render_readme(d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, needs: bridge_core.RuntimeNeeds,
+        examples: Vec<bridge_core.Example>, omitted_reasons: Vec<str>,
+        val_plan: bridge_core.ValidationPlan) -> str {
+    let sections: Vec<ReadmeSection> = []
+    if examples.is_empty() && !omitted_reasons.is_empty() {
+        sections.push(ReadmeSection {
+            heading: "Usage",
+            body: "Usage example omitted: ${omitted_reasons[0]}.",
+        })
+    }
+    if !plan.failure_types.is_empty() {
+        let body = if settings.errors == "result" {
+            "This SDK uses `errors = \"result\"`: declared failures and `ValidationError` return `{ ok: false, error }`, while cancellation (`AbortError`) and Bridge infrastructure errors (`BridgeError`) reject."
+        } else {
+            "Declared failures throw typed `Error` subclasses with literal `name` tags and `instanceof` group support."
+        }
+        sections.push(ReadmeSection { heading: "Error Handling", body })
+    }
+    let val_md = bridge_core.format_validation_markdown(val_plan)
+    if !val_md.is_empty() {
+        sections.push(ReadmeSection {
+            heading: "Validation",
+            body: val_md,
+        })
+    }
+    if needs.has_arrow {
+        sections.push(ReadmeSection {
+            heading: "Zero-Copy Arrow Interop",
+            body: "`ArrowBatch` exposes `takeCData()` returning `{ schemaPtr: bigint, arrayPtr: bigint }` for zero-copy Apache Arrow C Data Interface consumption, plus `close()` and `[Symbol.dispose]()`.",
+        })
+    }
+    if settings.types == "native" {
+        sections.push(ReadmeSection {
+            heading: "Time Precision",
+            body: "In `types = \"native\"` mode, `Timestamp` maps to `Date` and `Duration` maps to whole milliseconds (floor-divided from nanoseconds, including negative values). Use `types = \"exact\"` for signed 64-bit `bigint` nanoseconds.",
+        })
+    }
+    build_readme_shell(ReadmeSpec {
+        title: settings.package_name.clone(),
+        subtitle: "Generated Node.js / TypeScript SDK for Blood package `${d.package}` (version `${settings.version}`).",
+        install_note: "Install locally in Node.js 24+ without Blood or any install-time build:",
+        install_cmd: "npm install --ignore-scripts ./bridge-out/node",
+        usage_lang: "ts",
+        usage_code: if examples.is_empty() { "" } else { examples[0].code.clone() },
+        sections,
+        capabilities: d.capabilities.clone(),
+        deferred: val_plan.deferred.clone(),
+    })
+}
+
+priv fn node_collect_metadata(desc: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, needs: bridge_core.RuntimeNeeds,
+        mut signatures: Vec<bridge_core.Signature>, mut examples: Vec<bridge_core.Example>,
+        mut omitted_reasons: Vec<str>, mut imports: Vec<str>) {
+    for entry in desc.entries {
+        if entry.kind is .Client {
+            let cls_name = node_host_type(plan, entry.origin)
+            imports.push(cls_name.clone())
+            signatures.push(bridge_core.Signature {
+                origin: entry.origin.clone(), name: cls_name.clone(),
+                signature: "class $cls_name", docs: doc_of(desc, entry.origin, entry.doc),
+            })
+            if bridge_core.find_client_facts(desc, entry.origin) is .Some(cf) {
+                for op in entry.operations {
+                    let m_name = node_host_name(plan, op.origin)
+                    signatures.push(bridge_core.Signature {
+                        origin: op.origin.clone(), name: "$cls_name.$m_name",
+                        signature: node_client_method_sig(desc, plan, settings, entry, op),
+                        docs: doc_of(desc, op.origin, op.doc),
+                    })
+                    match node_example_for_client_op(desc, plan, settings, entry, cf, op) {
+                        .Value { code } => examples.push(bridge_core.Example {
+                            origin: op.origin.clone(),
+                            code,
+                        })
+                        .Omit { reason } => omitted_reasons.push("${op.origin}: $reason")
+                    }
+                }
+            }
+            continue
+        }
+        if entry.kind is .Callback { continue }
+        let is_quick = entry.kind is .Quick
+        for op in entry.operations {
+            let host_name = node_host_name(plan, op.origin)
+            imports.push(host_name.clone())
+            signatures.push(bridge_core.Signature {
+                origin: op.origin.clone(), name: host_name,
+                signature: node_op_sig(desc, plan, settings, op, is_quick),
+                docs: doc_of(desc, op.origin, op.doc),
+            })
+            match node_example_for_op(desc, plan, settings, op, is_quick) {
+                .Value { code } => examples.push(bridge_core.Example {
+                    origin: op.origin.clone(),
+                    code,
+                })
+                .Omit { reason } => omitted_reasons.push("${op.origin}: $reason")
+            }
+        }
+    }
+    for v in desc.values {
+        if !(v.kind is .Record || v.kind is .Enum) { continue }
+        let type_name = node_host_type(plan, v.origin)
+        imports.push(type_name.clone())
+        let kind_str = if plan.failure_types.contains(v.origin) { "error" }
+            else if v.kind is .Record { "interface" }
+            else { "type" }
+        signatures.push(bridge_core.Signature {
+            origin: v.origin.clone(), name: type_name.clone(),
+            signature: "$kind_str $type_name", docs: doc_of(desc, v.origin, v.doc),
+        })
+    }
+    if needs.has_arrow {
+        imports.push("ArrowBatch")
+    }
+}
+
+/// Pure, deterministic in-memory renderer for the Node.js / TypeScript SDK.
+pub fn node_render(d: bridge_core.Description, config: bridge_build.TargetConfig,
+        abi: bridge_core.Interface) -> bridge_core.Rendered fails { bridge_core.Problem } {
+    let plan = prepare_target_plan(.Node, d, config)?
+    render_target_plan(plan, abi)?
+}
+
+pub fn node_render_with_settings(d: bridge_core.Description, settings: NodeSettings,
+        needs: bridge_core.RuntimeNeeds, abi: bridge_core.Interface)
+        -> bridge_core.Rendered fails { bridge_core.Problem } {
+    let desc = prepare_render_description(d, abi)?
+
+    let plan = node_plan_names(desc, settings)?
+    let dts = node_render_dts(desc, plan, settings)
+    let js = node_render_js(desc, plan, settings, needs, abi)
+    let pkg_json = node_render_package_json(settings)
+
+    let signatures: Vec<bridge_core.Signature> = []
+    let examples: Vec<bridge_core.Example> = []
+    let omitted_reasons: Vec<str> = []
+    let imports: Vec<str> = []
+    node_collect_metadata(desc, plan, settings, needs, mut signatures, mut examples, mut omitted_reasons, mut imports)
+
+    bridge_core.canonicalize_rendered_metadata(mut signatures, mut examples, mut omitted_reasons, mut imports)
+    let model_style: bridge_core.ModelStyle = if settings.models == "zod" { .Validated } else { .Native }
+    let val_plan = bridge_core.plan_validation(desc, .Node, model_style, plan.names)
+    let deferred = val_plan.deferred.clone()
+    let readme = node_render_readme(desc, plan, settings, needs, examples, omitted_reasons, val_plan)
+
+    let preview = "Node.js / TypeScript SDK: ${settings.package_name}@${settings.version} (models=${settings.models}, types=${settings.types}, errors=${settings.errors})\nImport: import { ${std.text.join(imports, ", ")} } from ${std.json.encode(settings.package_name)};"
+    let val_preview = bridge_core.format_validation_preview(val_plan)
+    if !val_preview.is_empty() {
+        preview.push("\n$val_preview")
+    }
+
+    let files: Vec<bridge_core.File> = [
+        bridge_core.File { path: "README.md", bytes: std.bytes.of_str(readme) },
+        bridge_core.File { path: "dist/index.d.ts", bytes: std.bytes.of_str(dts) },
+        bridge_core.File { path: "dist/index.js", bytes: std.bytes.of_str(js) },
+        bridge_core.File { path: "package.json", bytes: std.bytes.of_str(pkg_json) },
+    ]
+    files.sort_by { a, b => std.text.cmp(a.path, b.path) }
+
+    let formatting: Vec<bridge_core.Formatting> = if settings.formatter == "none" {
+        []
+    } else {
+        [bridge_core.Formatting {
+            formatter: settings.formatter.clone(),
+            paths: ["dist/index.js", "dist/index.d.ts", "package.json"],
+        }]
+    }
+
+    bridge_core.Rendered { files, signatures, examples, deferred, formatting, preview }
+}
+
+// ---------------------------------------------------------------------------
+// Node.js N-API header discovery & Clang `addon.node` compilation
+// ---------------------------------------------------------------------------
+
+priv fn node_has_header(dir: str) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() { return false }
+    let header = std.path.join(dir, "node_api.h")
+    (try std.sys.Fs.exists(header)) is .Ok(true)
+}
+
+priv fn node_probe_include_via_node(cwd: str, script: str) -> Option<str>
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let res = try bridge_build.run_tool("node", ["-e", script.clone()], cwd, [])
+    let .Ok(out) = res else { return .None }
+    if !(out.status is .Code { code } && code == 0) { return .None }
+    let raw = std.text.from_utf8_lossy(out.stdout).trim()
+    if node_has_header(raw) { .Some(raw) } else { .None }
+}
+
+/// Locate Clang and compatible Node.js N-API headers (`node_api.h`).
+pub fn node_check_toolchain(cwd: str) -> str
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    if !bridge_build.tool_available("clang") {
+        fail langs_error(LangIssue {
+            code: "missing_tool",
+            location: "clang",
+            message: "Clang is required to compile the prebuilt Node N-API addon.",
+            fix: "Install Clang 16+ (Xcode Command Line Tools on macOS or clang on Linux), then rerun bridge generate --target node.",
+        })
+    }
+
+    if std.sys.Env.var_non_empty("NODE_INCLUDE_DIR") is .Some(env_dir) && node_has_header(env_dir) {
+        return env_dir
+    }
+
+    if bridge_build.tool_available("node") {
+        let exec_script = "const p=require('path'); console.log(p.resolve(p.dirname(process.execPath),'..','include','node'));"
+        if node_probe_include_via_node(cwd, exec_script) is .Some(inc) { return inc }
+
+        let prefix_script = "const p=require('path'); console.log(p.resolve(process.config.variables.node_prefix || '','include','node'));"
+        if node_probe_include_via_node(cwd, prefix_script) is .Some(inc) { return inc }
+    }
+
+    for candidate in ["/usr/include/node", "/usr/local/include/node", "/opt/homebrew/include/node"] {
+        if node_has_header(candidate) { return candidate.clone() }
+    }
+
+    fail langs_error(LangIssue {
+        code: "missing_headers",
+        location: "node_api.h",
+        message: "Compatible Node.js N-API headers (node_api.h) were not found.",
+        fix: "Install Node.js 24+ development headers or set NODE_INCLUDE_DIR to the directory containing node_api.h.",
+    })
+}
+
+/// Options for compiling `addon.c` + static `libbridge.a` into `addon.node`.
+pub struct NodeAddonBuild {
+    pub work_dir: str
+    pub node_inc: str
+    pub include_arrow: bool = false
+    pub verbose: bool = false
+}
+
+/// Compile `addon.c` + static `libbridge.a` into a platform `addon.node` binary.
+pub fn node_compile_addon(
+    abi: bridge_core.Interface,
+    art: bridge_build.Artifact,
+    options: NodeAddonBuild,
+) -> Vec<u8>
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let c_src = node_render_addon_c(abi, options.include_arrow)
+    node_compile_addon_src(c_src, art, options)?
+}
+
+/// Compile `addon.c` with direct typed `fastOp_<dispatch>` entrypoints + static `libbridge.a`.
+pub fn node_compile_addon_for(
+    d: bridge_core.Description,
+    abi: bridge_core.Interface,
+    settings: NodeSettings,
+    art: bridge_build.Artifact,
+    options: NodeAddonBuild,
+) -> Vec<u8>
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let c_src = node_render_addon_c_for(d, abi, settings)
+    node_compile_addon_src(c_src, art, options)?
+}
+
+priv fn node_compile_addon_src(
+    c_src: str,
+    art: bridge_build.Artifact,
+    options: NodeAddonBuild,
+) -> Vec<u8>
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    if art.files.is_empty() {
+        fail langs_error(LangIssue {
+            code: "missing_artifact",
+            location: art.identity.target.clone(),
+            message: "Expected a compiled static library for Node N-API addon linking.",
+            fix: "Rerun bridge generate --target node.",
+        })
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed(options.work_dir)
+    let dir = std.path.join(options.work_dir, "node-addon-$pid-$nonce")
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => fail langs_error(LangIssue {
+            code: "pack_io", location: dir.clone(),
+            message: "Could not create Node addon build directory.",
+            fix: "Check disk space and permissions.",
+        })
+    }
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+    let lib_file = art.files[0]
+    let lib_path = std.path.join(dir, last_path_segment(lib_file.path))
+    std.sys.Fs.write(lib_path, lib_file.bytes) catch {
+        std.sys.IoError { .. } => fail langs_error(LangIssue {
+            code: "pack_io", location: lib_path.clone(),
+            message: "Could not write static library for addon linking.",
+            fix: "Check disk space and permissions.",
+        })
+    }
+
+    let c_path = std.path.join(dir, "addon.c")
+    std.sys.write_text(c_path, c_src) catch {
+        std.sys.IoError { .. } => fail langs_error(LangIssue {
+            code: "pack_io", location: c_path.clone(),
+            message: "Could not write addon.c source file.",
+            fix: "Check disk space and permissions.",
+        })
+    }
+
+    let out_path = std.path.join(dir, "addon.node")
+    let args: Vec<str> = [
+        "-std=c11",
+        "-O2",
+        "-fPIC",
+        "-I${options.node_inc}",
+    ]
+    if art.target.os == "darwin" {
+        args.push("-bundle")
+        args.push("-undefined")
+        args.push("dynamic_lookup")
+        args.push("-mmacosx-version-min=15.0")
+    } else {
+        args.push("-shared")
+    }
+    args.push(c_path)
+    args.push(lib_path)
+    args.push("-lpthread")
+    if art.target.os != "darwin" {
+        args.push("-lm")
+        args.push("-ldl")
+    }
+    args.push("-o")
+    args.push(out_path.clone())
+
+    run_clang_compile(args, dir, options.verbose, LangIssue {
+        code: "addon_compile_failed",
+        location: "addon.c",
+        message: "Clang failed while compiling the Node N-API addon.",
+        fix: "Verify Clang and Node.js N-API headers (node_api.h), then rerun bridge generate --target node.",
+    })?
+
+    std.sys.Fs.read(out_path) catch {
+        std.sys.IoError { .. } => fail langs_error(LangIssue {
+            code: "pack_io", location: out_path.clone(),
+            message: "Could not read compiled addon.node.",
+            fix: "Check permissions and retry.",
+        })
+    }
+}
+
+priv fn node_prettier_markers() -> Vec<str> {
+    [
+        ".prettierrc", ".prettierrc.json", ".prettierrc.js", ".prettierrc.cjs",
+        ".prettierrc.mjs", "prettier.config.js", "prettier.config.mjs",
+    ]
+}
+
+pub fn node_format_rendered(
+    p: bridge_build.Project,
+    settings: NodeSettings,
+    mut rendered: bridge_core.Rendered,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    apply_optional_formatter(
+        p.work, p.folder, "prettier", ["--write"], settings.formatter_mode,
+        node_prettier_markers(), mut rendered,
+    )?
+}
+
+/// Render, optionally format with Prettier, and compile `native/<target>/addon.node`
+/// into a publishable `bridge_build.Generation` using an already-prepared plan.
+pub fn node_pack_plan(
+    p: bridge_build.Project,
+    selected: bridge_core.Description,
+    settings: NodeSettings,
+    needs: bridge_core.RuntimeNeeds,
+    surface: str,
+    built: bridge_build.BuiltLibrary,
+) -> bridge_build.Generation
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let rendered = node_render_with_settings(selected, settings, needs, built.interface)?
+    node_format_rendered(p, settings, mut rendered)?
+    let art = built.to_artifact()
+    let node_inc = node_check_toolchain(p.work)?
+    let addon_bytes = node_compile_addon_for(
+        selected,
+        built.interface,
+        settings,
+        art,
+        NodeAddonBuild {
+            work_dir: p.work.clone(),
+            node_inc,
+            include_arrow: needs.has_arrow,
+            verbose: p.request.verbose,
+        },
+    )?
+    let final_artifact = bridge_build.Artifact {
+        library: art.library,
+        target: art.target.clone(),
+        identity: art.identity.clone(),
+        files: [bridge_core.File {
+            path: "native/${art.identity.target}/addon.node",
+            bytes: addon_bytes,
+        }],
+    }
+    bridge_build.Generation {
+        language: "node",
+        description: selected.clone(),
+        inputs: p.inputs.clone(),
+        rendered,
+        artifact: final_artifact,
+        surface: surface.clone(),
+    }
+}

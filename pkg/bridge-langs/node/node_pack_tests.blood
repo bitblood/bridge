@@ -1,0 +1,173 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Unit tests for Node.js / TypeScript sample & README usage example synthesis
+// ---------------------------------------------------------------------------
+
+priv fn node_pack_test_versions(features: Vec<str>) -> bridge_core.Versions {
+    bridge_core.Versions {
+        blood: bridge_core.BLOOD_VERSION,
+        producer: bridge_core.VERSION,
+        schema: 1,
+        abi: 1,
+        features: features.clone(),
+    }
+}
+
+priv fn node_pack_test_abi(include_arrow: bool) -> bridge_core.Interface {
+    let id = bridge_core.LibraryIdentity {
+        target: "darwin-arm64",
+        api: "1111111111111111111111111111111111111111111111111111111111111111",
+        implementation: "2222222222222222222222222222222222222222222222222222222222222222",
+        build: "3333333333333333333333333333333333333333333333333333333333333333",
+    }
+    bridge_build.describe_native(id, include_arrow)
+}
+
+priv fn node_pack_test_find_file(r: bridge_core.Rendered, path: str) -> str {
+    for f in r.files {
+        if f.path == path {
+            return std.text.from_utf8(f.bytes) ?? ""
+        }
+    }
+    ""
+}
+
+test "node README sample synthesizes records, enums, bigints, dates, patches, and results" {
+    let values: Vec<bridge_core.Value> = [
+        bridge_core.Value {
+            origin: "demo.Tag",
+            kind: .Enum,
+            variants: [
+                bridge_core.Variant { name: "Alpha", fields: [], positional: false, doc: "" },
+            ],
+        },
+        bridge_core.Value {
+            origin: "demo.Event",
+            kind: .Enum,
+            variants: [
+                bridge_core.Variant {
+                    name: "Created",
+                    fields: [
+                        bridge_core.Field { name: "when", ty: "std.time.Timestamp" },
+                        bridge_core.Field { name: "note", ty: "opt<str>", fallback: .Literal { kind: "none", value: "none" } },
+                    ],
+                    positional: false,
+                    doc: "",
+                },
+            ],
+        },
+        bridge_core.Value {
+            origin: "demo.Req",
+            kind: .Record,
+            fields: [
+                bridge_core.Field { name: "id", ty: "u64" },
+                bridge_core.Field { name: "tag", ty: "demo.Tag" },
+                bridge_core.Field { name: "event", ty: "demo.Event" },
+                bridge_core.Field { name: "roles", ty: "vec<str>" },
+                bridge_core.Field { name: "patch", ty: "patch<str>" },
+                bridge_core.Field { name: "check", ty: "res<i64, str>" },
+                bridge_core.Field { name: "opt_field", ty: "opt<str>", fallback: .Literal { kind: "none", value: "none" } },
+            ],
+        },
+        bridge_core.Value { origin: "std.time.Timestamp", kind: .Timestamp },
+        bridge_core.Value { origin: "vec<str>", kind: .List, args: ["str"] },
+        bridge_core.Value { origin: "opt<str>", kind: .Option, args: ["str"] },
+        bridge_core.Value { origin: "patch<str>", kind: .Patch, args: ["str"] },
+        bridge_core.Value { origin: "res<i64, str>", kind: .Result, args: ["i64", "str"] },
+    ]
+    let d = bridge_core.Description {
+        versions: node_pack_test_versions([]),
+        package: "demo_pkg",
+        version: "0.1.0",
+        entries: [bridge_core.Declaration {
+            origin: "demo.submit",
+            kind: .Function,
+            operations: [bridge_core.Operation {
+                origin: "demo.submit",
+                params: [bridge_core.Field { name: "req", ty: "demo.Req" }],
+                result: "()",
+                dispatch: 1,
+            }],
+        }],
+        values,
+    }
+    let cfg = bridge_build.TargetConfig { target: .Node }
+    let rendered = node_render(d, cfg, node_pack_test_abi(false)) catch { _ => { assert false; return } }
+    assert rendered.examples.len() == 1
+    let code = rendered.examples[0].code
+    assert code.starts_with("import { submit } from \"demo-pkg\"; const out = await submit({ ")
+    assert code.contains("id: 1n")
+    assert code.contains("tag: \"Alpha\"")
+    assert code.contains("event: { type: \"Created\", when: new Date(0) }")
+    assert code.contains("roles: []")
+    assert code.contains("patch: undefined")
+    assert code.contains("check: { tag: \"Ok\", value: 1n }")
+    assert !code.contains("optField:")
+
+    let readme = node_pack_test_find_file(rendered, "README.md")
+    assert readme.contains("## Usage\n\n```ts\n$code\n```")
+}
+
+test "node README omits unsynthesizable ArrowBatch example with a reason" {
+    let d = bridge_core.Description {
+        versions: node_pack_test_versions(["arrow"]),
+        package: "arrow_only",
+        version: "0.1.0",
+        entries: [bridge_core.Declaration {
+            origin: "arrow_only.ingest",
+            kind: .Function,
+            operations: [bridge_core.Operation {
+                origin: "arrow_only.ingest",
+                params: [bridge_core.Field { name: "batch", ty: "bridge_core.ArrowBatch" }],
+                result: "u64",
+                dispatch: 1,
+            }],
+        }],
+        values: [
+            bridge_core.Value { origin: "bridge_core.ArrowBatch", kind: .ArrowBatch },
+        ],
+    }
+    let cfg = bridge_build.TargetConfig {
+        target: .Node,
+        common: bridge_core.CommonSettings { arrow: true },
+    }
+    let rendered = node_render(d, cfg, node_pack_test_abi(true)) catch { _ => { assert false; return } }
+    assert rendered.examples.is_empty()
+    let readme = node_pack_test_find_file(rendered, "README.md")
+    assert !readme.contains("```ts")
+    assert readme.contains("## Usage\n\nUsage example omitted:")
+    assert readme.contains("ArrowBatch")
+}
+
+test "node README omits recursive required record example with a reason" {
+    let d = bridge_core.Description {
+        versions: node_pack_test_versions([]),
+        package: "cycle_pkg",
+        version: "0.1.0",
+        entries: [bridge_core.Declaration {
+            origin: "cycle_pkg.walk",
+            kind: .Function,
+            operations: [bridge_core.Operation {
+                origin: "cycle_pkg.walk",
+                params: [bridge_core.Field { name: "node", ty: "cycle_pkg.Node" }],
+                result: "()",
+                dispatch: 1,
+            }],
+        }],
+        values: [
+            bridge_core.Value {
+                origin: "cycle_pkg.Node",
+                kind: .Record,
+                fields: [bridge_core.Field { name: "next", ty: "cycle_pkg.Node" }],
+            },
+        ],
+    }
+    let cfg = bridge_build.TargetConfig { target: .Node }
+    let rendered = node_render(d, cfg, node_pack_test_abi(false)) catch { _ => { assert false; return } }
+    assert rendered.examples.is_empty()
+    let readme = node_pack_test_find_file(rendered, "README.md")
+    assert !readme.contains("```ts")
+    assert readme.contains("## Usage\n\nUsage example omitted:")
+    assert readme.contains("recursive type `Node`")
+}

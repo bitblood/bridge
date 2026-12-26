@@ -1,0 +1,465 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Shared language backend metadata, formatting, ABI helpers & README builder
+// ---------------------------------------------------------------------------
+
+/// Static descriptor for a supported host language target.
+@derive(std.Json, std.Eq)
+pub struct TargetInfo {
+    pub id: bridge_core.TargetId
+    pub display_name: str
+    pub default_subdir: str
+    pub library_kind: bridge_build.Library
+    pub default_models: str
+    pub validated_models: str
+    pub formatter_tool: str
+    pub install_hint: str
+}
+
+/// Unified render + packaging output returned by a language backend.
+pub struct TargetResult {
+    pub target: bridge_core.TargetId
+    pub rendered: bridge_core.Rendered
+    pub files: Vec<bridge_core.File>
+    pub settings_surface: str
+    pub install_hint: str
+}
+
+/// Optional named section embedded inside a generated README.
+pub struct ReadmeSection {
+    pub heading: str
+    pub body: str
+}
+
+/// Structured input for `build_readme_shell` shared across all language targets.
+pub struct ReadmeSpec {
+    pub title: str
+    pub subtitle: str
+    pub install_note: str
+    pub install_cmd: str
+    pub usage_lang: str
+    pub usage_code: str = ""
+    pub sections: Vec<ReadmeSection> = []
+    pub capabilities: Vec<str> = []
+    pub deferred: Vec<bridge_core.DeferredRule> = []
+}
+
+/// Named fields for a language-backend diagnostic error.
+pub struct LangIssue {
+    pub code: str
+    pub location: str
+    pub message: str
+    pub fix: str
+}
+
+/// Construct a single-diagnostic `bridge_core.Problem`.
+pub fn langs_error(issue: LangIssue) -> bridge_core.Problem {
+    let LangIssue { code, location, message, fix } = issue.clone()
+    bridge_core.Problem.one(bridge_core.Diagnostic { code, location, message, fix })
+}
+
+/// Deterministic BLAKE3 digest of any JSON-serializable settings structure,
+/// used for `bridge_build.Generation.surface`.
+pub fn settings_surface_digest<T: std.Json>(value: T) -> str {
+    let encoded = std.json.encode(value)
+    std.enc.hex_32(std.hash.blake3(std.bytes.of_str(encoded)))
+}
+
+/// Look up the exact byte offset of a field in an ABI `bridge_core.Layout`.
+pub fn field_offset(layout: bridge_core.Layout, name: str) -> Option<u32> {
+    for f in layout.fields {
+        if f.name == name { return .Some(f.offset) }
+    }
+    .None
+}
+
+/// Look up the exact byte width of a field in an ABI `bridge_core.Layout`.
+pub fn field_width(layout: bridge_core.Layout, name: str) -> Option<u32> {
+    for f in layout.fields {
+        if f.name == name { return .Some(f.width) }
+    }
+    .None
+}
+
+/// Look up documentation for a qualified origin, falling back to `fallback`.
+pub fn doc_of(d: bridge_core.Description, origin: str, fallback: str) -> str {
+    for s in d.sources {
+        if s.origin == origin && !s.doc.is_empty() {
+            return s.doc.clone()
+        }
+    }
+    fallback.clone()
+}
+
+/// Collect all Shape `Validation` rules targeting `(owner_origin, field_name)`.
+/// Supports both `Source { origin: owner_origin, validation: [field: field_name] }`
+/// and `Source { origin: "$owner_origin.$field_name" }` as emitted by the Shape probe.
+pub fn validations_for(d: bridge_core.Description, owner_origin: str,
+        field_name: str) -> Vec<bridge_core.Validation> {
+    let out: Vec<bridge_core.Validation> = []
+    let field_origin = if field_name.is_empty() { "" } else { "$owner_origin.$field_name" }
+    for s in d.sources {
+        if s.origin == owner_origin {
+            for v in s.validation {
+                if v.field == field_name {
+                    out.push(v.clone())
+                }
+            }
+        } else if !field_origin.is_empty() && s.origin == field_origin {
+            for v in s.validation {
+                if v.field == field_name || v.field.is_empty() {
+                    out.push(v.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Format deferred validation rules (rules enforced in Blood rather than the host SDK)
+/// as a clean Markdown bullet list.
+pub fn format_deferred_rules(rules: Vec<bridge_core.DeferredRule>) -> str {
+    if rules.is_empty() { return "" }
+    let lines: Vec<str> = []
+    for r in rules {
+        lines.push("- `${r.origin}`: `${r.rule}` (validated in Blood)")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Build a consistent, idiomatic README for any generated host SDK.
+pub fn build_readme_shell(spec: ReadmeSpec) -> str {
+    let out = "# ${spec.title}\n\n"
+    out.push("${spec.subtitle}\n\n")
+    out.push("## Installation\n\n")
+    if !spec.install_note.is_empty() {
+        out.push("${spec.install_note}\n\n")
+    }
+    out.push("```sh\n${spec.install_cmd}\n```\n\n")
+    if !spec.usage_code.is_empty() {
+        out.push("## Usage\n\n")
+        out.push("```${spec.usage_lang}\n${spec.usage_code}\n```\n\n")
+    }
+    for sec in spec.sections {
+        if sec.body.is_empty() { continue }
+        out.push("## ${sec.heading}\n\n")
+        out.push("${sec.body}\n\n")
+    }
+    if !spec.deferred.is_empty() {
+        out.push("## Deferred Validation Rules\n\n")
+        out.push("These rules are enforced in native Blood at the FFI boundary:\n\n")
+        out.push("${format_deferred_rules(spec.deferred)}\n\n")
+    }
+    let caps = spec.capabilities.clone()
+    caps.sort()
+    let cap_str = if caps.is_empty() { "none" } else { std.text.join(caps, ", ") }
+    out.push("## Required Capabilities\n\n")
+    out.push("`$cap_str`\n\n")
+    out.push("## Runtime Limits (Blood ${bridge_core.BLOOD_VERSION})\n\n")
+    out.push("- Native traps fail the affected call with a crash error, and trapped native locks or resources can remain unusable until process exit.\n")
+    out.push("- Stack exhaustion in native code can terminate the host process.\n")
+    out
+}
+
+/// Extract the final path component after `/`.
+pub fn last_path_segment(path: str) -> str {
+    let parts = path.split("/")
+    parts.get_cloned(parts.len() - 1) ?? path.clone()
+}
+
+/// True for ASCII alphanumeric code points (`A-Z`, `a-z`, `0-9`).
+pub fn is_ascii_alnum(ch: u32) -> bool {
+    bridge_core.is_ascii_upper(ch)
+        || bridge_core.is_ascii_lower(ch)
+        || bridge_core.is_ascii_digit(ch)
+}
+
+/// True for a nonempty ASCII identifier matching `[A-Za-z_][A-Za-z0-9_]*`.
+pub fn is_ascii_ident(name: str) -> bool {
+    if name.is_empty() { return false }
+    let first = true
+    for ch in name.chars() {
+        let code: u32 = ch
+        if first {
+            let ok = bridge_core.is_ascii_upper(code)
+                || bridge_core.is_ascii_lower(code)
+                || code == 95
+            if !ok { return false }
+            first = false
+        } else if !is_ascii_alnum(code) && code != 95 {
+            return false
+        }
+    }
+    true
+}
+
+/// Normalize a target's `FormatterMode` and reject unsupported explicit tools.
+pub fn validate_formatter_mode(
+    id: bridge_core.TargetId,
+    mode: bridge_core.FormatterMode,
+    loc: str,
+) -> str fails { bridge_core.Problem } {
+    let info = target_info(id)
+    let target_key = bridge_core.TargetId.as_str(id)
+    match mode {
+        .Auto => "auto"
+        .None => "none"
+        .Explicit { tool } => {
+            if tool != info.formatter_tool {
+                fail langs_error(LangIssue {
+                    code: "invalid_setting",
+                    location: loc.clone(),
+                    message: "Unsupported ${info.display_name} formatter '$tool'.",
+                    fix: "Use formatter = \"auto\", \"none\", or \"${info.formatter_tool}\" in [targets.$target_key].",
+                })
+            }
+            info.formatter_tool.clone()
+        }
+    }
+}
+
+/// Verify that a configured rename targets an origin reachable in `selected`.
+pub fn check_rename_origin(
+    selected: bridge_core.Description,
+    r: bridge_core.Rename,
+    loc: str,
+) fails { bridge_core.Problem } {
+    if !bridge_core.origin_exists_in_selected(selected, r.origin) {
+        fail langs_error(LangIssue {
+            code: "dangling_rename",
+            location: loc.clone(),
+            message: "Rename target '${r.origin}' does not match any reachable public declaration.",
+            fix: "Remove the rename or use a reachable qualified origin from the selected API.",
+        })
+    }
+}
+
+/// Register a list of reserved host identifiers in `checks` under `scope`.
+pub fn push_reserved_names(
+    mut checks: Vec<bridge_core.Name>,
+    scope: str,
+    prefix: str,
+    words: Vec<str>,
+) {
+    for w in words {
+        checks.push(bridge_core.Name {
+            origin: "$prefix.$w",
+            scope: scope.clone(),
+            spelling: w.clone(),
+            reserved: true,
+        })
+    }
+}
+
+/// Validate a selected `Description` and native ABI protocol version, returning
+/// a canonically sorted copy ready for deterministic SDK rendering.
+pub fn prepare_render_description(
+    d: bridge_core.Description,
+    abi: bridge_core.Interface,
+) -> bridge_core.Description fails { bridge_core.Problem } {
+    bridge_core.check(d, bridge_core.versions())?
+    if abi.protocol.version != 1 {
+        fail langs_error(LangIssue {
+            code: "version_mismatch",
+            location: d.package.clone(),
+            message: "Unsupported native protocol version ${abi.protocol.version}.",
+            fix: "Regenerate with Bridge protocol v1.",
+        })
+    }
+    let desc = d.clone()
+    desc.entries.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
+    desc.values.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
+    desc.sources.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
+    desc
+}
+
+/// Check whether any config indicator exists in `project_dir` for auto-formatting.
+priv fn project_has_formatter_config(project_dir: str, markers: Vec<str>) -> bool needs { std.sys.Fs } {
+    for marker in markers {
+        if marker.contains(":") {
+            let parts = marker.split(":")
+            let file = parts.get_cloned(0) ?? ""
+            let needle = parts.get_cloned(1) ?? ""
+            let path = std.path.join(project_dir, file)
+            let maybe_text: Option<str> = try std.sys.Fs.read_text(path)
+            if maybe_text is .Some(text) && text.contains(needle) {
+                return true
+            }
+        } else {
+            let path = std.path.join(project_dir, marker)
+            if (try std.sys.Fs.exists(path)) is .Ok(true) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Format rendered source files in-place when requested by `FormatterMode`.
+/// Delegates staging and tool execution to `bridge_build.format_staged_files`
+/// and checks availability with `bridge_build.tool_available`.
+pub fn apply_optional_formatter(
+    work_dir: str,
+    project_dir: str,
+    default_tool: str,
+    base_args: Vec<str>,
+    mode: bridge_core.FormatterMode,
+    auto_markers: Vec<str>,
+    mut rendered: bridge_core.Rendered,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    if rendered.formatting.is_empty() { return }
+    let req = rendered.formatting[0]
+    let (tool, strict) = match mode {
+        .None => return
+        .Auto => {
+            if !auto_markers.is_empty() && !project_has_formatter_config(project_dir, auto_markers) {
+                return
+            }
+            if !bridge_build.tool_available(default_tool) { return }
+            (default_tool.clone(), false)
+        }
+        .Explicit { tool: explicit } => {
+            if !bridge_build.tool_available(explicit) {
+                fail langs_error(LangIssue {
+                    code: "missing_formatter",
+                    location: explicit.clone(),
+                    message: "Selected formatter '$explicit' was not found on PATH.",
+                    fix: "Install '$explicit' or set formatter = \"none\" or \"auto\" in bridge.toml.",
+                })
+            }
+            (explicit.clone(), true)
+        }
+    }
+
+    let targets: Vec<bridge_core.File> = []
+    for f in rendered.files {
+        if req.paths.contains(f.path) {
+            targets.push(f.clone())
+        }
+    }
+    if targets.is_empty() { return }
+
+    let args = base_args.clone()
+    for f in targets {
+        args.push(f.path.clone())
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed(work_dir)
+    let scratch = std.path.join(work_dir, "fmt-$pid-$nonce")
+    let res = try bridge_build.format_staged_files(tool, args, targets, scratch)
+    match res {
+        .Ok(updated) => {
+            for u in updated {
+                for f in mut rendered.files {
+                    if f.path == u.path {
+                        f.bytes = u.bytes.clone()
+                    }
+                }
+            }
+        }
+        .Err(prob) => {
+            if strict { fail prob }
+        }
+    }
+}
+
+/// Emit standard C ABI headers, declarations, and expected identity `#define`s.
+pub fn push_c_abi_header(mut out: str, abi: bridge_core.Interface) {
+    out.push("#include <stdint.h>\n")
+    out.push("#include <stdlib.h>\n")
+    out.push("#include <string.h>\n\n")
+    out.push(abi.declarations)
+    out.push("\n")
+    out.push("#define BRIDGE_EXPECTED_VERSION 1u\n")
+    out.push("#define BRIDGE_EXPECTED_TARGET ${std.json.encode(abi.identity.target)}\n")
+    out.push("#define BRIDGE_EXPECTED_API ${std.json.encode(abi.identity.api)}\n")
+    out.push("#define BRIDGE_EXPECTED_IMPL ${std.json.encode(abi.identity.implementation)}\n")
+    out.push("#define BRIDGE_EXPECTED_BUILD ${std.json.encode(abi.identity.build)}\n")
+    out.push("#define BRIDGE_INVOKE_FN ${abi.invoke}\n\n")
+}
+
+/// Return the inner type `T` when `field` is a non-required `Option<Option<T>>` (3-state patch).
+pub fn nested_option_patch(d: bridge_core.Description, f: bridge_core.Field) -> Option<str> {
+    if f.fallback is .Required { return .None }
+    let .Some(outer) = bridge_core.find_value(d, f.ty) else { return .None }
+    if !(outer.kind is .Option) || outer.args.is_empty() { return .None }
+    let .Some(inner) = bridge_core.find_value(d, outer.args[0]) else { return .None }
+    if !(inner.kind is .Option) || inner.args.is_empty() { return .None }
+    .Some(inner.args[0].clone())
+}
+
+/// Invoke `clang` with `SDKROOT` forwarded if set, failing with `issue` (and optional stderr detail).
+pub fn run_clang_compile(
+    args: Vec<str>,
+    dir: str,
+    verbose: bool,
+    issue: LangIssue,
+) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let extra_env: Vec<str> = []
+    if std.sys.Env.var_non_empty("SDKROOT") is .Some(sdk) {
+        extra_env.push("SDKROOT=$sdk")
+    }
+    let res = bridge_build.run_tool("clang", args, dir, extra_env)?
+    if !(res.status is .Code { code } && code == 0) {
+        let detail = if verbose {
+            let err_txt = std.text.from_utf8_lossy(res.stderr)
+            if err_txt.len() > 2048 { " (${err_txt[..err_txt.floor_char_boundary(2048)]})" }
+            else if err_txt.is_empty() { "" }
+            else { " ($err_txt)" }
+        } else { "" }
+        fail langs_error(LangIssue {
+            code: issue.code.clone(),
+            location: issue.location.clone(),
+            message: "${issue.message}$detail",
+            fix: issue.fix.clone(),
+        })
+    }
+}
+
+/// Codec metadata for a non-builtin `Description.values` entry.
+pub struct CodecEntry {
+    pub idx: u64
+    pub value: bridge_core.Value
+    pub is_shape: bool
+    pub is_fail: bool
+}
+
+/// Collect all `Description.values` entries that require generated wire codecs.
+pub fn collect_codec_entries(
+    d: bridge_core.Description,
+    shape_models: Vec<str>,
+    failure_types: Vec<str>,
+) -> Vec<CodecEntry> {
+    let out: Vec<CodecEntry> = []
+    for idx in 0..d.values.len() {
+        let v = d.values[idx]
+        if v.kind is .Bytes || v.kind is .Timestamp || v.kind is .Duration || v.kind is .ArrowBatch {
+            continue
+        }
+        out.push(CodecEntry {
+            idx,
+            value: v.clone(),
+            is_shape: shape_models.contains(v.origin),
+            is_fail: failure_types.contains(v.origin),
+        })
+    }
+    out
+}
+
+/// Resolve and record the module-level PascalCase host name for a Record or Enum value.
+pub fn plan_pascal_value_type_name(
+    renames: Vec<bridge_core.Rename>,
+    v: bridge_core.Value,
+    is_fail: bool,
+    mut names: Map<str, str>,
+    mut checks: Vec<bridge_core.Name>,
+) -> str {
+    let type_name = bridge_core.lookup_rename(renames, v.origin) ?? if is_fail {
+        bridge_core.default_failure_type_name(v.origin)
+    } else {
+        bridge_core.to_pascal_case(bridge_core.last_segment(v.origin))
+    }
+    names.insert(v.origin.clone(), type_name.clone())
+    checks.push(bridge_core.Name { origin: v.origin.clone(), scope: "module", spelling: type_name.clone() })
+    type_name
+}

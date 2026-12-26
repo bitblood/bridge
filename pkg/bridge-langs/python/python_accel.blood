@@ -1,0 +1,1176 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// CPython Stable ABI (`abi3`, Python 3.11+) C11 Accelerator (`_bridge_accel.c`)
+// - Tier A: Direct typed `METH_FASTCALL` entrypoints (`op_<dispatch>`)
+// - Tier B: Generic inline wire call (`call_inline`) with 4 KiB stack buffer
+// - Pointer-cached `SEL_IDENTITY`, GIL release, overflow `SEL_TAKE`, fork safety
+// ---------------------------------------------------------------------------
+
+/// True when `op` can run on the direct inline sync path without daemon threads.
+pub fn py_is_direct_sync_op(kind: bridge_core.Kind, op: bridge_core.Operation) -> bool {
+    bridge_core.is_direct_sync_op(kind, op)
+}
+
+/// Return the direct primitive signature for `op` when eligible for Python Tier A
+/// `METH_FASTCALL` specialization (Python can decline backend-specific cases here).
+priv fn py_accel_primitive_signature(
+    d: bridge_core.Description,
+    kind: bridge_core.Kind,
+    op: bridge_core.Operation,
+) -> Option<bridge_core.DirectPrimitiveSignature> {
+    match bridge_core.classify_direct_call(d, kind, op) {
+        .DirectPrimitive { signature } => .Some(signature)
+        _ => .None
+    }
+}
+
+/// True when `op` qualifies for a direct typed C `METH_FASTCALL` entrypoint (`op_<dispatch>`).
+pub fn py_is_accel_primitive_op(
+    d: bridge_core.Description,
+    kind: bridge_core.Kind,
+    op: bridge_core.Operation,
+) -> bool {
+    py_accel_primitive_signature(d, kind, op).is_some()
+}
+
+priv fn py_accel_c_field_type(f: bridge_core.LayoutField) -> str {
+    match f.kind {
+        .Unsigned | .FloatBits => "uint${f.width * 8}_t "
+        .Signed => "int${f.width * 8}_t "
+        .Pointer => "uint8_t *"
+        .ConstPointer => if f.name == "input" { "const uint8_t *" } else { "const char *" }
+        .Callback => "bridge_callback_v1 "
+    }
+}
+
+priv fn py_accel_emit_layout(mut out: str, layout: bridge_core.Layout) {
+    let name = layout.name
+    out.push("struct $name {\n")
+    for f in layout.fields {
+        out.push("    ${py_accel_c_field_type(f)}${f.name};\n")
+    }
+    out.push("};\n")
+    out.push("_Static_assert(sizeof($name) == ${layout.size}, \"$name size\");\n")
+    out.push("_Static_assert(_Alignof($name) == ${layout.alignment}, \"$name align\");\n")
+    for f in layout.fields {
+        let off = field_offset(layout, f.name) ?? f.offset
+        out.push("_Static_assert(offsetof($name, ${f.name}) == $off, \"${f.name} offset\");\n")
+        out.push("_Static_assert(sizeof((($name *)0)->${f.name}) == ${f.width}, \"${f.name} width\");\n")
+    }
+    out.push("\n")
+}
+
+pub fn py_accel_emit_param_parse_ex(
+    mut out: str,
+    disp: u32,
+    idx: u64,
+    arg_expr: str,
+    on_err: str,
+    prim: bridge_core.PrimitiveWireType,
+) {
+    match prim {
+        .Unit => {
+            out.push("    if (!parse_arg_unit($arg_expr)) { $on_err }\n")
+        }
+        .Bool => {
+            out.push("    uint8_t a$idx = 0;\n")
+            out.push("    if (!parse_arg_bool($arg_expr, &a$idx)) { $on_err }\n")
+        }
+        .I8 => {
+            out.push("    int64_t t$idx = 0;\n")
+            out.push("    if (!parse_arg_signed($arg_expr, INT8_MIN, INT8_MAX, \"i8\", &t$idx)) { $on_err }\n")
+            out.push("    int8_t a$idx = (int8_t)t$idx;\n")
+        }
+        .U8 => {
+            out.push("    uint64_t t$idx = 0;\n")
+            out.push("    if (!parse_arg_unsigned($arg_expr, UINT8_MAX, \"u8\", &t$idx)) { $on_err }\n")
+            out.push("    uint8_t a$idx = (uint8_t)t$idx;\n")
+        }
+        .I16 => {
+            out.push("    int64_t t$idx = 0;\n")
+            out.push("    if (!parse_arg_signed($arg_expr, INT16_MIN, INT16_MAX, \"i16\", &t$idx)) { $on_err }\n")
+            out.push("    int16_t a$idx = (int16_t)t$idx;\n")
+        }
+        .U16 => {
+            out.push("    uint64_t t$idx = 0;\n")
+            out.push("    if (!parse_arg_unsigned($arg_expr, UINT16_MAX, \"u16\", &t$idx)) { $on_err }\n")
+            out.push("    uint16_t a$idx = (uint16_t)t$idx;\n")
+        }
+        .I32 => {
+            out.push("    int64_t t$idx = 0;\n")
+            out.push("    if (!parse_arg_signed($arg_expr, INT32_MIN, INT32_MAX, \"i32\", &t$idx)) { $on_err }\n")
+            out.push("    int32_t a$idx = (int32_t)t$idx;\n")
+        }
+        .U32 => {
+            out.push("    uint64_t t$idx = 0;\n")
+            out.push("    if (!parse_arg_unsigned($arg_expr, UINT32_MAX, \"u32\", &t$idx)) { $on_err }\n")
+            out.push("    uint32_t a$idx = (uint32_t)t$idx;\n")
+        }
+        .I64 => {
+            out.push("    int64_t a$idx = 0;\n")
+            out.push("    if (!parse_arg_signed($arg_expr, INT64_MIN, INT64_MAX, \"i64\", &a$idx)) { $on_err }\n")
+        }
+        .U64 => {
+            out.push("    uint64_t a$idx = 0;\n")
+            out.push("    if (!parse_arg_unsigned($arg_expr, UINT64_MAX, \"u64\", &a$idx)) { $on_err }\n")
+        }
+        .F32 => {
+            out.push("    float a$idx = 0.0f;\n")
+            out.push("    if (!parse_arg_f32($arg_expr, &a$idx)) { $on_err }\n")
+        }
+        .F64 => {
+            out.push("    double a$idx = 0.0;\n")
+            out.push("    if (!parse_arg_f64($arg_expr, &a$idx)) { $on_err }\n")
+        }
+        .Str => {
+            out.push("    const char *p$idx = NULL;\n")
+            out.push("    uint32_t l$idx = 0;\n")
+            out.push("    int r$idx = parse_arg_str($arg_expr, &p$idx, &l$idx);\n")
+            out.push("    if (r$idx < 0) { raise_bridge_error(${disp}u, ST_TOO_LARGE, NULL, 0, 0); $on_err }\n")
+            out.push("    if (r$idx == 0) { $on_err }\n")
+        }
+        .Bytes => {
+            out.push("    const char *p$idx = NULL;\n")
+            out.push("    uint32_t l$idx = 0;\n")
+            out.push("    int r$idx = parse_arg_bytes($arg_expr, &p$idx, &l$idx);\n")
+            out.push("    if (r$idx < 0) { raise_bridge_error(${disp}u, ST_TOO_LARGE, NULL, 0, 0); $on_err }\n")
+            out.push("    if (r$idx == 0) { $on_err }\n")
+        }
+    }
+}
+
+priv fn py_accel_emit_param_parse(mut out: str, disp: u32, idx: u64, prim: bridge_core.PrimitiveWireType) {
+    py_accel_emit_param_parse_ex(mut out, disp, idx, "args[$idx]", "return NULL;", prim)
+}
+
+pub fn py_accel_emit_pack_param(mut out: str, idx: u64, prim: bridge_core.PrimitiveWireType, buf_name: str) {
+    match prim {
+        .Unit => ()
+        .Str | .Bytes => {
+            out.push("    memcpy($buf_name + pos, &l$idx, 4); pos += 4;\n")
+            out.push("    if (l$idx > 0) { memcpy($buf_name + pos, p$idx, l$idx); pos += l$idx; }\n")
+        }
+        _ => {
+            let w = bridge_core.PrimitiveWireType.fixed_wire_width(prim) ?? 0
+            out.push("    memcpy($buf_name + pos, &a$idx, $w); pos += $w;\n")
+        }
+    }
+}
+
+pub fn py_accel_emit_invoke_nogil(mut out: str, sel: str, disp: u32) {
+    out.push("    uint8_t out_buf[INLINE_OUT_CAP];\n")
+    out.push("    const uint8_t *out_data = NULL;\n")
+    out.push("    uint32_t out_len = 0;\n")
+    out.push("    uint8_t *heap_out = NULL;\n")
+    out.push("    uint32_t trap_code = 0;\n")
+    out.push("    uint32_t st = 0;\n")
+    out.push("    Py_BEGIN_ALLOW_THREADS\n")
+    out.push("    st = exec_invoke_nogil($sel, ${disp}u, call_in, call_in_len, out_buf, INLINE_OUT_CAP,\n")
+    out.push("                           &out_data, &out_len, &heap_out, &trap_code);\n")
+    out.push("    Py_END_ALLOW_THREADS\n")
+}
+
+priv fn py_accel_emit_prim_op(
+    mut out: str,
+    op: bridge_core.Operation,
+    is_quick: bool,
+    sig: bridge_core.DirectPrimitiveSignature,
+) {
+    let disp = op.dispatch
+    let sel = if is_quick { "SEL_QUICK" } else { "SEL_DISPATCH" }
+    let ret_tag = bridge_core.PrimitiveWireType.tag(sig.result)
+    let param_types = sig.params
+    let has_var = false
+    let fixed_bytes: u32 = 0
+    for t in param_types {
+        match bridge_core.PrimitiveWireType.fixed_wire_width(t) {
+            .Some(w) => { fixed_bytes += w }
+            .None => { has_var = true }
+        }
+    }
+
+    out.push("static PyObject *op_$disp(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {\n")
+    out.push("    (void)self;\n")
+    out.push("    if (!atomic_load_explicit(&g_initialized, memory_order_acquire) ||\n")
+    out.push("        atomic_load_explicit(&g_forked, memory_order_acquire)) {\n")
+    out.push("        return raise_bridge_error(${disp}u, ST_CRASHED, NULL, 0, 0);\n")
+    out.push("    }\n")
+    out.push("    if (nargs != ${param_types.len()}) {\n")
+    out.push("        PyErr_Format(PyExc_TypeError, \"expected ${param_types.len()} argument(s), got %zd\", nargs);\n")
+    out.push("        return NULL;\n")
+    out.push("    }\n")
+    for i in 0..param_types.len() {
+        py_accel_emit_param_parse(mut out, disp, i, param_types[i])
+    }
+
+    if has_var {
+        out.push("    size_t total_in = ${fixed_bytes}u;\n")
+        for i in 0..param_types.len() {
+            if param_types[i] is .Str || param_types[i] is .Bytes {
+                out.push("    total_in += 4u + (size_t)l$i;\n")
+            }
+        }
+        out.push("    if (total_in > MAX_FRAME_BYTES) {\n")
+        out.push("        return raise_bridge_error(${disp}u, ST_TOO_LARGE, NULL, 0, 0);\n")
+        out.push("    }\n")
+        out.push("    uint8_t stack_in[INLINE_IN_CAP];\n")
+        out.push("    uint8_t *heap_in = NULL;\n")
+        out.push("    uint8_t *in_ptr = stack_in;\n")
+        out.push("    if (total_in > INLINE_IN_CAP) {\n")
+        out.push("        heap_in = (uint8_t *)malloc(total_in);\n")
+        out.push("        if (!heap_in) return PyErr_NoMemory();\n")
+        out.push("        in_ptr = heap_in;\n")
+        out.push("    }\n")
+        out.push("    size_t pos = 0;\n")
+        for i in 0..param_types.len() {
+            py_accel_emit_pack_param(mut out, i, param_types[i], "in_ptr")
+        }
+        out.push("    const uint8_t *call_in = total_in > 0 ? in_ptr : NULL;\n")
+        out.push("    uint32_t call_in_len = (uint32_t)total_in;\n")
+    } else if fixed_bytes > 0 {
+        out.push("    uint8_t in_buf[$fixed_bytes];\n")
+        out.push("    size_t pos = 0;\n")
+        for i in 0..param_types.len() {
+            py_accel_emit_pack_param(mut out, i, param_types[i], "in_buf")
+        }
+        out.push("    const uint8_t *call_in = in_buf;\n")
+        out.push("    uint32_t call_in_len = ${fixed_bytes}u;\n")
+    } else {
+        out.push("    const uint8_t *call_in = NULL;\n")
+        out.push("    uint32_t call_in_len = 0u;\n")
+    }
+
+    py_accel_emit_invoke_nogil(mut out, sel, disp)
+    if has_var {
+        out.push("    free(heap_in);\n")
+    }
+    out.push("    PyObject *ret = NULL;\n")
+    out.push("    if (st == ST_SUCCESS) {\n")
+    out.push("        ret = decode_ret_$ret_tag(${disp}u, out_data, out_len);\n")
+    out.push("    } else {\n")
+    out.push("        ret = raise_bridge_error(${disp}u, st, out_data, out_len, trap_code);\n")
+    out.push("    }\n")
+    out.push("    free(heap_out);\n")
+    out.push("    return ret;\n")
+    out.push("}\n\n")
+}
+
+/// Render the self-contained C11 CPython Stable ABI (`Py_LIMITED_API 0x030B0000`)
+/// accelerator source `_bridge_accel.c` for the selected API and native interface.
+pub fn py_render_accel_c(d: bridge_core.Description, abi: bridge_core.Interface) -> str {
+    let include_arrow = bridge_core.uses_arrow(d)
+    let out = ""
+    out.push("/* Generated by bridge (python) — CPython Stable ABI (abi3) native accelerator. */\n")
+    out.push("#define Py_LIMITED_API 0x030B0000\n")
+    out.push("#define PY_SSIZE_T_CLEAN\n")
+    out.push("#include <Python.h>\n")
+    out.push("#include <dlfcn.h>\n")
+    out.push("#include <limits.h>\n")
+    out.push("#include <math.h>\n")
+    out.push("#include <pthread.h>\n")
+    out.push("#include <stdatomic.h>\n")
+    out.push("#include <stdbool.h>\n")
+    out.push("#include <stddef.h>\n")
+    out.push("#include <stdint.h>\n")
+    out.push("#include <stdlib.h>\n")
+    out.push("#include <string.h>\n\n")
+
+    out.push("typedef struct bridge_request_v1 bridge_request_v1;\n")
+    out.push("typedef struct bridge_reply_v1 bridge_reply_v1;\n")
+    out.push("typedef uint32_t (*bridge_callback_v1)(const bridge_request_v1 *, bridge_reply_v1 *);\n")
+    out.push("typedef uint32_t (*bridge_invoke_fn)(const bridge_request_v1 *, bridge_reply_v1 *);\n\n")
+    py_accel_emit_layout(mut out, abi.request)
+    py_accel_emit_layout(mut out, abi.reply)
+    if include_arrow {
+        out.push(PY_ACCEL_ARROW_DECLS_C)
+    }
+
+    out.push("#define BRIDGE_EXPECTED_VERSION 1u\n")
+    out.push("#define BRIDGE_EXPECTED_TARGET ${std.json.encode(abi.identity.target)}\n")
+    out.push("#define BRIDGE_EXPECTED_API ${std.json.encode(abi.identity.api)}\n")
+    out.push("#define BRIDGE_EXPECTED_IMPL ${std.json.encode(abi.identity.implementation)}\n")
+    out.push("#define BRIDGE_EXPECTED_BUILD ${std.json.encode(abi.identity.build)}\n")
+    out.push("#define BRIDGE_INVOKE_SYMBOL ${std.json.encode(abi.invoke)}\n\n")
+
+    out.push(PY_ACCEL_CORE_C)
+    out.push(PY_ACCEL_CODECS_C)
+    out.push(PY_ACCEL_ENTRYPOINTS_C)
+    out.push(PY_ACCEL_CLIENT_OPS_C)
+    if include_arrow {
+        out.push(PY_ACCEL_ARROW_OPS_C)
+    }
+
+    let prim_dispatches: Vec<u32> = []
+    let rec_ops: Vec<(bridge_core.Operation, bool, PyAccelRecordSignature)> = []
+    let rec_sigs: Vec<PyAccelRecordSignature> = []
+    for entry in d.entries {
+        if !(entry.kind is .Function || entry.kind is .Quick) { continue }
+        let is_quick = entry.kind is .Quick
+        for op in entry.operations {
+            if py_accel_primitive_signature(d, entry.kind, op) is .Some(sig) {
+                py_accel_emit_prim_op(mut out, op, is_quick, sig)
+                prim_dispatches.push(op.dispatch)
+            } else if py_accel_record_signature(d, entry.kind, op) is .Some(rsig) {
+                rec_sigs.push(rsig.clone())
+                rec_ops.push((op.clone(), is_quick, rsig))
+            }
+        }
+    }
+
+    let rec_keys = py_accel_collect_record_keys(rec_sigs)
+    let rec_dispatches: Vec<u32> = []
+    if !rec_ops.is_empty() {
+        py_accel_emit_record_key_decls(mut out, rec_keys)
+        out.push(PY_ACCEL_RECORD_HELPERS_C)
+        for item in rec_ops {
+            let (op, is_quick, rsig) = item
+            py_accel_emit_rec_op(mut out, op, is_quick, rsig, rec_keys)
+            rec_dispatches.push(op.dispatch)
+        }
+    }
+
+    out.push("static PyMethodDef g_accel_methods[] = {\n")
+    out.push("    {\"init\", py_accel_init, METH_VARARGS, \"Initialize native library and verify identity.\"},\n")
+    out.push("    {\"on_fork\", py_accel_on_fork, METH_NOARGS, \"Disable accelerator in forked child process.\"},\n")
+    out.push("    {\"owner\", py_accel_owner, METH_NOARGS, \"Return observed native owner token.\"},\n")
+    out.push("    {\"call_inline\", (PyCFunction)(void (*)(void))py_accel_call_inline, METH_FASTCALL, \"Execute inline wire call.\"},\n")
+    out.push("    {\"admit_call\", (PyCFunction)(void (*)(void))py_accel_admit_call, METH_FASTCALL, \"Admit an asynchronous or client call.\"},\n")
+    out.push("    {\"complete_call\", (PyCFunction)(void (*)(void))py_accel_complete_call, METH_FASTCALL, \"Complete an admitted call with inline buffer.\"},\n")
+    out.push("    {\"cancel_call\", (PyCFunction)(void (*)(void))py_accel_cancel_call, METH_FASTCALL, \"Cancel an admitted call.\"},\n")
+    out.push("    {\"close_client\", (PyCFunction)(void (*)(void))py_accel_close_client, METH_FASTCALL, \"Close a stateful client handle.\"},\n")
+    out.push("    {\"complete_callback\", (PyCFunction)(void (*)(void))py_accel_complete_callback, METH_FASTCALL, \"Complete a host callback invocation.\"},\n")
+    out.push("    {\"stream_start\", (PyCFunction)(void (*)(void))py_accel_stream_start, METH_FASTCALL, \"Start a live stream.\"},\n")
+    out.push("    {\"stream_demand\", (PyCFunction)(void (*)(void))py_accel_stream_demand, METH_FASTCALL, \"Demand the next live stream item.\"},\n")
+    out.push("    {\"stream_op\", (PyCFunction)(void (*)(void))py_accel_stream_op, METH_FASTCALL, \"Execute stream commit, stop, or release.\"},\n")
+    if include_arrow {
+        out.push("    {\"arrow_take_capsules\", (PyCFunction)(void (*)(void))py_accel_arrow_take_capsules, METH_FASTCALL, \"Transfer native Arrow C Data into PyCapsules.\"},\n")
+        out.push("    {\"arrow_release\", (PyCFunction)(void (*)(void))py_accel_arrow_release, METH_FASTCALL, \"Release an unconsumed native Arrow batch.\"},\n")
+    }
+    for disp in prim_dispatches {
+        out.push("    {\"op_$disp\", (PyCFunction)(void (*)(void))op_$disp, METH_FASTCALL, \"Direct typed primitive call.\"},\n")
+    }
+    for disp in rec_dispatches {
+        out.push("    {\"op_$disp\", (PyCFunction)(void (*)(void))op_$disp, METH_FASTCALL, \"Direct typed record call.\"},\n")
+    }
+    out.push("    {NULL, NULL, 0, NULL}\n")
+    out.push("};\n\n")
+    out.push("static struct PyModuleDef g_accel_module = {\n")
+    out.push("    PyModuleDef_HEAD_INIT,\n")
+    out.push("    \"_bridge_accel\",\n")
+    out.push("    \"Blood Bridge CPython abi3 accelerator.\",\n")
+    out.push("    -1,\n")
+    out.push("    g_accel_methods,\n")
+    out.push("    NULL, NULL, NULL, NULL\n")
+    out.push("};\n\n")
+    out.push("PyMODINIT_FUNC PyInit__bridge_accel(void) {\n")
+    if !rec_ops.is_empty() {
+        py_accel_emit_record_key_init(mut out, rec_keys)
+    }
+    out.push("    return PyModule_Create(&g_accel_module);\n")
+    out.push("}\n")
+    out
+}
+
+priv const PY_ACCEL_CORE_C: str = r#"enum {
+    SEL_IDENTITY = 1,
+    SEL_DISPATCH = 2,
+    SEL_QUICK = 3,
+    SEL_TAKE = 5,
+    SEL_DISCARD = 6,
+    SEL_ADMIT = 8,
+    SEL_COMPLETE = 9,
+    SEL_CANCEL = 10,
+    SEL_CLOSE = 11,
+    SEL_CALLBACK_COMPLETE = 13,
+    SEL_STREAM_START = 16,
+    SEL_STREAM_DEMAND = 17,
+    SEL_STREAM_COMMIT = 19,
+    SEL_STREAM_STOP = 21,
+    SEL_STREAM_RELEASE = 22
+};
+
+enum {
+    ST_TRAP = 0,
+    ST_SUCCESS = 1,
+    ST_DECLARED_FAILURE = 2,
+    ST_VALIDATION_FAILURE = 3,
+    ST_TOO_LARGE = 8,
+    ST_CRASHED = 10,
+    ST_PROTOCOL_ERROR = 11,
+    ST_HOST_ERROR = 13,
+    ST_INVALID_HANDLE = 15,
+    ST_SHORT_BUFFER = 16,
+    ST_ALLOCATION_FAILED = 17,
+    ST_QUEUED = 18,
+    ST_ADMITTED = 19,
+    ST_STREAM_ITEM = 21,
+    ST_STREAM_END = 22
+};
+
+enum {
+    HANDLE_CLIENT = 1,
+    HANDLE_CALL = 2,
+    HANDLE_STREAM = 3,
+    HANDLE_CALLBACK = 4,
+    HANDLE_FRAME = 5,
+    HANDLE_HOST_ERROR = 6,
+    MAX_FRAME_BYTES = 16 * 1024 * 1024,
+    INLINE_IN_CAP = 4096,
+    INLINE_OUT_CAP = 4096
+};
+
+static const uint8_t k_empty_payload_sentinel = 0;
+
+static void *g_dl_handle = NULL;
+static bridge_invoke_fn g_invoke = NULL;
+static const char *g_target = NULL;
+static const char *g_api = NULL;
+static const char *g_impl = NULL;
+static const char *g_build = NULL;
+static _Atomic uint64_t g_owner = 0;
+static _Atomic int g_initialized = 0;
+static _Atomic int g_forked = 0;
+static int g_atfork_registered = 0;
+static pthread_mutex_t g_init_lock = PTHREAD_MUTEX_INITIALIZER;
+static PyObject *g_err_factory = NULL;
+static PyObject *g_arg_err_cls = NULL;
+
+static void accel_atfork_child(void) {
+    atomic_store_explicit(&g_forked, 1, memory_order_release);
+}
+
+static inline int accel_ready(void) {
+    return atomic_load_explicit(&g_initialized, memory_order_acquire) &&
+           !atomic_load_explicit(&g_forked, memory_order_acquire);
+}
+
+static inline void record_owner_nogil(uint64_t ow) {
+    if (ow != 0 && atomic_load_explicit(&g_owner, memory_order_relaxed) == 0) {
+        atomic_store_explicit(&g_owner, ow, memory_order_release);
+    }
+}
+
+static inline bridge_request_v1 make_base_request(uint32_t selector) {
+    bridge_request_v1 q;
+    memset(&q, 0, sizeof(q));
+    q.version = BRIDGE_EXPECTED_VERSION;
+    q.selector = selector;
+    q.target = g_target;
+    q.api = g_api;
+    q.implementation = g_impl;
+    q.build = g_build;
+    return q;
+}
+
+static inline int reply_id_ok(const bridge_reply_v1 *r) {
+    if (r->version != BRIDGE_EXPECTED_VERSION) return 0;
+    if (r->target == g_target && r->api == g_api &&
+        r->implementation == g_impl && r->build == g_build) {
+        return 1;
+    }
+    return r->target && strcmp(r->target, BRIDGE_EXPECTED_TARGET) == 0 &&
+           r->api && strcmp(r->api, BRIDGE_EXPECTED_API) == 0 &&
+           r->implementation && strcmp(r->implementation, BRIDGE_EXPECTED_IMPL) == 0 &&
+           r->build && strcmp(r->build, BRIDGE_EXPECTED_BUILD) == 0;
+}
+
+static void discard_frame_nogil(const bridge_reply_v1 *r) {
+    if (!r || r->kind != HANDLE_FRAME || r->owner == 0 || r->handle == 0) return;
+    bridge_request_v1 q = make_base_request(SEL_DISCARD);
+    q.kind = HANDLE_FRAME;
+    q.owner = r->owner;
+    q.handle = r->handle;
+    bridge_reply_v1 ignored;
+    memset(&ignored, 0, sizeof(ignored));
+    (void)g_invoke(&q, &ignored);
+}
+
+static uint32_t take_reply_bytes_nogil(
+    const bridge_reply_v1 *r,
+    const uint8_t *inline_out,
+    uint32_t inline_cap,
+    const uint8_t **data_out,
+    uint32_t *len_out,
+    uint8_t **heap_out
+) {
+    if (inline_out != NULL && r->kind == 0 && r->handle == 0) {
+        if (r->size > inline_cap) return ST_PROTOCOL_ERROR;
+        *data_out = inline_out;
+        *len_out = r->size;
+        return ST_SUCCESS;
+    }
+    if (r->kind != HANDLE_FRAME || r->owner == 0 || r->handle == 0) {
+        return ST_PROTOCOL_ERROR;
+    }
+    uint32_t sz = r->size;
+    if (sz > MAX_FRAME_BYTES) {
+        discard_frame_nogil(r);
+        return ST_TOO_LARGE;
+    }
+    uint8_t *buf = NULL;
+    if (sz > 0) {
+        buf = (uint8_t *)malloc(sz);
+        if (!buf) {
+            discard_frame_nogil(r);
+            return ST_ALLOCATION_FAILED;
+        }
+    }
+    bridge_request_v1 tq = make_base_request(SEL_TAKE);
+    tq.kind = HANDLE_FRAME;
+    tq.owner = r->owner;
+    tq.handle = r->handle;
+    tq.destination = buf;
+    tq.capacity = sz;
+
+    bridge_reply_v1 tr;
+    memset(&tr, 0, sizeof(tr));
+    uint32_t t_st = g_invoke(&tq, &tr);
+    if (t_st != ST_SUCCESS || tr.size != sz || tr.kind != 0 || tr.handle != 0) {
+        free(buf);
+        if (t_st == ST_SHORT_BUFFER) discard_frame_nogil(r);
+        return ST_PROTOCOL_ERROR;
+    }
+    *data_out = buf ? buf : &k_empty_payload_sentinel;
+    *len_out = sz;
+    *heap_out = buf;
+    return ST_SUCCESS;
+}
+
+static uint32_t exec_invoke_nogil(
+    uint32_t selector,
+    uint32_t op_id,
+    const uint8_t *in_ptr,
+    uint32_t in_len,
+    uint8_t *inline_out,
+    uint32_t inline_cap,
+    const uint8_t **data_out,
+    uint32_t *len_out,
+    uint8_t **heap_out,
+    uint32_t *trap_out
+) {
+    *data_out = NULL;
+    *len_out = 0;
+    *heap_out = NULL;
+    *trap_out = 0;
+
+    bridge_request_v1 q = make_base_request(selector);
+    q.operation = op_id;
+    q.input = in_ptr;
+    q.input_size = in_len;
+    q.destination = inline_out;
+    q.capacity = inline_cap;
+
+    bridge_reply_v1 r;
+    memset(&r, 0, sizeof(r));
+    uint32_t st = g_invoke(&q, &r);
+
+    record_owner_nogil(r.owner);
+    if (!reply_id_ok(&r)) {
+        if (r.kind == HANDLE_FRAME && r.handle != 0) discard_frame_nogil(&r);
+        return ST_PROTOCOL_ERROR;
+    }
+    *trap_out = r.trap_code;
+
+    if (st == ST_SUCCESS || st == ST_DECLARED_FAILURE || st == ST_VALIDATION_FAILURE) {
+        uint32_t take_st = take_reply_bytes_nogil(&r, inline_out, inline_cap,
+                                                  data_out, len_out, heap_out);
+        if (take_st != ST_SUCCESS) return take_st;
+    }
+    return st;
+}
+
+static PyObject *raise_bridge_error(
+    uint32_t op_id,
+    uint32_t status,
+    const uint8_t *data,
+    uint32_t len,
+    uint32_t trap_code
+) {
+    if (!g_err_factory) {
+        PyErr_Format(PyExc_RuntimeError, "Bridge native error (status=%u)", (unsigned int)status);
+        return NULL;
+    }
+    PyObject *payload = NULL;
+    if (data != NULL) {
+        payload = PyBytes_FromStringAndSize((const char *)data, (Py_ssize_t)len);
+        if (!payload) return NULL;
+    } else {
+        Py_INCREF(Py_None);
+        payload = Py_None;
+    }
+    PyObject *res = PyObject_CallFunction(
+        g_err_factory, "IIOI",
+        (unsigned int)op_id, (unsigned int)status, payload, (unsigned int)trap_code
+    );
+    Py_DECREF(payload);
+    Py_XDECREF(res);
+    if (!PyErr_Occurred()) {
+        PyErr_SetString(PyExc_RuntimeError, "Bridge native error.");
+    }
+    return NULL;
+}
+
+static inline void set_arg_err(const char *msg) {
+    PyErr_SetString(g_arg_err_cls ? g_arg_err_cls : PyExc_ValueError, msg);
+}
+
+"#
+
+priv const PY_ACCEL_CODECS_C: str = r#"static inline int parse_arg_unit(PyObject *o) {
+    if (o != Py_None) {
+        set_arg_err("Expected None for unit value.");
+        return 0;
+    }
+    return 1;
+}
+
+static inline int parse_arg_bool(PyObject *o, uint8_t *out) {
+    if (!PyBool_Check(o)) {
+        set_arg_err("Expected bool.");
+        return 0;
+    }
+    *out = (o == Py_True) ? 1u : 0u;
+    return 1;
+}
+
+static inline int parse_arg_signed(PyObject *o, int64_t lo, int64_t hi, const char *label, int64_t *out) {
+    if (PyBool_Check(o) || !PyLong_Check(o)) {
+        PyErr_Format(g_arg_err_cls ? g_arg_err_cls : PyExc_ValueError,
+                     "Expected %s int (booleans are not accepted as integers).", label);
+        return 0;
+    }
+    int overflow = 0;
+    long long v = PyLong_AsLongLongAndOverflow(o, &overflow);
+    if (overflow != 0 || (v == -1 && PyErr_Occurred())) {
+        PyErr_Clear();
+        PyErr_Format(g_arg_err_cls ? g_arg_err_cls : PyExc_ValueError,
+                     "Integer out of range for %s.", label);
+        return 0;
+    }
+    if ((int64_t)v < lo || (int64_t)v > hi) {
+        PyErr_Format(g_arg_err_cls ? g_arg_err_cls : PyExc_ValueError,
+                     "Integer out of range for %s.", label);
+        return 0;
+    }
+    *out = (int64_t)v;
+    return 1;
+}
+
+static inline int parse_arg_unsigned(PyObject *o, uint64_t hi, const char *label, uint64_t *out) {
+    if (PyBool_Check(o) || !PyLong_Check(o)) {
+        PyErr_Format(g_arg_err_cls ? g_arg_err_cls : PyExc_ValueError,
+                     "Expected %s int (booleans are not accepted as integers).", label);
+        return 0;
+    }
+    unsigned long long v = PyLong_AsUnsignedLongLong(o);
+    if (v == (unsigned long long)-1 && PyErr_Occurred()) {
+        PyErr_Clear();
+        PyErr_Format(g_arg_err_cls ? g_arg_err_cls : PyExc_ValueError,
+                     "Integer out of range for %s.", label);
+        return 0;
+    }
+    if ((uint64_t)v > hi) {
+        PyErr_Format(g_arg_err_cls ? g_arg_err_cls : PyExc_ValueError,
+                     "Integer out of range for %s.", label);
+        return 0;
+    }
+    *out = (uint64_t)v;
+    return 1;
+}
+
+static inline int parse_arg_f32(PyObject *o, float *out) {
+    double dv = 0.0;
+    if (PyBool_Check(o)) {
+        set_arg_err("Expected float for f32.");
+        return 0;
+    }
+    if (PyFloat_Check(o)) {
+        dv = PyFloat_AsDouble(o);
+    } else if (PyLong_Check(o)) {
+        dv = PyLong_AsDouble(o);
+        if (dv == -1.0 && PyErr_Occurred()) {
+            PyErr_Clear();
+            set_arg_err("Finite float overflows f32 range.");
+            return 0;
+        }
+    } else {
+        set_arg_err("Expected float for f32.");
+        return 0;
+    }
+    float fv = (float)dv;
+    if (isfinite(dv) && !isfinite(fv)) {
+        set_arg_err("Finite float overflows f32 range.");
+        return 0;
+    }
+    *out = fv;
+    return 1;
+}
+
+static inline int parse_arg_f64(PyObject *o, double *out) {
+    double dv = 0.0;
+    if (PyBool_Check(o)) {
+        set_arg_err("Expected float for f64.");
+        return 0;
+    }
+    if (PyFloat_Check(o)) {
+        dv = PyFloat_AsDouble(o);
+    } else if (PyLong_Check(o)) {
+        dv = PyLong_AsDouble(o);
+        if (dv == -1.0 && PyErr_Occurred()) {
+            PyErr_Clear();
+            set_arg_err("Finite value overflows f64 range.");
+            return 0;
+        }
+    } else {
+        set_arg_err("Expected float for f64.");
+        return 0;
+    }
+    *out = dv;
+    return 1;
+}
+
+static inline int parse_arg_str(PyObject *o, const char **ptr_out, uint32_t *len_out) {
+    if (!PyUnicode_Check(o)) {
+        set_arg_err("Expected str.");
+        return 0;
+    }
+    Py_ssize_t sz = 0;
+    const char *p = PyUnicode_AsUTF8AndSize(o, &sz);
+    if (!p) {
+        if (PyErr_ExceptionMatches(PyExc_UnicodeEncodeError)) {
+            PyErr_Clear();
+            set_arg_err("String contains invalid Unicode (e.g. lone surrogate).");
+        }
+        return 0;
+    }
+    if (sz < 0 || (uint64_t)sz > (uint64_t)(MAX_FRAME_BYTES - 4u)) {
+        return -1;
+    }
+    *ptr_out = p;
+    *len_out = (uint32_t)sz;
+    return 1;
+}
+
+static inline int parse_arg_bytes(PyObject *o, const char **ptr_out, uint32_t *len_out) {
+    char *p = NULL;
+    Py_ssize_t sz = 0;
+    if (PyBytes_Check(o)) {
+        if (PyBytes_AsStringAndSize(o, &p, &sz) < 0) return 0;
+    } else if (PyByteArray_Check(o)) {
+        p = PyByteArray_AsString(o);
+        sz = PyByteArray_Size(o);
+        if (!p && sz > 0) return 0;
+    } else {
+        set_arg_err("Expected bytes.");
+        return 0;
+    }
+    if (sz < 0 || (uint64_t)sz > (uint64_t)(MAX_FRAME_BYTES - 4u)) {
+        return -1;
+    }
+    *ptr_out = p;
+    *len_out = (uint32_t)sz;
+    return 1;
+}
+
+static inline PyObject *decode_ret_unit(uint32_t op_id, const uint8_t *data, uint32_t len) {
+    (void)data;
+    if (len != 0) return raise_bridge_error(op_id, ST_PROTOCOL_ERROR, NULL, 0, 0);
+    Py_RETURN_NONE;
+}
+
+static inline PyObject *decode_ret_bool(uint32_t op_id, const uint8_t *data, uint32_t len) {
+    if (len != 1 || data[0] > 1) return raise_bridge_error(op_id, ST_PROTOCOL_ERROR, NULL, 0, 0);
+    return PyBool_FromLong((long)data[0]);
+}
+
+static inline PyObject *decode_ret_i8(uint32_t op_id, const uint8_t *data, uint32_t len) {
+    if (len != 1) return raise_bridge_error(op_id, ST_PROTOCOL_ERROR, NULL, 0, 0);
+    int8_t v = 0; memcpy(&v, data, 1);
+    return PyLong_FromLongLong((long long)v);
+}
+
+static inline PyObject *decode_ret_u8(uint32_t op_id, const uint8_t *data, uint32_t len) {
+    if (len != 1) return raise_bridge_error(op_id, ST_PROTOCOL_ERROR, NULL, 0, 0);
+    return PyLong_FromUnsignedLongLong((unsigned long long)data[0]);
+}
+
+static inline PyObject *decode_ret_i16(uint32_t op_id, const uint8_t *data, uint32_t len) {
+    if (len != 2) return raise_bridge_error(op_id, ST_PROTOCOL_ERROR, NULL, 0, 0);
+    int16_t v = 0; memcpy(&v, data, 2);
+    return PyLong_FromLongLong((long long)v);
+}
+
+static inline PyObject *decode_ret_u16(uint32_t op_id, const uint8_t *data, uint32_t len) {
+    if (len != 2) return raise_bridge_error(op_id, ST_PROTOCOL_ERROR, NULL, 0, 0);
+    uint16_t v = 0; memcpy(&v, data, 2);
+    return PyLong_FromUnsignedLongLong((unsigned long long)v);
+}
+
+static inline PyObject *decode_ret_i32(uint32_t op_id, const uint8_t *data, uint32_t len) {
+    if (len != 4) return raise_bridge_error(op_id, ST_PROTOCOL_ERROR, NULL, 0, 0);
+    int32_t v = 0; memcpy(&v, data, 4);
+    return PyLong_FromLongLong((long long)v);
+}
+
+static inline PyObject *decode_ret_u32(uint32_t op_id, const uint8_t *data, uint32_t len) {
+    if (len != 4) return raise_bridge_error(op_id, ST_PROTOCOL_ERROR, NULL, 0, 0);
+    uint32_t v = 0; memcpy(&v, data, 4);
+    return PyLong_FromUnsignedLongLong((unsigned long long)v);
+}
+
+static inline PyObject *decode_ret_i64(uint32_t op_id, const uint8_t *data, uint32_t len) {
+    if (len != 8) return raise_bridge_error(op_id, ST_PROTOCOL_ERROR, NULL, 0, 0);
+    int64_t v = 0; memcpy(&v, data, 8);
+    return PyLong_FromLongLong((long long)v);
+}
+
+static inline PyObject *decode_ret_u64(uint32_t op_id, const uint8_t *data, uint32_t len) {
+    if (len != 8) return raise_bridge_error(op_id, ST_PROTOCOL_ERROR, NULL, 0, 0);
+    uint64_t v = 0; memcpy(&v, data, 8);
+    return PyLong_FromUnsignedLongLong((unsigned long long)v);
+}
+
+static inline PyObject *decode_ret_f32(uint32_t op_id, const uint8_t *data, uint32_t len) {
+    if (len != 4) return raise_bridge_error(op_id, ST_PROTOCOL_ERROR, NULL, 0, 0);
+    float v = 0.0f; memcpy(&v, data, 4);
+    return PyFloat_FromDouble((double)v);
+}
+
+static inline PyObject *decode_ret_f64(uint32_t op_id, const uint8_t *data, uint32_t len) {
+    if (len != 8) return raise_bridge_error(op_id, ST_PROTOCOL_ERROR, NULL, 0, 0);
+    double v = 0.0; memcpy(&v, data, 8);
+    return PyFloat_FromDouble(v);
+}
+
+static inline PyObject *decode_ret_str(uint32_t op_id, const uint8_t *data, uint32_t len) {
+    if (len < 4) return raise_bridge_error(op_id, ST_PROTOCOL_ERROR, NULL, 0, 0);
+    uint32_t n = 0; memcpy(&n, data, 4);
+    if (n != len - 4u) return raise_bridge_error(op_id, ST_PROTOCOL_ERROR, NULL, 0, 0);
+    PyObject *s = PyUnicode_DecodeUTF8((const char *)(data + 4), (Py_ssize_t)n, "strict");
+    if (!s) {
+        if (PyErr_ExceptionMatches(PyExc_UnicodeDecodeError)) {
+            PyErr_Clear();
+            return raise_bridge_error(op_id, ST_PROTOCOL_ERROR, NULL, 0, 0);
+        }
+        return NULL;
+    }
+    return s;
+}
+
+static inline PyObject *decode_ret_bytes(uint32_t op_id, const uint8_t *data, uint32_t len) {
+    if (len < 4) return raise_bridge_error(op_id, ST_PROTOCOL_ERROR, NULL, 0, 0);
+    uint32_t n = 0; memcpy(&n, data, 4);
+    if (n != len - 4u) return raise_bridge_error(op_id, ST_PROTOCOL_ERROR, NULL, 0, 0);
+    return PyBytes_FromStringAndSize((const char *)(data + 4), (Py_ssize_t)n);
+}
+
+"#
+
+priv const PY_ACCEL_ENTRYPOINTS_C: str = r#"static inline int parse_payload_bytes(PyObject *o, const uint8_t **ptr_out, uint32_t *len_out) {
+    char *raw = NULL;
+    Py_ssize_t sz = 0;
+    if (!PyBytes_Check(o)) {
+        PyErr_SetString(PyExc_TypeError, "Expected immutable bytes payload.");
+        return 0;
+    }
+    if (PyBytes_AsStringAndSize(o, &raw, &sz) < 0) return 0;
+    if (sz < 0 || (uint64_t)sz > MAX_FRAME_BYTES) return -1;
+    *ptr_out = sz > 0 ? (const uint8_t *)raw : NULL;
+    *len_out = (uint32_t)sz;
+    return 1;
+}
+
+static PyObject *py_accel_init(PyObject *self, PyObject *args) {
+    (void)self;
+    const char *lib_path = NULL;
+    PyObject *err_factory = NULL;
+    PyObject *arg_err_cls = NULL;
+    if (!PyArg_ParseTuple(args, "sOO", &lib_path, &err_factory, &arg_err_cls)) {
+        return NULL;
+    }
+    if (!PyCallable_Check(err_factory)) {
+        PyErr_SetString(PyExc_TypeError, "err_factory must be callable");
+        return NULL;
+    }
+    if (atomic_load_explicit(&g_initialized, memory_order_acquire) &&
+        !atomic_load_explicit(&g_forked, memory_order_acquire)) {
+        Py_RETURN_NONE;
+    }
+
+    pthread_mutex_lock(&g_init_lock);
+    if (atomic_load_explicit(&g_initialized, memory_order_acquire) &&
+        !atomic_load_explicit(&g_forked, memory_order_acquire)) {
+        pthread_mutex_unlock(&g_init_lock);
+        Py_RETURN_NONE;
+    }
+
+    void *handle = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
+    if (!handle) {
+        const char *msg = dlerror();
+        pthread_mutex_unlock(&g_init_lock);
+        PyErr_Format(PyExc_RuntimeError, "dlopen failed: %s", msg ? msg : "unknown");
+        return NULL;
+    }
+    bridge_invoke_fn fn = (bridge_invoke_fn)(uintptr_t)dlsym(handle, BRIDGE_INVOKE_SYMBOL);
+    if (!fn) {
+        dlclose(handle);
+        pthread_mutex_unlock(&g_init_lock);
+        PyErr_SetString(PyExc_RuntimeError, "Native library missing expected invoke symbol.");
+        return NULL;
+    }
+
+    bridge_request_v1 q;
+    memset(&q, 0, sizeof(q));
+    q.version = BRIDGE_EXPECTED_VERSION;
+    q.selector = SEL_IDENTITY;
+    q.target = BRIDGE_EXPECTED_TARGET;
+    q.api = BRIDGE_EXPECTED_API;
+    q.implementation = BRIDGE_EXPECTED_IMPL;
+    q.build = BRIDGE_EXPECTED_BUILD;
+    bridge_reply_v1 r;
+    memset(&r, 0, sizeof(r));
+    uint32_t st = fn(&q, &r);
+    if (st != ST_SUCCESS || r.version != BRIDGE_EXPECTED_VERSION ||
+        !r.target || strcmp(r.target, BRIDGE_EXPECTED_TARGET) != 0 ||
+        !r.api || strcmp(r.api, BRIDGE_EXPECTED_API) != 0 ||
+        !r.implementation || strcmp(r.implementation, BRIDGE_EXPECTED_IMPL) != 0 ||
+        !r.build || strcmp(r.build, BRIDGE_EXPECTED_BUILD) != 0) {
+        dlclose(handle);
+        pthread_mutex_unlock(&g_init_lock);
+        PyErr_SetString(PyExc_RuntimeError, "Native library identity mismatch.");
+        return NULL;
+    }
+
+    g_dl_handle = handle;
+    g_invoke = fn;
+    g_target = r.target;
+    g_api = r.api;
+    g_impl = r.implementation;
+    g_build = r.build;
+    if (r.owner != 0) {
+        atomic_store_explicit(&g_owner, r.owner, memory_order_release);
+    }
+
+    Py_INCREF(err_factory);
+    PyObject *old_err_factory = g_err_factory;
+    g_err_factory = err_factory;
+
+    Py_INCREF(arg_err_cls);
+    PyObject *old_arg_err_cls = g_arg_err_cls;
+    g_arg_err_cls = arg_err_cls;
+
+    if (!g_atfork_registered) {
+        g_atfork_registered = 1;
+        pthread_atfork(NULL, NULL, accel_atfork_child);
+    }
+    atomic_store_explicit(&g_forked, 0, memory_order_release);
+    atomic_store_explicit(&g_initialized, 1, memory_order_release);
+    pthread_mutex_unlock(&g_init_lock);
+
+    Py_XDECREF(old_err_factory);
+    Py_XDECREF(old_arg_err_cls);
+    Py_RETURN_NONE;
+}
+
+static PyObject *py_accel_on_fork(PyObject *self, PyObject *Py_UNUSED(ignored)) {
+    (void)self;
+    atomic_store_explicit(&g_forked, 1, memory_order_release);
+    Py_RETURN_NONE;
+}
+
+static PyObject *py_accel_owner(PyObject *self, PyObject *Py_UNUSED(ignored)) {
+    (void)self;
+    uint64_t ow = atomic_load_explicit(&g_owner, memory_order_acquire);
+    return PyLong_FromUnsignedLongLong((unsigned long long)ow);
+}
+
+static PyObject *py_accel_call_inline(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (!atomic_load_explicit(&g_initialized, memory_order_acquire) ||
+        atomic_load_explicit(&g_forked, memory_order_acquire)) {
+        return raise_bridge_error(0u, ST_CRASHED, NULL, 0, 0);
+    }
+    if (nargs != 3) {
+        PyErr_Format(PyExc_TypeError, "call_inline expects 3 arguments, got %zd", nargs);
+        return NULL;
+    }
+    uint64_t sel_u = 0, op_u = 0;
+    if (!parse_arg_unsigned(args[0], UINT32_MAX, "u32", &sel_u)) return NULL;
+    if (!parse_arg_unsigned(args[1], UINT32_MAX, "u32", &op_u)) return NULL;
+    const uint8_t *call_in = NULL;
+    uint32_t in_len = 0;
+    int pr = parse_payload_bytes(args[2], &call_in, &in_len);
+    if (pr < 0) return raise_bridge_error((uint32_t)op_u, ST_TOO_LARGE, NULL, 0, 0);
+    if (pr == 0) return NULL;
+
+    uint8_t out_buf[INLINE_OUT_CAP];
+    const uint8_t *out_data = NULL;
+    uint32_t out_len = 0;
+    uint8_t *heap_out = NULL;
+    uint32_t trap_code = 0;
+    uint32_t st = 0;
+    Py_BEGIN_ALLOW_THREADS
+    st = exec_invoke_nogil((uint32_t)sel_u, (uint32_t)op_u, call_in, in_len,
+                           out_buf, INLINE_OUT_CAP, &out_data, &out_len, &heap_out, &trap_code);
+    Py_END_ALLOW_THREADS
+
+    PyObject *py_st = PyLong_FromUnsignedLong((unsigned long)st);
+    PyObject *py_data = NULL;
+    if (out_data != NULL) {
+        py_data = PyBytes_FromStringAndSize((const char *)out_data, (Py_ssize_t)out_len);
+    } else {
+        Py_INCREF(Py_None);
+        py_data = Py_None;
+    }
+    free(heap_out);
+    PyObject *py_trap = PyLong_FromUnsignedLong((unsigned long)trap_code);
+    if (!py_st || !py_data || !py_trap) {
+        Py_XDECREF(py_st);
+        Py_XDECREF(py_data);
+        Py_XDECREF(py_trap);
+        return NULL;
+    }
+    PyObject *tup = PyTuple_Pack(3, py_st, py_data, py_trap);
+    Py_DECREF(py_st);
+    Py_DECREF(py_data);
+    Py_DECREF(py_trap);
+    return tup;
+}
+
+"#
+
+// ---------------------------------------------------------------------------
+// Python header discovery & Clang `abi3` shared extension compiler
+// ---------------------------------------------------------------------------
+
+priv fn py_has_python_header(dir: str) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() { return false }
+    let header = std.path.join(dir, "Python.h")
+    (try std.sys.Fs.exists(header)) is .Ok(true)
+}
+
+/// Discover a directory containing CPython `Python.h` via `PYTHON_INCLUDE_DIR`,
+/// `python3 -c "import sysconfig; ..."`, or `python3-config --includes`.
+pub fn py_find_python_include(cwd: str) -> Option<str>
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if std.sys.Env.var_non_empty("PYTHON_INCLUDE_DIR") is .Some(env_dir)
+            && py_has_python_header(env_dir) {
+        return .Some(env_dir)
+    }
+    if bridge_build.tool_available("python3") {
+        let res = try bridge_build.run_tool(
+            "python3",
+            ["-c", "import sysconfig; print(sysconfig.get_path('include') or '')"],
+            cwd,
+            [],
+        )
+        if res is .Ok(out) && out.status is .Code { code } && code == 0 {
+            let inc = std.text.from_utf8_lossy(out.stdout).trim()
+            if py_has_python_header(inc) { return .Some(inc) }
+        }
+    }
+    if bridge_build.tool_available("python3-config") {
+        let res = try bridge_build.run_tool("python3-config", ["--includes"], cwd, [])
+        if res is .Ok(out) && out.status is .Code { code } && code == 0 {
+            let text = std.text.from_utf8_lossy(out.stdout).trim()
+            for tok in text.split(" ") {
+                let flag = tok.trim()
+                if (try flag.strip_prefix("-I")) is .Ok(dir) && py_has_python_header(dir) {
+                    return .Some(dir.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Compile `_bridge_accel.c` into `<module>/_bridge_accel.abi3.so` using Clang.
+pub fn py_compile_accel(
+    d: bridge_core.Description,
+    abi: bridge_core.Interface,
+    target: bridge_build.Target,
+    work_dir: str,
+    py_inc: str,
+    verbose: bool,
+) -> Vec<u8>
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(work_dir)
+    let dir = std.path.join(work_dir, "py-accel-$pid-$nonce")
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => fail langs_error(LangIssue {
+            code: "pack_io",
+            location: dir.clone(),
+            message: "Could not create Python accelerator build directory.",
+            fix: "Check disk space and permissions.",
+        })
+    }
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+    let c_src = py_render_accel_c(d, abi)
+    let c_path = std.path.join(dir, "_bridge_accel.c")
+    std.sys.write_text(c_path, c_src) catch {
+        std.sys.IoError { .. } => fail langs_error(LangIssue {
+            code: "pack_io",
+            location: c_path.clone(),
+            message: "Could not write _bridge_accel.c source file.",
+            fix: "Check disk space and permissions.",
+        })
+    }
+
+    let out_path = std.path.join(dir, "_bridge_accel.abi3.so")
+    let args: Vec<str> = [
+        "-std=c11",
+        "-O2",
+        "-fPIC",
+        "-I$py_inc",
+    ]
+    if target.os == "darwin" {
+        args.push("-bundle")
+        args.push("-undefined")
+        args.push("dynamic_lookup")
+        args.push("-mmacosx-version-min=15.0")
+    } else {
+        args.push("-shared")
+    }
+    args.push(c_path)
+    if target.os != "darwin" {
+        args.push("-ldl")
+    }
+    args.push("-o")
+    args.push(out_path.clone())
+
+    run_clang_compile(args, dir, verbose, LangIssue {
+        code: "accel_compile_failed",
+        location: "_bridge_accel.c",
+        message: "Clang failed while compiling the Python abi3 accelerator.",
+        fix: "Verify Clang and Python development headers (Python.h), or use ctypes fallback.",
+    })?
+
+    std.sys.Fs.read(out_path) catch {
+        std.sys.IoError { .. } => fail langs_error(LangIssue {
+            code: "pack_io",
+            location: out_path.clone(),
+            message: "Could not read compiled _bridge_accel.abi3.so.",
+            fix: "Check permissions and retry.",
+        })
+    }
+}
+
+/// Attempt to compile `_bridge_accel.abi3.so`; gracefully returns `.None` if
+/// `clang` or CPython headers are unavailable so Python falls back to `ctypes`.
+pub fn py_try_compile_accel(
+    d: bridge_core.Description,
+    abi: bridge_core.Interface,
+    target: bridge_build.Target,
+    work_dir: str,
+    verbose: bool,
+) -> Option<Vec<u8>>
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if !bridge_build.tool_available("clang") { return .None }
+    let .Some(py_inc) = py_find_python_include(work_dir) else { return .None }
+    match (try py_compile_accel(d, abi, target, work_dir, py_inc, verbose)) {
+        .Ok(bytes) => .Some(bytes)
+        .Err(_) => .None
+    }
+}

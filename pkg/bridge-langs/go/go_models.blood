@@ -1,0 +1,1139 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Go type definitions, validator/v10 struct tags, zero-dep Validate() methods,
+// Unwrap() error chains & per-type binary wire codecs
+// ---------------------------------------------------------------------------
+
+/// Escape doc text into safe Go `//` line comments.
+pub fn escape_godoc(raw: str) -> str {
+    raw.replace("\r", "")
+}
+
+pub fn go_push_doc(mut out: str, indent: str, doc: str, extra_lines: Vec<str>) {
+    let clean = escape_godoc(doc.trim())
+    if clean.is_empty() && extra_lines.is_empty() { return }
+    if !clean.is_empty() {
+        for line in clean.lines() {
+            if line.is_empty() {
+                out.push("${indent}//\n")
+            } else {
+                out.push("${indent}// $line\n")
+            }
+        }
+    }
+    for line in extra_lines {
+        out.push("${indent}// ${escape_godoc(line)}\n")
+    }
+}
+
+pub fn go_is_ambig_option_inner(d: bridge_core.Description, ty: str) -> bool {
+    if ty == "()" { return true }
+    let .Some(v) = bridge_core.find_value(d, ty) else { return false }
+    v.kind is .Option || v.kind is .Patch
+}
+
+pub fn go_nested_option_patch(d: bridge_core.Description, f: bridge_core.Field) -> Option<str> {
+    nested_option_patch(d, f)
+}
+
+/// Map a Blood type key to its Go type spelling inside `current_dir`.
+pub fn go_type(d: bridge_core.Description, plan: GoNaming, settings: GoSettings,
+        current_dir: str, ty: str) -> str {
+    match ty {
+        "()" => "struct{}"
+        "bool" => "bool"
+        "i8" => "int8"
+        "u8" => "uint8"
+        "i16" => "int16"
+        "u16" => "uint16"
+        "i32" => "int32"
+        "u32" => "uint32"
+        "i64" => "int64"
+        "u64" => "uint64"
+        "f32" => "float32"
+        "f64" => "float64"
+        "str" => "string"
+        _ => go_value_type(d, plan, settings, current_dir, ty)
+    }
+}
+
+priv fn go_value_type(d: bridge_core.Description, plan: GoNaming, settings: GoSettings,
+        current_dir: str, ty: str) -> str {
+    let .Some(v) = bridge_core.find_value(d, ty) else { return "any" }
+    match v.kind {
+        .Bytes => "[]byte"
+        .ArrowBatch => "*bridgeabi.ArrowBatch"
+        .Timestamp => if settings.types == "exact" { "int64" } else { "time.Time" }
+        .Duration => if settings.types == "exact" { "int64" } else { "time.Duration" }
+        .List => "[]${go_type(d, plan, settings, current_dir, v.args[0])}"
+        .Map => "map[string]${go_type(d, plan, settings, current_dir, v.args[1])}"
+        .Option => {
+            let inner = v.args[0]
+            let inner_go = go_type(d, plan, settings, current_dir, inner)
+            if go_is_ambig_option_inner(d, inner) { "bridgeabi.Option[$inner_go]" } else { "*$inner_go" }
+        }
+        .Patch => "bridgeabi.Change[${go_type(d, plan, settings, current_dir, v.args[0])}]"
+        .Result => "bridgeabi.Result[${go_type(d, plan, settings, current_dir, v.args[0])}, ${go_type(d, plan, settings, current_dir, v.args[1])}]"
+        .Record | .Enum => go_qualified_type(plan, current_dir, v.origin)
+    }
+}
+
+/// Go struct field type, accounting for `Change[T]` on defaulted `Option<Option<T>>`
+/// and pointer presence for defaulted scalars/records.
+pub fn go_field_type(d: bridge_core.Description, plan: GoNaming, settings: GoSettings,
+        current_dir: str, f: bridge_core.Field) -> str {
+    if go_nested_option_patch(d, f) is .Some(inner_ty) {
+        return "bridgeabi.Change[${go_type(d, plan, settings, current_dir, inner_ty)}]"
+    }
+    let base = go_type(d, plan, settings, current_dir, f.ty)
+    if !(f.fallback is .Required) {
+        if bridge_core.find_value(d, f.ty) is .Some(v) {
+            match v.kind {
+                .Option | .Patch | .List | .Map | .Bytes | .ArrowBatch => return base
+                _ => {}
+            }
+        }
+        if !base.starts_with("*") { return "*$base" }
+    }
+    base
+}
+
+pub fn go_field_uses_ptr_presence(d: bridge_core.Description, f: bridge_core.Field) -> bool {
+    if f.fallback is .Required { return false }
+    if go_nested_option_patch(d, f).is_some() { return false }
+    if bridge_core.find_value(d, f.ty) is .Some(v) {
+        match v.kind {
+            .Option | .Patch | .List | .Map | .Bytes | .ArrowBatch => return false
+            _ => {}
+        }
+    }
+    true
+}
+
+pub fn go_is_nil_omitted_default(d: bridge_core.Description, f: bridge_core.Field) -> bool {
+    if f.fallback is .Required { return false }
+    if go_nested_option_patch(d, f).is_some() { return false }
+    if bridge_core.find_value(d, f.ty) is .Some(v) {
+        match v.kind {
+            .List | .Map | .Bytes | .ArrowBatch => return true
+            .Option => return !v.args.is_empty() && !go_is_ambig_option_inner(d, v.args[0])
+            _ => return false
+        }
+    }
+    false
+}
+
+pub fn go_codec_ident(origin: str) -> str {
+    let out = ""
+    for ch in origin.chars() {
+        if is_ascii_alnum(ch) {
+            std.text.push_char(mut out, ch)
+        } else {
+            out.push("_")
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Struct tags (`json` + `go-playground/validator/v10` `validate` tags) &
+// zero-dependency `func (m *T) Validate() error`
+// ---------------------------------------------------------------------------
+
+priv fn go_unwrap_constraint_leaf(d: bridge_core.Description, f: bridge_core.Field) -> str {
+    if go_nested_option_patch(d, f) is .Some(inner) { return inner }
+    let .Some(v) = bridge_core.find_value(d, f.ty) else { return f.ty.clone() }
+    if (v.kind is .Option || v.kind is .Patch) && !v.args.is_empty() {
+        return v.args[0].clone()
+    }
+    f.ty.clone()
+}
+
+priv fn go_is_float_ty(ty: str) -> bool {
+    ty == "f32" || ty == "f64"
+}
+
+priv fn go_escape_tag_value(raw: str) -> str {
+    let s = raw.replace("\\", "\\\\")
+    s = s.replace("\"", "\\\"")
+    s = s.replace("`", "")
+    s = s.replace(",", "0x2C")
+    s
+}
+
+priv fn go_validator_directives_for_rule(d: bridge_core.Description, leaf_ty: str,
+        rule: bridge_core.Validation, mut parts: Vec<str>) {
+    if rule.deferred { return }
+    let arg0 = rule.arguments.get_cloned(0) ?? ""
+    if go_is_float_ty(leaf_ty) {
+        match rule.rule {
+            "min" => if !arg0.is_empty() { parts.push("gte=$arg0") }
+            "max" => if !arg0.is_empty() { parts.push("lte=$arg0") }
+            "gt" => if !arg0.is_empty() { parts.push("gt=$arg0") }
+            "lt" => if !arg0.is_empty() { parts.push("lt=$arg0") }
+            "range" => {
+                if !arg0.is_empty() { parts.push("gte=$arg0") }
+                if rule.arguments.get_view(1) is .Some(arg1) { parts.push("lte=$arg1") }
+            }
+            _ => {}
+        }
+        return
+    }
+    if leaf_ty == "str" {
+        match rule.rule {
+            "min_len" => if !arg0.is_empty() { parts.push("min=$arg0") }
+            "max_len" => if !arg0.is_empty() { parts.push("max=$arg0") }
+            "starts_with" => if !arg0.is_empty() { parts.push("startswith=${go_escape_tag_value(arg0)}") }
+            "ends_with" => if !arg0.is_empty() { parts.push("endswith=${go_escape_tag_value(arg0)}") }
+            "format" => match arg0 {
+                "email" => parts.push("email")
+                "uuid" => parts.push("uuid")
+                "url" | "uri" => parts.push("url")
+                "date-time" | "datetime" => parts.push("datetime=2006-01-02T15:04:05Z07:00")
+                "date" => parts.push("datetime=2006-01-02")
+                _ => {}
+            }
+            _ => {}
+        }
+        return
+    }
+    if bridge_core.find_value(d, leaf_ty) is .Some(lv) && lv.kind is .List {
+        match rule.rule {
+            "min_items" => if !arg0.is_empty() { parts.push("min=$arg0") }
+            "max_items" => if !arg0.is_empty() { parts.push("max=$arg0") }
+            "unique_items" => parts.push("unique")
+            _ => {}
+        }
+    }
+}
+
+priv fn go_validate_tag_body(d: bridge_core.Description, owner_origin: str, f: bridge_core.Field) -> str {
+    let leaf_ty = go_unwrap_constraint_leaf(d, f)
+    let vals = validations_for(d, owner_origin, f.name)
+    let parts: Vec<str> = []
+
+    if bridge_core.effective_int_bounds_all(leaf_ty, vals) is .Some(bounds) {
+        parts.push("min=${bounds.min}")
+        parts.push("max=${bounds.max}")
+    }
+    for rule in vals {
+        go_validator_directives_for_rule(d, leaf_ty, rule, mut parts)
+    }
+    if parts.is_empty() { return "" }
+
+    let is_optional = !(f.fallback is .Required)
+        || (bridge_core.find_value(d, f.ty) is .Some(v) && (v.kind is .Option || v.kind is .Patch))
+    if is_optional {
+        let with_omit: Vec<str> = ["omitempty"]
+        for p in parts { with_omit.push(p.clone()) }
+        return std.text.join(with_omit, ",")
+    }
+    std.text.join(parts, ",")
+}
+
+priv fn go_struct_tag(d: bridge_core.Description, settings: GoSettings,
+        owner_origin: str, f: bridge_core.Field, is_failure: bool) -> str {
+    let json_part = if go_nested_option_patch(d, f).is_some()
+        || (bridge_core.find_value(d, f.ty) is .Some(v) && v.kind is .Patch) {
+        "json:\"${f.name},omitzero\""
+    } else if !(f.fallback is .Required)
+        || (bridge_core.find_value(d, f.ty) is .Some(v) && v.kind is .Option) {
+        "json:\"${f.name},omitempty\""
+    } else {
+        "json:\"${f.name}\""
+    }
+    if settings.models != "validate" || is_failure {
+        return "`$json_part`"
+    }
+    let val_body = go_validate_tag_body(d, owner_origin, f)
+    if val_body.is_empty() {
+        "`$json_part`"
+    } else {
+        "`$json_part validate:\"$val_body\"`"
+    }
+}
+
+/// Flags describing stdlib imports required by generated `Validate()` methods in a package.
+@derive(Copy)
+pub struct GoValidateImports {
+    pub need_strings: bool = false
+    pub need_utf8: bool = false
+    pub need_time: bool = false
+}
+
+priv struct GoValSite {
+    expr: str
+    field_path: str
+    indent: str
+}
+
+priv fn go_is_comparable_go_ty(d: bridge_core.Description, ty: str) -> bool {
+    match ty {
+        "bool" | "str" | "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" | "f32" | "f64" => true
+        _ => bridge_core.find_value(d, ty) is .Some(v) && bridge_core.is_plain_enum(v)
+    }
+}
+
+priv fn go_scan_validate_imports_for_field(d: bridge_core.Description, owner_origin: str,
+        f: bridge_core.Field, mut imps: GoValidateImports) {
+    let leaf_ty = go_unwrap_constraint_leaf(d, f)
+    if leaf_ty != "str" { return }
+    for rule in validations_for(d, owner_origin, f.name) {
+        if rule.deferred || rule.arguments.is_empty() { continue }
+        match rule.rule {
+            "min_len" | "max_len" => imps.need_utf8 = true
+            "starts_with" | "ends_with" => imps.need_strings = true
+            "format" => match rule.arguments[0] {
+                "email" | "url" | "uri" => imps.need_strings = true
+                "date" | "date-time" | "datetime" => imps.need_time = true
+                _ => {}
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn go_validate_needed_imports(d: bridge_core.Description, plan: GoNaming,
+        settings: GoSettings, vals: Vec<bridge_core.Value>) -> GoValidateImports {
+    let imps = GoValidateImports {}
+    if settings.models != "validate" { return imps }
+    for v in vals {
+        if !(v.kind is .Record) || plan.failure_types.contains(v.origin) { continue }
+        for f in v.fields {
+            go_scan_validate_imports_for_field(d, v.origin, f, mut imps)
+        }
+    }
+    imps
+}
+
+priv fn go_emit_int_checks(mut out: str, leaf_ty: str, site: GoValSite, vals: Vec<bridge_core.Validation>) {
+    let .Some(base) = bridge_core.primitive_int_bounds(leaf_ty) else { return }
+    let .Some(eff) = bridge_core.effective_int_bounds_all(leaf_ty, vals) else { return }
+    let ind = site.indent
+    let ex = site.expr
+    let fp = site.field_path
+    if eff.min != base.min {
+        out.push("${ind}if $ex < ${eff.min} {\n")
+        out.push("${ind}\tissues = append(issues, bridgeabi.ValidationIssue{Path: \"$fp\", Code: \"min\", Message: \"below minimum ${eff.min}\"})\n")
+        out.push("${ind}}\n")
+    }
+    if eff.max != base.max {
+        out.push("${ind}if $ex > ${eff.max} {\n")
+        out.push("${ind}\tissues = append(issues, bridgeabi.ValidationIssue{Path: \"$fp\", Code: \"max\", Message: \"above maximum ${eff.max}\"})\n")
+        out.push("${ind}}\n")
+    }
+    for rule in vals {
+        if !rule.deferred && rule.rule == "multiple_of" && !rule.arguments.is_empty() {
+            let m = rule.arguments[0]
+            out.push("${ind}if $ex%$m != 0 {\n")
+            out.push("${ind}\tissues = append(issues, bridgeabi.ValidationIssue{Path: \"$fp\", Code: \"multiple_of\", Message: \"must be a multiple of $m\"})\n")
+            out.push("${ind}}\n")
+        }
+    }
+}
+
+priv fn go_emit_float_checks(mut out: str, site: GoValSite, vals: Vec<bridge_core.Validation>) {
+    let ind = site.indent
+    let ex = site.expr
+    let fp = site.field_path
+    for rule in vals {
+        if rule.deferred || rule.arguments.is_empty() { continue }
+        let arg = rule.arguments[0]
+        match rule.rule {
+            "min" => {
+                out.push("${ind}if $ex < $arg {\n")
+                out.push("${ind}\tissues = append(issues, bridgeabi.ValidationIssue{Path: \"$fp\", Code: \"min\", Message: \"below minimum $arg\"})\n")
+                out.push("${ind}}\n")
+            }
+            "max" => {
+                out.push("${ind}if $ex > $arg {\n")
+                out.push("${ind}\tissues = append(issues, bridgeabi.ValidationIssue{Path: \"$fp\", Code: \"max\", Message: \"above maximum $arg\"})\n")
+                out.push("${ind}}\n")
+            }
+            "gt" => {
+                out.push("${ind}if $ex <= $arg {\n")
+                out.push("${ind}\tissues = append(issues, bridgeabi.ValidationIssue{Path: \"$fp\", Code: \"gt\", Message: \"must be greater than $arg\"})\n")
+                out.push("${ind}}\n")
+            }
+            "lt" => {
+                out.push("${ind}if $ex >= $arg {\n")
+                out.push("${ind}\tissues = append(issues, bridgeabi.ValidationIssue{Path: \"$fp\", Code: \"lt\", Message: \"must be less than $arg\"})\n")
+                out.push("${ind}}\n")
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn go_emit_str_format_check(mut out: str, fmt_name: str, site: GoValSite) {
+    let ind = site.indent
+    let ex = site.expr
+    let fp = site.field_path
+    match fmt_name {
+        "email" => {
+            out.push("${ind}if _at := strings.IndexByte($ex, '@'); _at <= 0 || strings.IndexByte($ex[_at+1:], '.') <= 0 || strings.ContainsAny($ex, \" \\t\\r\\n\") {\n")
+            out.push("${ind}\tissues = append(issues, bridgeabi.ValidationIssue{Path: \"$fp\", Code: \"format\", Message: \"invalid email format\"})\n")
+            out.push("${ind}}\n")
+        }
+        "url" | "uri" => {
+            out.push("${ind}if !strings.Contains($ex, \"://\") || strings.ContainsAny($ex, \" \\t\\r\\n\") {\n")
+            out.push("${ind}\tissues = append(issues, bridgeabi.ValidationIssue{Path: \"$fp\", Code: \"format\", Message: \"invalid url format\"})\n")
+            out.push("${ind}}\n")
+        }
+        "uuid" => {
+            out.push("${ind}if len($ex) != 36 || ($ex)[8] != '-' || ($ex)[13] != '-' || ($ex)[18] != '-' || ($ex)[23] != '-' {\n")
+            out.push("${ind}\tissues = append(issues, bridgeabi.ValidationIssue{Path: \"$fp\", Code: \"format\", Message: \"invalid uuid format\"})\n")
+            out.push("${ind}}\n")
+        }
+        "date" => {
+            out.push("${ind}if _, _err := time.Parse(\"2006-01-02\", $ex); _err != nil {\n")
+            out.push("${ind}\tissues = append(issues, bridgeabi.ValidationIssue{Path: \"$fp\", Code: \"format\", Message: \"invalid date format\"})\n")
+            out.push("${ind}}\n")
+        }
+        "date-time" | "datetime" => {
+            out.push("${ind}if _, _err := time.Parse(time.RFC3339, $ex); _err != nil {\n")
+            out.push("${ind}\tissues = append(issues, bridgeabi.ValidationIssue{Path: \"$fp\", Code: \"format\", Message: \"invalid datetime format\"})\n")
+            out.push("${ind}}\n")
+        }
+        _ => {}
+    }
+}
+
+priv fn go_emit_str_checks(mut out: str, site: GoValSite, vals: Vec<bridge_core.Validation>) {
+    let ind = site.indent
+    let ex = site.expr
+    let fp = site.field_path
+    for rule in vals {
+        if rule.deferred || rule.arguments.is_empty() { continue }
+        let arg = rule.arguments[0]
+        match rule.rule {
+            "min_len" => {
+                out.push("${ind}if utf8.RuneCountInString($ex) < $arg {\n")
+                out.push("${ind}\tissues = append(issues, bridgeabi.ValidationIssue{Path: \"$fp\", Code: \"min_len\", Message: \"length below $arg\"})\n")
+                out.push("${ind}}\n")
+            }
+            "max_len" => {
+                out.push("${ind}if utf8.RuneCountInString($ex) > $arg {\n")
+                out.push("${ind}\tissues = append(issues, bridgeabi.ValidationIssue{Path: \"$fp\", Code: \"max_len\", Message: \"length above $arg\"})\n")
+                out.push("${ind}}\n")
+            }
+            "starts_with" => {
+                let lit = std.json.encode(arg)
+                out.push("${ind}if !strings.HasPrefix($ex, $lit) {\n")
+                out.push("${ind}\tissues = append(issues, bridgeabi.ValidationIssue{Path: \"$fp\", Code: \"starts_with\", Message: \"missing required prefix\"})\n")
+                out.push("${ind}}\n")
+            }
+            "ends_with" => {
+                let lit = std.json.encode(arg)
+                out.push("${ind}if !strings.HasSuffix($ex, $lit) {\n")
+                out.push("${ind}\tissues = append(issues, bridgeabi.ValidationIssue{Path: \"$fp\", Code: \"ends_with\", Message: \"missing required suffix\"})\n")
+                out.push("${ind}}\n")
+            }
+            "format" => go_emit_str_format_check(mut out, arg, site)
+            _ => {}
+        }
+    }
+}
+
+priv fn go_emit_list_checks(mut out: str, d: bridge_core.Description, plan: GoNaming,
+        settings: GoSettings, current_dir: str, elem_ty: str, site: GoValSite,
+        vals: Vec<bridge_core.Validation>) {
+    let ind = site.indent
+    let ex = site.expr
+    let fp = site.field_path
+    for rule in vals {
+        if rule.deferred { continue }
+        match rule.rule {
+            "min_items" => if rule.arguments.get_view(0) is .Some(lim) {
+                out.push("${ind}if len($ex) < $lim {\n")
+                out.push("${ind}\tissues = append(issues, bridgeabi.ValidationIssue{Path: \"$fp\", Code: \"min_items\", Message: \"fewer than $lim items\"})\n")
+                out.push("${ind}}\n")
+            }
+            "max_items" => if rule.arguments.get_view(0) is .Some(lim) {
+                out.push("${ind}if len($ex) > $lim {\n")
+                out.push("${ind}\tissues = append(issues, bridgeabi.ValidationIssue{Path: \"$fp\", Code: \"max_items\", Message: \"more than $lim items\"})\n")
+                out.push("${ind}}\n")
+            }
+            "unique_items" => if go_is_comparable_go_ty(d, elem_ty) {
+                let elem_go = go_type(d, plan, settings, current_dir, elem_ty)
+                out.push("${ind}{\n")
+                out.push("${ind}\t_seen := make(map[$elem_go]struct{}, len($ex))\n")
+                out.push("${ind}\tfor _, _it := range $ex {\n")
+                out.push("${ind}\t\tif _, _dup := _seen[_it]; _dup {\n")
+                out.push("${ind}\t\t\tissues = append(issues, bridgeabi.ValidationIssue{Path: \"$fp\", Code: \"unique_items\", Message: \"items must be unique\"})\n")
+                out.push("${ind}\t\t\tbreak\n")
+                out.push("${ind}\t\t}\n")
+                out.push("${ind}\t\t_seen[_it] = struct{}{}\n")
+                out.push("${ind}\t}\n")
+                out.push("${ind}}\n")
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn go_emit_field_validate_body(mut out: str, d: bridge_core.Description, plan: GoNaming,
+        settings: GoSettings, current_dir: str, leaf_ty: str, site: GoValSite,
+        vals: Vec<bridge_core.Validation>) {
+    if bridge_core.primitive_int_bounds(leaf_ty).is_some() {
+        go_emit_int_checks(mut out, leaf_ty, site, vals)
+    } else if go_is_float_ty(leaf_ty) {
+        go_emit_float_checks(mut out, site, vals)
+    } else if leaf_ty == "str" {
+        go_emit_str_checks(mut out, site, vals)
+    } else if bridge_core.find_value(d, leaf_ty) is .Some(lv) && lv.kind is .List && !lv.args.is_empty() {
+        go_emit_list_checks(mut out, d, plan, settings, current_dir, lv.args[0], site, vals)
+    }
+}
+
+priv fn go_emit_validate_method(mut out: str, d: bridge_core.Description, plan: GoNaming,
+        settings: GoSettings, current_dir: str, v: bridge_core.Value, type_name: str) {
+    out.push("// Validate checks local primitive bounds and Shape rules with zero external dependencies.\n")
+    out.push("// Blood remains authoritative on invocation.\n")
+    out.push("func (m *$type_name) Validate() error {\n")
+    out.push("\tif m == nil { return nil }\n")
+    out.push("\tvar issues []bridgeabi.ValidationIssue\n")
+    for f in v.fields {
+        let vals = validations_for(d, v.origin, f.name)
+        let leaf_ty = go_unwrap_constraint_leaf(d, f)
+        let fname = go_host_name(plan, "${v.origin}.${f.name}")
+        let fpath = "/${f.name}"
+        let body = ""
+        let is_patch = go_nested_option_patch(d, f).is_some()
+            || (bridge_core.find_value(d, f.ty) is .Some(fv) && fv.kind is .Patch)
+        let is_ptr = go_field_uses_ptr_presence(d, f)
+            || (bridge_core.find_value(d, f.ty) is .Some(fv) && fv.kind is .Option
+                && !fv.args.is_empty() && !go_is_ambig_option_inner(d, fv.args[0]))
+        if is_patch {
+            go_emit_field_validate_body(mut body, d, plan, settings, current_dir, leaf_ty,
+                GoValSite { expr: "_val", field_path: fpath, indent: "\t\t" }, vals)
+            if !body.is_empty() {
+                out.push("\tif _val, _ok := m.$fname.Value(); _ok {\n")
+                out.push(body)
+                out.push("\t}\n")
+            }
+        } else if is_ptr {
+            go_emit_field_validate_body(mut body, d, plan, settings, current_dir, leaf_ty,
+                GoValSite { expr: "*m.$fname", field_path: fpath, indent: "\t\t" }, vals)
+            if !body.is_empty() {
+                out.push("\tif m.$fname != nil {\n")
+                out.push(body)
+                out.push("\t}\n")
+            }
+        } else {
+            go_emit_field_validate_body(mut body, d, plan, settings, current_dir, leaf_ty,
+                GoValSite { expr: "m.$fname", field_path: fpath, indent: "\t" }, vals)
+            out.push(body)
+        }
+    }
+    out.push("\tif len(issues) > 0 {\n")
+    out.push("\t\treturn &bridgeabi.ValidationError{Issues: issues}\n")
+    out.push("\t}\n")
+    out.push("\treturn nil\n")
+    out.push("}\n\n")
+}
+
+// ---------------------------------------------------------------------------
+// Error Unwrap() & package type declarations
+// ---------------------------------------------------------------------------
+
+priv fn go_emit_unwrap_method(mut out: str, d: bridge_core.Description, plan: GoNaming,
+        recv_type: str, owner_origin: str, fields: Vec<bridge_core.Field>) {
+    let causes: Vec<bridge_core.Field> = []
+    for f in fields {
+        if plan.failure_types.contains(f.ty) {
+            causes.push(f.clone())
+        } else if bridge_core.find_value(d, f.ty) is .Some(ov)
+            && ov.kind is .Option && !ov.args.is_empty() && plan.failure_types.contains(ov.args[0]) {
+            causes.push(f.clone())
+        }
+    }
+    if causes.is_empty() { return }
+    if causes.len() == 1 {
+        let cf = causes[0]
+        let fname = go_host_name(plan, "$owner_origin.${cf.name}")
+        out.push("func (e *$recv_type) Unwrap() error {\n")
+        if plan.failure_types.contains(cf.ty) {
+            if bridge_core.find_value(d, cf.ty) is .Some(fv) && fv.kind is .Record {
+                out.push("\treturn &e.$fname\n")
+            } else {
+                out.push("\treturn e.$fname\n")
+            }
+        } else {
+            out.push("\tif e.$fname == nil { return nil }\n")
+            if bridge_core.find_value(d, cf.ty) is .Some(ov) && !ov.args.is_empty()
+                && bridge_core.find_value(d, ov.args[0]) is .Some(fv) && fv.kind is .Record {
+                out.push("\treturn e.$fname\n")
+            } else {
+                out.push("\treturn *e.$fname\n")
+            }
+        }
+        out.push("}\n\n")
+        return
+    }
+    out.push("func (e *$recv_type) Unwrap() []error {\n")
+    out.push("\tvar causes []error\n")
+    for cf in causes {
+        let fname = go_host_name(plan, "$owner_origin.${cf.name}")
+        if plan.failure_types.contains(cf.ty) {
+            if bridge_core.find_value(d, cf.ty) is .Some(fv) && fv.kind is .Record {
+                out.push("\tcauses = append(causes, &e.$fname)\n")
+            } else {
+                out.push("\tif e.$fname != nil { causes = append(causes, e.$fname) }\n")
+            }
+        } else {
+            out.push("\tif e.$fname != nil {\n")
+            if bridge_core.find_value(d, cf.ty) is .Some(ov) && !ov.args.is_empty()
+                && bridge_core.find_value(d, ov.args[0]) is .Some(fv) && fv.kind is .Record {
+                out.push("\t\tcauses = append(causes, e.$fname)\n")
+            } else {
+                out.push("\t\tif *e.$fname != nil { causes = append(causes, *e.$fname) }\n")
+            }
+            out.push("\t}\n")
+        }
+    }
+    out.push("\treturn causes\n}\n\n")
+}
+
+/// Emit all Record and Enum type declarations belonging to `pkg`.
+pub fn go_emit_pkg_types(mut out: str, d: bridge_core.Description, plan: GoNaming,
+        settings: GoSettings, pkg: GoPackage, vals: Vec<bridge_core.Value>) {
+    for v in vals {
+        let type_name = go_host_name(plan, v.origin)
+        let is_failure = plan.failure_types.contains(v.origin)
+        let doc = doc_of(d, v.origin, v.doc)
+        if v.kind is .Record {
+            go_push_doc(mut out, "", doc, [])
+            out.push("type $type_name struct {\n")
+            for f in v.fields {
+                let f_origin = "${v.origin}.${f.name}"
+                let fname = go_host_name(plan, f_origin)
+                let fty = go_field_type(d, plan, settings, pkg.dir, f)
+                go_push_doc(mut out, "\t", doc_of(d, f_origin, f.doc), [])
+                out.push("\t$fname $fty ${go_struct_tag(d, settings, v.origin, f, is_failure)}\n")
+            }
+            out.push("}\n\n")
+            if is_failure {
+                out.push("func (e *$type_name) Error() string {\n\treturn ${std.json.encode(v.origin)}\n}\n\n")
+                go_emit_unwrap_method(mut out, d, plan, type_name, v.origin, v.fields)
+            } else if settings.models == "validate" {
+                go_emit_validate_method(mut out, d, plan, settings, pkg.dir, v, type_name)
+            }
+        } else if v.kind is .Enum {
+            go_emit_enum_decl(mut out, d, plan, settings, pkg, v, type_name, is_failure, doc)
+        }
+    }
+}
+
+priv fn go_emit_enum_decl(mut out: str, d: bridge_core.Description, plan: GoNaming,
+        settings: GoSettings, pkg: GoPackage, v: bridge_core.Value,
+        type_name: str, is_failure: bool, doc: str) {
+    if bridge_core.is_plain_enum(v) && !is_failure {
+        go_push_doc(mut out, "", doc, [])
+        out.push("type $type_name string\n\nconst (\n")
+        for vr in v.variants {
+            let vr_origin = "${v.origin}.${vr.name}"
+            let cname = go_host_name(plan, vr_origin)
+            go_push_doc(mut out, "\t", doc_of(d, vr_origin, vr.doc), [])
+            out.push("\t$cname $type_name = ${std.json.encode(vr.name)}\n")
+        }
+        out.push(")\n\n")
+        return
+    }
+    go_push_doc(mut out, "", doc, [])
+    out.push("type $type_name interface {\n")
+    if is_failure { out.push("\terror\n") }
+    out.push("\tis$type_name()\n}\n\n")
+    for vr in v.variants {
+        let vr_origin = "${v.origin}.${vr.name}"
+        let vstruct = go_host_name(plan, vr_origin)
+        go_push_doc(mut out, "", doc_of(d, vr_origin, vr.doc), [])
+        out.push("type $vstruct struct {\n")
+        for f in vr.fields {
+            let f_origin = "$vr_origin.${f.name}"
+            let fname = go_host_name(plan, f_origin)
+            let fty = go_field_type(d, plan, settings, pkg.dir, f)
+            out.push("\t$fname $fty ${go_struct_tag(d, settings, vr_origin, f, is_failure)}\n")
+        }
+        out.push("}\n\nfunc (*$vstruct) is$type_name() {}\n")
+        if is_failure {
+            out.push("func (*$vstruct) Error() string {\n\treturn ${std.json.encode(vr_origin)}\n}\n\n")
+            go_emit_unwrap_method(mut out, d, plan, vstruct, vr_origin, vr.fields)
+        } else {
+            out.push("\n")
+            if bridge_core.is_plain_value_enum(v) && vr.fields.len() == 1 {
+                let ctor = plan.plain_constructors.lookup(vr_origin) ?? to_go_exported(vr.name, settings.initialisms)
+                let f = vr.fields[0]
+                let fname = go_host_name(plan, "$vr_origin.${f.name}")
+                let fty = go_field_type(d, plan, settings, pkg.dir, f)
+                let p_name = to_go_unexported(f.name, settings.initialisms)
+                out.push("// $ctor constructs a $type_name holding the ${vr.name} variant.\n")
+                out.push("func $ctor($p_name $fty) $type_name {\n\treturn &$vstruct{$fname: $p_name}\n}\n\n")
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wire encode / decode emitters & per-value codec functions
+// ---------------------------------------------------------------------------
+
+/// Named target parameters for Go wire encode expression emission.
+pub struct GoEncTarget {
+    pub current_dir: str
+    pub expr: str
+    pub depth: str
+    pub indent: str
+    pub run_val: str
+    pub w_ptr: str = "w"
+    pub w_var: str = "w"
+    pub err_var: str = "err"
+    pub scratch: str = "_"
+}
+
+/// Named target parameters for Go wire decode expression emission.
+pub struct GoDecTarget {
+    pub current_dir: str
+    pub target: str
+    pub depth: str
+    pub indent: str
+    pub zero_ret: str
+    pub r_ptr: str = "r"
+    pub r_var: str = "r"
+    pub err_var: str = "err"
+    pub scratch: str = "_"
+}
+
+pub fn go_emit_encode_expr(mut out: str, d: bridge_core.Description, plan: GoNaming,
+        settings: GoSettings, ty: str, t: GoEncTarget) {
+    let ind = t.indent
+    let ex = t.expr
+    let dep = t.depth
+    let w = t.w_var
+    let ev = t.err_var
+    match ty {
+        "()" => out.push("${ind}if $ev := $w.WriteUnit($dep); $ev != nil { return $ev }\n")
+        "bool" => out.push("${ind}if $ev := $w.WriteBool($ex, $dep); $ev != nil { return $ev }\n")
+        "i8" => out.push("${ind}if $ev := $w.WriteI8($ex, $dep); $ev != nil { return $ev }\n")
+        "u8" => out.push("${ind}if $ev := $w.WriteU8($ex, $dep); $ev != nil { return $ev }\n")
+        "i16" => out.push("${ind}if $ev := $w.WriteI16($ex, $dep); $ev != nil { return $ev }\n")
+        "u16" => out.push("${ind}if $ev := $w.WriteU16($ex, $dep); $ev != nil { return $ev }\n")
+        "i32" => out.push("${ind}if $ev := $w.WriteI32($ex, $dep); $ev != nil { return $ev }\n")
+        "u32" => out.push("${ind}if $ev := $w.WriteU32($ex, $dep); $ev != nil { return $ev }\n")
+        "i64" => out.push("${ind}if $ev := $w.WriteI64($ex, $dep); $ev != nil { return $ev }\n")
+        "u64" => out.push("${ind}if $ev := $w.WriteU64($ex, $dep); $ev != nil { return $ev }\n")
+        "f32" => out.push("${ind}if $ev := $w.WriteF32($ex, $dep); $ev != nil { return $ev }\n")
+        "f64" => out.push("${ind}if $ev := $w.WriteF64($ex, $dep); $ev != nil { return $ev }\n")
+        "str" => out.push("${ind}if $ev := $w.WriteString($ex, $dep); $ev != nil { return $ev }\n")
+        _ => go_emit_encode_value_expr(mut out, d, plan, settings, ty, t)
+    }
+}
+
+priv fn go_emit_encode_value_expr(mut out: str, d: bridge_core.Description, plan: GoNaming,
+        settings: GoSettings, ty: str, t: GoEncTarget) {
+    let .Some(v) = bridge_core.find_value(d, ty) else { return }
+    let ind = t.indent
+    let ex = t.expr
+    let dep = t.depth
+    let w = t.w_var
+    let ev = t.err_var
+    let sp = t.scratch
+    match v.kind {
+        .Bytes => out.push("${ind}if $ev := $w.WriteBytes($ex, $dep); $ev != nil { return $ev }\n")
+        .ArrowBatch => out.push("${ind}if $ev := $w.WriteArrowBatch($ex, $dep); $ev != nil { return $ev }\n")
+        .Timestamp => {
+            let m = if settings.types == "exact" { "WriteI64" } else { "WriteTimestampNative" }
+            out.push("${ind}if $ev := $w.$m($ex, $dep); $ev != nil { return $ev }\n")
+        }
+        .Duration => {
+            let m = if settings.types == "exact" { "WriteI64" } else { "WriteDurationNative" }
+            out.push("${ind}if $ev := $w.$m($ex, $dep); $ev != nil { return $ev }\n")
+        }
+        .List => {
+            out.push("${ind}if $ev := $w.Node($dep); $ev != nil { return $ev }\n")
+            out.push("${ind}if $ev := $w.RawU32(uint32(len($ex))); $ev != nil { return $ev }\n")
+            out.push("${ind}for _, ${sp}item := range $ex {\n")
+            go_emit_encode_expr(mut out, d, plan, settings, v.args[0],
+                GoEncTarget { expr: "${sp}item", depth: "$dep+1", indent: "$ind\t", ..t.clone() })
+            out.push("${ind}}\n")
+        }
+        .Map => {
+            out.push("${ind}if $ev := $w.Node($dep); $ev != nil { return $ev }\n")
+            out.push("${ind}if $ev := $w.RawU32(uint32(len($ex))); $ev != nil { return $ev }\n")
+            out.push("${ind}{\n")
+            out.push("${ind}\t${sp}m := $ex\n")
+            out.push("${ind}\t${sp}keys := make([]string, 0, len(${sp}m))\n")
+            out.push("${ind}\tfor ${sp}k := range ${sp}m { ${sp}keys = append(${sp}keys, ${sp}k) }\n")
+            out.push("${ind}\tbridgeabi.SortMapKeys(${sp}keys)\n")
+            out.push("${ind}\tfor _, ${sp}k := range ${sp}keys {\n")
+            out.push("${ind}\t\tif $ev := $w.WriteString(${sp}k, $dep+1); $ev != nil { return $ev }\n")
+            go_emit_encode_expr(mut out, d, plan, settings, v.args[1],
+                GoEncTarget { expr: "${sp}m[${sp}k]", depth: "$dep+1", indent: "$ind\t\t", ..t.clone() })
+            out.push("${ind}\t}\n")
+            out.push("${ind}}\n")
+        }
+        .Option => {
+            let inner = v.args[0]
+            out.push("${ind}if $ev := $w.Node($dep); $ev != nil { return $ev }\n")
+            let is_none = if go_is_ambig_option_inner(d, inner) { "!($ex).IsSome" } else { "$ex == nil" }
+            let inner_ex = if go_is_ambig_option_inner(d, inner) { "($ex).Value" } else { "*($ex)" }
+            out.push("${ind}if $is_none {\n${ind}\tif $ev := $w.RawU8(0); $ev != nil { return $ev }\n${ind}} else {\n")
+            out.push("${ind}\tif $ev := $w.RawU8(1); $ev != nil { return $ev }\n")
+            go_emit_encode_expr(mut out, d, plan, settings, inner,
+                GoEncTarget { expr: inner_ex, depth: "$dep+1", indent: "$ind\t", ..t.clone() })
+            out.push("${ind}}\n")
+        }
+        .Patch => {
+            out.push("${ind}if $ev := $w.Node($dep); $ev != nil { return $ev }\n")
+            out.push("${ind}if ($ex).IsUnchanged() {\n${ind}\tif $ev := $w.RawU8(0); $ev != nil { return $ev }\n")
+            out.push("${ind}} else if ($ex).IsClear() {\n${ind}\tif $ev := $w.RawU8(1); $ev != nil { return $ev }\n")
+            out.push("${ind}\tif $ev := $w.RawU8(0); $ev != nil { return $ev }\n${ind}} else {\n")
+            out.push("${ind}\t${sp}pv, _ := ($ex).Value()\n${ind}\tif $ev := $w.RawU8(1); $ev != nil { return $ev }\n")
+            out.push("${ind}\tif $ev := $w.RawU8(1); $ev != nil { return $ev }\n")
+            go_emit_encode_expr(mut out, d, plan, settings, v.args[0],
+                GoEncTarget { expr: "${sp}pv", depth: "$dep+1", indent: "$ind\t", ..t.clone() })
+            out.push("${ind}}\n")
+        }
+        .Result => {
+            out.push("${ind}if $ev := $w.Node($dep); $ev != nil { return $ev }\n")
+            out.push("${ind}if ${sp}rv, ${sp}ok := ($ex).Value(); ${sp}ok {\n${ind}\tif $ev := $w.RawU8(0); $ev != nil { return $ev }\n")
+            go_emit_encode_expr(mut out, d, plan, settings, v.args[0],
+                GoEncTarget { expr: "${sp}rv", depth: "$dep+1", indent: "$ind\t", ..t.clone() })
+            out.push("${ind}} else {\n${ind}\t${sp}ev, _ := ($ex).ErrorValue()\n${ind}\tif $ev := $w.RawU8(1); $ev != nil { return $ev }\n")
+            go_emit_encode_expr(mut out, d, plan, settings, v.args[1],
+                GoEncTarget { expr: "${sp}ev", depth: "$dep+1", indent: "$ind\t", ..t.clone() })
+            out.push("${ind}}\n")
+        }
+        .Record | .Enum => {
+            out.push("${ind}if $ev := encode_${go_codec_ident(v.origin)}(${t.w_ptr}, $ex, $dep, ${t.run_val}); $ev != nil { return $ev }\n")
+        }
+    }
+}
+
+pub fn go_emit_decode_expr(mut out: str, d: bridge_core.Description, plan: GoNaming,
+        settings: GoSettings, ty: str, t: GoDecTarget) {
+    let ind = t.indent
+    let dep = t.depth
+    let zr = t.zero_ret
+    let dst = t.target
+    let r = t.r_var
+    let ev = t.err_var
+    let sp = t.scratch
+    match ty {
+        "()" => {
+            out.push("${ind}if $ev := $r.ReadUnit($dep); $ev != nil { return ${zr}$ev }\n${ind}$dst = struct{}{}\n")
+        }
+        "bool" => out.push("${ind}{ ${sp}v, $ev := $r.ReadBool($dep); if $ev != nil { return ${zr}$ev }; $dst = ${sp}v }\n")
+        "i8" => out.push("${ind}{ ${sp}v, $ev := $r.ReadI8($dep); if $ev != nil { return ${zr}$ev }; $dst = ${sp}v }\n")
+        "u8" => out.push("${ind}{ ${sp}v, $ev := $r.ReadU8($dep); if $ev != nil { return ${zr}$ev }; $dst = ${sp}v }\n")
+        "i16" => out.push("${ind}{ ${sp}v, $ev := $r.ReadI16($dep); if $ev != nil { return ${zr}$ev }; $dst = ${sp}v }\n")
+        "u16" => out.push("${ind}{ ${sp}v, $ev := $r.ReadU16($dep); if $ev != nil { return ${zr}$ev }; $dst = ${sp}v }\n")
+        "i32" => out.push("${ind}{ ${sp}v, $ev := $r.ReadI32($dep); if $ev != nil { return ${zr}$ev }; $dst = ${sp}v }\n")
+        "u32" => out.push("${ind}{ ${sp}v, $ev := $r.ReadU32($dep); if $ev != nil { return ${zr}$ev }; $dst = ${sp}v }\n")
+        "i64" => out.push("${ind}{ ${sp}v, $ev := $r.ReadI64($dep); if $ev != nil { return ${zr}$ev }; $dst = ${sp}v }\n")
+        "u64" => out.push("${ind}{ ${sp}v, $ev := $r.ReadU64($dep); if $ev != nil { return ${zr}$ev }; $dst = ${sp}v }\n")
+        "f32" => out.push("${ind}{ ${sp}v, $ev := $r.ReadF32($dep); if $ev != nil { return ${zr}$ev }; $dst = ${sp}v }\n")
+        "f64" => out.push("${ind}{ ${sp}v, $ev := $r.ReadF64($dep); if $ev != nil { return ${zr}$ev }; $dst = ${sp}v }\n")
+        "str" => out.push("${ind}{ ${sp}v, $ev := $r.ReadString($dep); if $ev != nil { return ${zr}$ev }; $dst = ${sp}v }\n")
+        _ => go_emit_decode_value_expr(mut out, d, plan, settings, ty, t)
+    }
+}
+
+priv fn go_emit_decode_value_expr(mut out: str, d: bridge_core.Description, plan: GoNaming,
+        settings: GoSettings, ty: str, t: GoDecTarget) {
+    let .Some(v) = bridge_core.find_value(d, ty) else { return }
+    let ind = t.indent
+    let dep = t.depth
+    let zr = t.zero_ret
+    let dst = t.target
+    let r = t.r_var
+    let ev = t.err_var
+    let sp = t.scratch
+    match v.kind {
+        .Bytes => out.push("${ind}{ ${sp}v, $ev := $r.ReadBytes($dep); if $ev != nil { return ${zr}$ev }; $dst = ${sp}v }\n")
+        .ArrowBatch => out.push("${ind}{ ${sp}v, $ev := $r.ReadArrowBatch($dep); if $ev != nil { return ${zr}$ev }; $dst = ${sp}v }\n")
+        .Timestamp => {
+            let m = if settings.types == "exact" { "ReadI64" } else { "ReadTimestampNative" }
+            out.push("${ind}{ ${sp}v, $ev := $r.$m($dep); if $ev != nil { return ${zr}$ev }; $dst = ${sp}v }\n")
+        }
+        .Duration => {
+            let m = if settings.types == "exact" { "ReadI64" } else { "ReadDurationNative" }
+            out.push("${ind}{ ${sp}v, $ev := $r.$m($dep); if $ev != nil { return ${zr}$ev }; $dst = ${sp}v }\n")
+        }
+        .List => {
+            let elem_go = go_type(d, plan, settings, t.current_dir, v.args[0])
+            out.push("${ind}{\n${ind}\tif $ev := $r.Node($dep); $ev != nil { return ${zr}$ev }\n")
+            out.push("${ind}\t${sp}n, $ev := $r.RawU32()\n${ind}\tif $ev != nil { return ${zr}$ev }\n")
+            out.push("${ind}\tif uint64(${sp}n) > bridgeabi.MaxNodes { return ${zr}bridgeabi.ErrTooLarge }\n")
+            out.push("${ind}\t${sp}sl := make([]$elem_go, 0, min(int(${sp}n), 1024))\n")
+            out.push("${ind}\tfor ${sp}i := uint32(0); ${sp}i < ${sp}n; ${sp}i++ {\n${ind}\t\tvar ${sp}el $elem_go\n")
+            go_emit_decode_expr(mut out, d, plan, settings, v.args[0],
+                GoDecTarget { target: "${sp}el", depth: "$dep+1", indent: "$ind\t\t", ..t.clone() })
+            out.push("${ind}\t\t${sp}sl = append(${sp}sl, ${sp}el)\n${ind}\t}\n${ind}\t$dst = ${sp}sl\n${ind}}\n")
+        }
+        .Map => {
+            let val_go = go_type(d, plan, settings, t.current_dir, v.args[1])
+            out.push("${ind}{\n${ind}\tif $ev := $r.Node($dep); $ev != nil { return ${zr}$ev }\n")
+            out.push("${ind}\t${sp}n, $ev := $r.RawU32()\n${ind}\tif $ev != nil { return ${zr}$ev }\n")
+            out.push("${ind}\tif uint64(${sp}n) > bridgeabi.MaxNodes { return ${zr}bridgeabi.ErrTooLarge }\n")
+            out.push("${ind}\t${sp}mp := make(map[string]$val_go, min(int(${sp}n), 1024))\n")
+            out.push("${ind}\tfor ${sp}i := uint32(0); ${sp}i < ${sp}n; ${sp}i++ {\n")
+            out.push("${ind}\t\t${sp}k, $ev := $r.ReadString($dep+1)\n${ind}\t\tif $ev != nil { return ${zr}$ev }\n")
+            out.push("${ind}\t\tif _, ${sp}dup := ${sp}mp[${sp}k]; ${sp}dup { return ${zr}&bridgeabi.ProtocolError{Reason: \"duplicate map key\"} }\n")
+            out.push("${ind}\t\tvar ${sp}mv $val_go\n")
+            go_emit_decode_expr(mut out, d, plan, settings, v.args[1],
+                GoDecTarget { target: "${sp}mv", depth: "$dep+1", indent: "$ind\t\t", ..t.clone() })
+            out.push("${ind}\t\t${sp}mp[${sp}k] = ${sp}mv\n${ind}\t}\n${ind}\t$dst = ${sp}mp\n${ind}}\n")
+        }
+        .Option => {
+            let inner = v.args[0]
+            let inner_go = go_type(d, plan, settings, t.current_dir, inner)
+            let ambig = go_is_ambig_option_inner(d, inner)
+            let none_val = if ambig { "bridgeabi.NoneVal[$inner_go]()" } else { "nil" }
+            let some_val = if ambig { "bridgeabi.SomeVal(${sp}iv)" } else { "&${sp}iv" }
+            out.push("${ind}{\n${ind}\tif $ev := $r.Node($dep); $ev != nil { return ${zr}$ev }\n")
+            out.push("${ind}\t${sp}tag, $ev := $r.ReadTag()\n${ind}\tif $ev != nil { return ${zr}$ev }\n")
+            out.push("${ind}\tif ${sp}tag == 0 {\n${ind}\t\t$dst = $none_val\n${ind}\t} else {\n${ind}\t\tvar ${sp}iv $inner_go\n")
+            go_emit_decode_expr(mut out, d, plan, settings, inner,
+                GoDecTarget { target: "${sp}iv", depth: "$dep+1", indent: "$ind\t\t", ..t.clone() })
+            out.push("${ind}\t\t$dst = $some_val\n${ind}\t}\n${ind}}\n")
+        }
+        .Patch => {
+            let inner = v.args[0]
+            let inner_go = go_type(d, plan, settings, t.current_dir, inner)
+            out.push("${ind}{\n${ind}\tif $ev := $r.Node($dep); $ev != nil { return ${zr}$ev }\n")
+            out.push("${ind}\t${sp}t0, $ev := $r.ReadTag()\n${ind}\tif $ev != nil { return ${zr}$ev }\n")
+            out.push("${ind}\tif ${sp}t0 == 0 {\n${ind}\t\t$dst = bridgeabi.Change[$inner_go]{}\n${ind}\t} else {\n")
+            out.push("${ind}\t\t${sp}t1, $ev := $r.ReadTag()\n${ind}\t\tif $ev != nil { return ${zr}$ev }\n")
+            out.push("${ind}\t\tif ${sp}t1 == 0 {\n${ind}\t\t\t$dst = bridgeabi.Clear[$inner_go]()\n${ind}\t\t} else {\n${ind}\t\t\tvar ${sp}iv $inner_go\n")
+            go_emit_decode_expr(mut out, d, plan, settings, inner,
+                GoDecTarget { target: "${sp}iv", depth: "$dep+1", indent: "$ind\t\t\t", ..t.clone() })
+            out.push("${ind}\t\t\t$dst = bridgeabi.Set(${sp}iv)\n${ind}\t\t}\n${ind}\t}\n${ind}}\n")
+        }
+        .Result => {
+            let ok_go = go_type(d, plan, settings, t.current_dir, v.args[0])
+            let err_go = go_type(d, plan, settings, t.current_dir, v.args[1])
+            out.push("${ind}{\n${ind}\tif $ev := $r.Node($dep); $ev != nil { return ${zr}$ev }\n")
+            out.push("${ind}\t${sp}tag, $ev := $r.ReadTag()\n${ind}\tif $ev != nil { return ${zr}$ev }\n")
+            out.push("${ind}\tif ${sp}tag == 0 {\n${ind}\t\tvar ${sp}ov $ok_go\n")
+            go_emit_decode_expr(mut out, d, plan, settings, v.args[0],
+                GoDecTarget { target: "${sp}ov", depth: "$dep+1", indent: "$ind\t\t", ..t.clone() })
+            out.push("${ind}\t\t$dst = bridgeabi.Ok[$ok_go, $err_go](${sp}ov)\n${ind}\t} else {\n${ind}\t\tvar ${sp}ev $err_go\n")
+            go_emit_decode_expr(mut out, d, plan, settings, v.args[1],
+                GoDecTarget { target: "${sp}ev", depth: "$dep+1", indent: "$ind\t\t", ..t.clone() })
+            out.push("${ind}\t\t$dst = bridgeabi.Err[$ok_go, $err_go](${sp}ev)\n${ind}\t}\n${ind}}\n")
+        }
+        .Record | .Enum => {
+            out.push("${ind}{ ${sp}v, $ev := decode_${go_codec_ident(v.origin)}(${t.r_ptr}, $dep); if $ev != nil { return ${zr}$ev }; $dst = ${sp}v }\n")
+        }
+    }
+}
+
+/// Named target parameters for Go parameter/field wire encoding.
+pub struct GoEncParamSite {
+    pub current_dir: str
+    pub expr: str
+    pub depth_base: str
+    pub zero_ret: str
+    pub indent: str
+    pub run_val: str
+    pub w_ptr: str = "w"
+    pub w_var: str = "w"
+    pub err_var: str = "err"
+    pub scratch: str = "_"
+}
+
+pub fn go_emit_encode_param(mut out: str, d: bridge_core.Description, plan: GoNaming,
+        settings: GoSettings, f: bridge_core.Field, site: GoEncParamSite) {
+    let expr = site.expr
+    let depth_base = site.depth_base
+    let zero_ret = site.zero_ret
+    let indent = site.indent
+    let w = site.w_var
+    let ev = site.err_var
+    let sp = site.scratch
+    let ret_err = "return ${zero_ret}$ev"
+    if go_nested_option_patch(d, f) is .Some(inner_ty) {
+        let d2 = if depth_base == "1" { "2" } else { "$depth_base+1" }
+        let d3 = if depth_base == "1" { "3" } else { "$depth_base+2" }
+        out.push("${indent}if $expr.IsUnchanged() {\n${indent}\tif $ev := $w.RawU8(0); $ev != nil { $ret_err }\n")
+        out.push("${indent}} else if $expr.IsClear() {\n${indent}\tif $ev := $w.RawU8(1); $ev != nil { $ret_err }\n")
+        out.push("${indent}\tif $ev := $w.Node($depth_base); $ev != nil { $ret_err }\n")
+        out.push("${indent}\tif $ev := $w.RawU8(1); $ev != nil { $ret_err }\n")
+        out.push("${indent}\tif $ev := $w.Node($d2); $ev != nil { $ret_err }\n")
+        out.push("${indent}\tif $ev := $w.RawU8(0); $ev != nil { $ret_err }\n${indent}} else {\n")
+        out.push("${indent}\t${sp}pv, _ := $expr.Value()\n${indent}\tif $ev := $w.RawU8(1); $ev != nil { $ret_err }\n")
+        out.push("${indent}\tif $ev := $w.Node($depth_base); $ev != nil { $ret_err }\n")
+        out.push("${indent}\tif $ev := $w.RawU8(1); $ev != nil { $ret_err }\n")
+        out.push("${indent}\tif $ev := $w.Node($d2); $ev != nil { $ret_err }\n")
+        out.push("${indent}\tif $ev := $w.RawU8(1); $ev != nil { $ret_err }\n")
+        let inner_body = ""
+        go_emit_encode_expr(mut inner_body, d, plan, settings, inner_ty,
+            GoEncTarget { current_dir: site.current_dir.clone(), expr: "${sp}pv", depth: d3, indent: "$indent\t", run_val: site.run_val.clone(), w_ptr: site.w_ptr.clone(), w_var: w.clone(), err_var: ev.clone(), scratch: sp.clone() })
+        out.push(if zero_ret.is_empty() { inner_body } else { inner_body.replace("return $ev", ret_err) })
+        out.push("${indent}}\n")
+        return
+    }
+    let inner_body = ""
+    if !(f.fallback is .Required) && go_field_uses_ptr_presence(d, f) {
+        out.push("${indent}if $expr == nil {\n${indent}\tif $ev := $w.RawU8(0); $ev != nil { $ret_err }\n${indent}} else {\n")
+        out.push("${indent}\tif $ev := $w.RawU8(1); $ev != nil { $ret_err }\n")
+        go_emit_encode_expr(mut inner_body, d, plan, settings, f.ty,
+            GoEncTarget { current_dir: site.current_dir.clone(), expr: "*$expr", depth: depth_base.clone(), indent: "$indent\t", run_val: site.run_val.clone(), w_ptr: site.w_ptr.clone(), w_var: w.clone(), err_var: ev.clone(), scratch: sp.clone() })
+        out.push(if zero_ret.is_empty() { inner_body } else { inner_body.replace("return $ev", ret_err) })
+        out.push("${indent}}\n")
+    } else if go_is_nil_omitted_default(d, f) {
+        out.push("${indent}if $expr == nil {\n${indent}\tif $ev := $w.RawU8(0); $ev != nil { $ret_err }\n${indent}} else {\n")
+        out.push("${indent}\tif $ev := $w.RawU8(1); $ev != nil { $ret_err }\n")
+        go_emit_encode_expr(mut inner_body, d, plan, settings, f.ty,
+            GoEncTarget { current_dir: site.current_dir.clone(), expr: expr.clone(), depth: depth_base.clone(), indent: "$indent\t", run_val: site.run_val.clone(), w_ptr: site.w_ptr.clone(), w_var: w.clone(), err_var: ev.clone(), scratch: sp.clone() })
+        out.push(if zero_ret.is_empty() { inner_body } else { inner_body.replace("return $ev", ret_err) })
+        out.push("${indent}}\n")
+    } else {
+        if !(f.fallback is .Required) {
+            out.push("${indent}if $ev := $w.RawU8(1); $ev != nil { $ret_err }\n")
+        }
+        go_emit_encode_expr(mut inner_body, d, plan, settings, f.ty,
+            GoEncTarget { current_dir: site.current_dir.clone(), expr: expr.clone(), depth: depth_base.clone(), indent: indent.clone(), run_val: site.run_val.clone(), w_ptr: site.w_ptr.clone(), w_var: w.clone(), err_var: ev.clone(), scratch: sp.clone() })
+        out.push(if zero_ret.is_empty() { inner_body } else { inner_body.replace("return $ev", ret_err) })
+    }
+}
+
+priv fn go_emit_record_codec(mut out: str, d: bridge_core.Description, plan: GoNaming,
+        settings: GoSettings, current_dir: str, v: bridge_core.Value,
+        fn_id: str, qtype: str, is_shape: bool) {
+    let child_run = if is_shape { "false" } else { "runVal" }
+    out.push("func encode_${fn_id}(w *bridgeabi.WireOut, val $qtype, depth int, runVal bool) error {\n")
+    out.push("\tif err := w.Node(depth); err != nil { return err }\n")
+    if is_shape {
+        out.push("\tif runVal {\n\t\tif err := w.RawU8(0); err != nil { return err }\n\t}\n")
+    }
+    for f in v.fields {
+        let fname = go_host_name(plan, "${v.origin}.${f.name}")
+        go_emit_encode_param(mut out, d, plan, settings, f, GoEncParamSite {
+            current_dir: current_dir.clone(), expr: "val.$fname", depth_base: "depth+1",
+            zero_ret: "", indent: "\t", run_val: child_run.clone(),
+        })
+    }
+    out.push("\treturn nil\n}\n\n")
+
+    out.push("func decode_${fn_id}(r *bridgeabi.WireIn, depth int) ($qtype, error) {\n")
+    out.push("\tvar out $qtype\n\tif err := r.Node(depth); err != nil { return out, err }\n")
+    for f in v.fields {
+        let fname = go_host_name(plan, "${v.origin}.${f.name}")
+        if go_nested_option_patch(d, f) is .Some(inner_ty) {
+            let inner_go = go_type(d, plan, settings, current_dir, inner_ty)
+            out.push("\t{\n\t\tif err := r.Node(depth+1); err != nil { return out, err }\n")
+            out.push("\t\t_t0, err := r.ReadTag()\n\t\tif err != nil { return out, err }\n")
+            out.push("\t\tif _t0 == 0 {\n\t\t\tout.$fname = bridgeabi.Change[$inner_go]{}\n\t\t} else {\n")
+            out.push("\t\t\tif err := r.Node(depth+2); err != nil { return out, err }\n")
+            out.push("\t\t\t_t1, err := r.ReadTag()\n\t\t\tif err != nil { return out, err }\n")
+            out.push("\t\t\tif _t1 == 0 {\n\t\t\t\tout.$fname = bridgeabi.Clear[$inner_go]()\n\t\t\t} else {\n\t\t\t\tvar _iv $inner_go\n")
+            go_emit_decode_expr(mut out, d, plan, settings, inner_ty,
+                GoDecTarget { current_dir: current_dir.clone(), target: "_iv", depth: "depth+3", indent: "\t\t\t\t", zero_ret: "out, " })
+            out.push("\t\t\t\tout.$fname = bridgeabi.Set(_iv)\n\t\t\t}\n\t\t}\n\t}\n")
+        } else if go_field_uses_ptr_presence(d, f) {
+            let base_go = go_type(d, plan, settings, current_dir, f.ty)
+            out.push("\t{\n\t\tvar _fv $base_go\n")
+            go_emit_decode_expr(mut out, d, plan, settings, f.ty,
+                GoDecTarget { current_dir: current_dir.clone(), target: "_fv", depth: "depth+1", indent: "\t\t", zero_ret: "out, " })
+            out.push("\t\tout.$fname = &_fv\n\t}\n")
+        } else {
+            go_emit_decode_expr(mut out, d, plan, settings, f.ty,
+                GoDecTarget { current_dir: current_dir.clone(), target: "out.$fname", depth: "depth+1", indent: "\t", zero_ret: "out, " })
+        }
+    }
+    out.push("\treturn out, nil\n}\n\n")
+}
+
+priv fn go_emit_enum_codec(mut out: str, d: bridge_core.Description, plan: GoNaming,
+        settings: GoSettings, current_dir: str, v: bridge_core.Value,
+        fn_id: str, qtype: str, is_failure: bool, is_shape: bool) {
+    if bridge_core.is_plain_enum(v) && !is_failure {
+        out.push("func encode_${fn_id}(w *bridgeabi.WireOut, val $qtype, depth int, runVal bool) error {\n")
+        out.push("\tif err := w.Node(depth); err != nil { return err }\n")
+        if is_shape { out.push("\tif runVal {\n\t\tif err := w.RawU8(0); err != nil { return err }\n\t}\n") }
+        out.push("\tswitch val {\n")
+        for i in 0..v.variants.len() {
+            let qconst = go_qualified_type(plan, current_dir, "${v.origin}.${v.variants[i].name}")
+            out.push("\tcase $qconst:\n\t\treturn w.RawU32($i)\n")
+        }
+        out.push("\tdefault:\n\t\treturn &bridgeabi.ArgumentError{Reason: \"unknown enum variant\"}\n\t}\n}\n\n")
+        out.push("func decode_${fn_id}(r *bridgeabi.WireIn, depth int) ($qtype, error) {\n")
+        out.push("\tif err := r.Node(depth); err != nil { return \"\", err }\n")
+        out.push("\tidx, err := r.RawU32()\n\tif err != nil { return \"\", err }\n\tswitch idx {\n")
+        for i in 0..v.variants.len() {
+            let qconst = go_qualified_type(plan, current_dir, "${v.origin}.${v.variants[i].name}")
+            out.push("\tcase $i:\n\t\treturn $qconst, nil\n")
+        }
+        out.push("\tdefault:\n\t\treturn \"\", &bridgeabi.ProtocolError{Reason: \"unknown enum variant index\"}\n\t}\n}\n\n")
+        return
+    }
+    let child_run = if is_shape { "false" } else { "runVal" }
+    out.push("func encode_${fn_id}(w *bridgeabi.WireOut, val $qtype, depth int, runVal bool) error {\n")
+    out.push("\tif err := w.Node(depth); err != nil { return err }\n")
+    if is_shape { out.push("\tif runVal {\n\t\tif err := w.RawU8(0); err != nil { return err }\n\t}\n") }
+    out.push("\tif val == nil {\n\t\treturn &bridgeabi.ArgumentError{Reason: \"nil enum variant\"}\n\t}\n")
+    out.push("\tswitch v := val.(type) {\n")
+    for i in 0..v.variants.len() {
+        let vr = v.variants[i]
+        let vr_origin = "${v.origin}.${vr.name}"
+        let qvr = go_qualified_type(plan, current_dir, vr_origin)
+        out.push("\tcase *$qvr:\n\t\tif v == nil {\n\t\t\treturn &bridgeabi.ArgumentError{Reason: \"typed nil enum variant\"}\n\t\t}\n")
+        out.push("\t\t_ptr := uintptr(unsafe.Pointer(v))\n\t\tif err := w.Enter(_ptr); err != nil { return err }\n\t\tdefer w.Leave(_ptr)\n")
+        out.push("\t\tif err := w.RawU32($i); err != nil { return err }\n")
+        for f in vr.fields {
+            let fname = go_host_name(plan, "$vr_origin.${f.name}")
+            go_emit_encode_param(mut out, d, plan, settings, f, GoEncParamSite {
+                current_dir: current_dir.clone(), expr: "v.$fname", depth_base: "depth+1",
+                zero_ret: "", indent: "\t\t", run_val: child_run.clone(),
+            })
+        }
+        out.push("\t\treturn nil\n")
+    }
+    out.push("\tdefault:\n\t\treturn &bridgeabi.ArgumentError{Reason: \"unknown enum variant\"}\n\t}\n}\n\n")
+
+    out.push("func decode_${fn_id}(r *bridgeabi.WireIn, depth int) ($qtype, error) {\n")
+    out.push("\tif err := r.Node(depth); err != nil { return nil, err }\n")
+    out.push("\tidx, err := r.RawU32()\n\tif err != nil { return nil, err }\n\tswitch idx {\n")
+    for i in 0..v.variants.len() {
+        let vr = v.variants[i]
+        let vr_origin = "${v.origin}.${vr.name}"
+        let qvr = go_qualified_type(plan, current_dir, vr_origin)
+        out.push("\tcase $i:\n\t\tout := &$qvr{}\n")
+        for f in vr.fields {
+            let fname = go_host_name(plan, "$vr_origin.${f.name}")
+            if go_field_uses_ptr_presence(d, f) {
+                let base_go = go_type(d, plan, settings, current_dir, f.ty)
+                out.push("\t\t{\n\t\t\tvar _fv $base_go\n")
+                go_emit_decode_expr(mut out, d, plan, settings, f.ty,
+                    GoDecTarget { current_dir: current_dir.clone(), target: "_fv", depth: "depth+1", indent: "\t\t\t", zero_ret: "nil, " })
+                out.push("\t\t\tout.$fname = &_fv\n\t\t}\n")
+            } else {
+                go_emit_decode_expr(mut out, d, plan, settings, f.ty,
+                    GoDecTarget { current_dir: current_dir.clone(), target: "out.$fname", depth: "depth+1", indent: "\t\t", zero_ret: "nil, " })
+            }
+        }
+        out.push("\t\treturn out, nil\n")
+    }
+    out.push("\tdefault:\n\t\treturn nil, &bridgeabi.ProtocolError{Reason: \"unknown enum variant index\"}\n\t}\n}\n\n")
+}
+
+/// Emit unexported binary wire encoders/decoders for every referenced type in `needed_origins`.
+pub fn go_emit_value_codecs(mut out: str, d: bridge_core.Description, plan: GoNaming,
+        settings: GoSettings, current_dir: str, needed_origins: Vec<str>) {
+    for origin in needed_origins {
+        let .Some(v) = bridge_core.find_value(d, origin) else { continue }
+        if !(v.kind is .Record || v.kind is .Enum) { continue }
+        let fn_id = go_codec_ident(v.origin)
+        let qtype = go_qualified_type(plan, current_dir, v.origin)
+        let is_failure = plan.failure_types.contains(v.origin)
+        let is_shape = plan.shape_models.contains(v.origin)
+        if v.kind is .Record {
+            go_emit_record_codec(mut out, d, plan, settings, current_dir, v, fn_id, qtype, is_shape)
+        } else {
+            go_emit_enum_codec(mut out, d, plan, settings, current_dir, v, fn_id, qtype, is_failure, is_shape)
+        }
+    }
+}

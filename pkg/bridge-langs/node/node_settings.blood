@@ -1,0 +1,503 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Node.js / TypeScript backend settings validation & collision-free naming plan
+// ---------------------------------------------------------------------------
+
+/// Validated, normalized Node.js / TypeScript SDK settings.
+@derive(std.Json, std.Eq)
+pub struct NodeSettings {
+    pub package_name: str
+    pub version: str
+    pub models: str
+    pub types: str
+    pub errors: str
+    pub formatter: str
+    pub formatter_mode: bridge_core.FormatterMode
+    pub renames: Vec<bridge_core.Rename> = []
+    pub exclude: Vec<str> = []
+    pub arrow: bool = false
+}
+
+/// Resolved JS/TS host names for every reachable symbol in the selected API.
+pub struct NodeNaming {
+    pub names: Map<str, str>
+    pub error_variants: Map<str, str>
+    pub options_types: Map<str, str>
+    pub failure_types: Vec<str>
+    pub shape_models: Vec<str>
+}
+
+priv fn node_push_char(mut out: str, code: u32) {
+    if std.text.Char.check(code) is .Some(c) {
+        std.text.push_char(mut out, c)
+    }
+}
+
+priv fn node_default_package_name(blood_pkg: str) -> str {
+    let out = ""
+    let last_dash = false
+    for ch in blood_pkg.chars() {
+        let lower = bridge_core.to_ascii_lower(ch)
+        if bridge_core.is_ascii_lower(lower) || bridge_core.is_ascii_digit(lower) {
+            node_push_char(mut out, lower)
+            last_dash = false
+        } else if lower == 45 || lower == 95 || lower == 46 {
+            if !out.is_empty() && !last_dash {
+                out.push("-")
+                last_dash = true
+            }
+        }
+    }
+    while out.ends_with("-") {
+        out = out[..out.len() - 1].clone()
+    }
+    if out.is_empty() { "blood-sdk" } else { out }
+}
+
+priv fn valid_npm_segment(seg: str) -> bool {
+    if seg.is_empty() || seg.starts_with(".") || seg.starts_with("_") || seg.starts_with("-") {
+        return false
+    }
+    for ch in seg.chars() {
+        let code: u32 = ch
+        let ok = bridge_core.is_ascii_lower(code)
+            || bridge_core.is_ascii_digit(code)
+            || code == 45
+            || code == 95
+            || code == 46
+        if !ok { return false }
+    }
+    true
+}
+
+/// Validate an npm package name (`my-sdk` or `@scope/my-sdk`, <= 214 bytes).
+pub fn valid_npm_package_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 214 { return false }
+    if name.starts_with("@") {
+        let rest = name[1..].clone()
+        let parts = rest.split("/")
+        if parts.len() != 2 { return false }
+        return valid_npm_segment(parts[0]) && valid_npm_segment(parts[1])
+    }
+    if name.contains("/") { return false }
+    valid_npm_segment(name)
+}
+
+/// ASCII JavaScript / TypeScript identifier check (`[A-Za-z_$][A-Za-z0-9_$]*`).
+pub fn valid_js_identifier(name: str) -> bool {
+    if name.is_empty() { return false }
+    let first = true
+    for ch in name.chars() {
+        let code: u32 = ch
+        if first {
+            let ok = bridge_core.is_ascii_upper(code)
+                || bridge_core.is_ascii_lower(code)
+                || code == 95
+                || code == 36
+            if !ok { return false }
+            first = false
+        } else if !is_ascii_alnum(code) && code != 95 && code != 36 {
+            return false
+        }
+    }
+    true
+}
+
+/// Reserved JavaScript / TypeScript parameter and declaration keywords.
+pub fn js_hard_keywords() -> Vec<str> {
+    [
+        "break", "case", "catch", "class", "const", "continue", "debugger", "default",
+        "delete", "do", "else", "enum", "export", "extends", "false", "finally", "for",
+        "function", "if", "import", "in", "instanceof", "new", "null", "return", "super",
+        "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with",
+        "yield", "let", "static", "implements", "interface", "package", "private",
+        "protected", "public", "await", "arguments", "eval",
+    ]
+}
+
+priv fn js_reserved_module_words(arrow: bool) -> Vec<str> {
+    let out = js_hard_keywords()
+    for w in [
+        "async", "type", "namespace", "declare", "abstract", "unknown", "never", "any",
+        "string", "number", "boolean", "bigint", "symbol", "object", "undefined",
+        "NaN", "Infinity",
+        "Error", "Promise", "Uint8Array", "Date", "AbortSignal", "AbortError",
+        "Array", "Record", "Map", "Set", "Object", "Function", "Symbol", "BigInt",
+        "BridgeError", "ValidationError", "ValidationIssue", "ClosedError", "BusyError",
+        "TooLargeError", "WrongLibraryError", "CrashedError", "ProtocolError",
+        "ReentrancyError", "ArgumentError", "BridgeResult", "Result", "Change",
+        "CallOptions", "TaggedOption", "TaggedResult",
+    ] {
+        out.push(w.clone())
+    }
+    if arrow {
+        out.push("ArrowBatch")
+        out.push("ArrowCDataPointers")
+    }
+    out
+}
+
+priv fn js_error_reserved_members() -> Vec<str> {
+    ["name", "message", "stack", "cause", "constructor", "toString", "valueOf", "toJSON"]
+}
+
+priv fn node_validate_renames(selected: bridge_core.Description,
+        renames: Vec<bridge_core.Rename>, fallback_loc: str) -> Vec<bridge_core.Rename> fails { bridge_core.Problem } {
+    let out: Vec<bridge_core.Rename> = []
+    for r in renames {
+        let loc = if r.location.is_empty() { fallback_loc } else { r.location }
+        if !valid_js_identifier(r.name) || js_hard_keywords().contains(r.name) {
+            fail langs_error(LangIssue {
+                code: "invalid_rename",
+                location: loc.clone(),
+                message: "Invalid TypeScript identifier '${r.name}' for '${r.origin}'.",
+                fix: "Use an ASCII identifier starting with a letter, '_', or '$' that is not a JS/TS keyword.",
+            })
+        }
+        check_rename_origin(selected, r, loc)?
+        out.push(r.clone())
+    }
+    out.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
+    out
+}
+
+priv fn node_configure_with_plan(
+    sel_plan: bridge_core.SelectionPlan,
+    config: bridge_build.TargetConfig,
+    loc: str,
+) -> NodeSettings fails { bridge_core.Problem } {
+    let package_name = if config.common.package_name.is_empty() {
+        node_default_package_name(sel_plan.selected.package)
+    } else {
+        if !valid_npm_package_name(config.common.package_name) {
+            fail langs_error(LangIssue {
+                code: "invalid_package_name",
+                location: loc.clone(),
+                message: "Invalid npm package name '${config.common.package_name}'.",
+                fix: "Use lowercase letters, digits, hyphens, dots, underscores, or a @scope/name package.",
+            })
+        }
+        config.common.package_name.clone()
+    }
+
+    let models = match config.common.models {
+        .Native => "types"
+        .Validated => "zod"
+    }
+    let types = match config.common.types {
+        .Native => "native"
+        .Exact => "exact"
+    }
+    let errors = match config.errors {
+        .Throw => "throw"
+        .Result => "result"
+    }
+    let formatter = validate_formatter_mode(.Node, config.common.formatter, loc)?
+    let renames = node_validate_renames(sel_plan.selected, config.common.renames, loc)?
+    let version = if sel_plan.selected.version.is_empty() { "0.0.0" } else { sel_plan.selected.version.clone() }
+
+    NodeSettings {
+        package_name,
+        version,
+        models,
+        types,
+        errors,
+        formatter,
+        formatter_mode: config.common.formatter.clone(),
+        renames,
+        exclude: sel_plan.selection.exclude.clone(),
+        arrow: sel_plan.arrow,
+    }
+}
+
+/// Validate a `TargetConfig` for Node.js / TypeScript against `d` and produce normalized `NodeSettings`.
+pub fn node_configure(d: bridge_core.Description, config: bridge_build.TargetConfig)
+        -> NodeSettings fails { bridge_core.Problem } {
+    let loc = if config.location.is_empty() { "bridge.toml" } else { config.location.clone() }
+    let sel_plan = bridge_core.prepare_selection(d, config.common.exclude, config.common.arrow, loc)?
+    node_configure_with_plan(sel_plan, config, loc)?
+}
+
+/// Prepare Node selection, settings, and full host naming plan in one pass.
+pub fn node_prepare(d: bridge_core.Description, config: bridge_build.TargetConfig)
+        -> (bridge_core.SelectionPlan, NodeSettings) fails { bridge_core.Problem } {
+    let loc = if config.location.is_empty() { "bridge.toml" } else { config.location.clone() }
+    let sel_plan = bridge_core.prepare_selection(d, config.common.exclude, config.common.arrow, loc)?
+    let settings = node_configure_with_plan(sel_plan, config, loc)?
+    let _ = node_plan_names(sel_plan.selected, settings)?
+    (sel_plan, settings)
+}
+
+/// Deterministic settings digest for `bridge_build.Generation.surface`.
+pub fn node_settings_surface(settings: NodeSettings) -> str {
+    let normalized = settings.clone()
+    for r in mut normalized.renames { r.location = "" }
+    settings_surface_digest(normalized)
+}
+
+// ---------------------------------------------------------------------------
+// Collision-free JS / TS Name Plan
+// ---------------------------------------------------------------------------
+
+pub fn node_default_error_variant_class(group_name: str, variant_name: str) -> str {
+    let vp = bridge_core.to_pascal_case(variant_name)
+    if group_name.ends_with("Error") && group_name.len() > 5 {
+        let stem = group_name[..group_name.len() - 5].clone()
+        "${stem}${vp}Error"
+    } else {
+        "${group_name}${vp}Error"
+    }
+}
+
+pub fn node_op_has_options(d: bridge_core.Description, op: bridge_core.Operation, is_quick: bool) -> bool {
+    if !is_quick { return true }
+    for p in op.params {
+        if !(p.fallback is .Required) { return true }
+    }
+    bridge_core.trailing_defaulted_record(d, op).is_some()
+}
+
+pub fn node_client_cb_prop(settings: NodeSettings, cb_op_origin: str) -> str {
+    bridge_core.lookup_rename(settings.renames, cb_op_origin)
+        ?? bridge_core.to_camel_case(bridge_core.last_segment(cb_op_origin))
+}
+
+pub fn node_call_cb_prop(settings: NodeSettings, cb_op_origin: str) -> str {
+    if bridge_core.lookup_rename(settings.renames, cb_op_origin) is .Some(r) {
+        return r
+    }
+    let seg = bridge_core.last_segment(cb_op_origin)
+    if seg.starts_with("on_") {
+        bridge_core.to_camel_case(seg)
+    } else {
+        "on${bridge_core.to_pascal_case(seg)}"
+    }
+}
+
+priv fn node_plan_op_params(
+    d: bridge_core.Description,
+    settings: NodeSettings,
+    op: bridge_core.Operation,
+    has_opt: bool,
+    reserve_signal: bool,
+    mut names: Map<str, str>,
+    mut checks: Vec<bridge_core.Name>,
+) {
+    let param_scope = "params:${op.origin}"
+    let opt_scope = "options:${op.origin}"
+    push_reserved_names(mut checks, param_scope, "typescript", js_hard_keywords())
+    if has_opt {
+        push_reserved_names(mut checks, param_scope, "typescript", ["options"])
+        if reserve_signal {
+            push_reserved_names(mut checks, opt_scope, "typescript", ["signal"])
+        }
+    }
+    let vp = bridge_core.visible_params(op)
+    let trailing = bridge_core.trailing_defaulted_record(d, op)
+    let count = if trailing.is_some() { vp.len() - 1 } else { vp.len() }
+    for i in 0..count {
+        let p = vp[i]
+        let p_origin = "${op.origin}.${p.name}"
+        let p_name = bridge_core.lookup_rename(settings.renames, p_origin)
+            ?? bridge_core.to_camel_case(p.name)
+        names.insert(p_origin.clone(), p_name.clone())
+        let target_scope = if p.fallback is .Required { param_scope.clone() } else { opt_scope.clone() }
+        checks.push(bridge_core.Name { origin: p_origin, scope: target_scope, spelling: p_name })
+    }
+    if trailing is .Some(rec) {
+        for f in rec.fields {
+            let f_origin = "${rec.origin}.${f.name}"
+            let f_name = bridge_core.lookup_rename(settings.renames, f_origin)
+                ?? bridge_core.to_camel_case(f.name)
+            checks.push(bridge_core.Name { origin: f_origin, scope: opt_scope.clone(), spelling: f_name })
+        }
+    }
+}
+
+priv fn node_plan_client_entry(
+    d: bridge_core.Description,
+    settings: NodeSettings,
+    entry: bridge_core.Declaration,
+    mut names: Map<str, str>,
+    mut options_types: Map<str, str>,
+    mut checks: Vec<bridge_core.Name>,
+) {
+    let cls_name = bridge_core.lookup_rename(settings.renames, entry.origin)
+        ?? bridge_core.to_pascal_case(bridge_core.last_segment(entry.origin))
+    names.insert(entry.origin.clone(), cls_name.clone())
+    checks.push(bridge_core.Name { origin: entry.origin.clone(), scope: "module", spelling: cls_name.clone() })
+
+    let method_scope = "methods:${entry.origin}"
+    push_reserved_names(mut checks, method_scope, "Client", ["close", "constructor", "open"])
+
+    if bridge_core.find_client_facts(d, entry.origin) is .Some(cf) {
+        let open_opt = "${cls_name}OpenOptions"
+        options_types.insert(cf.open.origin.clone(), open_opt.clone())
+        checks.push(bridge_core.Name { origin: "${entry.origin}#open_options", scope: "module", spelling: open_opt })
+        node_plan_op_params(d, settings, cf.open, true, true, mut names, mut checks)
+        if entry.client is .Some(binding) {
+            let open_opt_scope = "options:${cf.open.origin}"
+            for cb_op in bridge_core.collect_callback_ops(d, binding.callbacks) {
+                let prop = node_client_cb_prop(settings, cb_op.origin)
+                names.insert(cb_op.origin.clone(), prop.clone())
+                checks.push(bridge_core.Name { origin: cb_op.origin.clone(), scope: open_opt_scope.clone(), spelling: prop })
+            }
+        }
+    }
+
+    for op in entry.operations {
+        let m_name = bridge_core.lookup_rename(settings.renames, op.origin)
+            ?? bridge_core.to_camel_case(bridge_core.last_segment(op.origin))
+        names.insert(op.origin.clone(), m_name.clone())
+        checks.push(bridge_core.Name { origin: op.origin.clone(), scope: method_scope.clone(), spelling: m_name.clone() })
+        let opt_name = "${cls_name}${bridge_core.to_pascal_case(m_name)}Options"
+        options_types.insert(op.origin.clone(), opt_name.clone())
+        checks.push(bridge_core.Name { origin: "${op.origin}#options", scope: "module", spelling: opt_name })
+        node_plan_op_params(d, settings, op, true, true, mut names, mut checks)
+        let opt_scope = "options:${op.origin}"
+        for cb_op in bridge_core.collect_callback_ops(d, op.callbacks) {
+            let prop = node_call_cb_prop(settings, cb_op.origin)
+            names.insert("call:${op.origin}:${cb_op.origin}", prop.clone())
+            checks.push(bridge_core.Name {
+                origin: "${op.origin}#cb:${cb_op.origin}",
+                scope: opt_scope.clone(),
+                spelling: prop,
+            })
+        }
+    }
+}
+
+priv fn node_plan_fields(
+    settings: NodeSettings,
+    owner_origin: str,
+    fields: Vec<bridge_core.Field>,
+    is_fail: bool,
+    reserve_type_tag: bool,
+    mut names: Map<str, str>,
+    mut checks: Vec<bridge_core.Name>,
+) {
+    let field_scope = "fields:$owner_origin"
+    if is_fail {
+        push_reserved_names(mut checks, field_scope, "Error", js_error_reserved_members())
+    }
+    if reserve_type_tag {
+        push_reserved_names(mut checks, field_scope, "typescript", ["type"])
+    }
+    for f in fields {
+        let f_origin = "$owner_origin.${f.name}"
+        let f_name = bridge_core.lookup_rename(settings.renames, f_origin)
+            ?? bridge_core.to_camel_case(f.name)
+        names.insert(f_origin.clone(), f_name.clone())
+        checks.push(bridge_core.Name { origin: f_origin, scope: field_scope.clone(), spelling: f_name })
+    }
+}
+
+priv fn node_plan_enum_value(
+    settings: NodeSettings,
+    v: bridge_core.Value,
+    type_name: str,
+    is_fail: bool,
+    mut names: Map<str, str>,
+    mut error_variants: Map<str, str>,
+    mut checks: Vec<bridge_core.Name>,
+) {
+    let plain = bridge_core.is_plain_enum(v)
+    let vr_scope = "variants:${v.origin}"
+    for vr in v.variants {
+        let vr_origin = "${v.origin}.${vr.name}"
+        if is_fail {
+            let cls = bridge_core.lookup_rename(settings.renames, vr_origin)
+                ?? node_default_error_variant_class(type_name, vr.name)
+            error_variants.insert(vr_origin.clone(), cls.clone())
+            names.insert(vr_origin.clone(), cls.clone())
+            checks.push(bridge_core.Name { origin: vr_origin.clone(), scope: "module", spelling: cls })
+            node_plan_fields(settings, vr_origin, vr.fields, true, false, mut names, mut checks)
+        } else if !v.plain {
+            let tag = bridge_core.lookup_rename(settings.renames, vr_origin) ?? vr.name.clone()
+            names.insert(vr_origin.clone(), tag.clone())
+            checks.push(bridge_core.Name { origin: vr_origin.clone(), scope: vr_scope.clone(), spelling: tag })
+            if !plain {
+                node_plan_fields(settings, vr_origin, vr.fields, false, true, mut names, mut checks)
+            }
+        }
+    }
+}
+
+/// Build and validate the complete collision-free Node.js / TypeScript naming plan.
+pub fn node_plan_names(d: bridge_core.Description, settings: NodeSettings) -> NodeNaming fails { bridge_core.Problem } {
+    let failure_types = bridge_core.collect_failure_types(d)
+    let shape_models = bridge_core.collect_shape_models(d)
+    let names: Map<str, str> = Map.new()
+    let error_variants: Map<str, str> = Map.new()
+    let options_types: Map<str, str> = Map.new()
+    let checks: Vec<bridge_core.Name> = []
+
+    push_reserved_names(mut checks, "module", "typescript", js_reserved_module_words(settings.arrow))
+    for path in ["package.json", "README.md", "dist/index.js", "dist/index.d.ts"] {
+        checks.push(bridge_core.Name {
+            origin: "sdk.$path",
+            scope: "path",
+            spelling: path.clone(),
+            reserved: true,
+            path: true,
+        })
+    }
+
+    for entry in d.entries {
+        if entry.kind is .Client {
+            node_plan_client_entry(d, settings, entry, mut names, mut options_types, mut checks)
+            continue
+        }
+        if entry.kind is .Callback { continue }
+        let is_quick = entry.kind is .Quick
+        for op in entry.operations {
+            let fn_name = bridge_core.lookup_rename(settings.renames, op.origin)
+                ?? bridge_core.to_camel_case(bridge_core.default_fn_stem(op.origin))
+            names.insert(op.origin.clone(), fn_name.clone())
+            checks.push(bridge_core.Name { origin: op.origin.clone(), scope: "module", spelling: fn_name.clone() })
+            if !is_quick && node_is_pure_sync_op(entry.kind, op) {
+                let sync_name = "${fn_name}Sync"
+                names.insert("${op.origin}#sync", sync_name.clone())
+                checks.push(bridge_core.Name { origin: "${op.origin}#sync", scope: "module", spelling: sync_name })
+            }
+            let has_opt = node_op_has_options(d, op, is_quick)
+            if has_opt {
+                let opt_name = "${bridge_core.to_pascal_case(fn_name)}Options"
+                options_types.insert(op.origin.clone(), opt_name.clone())
+                checks.push(bridge_core.Name { origin: "${op.origin}#options", scope: "module", spelling: opt_name })
+            }
+            node_plan_op_params(d, settings, op, has_opt, !is_quick, mut names, mut checks)
+        }
+    }
+
+    for v in d.values {
+        if !(v.kind is .Record || v.kind is .Enum) { continue }
+        let is_fail = failure_types.contains(v.origin)
+        let type_name = plan_pascal_value_type_name(settings.renames, v, is_fail, mut names, mut checks)
+        if settings.models == "zod" {
+            checks.push(bridge_core.Name {
+                origin: "${v.origin}#schema",
+                scope: "module",
+                spelling: "${type_name}Schema",
+            })
+        }
+        if v.kind is .Record {
+            node_plan_fields(settings, v.origin, v.fields, is_fail, false, mut names, mut checks)
+        } else {
+            node_plan_enum_value(settings, v, type_name, is_fail, mut names, mut error_variants, mut checks)
+        }
+    }
+
+    bridge_core.validate_names(checks)?
+
+    NodeNaming { names, error_variants, options_types, failure_types, shape_models }
+}
+
+pub fn node_host_name(plan: NodeNaming, origin: str) -> str {
+    plan.names.lookup(origin) ?? bridge_core.to_camel_case(bridge_core.last_segment(origin))
+}
+
+pub fn node_host_type(plan: NodeNaming, origin: str) -> str {
+    plan.names.lookup(origin) ?? bridge_core.to_pascal_case(bridge_core.last_segment(origin))
+}

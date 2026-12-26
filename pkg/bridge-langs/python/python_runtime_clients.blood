@@ -1,0 +1,1181 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Python SDK runtime part 2: daemon pool, fork safety, common call lifecycle,
+// and optional client / callback / page / stream infrastructure
+// (appended to `<module>/_runtime.py`)
+// ---------------------------------------------------------------------------
+
+pub fn py_render_runtime_clients(needs: bridge_core.RuntimeNeeds, has_arrow: bool) -> str {
+    let out = ""
+    out.push(PY_RT_POOL_AND_FORK)
+    if needs.has_clients || needs.has_streams || needs.has_pages || has_arrow {
+        out.push(PY_RT_CHECK_FORK_PID)
+    }
+    if needs.has_clients || needs.has_streams {
+        out.push(PY_RT_COMBINE_EXIT_ERRORS)
+    }
+    if needs.has_callbacks {
+        out.push(PY_RT_CALLBACKS)
+    }
+    out.push(py_render_on_fork(needs.has_callbacks))
+    out.push(py_render_status_errors(needs.has_callbacks))
+    out.push(PY_RT_CANCEL_CALL_RAW)
+    if needs.has_clients || needs.has_callbacks {
+        out.push(py_render_client_close(needs.has_callbacks))
+        out.push(py_render_client_calls(needs.has_callbacks))
+    } else {
+        out.push(PY_RT_CALL_LIFECYCLE_COMMON)
+    }
+    if needs.has_pages {
+        out.push(py_render_runtime_pages())
+    }
+    if needs.has_streams {
+        out.push(py_render_runtime_streams(needs.has_callbacks))
+    }
+    out
+}
+
+priv fn py_render_on_fork(has_callbacks: bool) -> str {
+    let out = "\n\ndef _on_fork_child() -> None:\n"
+    if has_callbacks {
+        out.push("    global _origin_pid, _forked_after_tasks, _accel, _load_lock, _worker_lock, _cb_lock, _close_edge_lock, _host_err_lock\n")
+    } else {
+        out.push("    global _origin_pid, _forked_after_tasks, _accel, _load_lock, _worker_lock\n")
+    }
+    out.push("    if _accel_mod is not None:\n")
+    out.push("        try:\n")
+    out.push("            _accel_mod.on_fork()\n")
+    out.push("        except BaseException:\n")
+    out.push("            pass\n")
+    out.push("    _accel = None\n")
+    out.push("    if _parent_used_tasks:\n")
+    out.push("        _forked_after_tasks = True\n")
+    out.push("    _origin_pid = os.getpid()\n")
+    out.push("    _load_lock = threading.Lock()\n")
+    out.push("    _worker_lock = threading.Lock()\n")
+    out.push("    _idle_workers.clear()\n")
+    if has_callbacks {
+        out.push("    _cb_lock = threading.Lock()\n")
+        out.push("    _client_callbacks.clear()\n")
+        out.push("    _call_callbacks.clear()\n")
+        out.push("    _active_cbs.clear()\n")
+        out.push("    _active_call_ctx.clear()\n")
+        out.push("    _client_active_calls.clear()\n")
+        out.push("    _close_edge_lock = threading.Lock()\n")
+        out.push("    _close_wait_edges.clear()\n")
+        out.push("    _host_err_lock = threading.Lock()\n")
+        out.push("    _host_errors.clear()\n")
+        out.push("    _call_host_err_tokens.clear()\n")
+        out.push("    _client_host_err_tokens.clear()\n")
+    }
+    out.push("\n\nif hasattr(os, \"register_at_fork\"):\n")
+    out.push("    os.register_at_fork(after_in_child=_on_fork_child)\n")
+    out
+}
+
+priv fn py_render_status_errors(has_callbacks: bool) -> str {
+    let out = "\n\n# ==================== ERROR TRANSLATION & CALL CANCELLATION ====================\n\n"
+    out.push(PY_RT_STATUS_TO_ERROR_HEAD)
+    if has_callbacks {
+        out.push("    if status == _ST_HOST_ERROR:\n")
+        out.push("        if rep.kind == _HANDLE_HOST_ERROR and rep.handle:\n")
+        out.push("            orig = _take_host_error(int(rep.handle))\n")
+        out.push("            if orig is not None:\n")
+        out.push("                return orig\n")
+        out.push("        return ProtocolError(\"Invalid or expired HostError token.\")\n")
+    }
+    out.push(PY_RT_STATUS_TO_ERROR_TAIL)
+    out.push(PY_RT_STATUS_TO_ERROR_ACCEL_HEAD)
+    if has_callbacks {
+        out.push("    if status == _ST_HOST_ERROR:\n")
+        out.push("        if kind == _HANDLE_HOST_ERROR and handle:\n")
+        out.push("            orig = _take_host_error(handle)\n")
+        out.push("            if orig is not None:\n")
+        out.push("                return orig\n")
+        out.push("        return ProtocolError(\"Invalid or expired HostError token.\")\n")
+    }
+    out.push(PY_RT_STATUS_TO_ERROR_ACCEL_TAIL)
+    out
+}
+
+priv fn py_render_client_close(has_callbacks: bool) -> str {
+    let out = "\n\n# ==================== CLIENT CLOSE LIFECYCLE ====================\n\n"
+    out.push(PY_RT_CLOSE_HANDLE_RAW)
+    out.push("\ndef _close_and_unregister_raw(owner: int, handle: int) -> None:\n")
+    if has_callbacks {
+        out.push("    try:\n")
+        out.push("        _close_handle_raw(owner, handle)\n")
+        out.push("    finally:\n")
+        out.push("        with _cb_lock:\n")
+        out.push("            _client_callbacks.pop(handle, None)\n")
+        out.push("            _client_active_calls.pop(handle, None)\n")
+        out.push("        _expire_client_host_errors(handle)\n")
+    } else {
+        out.push("    _close_handle_raw(owner, handle)\n")
+    }
+    out.push("\n\ndef _finish_close_worker(\n")
+    out.push("    owner: int, handle: int, explicit_cb_id: int,\n")
+    out.push("    decode_close_fail: Callable[[bytes], BaseException] | None, is_async: bool,\n")
+    out.push(") -> BaseException | None:\n")
+    out.push("    a = _accel\n")
+    out.push("    if a is not None:\n")
+    out.push("        st, data, trap = a.close_client(owner, handle, explicit_cb_id)\n")
+    if has_callbacks {
+        out.push("        if st != _ST_REENTRANT:\n")
+        out.push("            with _cb_lock:\n")
+        out.push("                _client_callbacks.pop(handle, None)\n")
+        out.push("                _client_active_calls.pop(handle, None)\n")
+        out.push("            _expire_client_host_errors(handle)\n")
+    }
+    out.push("        return None if st == _ST_SUCCESS else _status_to_error_accel(st, 0, 0, data, trap, decode_close_fail, is_async)\n")
+    out.push("    invoke_fn = _ensure_loaded()\n")
+    out.push("    st, rep = _close_handle_raw(owner, handle, explicit_cb_id)\n")
+    if has_callbacks {
+        out.push("    if st != _ST_REENTRANT:\n")
+        out.push("        with _cb_lock:\n")
+        out.push("            _client_callbacks.pop(handle, None)\n")
+        out.push("            _client_active_calls.pop(handle, None)\n")
+        out.push("        _expire_client_host_errors(handle)\n")
+    }
+    out.push("    return None if st == _ST_SUCCESS else _status_to_error(invoke_fn, st, rep, decode_close_fail, is_async)\n")
+    out.push("\n\ndef _close_sync(owner: int, handle: int, decode_close_fail: Callable[[bytes], BaseException] | None) -> None:\n")
+    if has_callbacks {
+        out.push("    ctx = _cb_ctx.get()\n")
+        out.push("    explicit_cb_id = ctx[0] if ctx is not None else 0\n")
+        out.push("    added_edges = _register_close_edges(handle, ctx[2]) if ctx is not None else []\n")
+    } else {
+        out.push("    explicit_cb_id = 0\n")
+    }
+    out.push("    done_ev = threading.Event()\n")
+    out.push("    result: list[Any] = [None]\n\n")
+    out.push("    def worker() -> None:\n")
+    out.push("        result[0] = _finish_close_worker(owner, handle, explicit_cb_id, decode_close_fail, False)\n")
+    out.push("        done_ev.set()\n\n")
+    if has_callbacks {
+        out.push("    try:\n")
+        out.push("        _run_daemon(worker)\n")
+        out.push("        while not done_ev.wait(timeout=0.05):\n")
+        out.push("            pass\n")
+        out.push("    finally:\n")
+        out.push("        _remove_close_edges(added_edges)\n")
+    } else {
+        out.push("    _run_daemon(worker)\n")
+        out.push("    while not done_ev.wait(timeout=0.05):\n")
+        out.push("        pass\n")
+    }
+    out.push("    if result[0] is not None:\n")
+    out.push("        raise result[0]\n")
+    out.push("\n\nasync def _close_async(owner: int, handle: int, decode_close_fail: Callable[[bytes], BaseException] | None) -> None:\n")
+    if has_callbacks {
+        out.push("    ctx = _cb_ctx.get()\n")
+        out.push("    explicit_cb_id = ctx[0] if ctx is not None else 0\n")
+        out.push("    added_edges = _register_close_edges(handle, ctx[2]) if ctx is not None else []\n")
+    } else {
+        out.push("    explicit_cb_id = 0\n")
+    }
+    out.push("    loop = asyncio.get_running_loop()\n")
+    out.push("    fut: asyncio.Future[None] = loop.create_future()\n\n")
+    out.push("    def deliver(exc: BaseException | None) -> None:\n")
+    out.push("        if not fut.done():\n")
+    out.push("            fut.set_exception(exc) if exc is not None else fut.set_result(None)\n\n")
+    out.push("    def worker() -> None:\n")
+    out.push("        exc = _finish_close_worker(owner, handle, explicit_cb_id, decode_close_fail, True)\n")
+    out.push("        if not loop.is_closed():\n")
+    out.push("            try:\n")
+    out.push("                loop.call_soon_threadsafe(deliver, exc)\n")
+    out.push("            except RuntimeError:\n")
+    out.push("                pass\n\n")
+    if has_callbacks {
+        out.push("    try:\n")
+        out.push("        _run_daemon(worker)\n")
+        out.push("        await fut\n")
+        out.push("    finally:\n")
+        out.push("        _remove_close_edges(added_edges)\n")
+    } else {
+        out.push("    _run_daemon(worker)\n")
+        out.push("    await fut\n")
+    }
+    out
+}
+
+priv fn py_render_client_calls(has_callbacks: bool) -> str {
+    let out = "\n\n# ==================== CLIENT & CALLBACK CALL LIFECYCLE ====================\n\n"
+    out.push(PY_RT_ADMIT_CALL_CLIENTS)
+    out.push("\ndef _complete_worker(\n")
+    out.push("    call_owner: int, call_id: int, client_handle: int, is_open: bool, is_async: bool,\n")
+    out.push("    depth: int, ancestors: frozenset[int], decode_ok: Callable[[bytes], Any] | None,\n")
+    out.push("    decode_fail: Callable[[bytes], BaseException] | None,\n")
+    out.push("    state: list[Any], state_lock: threading.Lock, on_done: Callable[[Any, BaseException | None], None],\n")
+    out.push(") -> None:\n")
+    out.push("    a = _accel\n")
+    if has_callbacks {
+        out.push("    prev = (\n")
+        out.push("        getattr(_thread_call_ctx, \"depth\", 0),\n")
+        out.push("        getattr(_thread_call_ctx, \"ancestors\", frozenset()),\n")
+        out.push("        getattr(_thread_call_ctx, \"call_id\", 0),\n")
+        out.push("    )\n")
+        out.push("    _thread_call_ctx.depth, _thread_call_ctx.ancestors, _thread_call_ctx.call_id = depth, ancestors, call_id\n")
+    }
+    out.push("    invoke_fn: Any = None\n    rep: Any = None\n    r_kind = 0\n    r_owner = 0\n    r_handle = 0\n    r_data: bytes | None = None\n    r_trap = 0\n")
+    if has_callbacks {
+        out.push("    try:\n")
+        out.push("        if a is not None:\n")
+        out.push("            status, r_kind, r_owner, r_handle, r_data, r_trap = a.complete_call(call_owner, call_id, is_open)\n")
+        out.push("        else:\n")
+        out.push("            invoke_fn = _ensure_loaded()\n")
+        out.push("            req = _make_request(_SEL_COMPLETE, kind=_HANDLE_CALL, owner=call_owner, handle=call_id)\n")
+        out.push("            rep = _BridgeReplyV1()\n")
+        out.push("            status = int(invoke_fn(ctypes.byref(req), ctypes.byref(rep)))\n")
+        out.push("    finally:\n")
+        out.push("        _thread_call_ctx.depth, _thread_call_ctx.ancestors, _thread_call_ctx.call_id = prev\n")
+        out.push("        with _cb_lock:\n")
+        out.push("            _call_callbacks.pop(call_id, None)\n")
+        out.push("            _active_call_ctx.pop(call_id, None)\n")
+        out.push("            if client_handle:\n")
+        out.push("                cids = _client_active_calls.get(client_handle)\n")
+        out.push("                if cids:\n")
+        out.push("                    try:\n")
+        out.push("                        cids.remove(call_id)\n")
+        out.push("                    except ValueError:\n")
+        out.push("                        pass\n")
+        out.push("                    if not cids:\n")
+        out.push("                        _client_active_calls.pop(client_handle, None)\n")
+    } else {
+        out.push("    if a is not None:\n")
+        out.push("        status, r_kind, r_owner, r_handle, r_data, r_trap = a.complete_call(call_owner, call_id, is_open)\n")
+        out.push("    else:\n")
+        out.push("        invoke_fn = _ensure_loaded()\n")
+        out.push("        req = _make_request(_SEL_COMPLETE, kind=_HANDLE_CALL, owner=call_owner, handle=call_id)\n")
+        out.push("        rep = _BridgeReplyV1()\n")
+        out.push("        status = int(invoke_fn(ctypes.byref(req), ctypes.byref(rep)))\n")
+    }
+    out.push("\n    with state_lock:\n        caller_gone = state[0]\n        if not caller_gone:\n            state[0] = True\n")
+    out.push("    if caller_gone:\n")
+    out.push("        if a is not None:\n")
+    out.push("            if is_open and status == _ST_SUCCESS and r_kind == _HANDLE_CLIENT and r_handle:\n")
+    out.push("                _close_handle_raw(r_owner, r_handle)\n")
+    if has_callbacks {
+        out.push("            elif status == _ST_HOST_ERROR and r_kind == _HANDLE_HOST_ERROR and r_handle:\n")
+        out.push("                _take_host_error(r_handle)\n")
+    }
+    out.push("        else:\n")
+    out.push("            if is_open and status == _ST_SUCCESS and rep.kind == _HANDLE_CLIENT and rep.handle:\n")
+    out.push("                _close_handle_raw(int(rep.owner), int(rep.handle))\n")
+    out.push("            elif status in (_ST_SUCCESS, _ST_DECLARED_FAILURE, _ST_VALIDATION_FAILURE):\n")
+    out.push("                if rep.kind == _HANDLE_FRAME and rep.owner and rep.handle:\n")
+    out.push("                    _discard_frame(invoke_fn, int(rep.owner), int(rep.handle))\n")
+    if has_callbacks {
+        out.push("            elif status == _ST_HOST_ERROR and rep.kind == _HANDLE_HOST_ERROR and rep.handle:\n")
+        out.push("                _take_host_error(int(rep.handle))\n")
+        out.push("        _expire_call_host_errors(call_id)\n")
+    }
+    out.push("        return\n")
+    out.push(PY_RT_COMPLETE_DECODE_CLIENT)
+    if has_callbacks {
+        out.push("    finally:\n        _expire_call_host_errors(call_id)\n")
+    }
+    out.push("    on_done(val, exc)\n")
+    out.push(py_render_run_call_clients(has_callbacks))
+    out
+}
+
+priv fn py_render_run_call_admit_setup(has_callbacks: bool) -> str {
+    let out = ""
+    if has_callbacks {
+        out.push("    ctx = _cb_ctx.get()\n")
+        out.push("    depth = ctx[1] if ctx is not None else 0\n")
+        out.push("    ancestors = ctx[2] if ctx is not None else frozenset()\n")
+        out.push("    cb_ptr = _BRIDGE_CB_PTR if (has_cb or call_cb_handler is not None) else 0\n")
+        out.push("    call_owner, call_id = _admit_call(op_id, payload, client_owner, client_handle, cb_ptr, depth, uses_tasks)\n")
+        out.push("    with _cb_lock:\n")
+        out.push("        _active_call_ctx[call_id] = (depth, ancestors)\n")
+        out.push("        if client_handle:\n")
+        out.push("            _client_active_calls.setdefault(client_handle, []).append(call_id)\n")
+        out.push("        if call_cb_handler is not None:\n")
+        out.push("            _call_callbacks[call_id] = call_cb_handler\n")
+    } else {
+        out.push("    depth = 0\n    ancestors: frozenset[int] = frozenset()\n")
+        out.push("    call_owner, call_id = _admit_call(op_id, payload, client_owner, client_handle, 0, 0, uses_tasks)\n")
+    }
+    out
+}
+
+priv fn py_render_run_call_clients(has_callbacks: bool) -> str {
+    let cb_param = if has_callbacks {
+        "    uses_tasks: bool = False, has_cb: bool = False, call_cb_handler: _CallbackHandler | None = None,\n"
+    } else {
+        "    uses_tasks: bool = False, has_cb: bool = False, call_cb_handler: Any = None,\n"
+    }
+    let setup = py_render_run_call_admit_setup(has_callbacks)
+    let out = "\n\ndef _run_call_sync(\n"
+    out.push("    op_id: int, payload: bytes, decode_ok: Callable[[bytes], Any] | None,\n")
+    out.push("    decode_fail: Callable[[bytes], BaseException] | None, *,\n")
+    out.push("    client_owner: int = 0, client_handle: int = 0, is_open: bool = False,\n")
+    out.push(cb_param)
+    out.push(") -> Any:\n")
+    out.push(setup)
+    out.push(PY_RT_RUN_CALL_SYNC_BODY)
+    out.push("\n\nasync def _run_call_async(\n")
+    out.push("    op_id: int, payload: bytes, decode_ok: Callable[[bytes], Any] | None,\n")
+    out.push("    decode_fail: Callable[[bytes], BaseException] | None, *,\n")
+    out.push("    client_owner: int = 0, client_handle: int = 0, is_open: bool = False,\n")
+    out.push(cb_param)
+    out.push(") -> Any:\n")
+    out.push("    loop = asyncio.get_running_loop()\n")
+    out.push(setup)
+    out.push(PY_RT_RUN_CALL_ASYNC_BODY)
+    out
+}
+
+priv const PY_RT_POOL_AND_FORK: str = r#"
+# ==================== DAEMON THREAD POOL & FORK SAFETY ====================
+
+_origin_pid = os.getpid()
+_parent_used_tasks = False
+_forked_after_tasks = False
+
+_worker_lock = threading.Lock()
+_idle_workers: list[queue.SimpleQueue[Any]] = []
+_MAX_IDLE_WORKERS = 64
+
+
+def _worker_loop(q: queue.SimpleQueue[Any]) -> None:
+    while True:
+        item = q.get()
+        if item is None:
+            return
+        fn, args = item
+        try:
+            fn(*args)
+        except BaseException:
+            pass
+        finally:
+            item = fn = args = None
+        with _worker_lock:
+            if len(_idle_workers) < _MAX_IDLE_WORKERS:
+                _idle_workers.append(q)
+                continue
+        return
+
+
+def _run_daemon(fn: Callable[..., Any], *args: Any) -> None:
+    q: queue.SimpleQueue[Any] | None = None
+    with _worker_lock:
+        if _idle_workers:
+            q = _idle_workers.pop()
+    if q is None:
+        q = queue.SimpleQueue()
+        t = threading.Thread(target=_worker_loop, args=(q,), daemon=True, name="blood-bridge")
+        t.start()
+    q.put((fn, args))
+
+
+def _check_tasks_fork(uses_tasks: bool) -> None:
+    global _parent_used_tasks
+    if not uses_tasks:
+        return
+    if _forked_after_tasks or (_parent_used_tasks and os.getpid() != _origin_pid):
+        raise BridgeError(
+            "Bridge operations requiring std.tasks.Tasks cannot run in a forked child "
+            "because the parent process already initialized Tasks. "
+            "Use multiprocessing start method 'spawn' or 'forkserver' instead."
+        )
+    _parent_used_tasks = True
+"#
+
+priv const PY_RT_CHECK_FORK_PID: str = r#"
+
+def _check_fork_pid(expected_pid: int) -> None:
+    if expected_pid != os.getpid():
+        raise BridgeError(
+            "Inherited Bridge client or reader cannot be used in a forked child process. "
+            "Reopen a fresh client in the child process."
+        )
+"#
+
+priv const PY_RT_COMBINE_EXIT_ERRORS: str = r#"
+
+def _combine_exit_errors(body_exc: BaseException | None, close_exc: BaseException) -> None:
+    if body_exc is None:
+        raise close_exc
+    if isinstance(body_exc, Exception) and isinstance(close_exc, Exception):
+        raise ExceptionGroup("Scope body and cleanup both failed", [body_exc, close_exc])
+    raise BaseExceptionGroup("Scope body and cleanup both failed", [body_exc, close_exc])
+"#
+
+priv const PY_RT_CALLBACKS: str = r#"
+
+# ==================== CALLBACK REGISTRY, ANCESTRY & HOST ERRORS ====================
+
+_cb_ctx: contextvars.ContextVar[tuple[int, int, frozenset[int]] | None] = contextvars.ContextVar(
+    "_blood_bridge_cb_ctx", default=None
+)
+_thread_call_ctx = threading.local()
+
+_cb_lock = threading.Lock()
+_client_callbacks: dict[int, _CallbackHandler] = {}
+_call_callbacks: dict[int, _CallbackHandler] = {}
+_active_cbs: dict[int, _ActiveCallback] = {}
+_active_call_ctx: dict[int, tuple[int, frozenset[int]]] = {}
+_client_active_calls: dict[int, list[int]] = {}
+
+_close_edge_lock = threading.Lock()
+_close_wait_edges: list[tuple[int, int]] = []
+
+
+def _register_close_edges(target_handle: int, ancestors: frozenset[int]) -> list[tuple[int, int]]:
+    if not ancestors:
+        return []
+    with _close_edge_lock:
+        stack = [target_handle]
+        visited = {target_handle}
+        while stack:
+            cur = stack.pop()
+            if cur in ancestors:
+                raise ReentrancyError(
+                    "Cannot close self, ancestor, or cycle-completing client from inside a callback."
+                )
+            for src, dst in _close_wait_edges:
+                if src == cur and dst not in visited:
+                    visited.add(dst)
+                    stack.append(dst)
+        added = [(anc, target_handle) for anc in ancestors]
+        _close_wait_edges.extend(added)
+        return added
+
+
+def _remove_close_edges(added: list[tuple[int, int]]) -> None:
+    if not added:
+        return
+    with _close_edge_lock:
+        for edge in added:
+            try:
+                _close_wait_edges.remove(edge)
+            except ValueError:
+                pass
+
+
+_host_err_lock = threading.Lock()
+_host_errors: dict[int, BaseException] = {}
+_call_host_err_tokens: dict[int, list[int]] = {}
+_client_host_err_tokens: dict[int, list[int]] = {}
+
+
+def _record_host_error(token: int, exc: BaseException, call_id: int, client_handle: int = 0) -> None:
+    with _host_err_lock:
+        _host_errors[token] = exc
+        if call_id:
+            _call_host_err_tokens.setdefault(call_id, []).append(token)
+        elif client_handle:
+            _client_host_err_tokens.setdefault(client_handle, []).append(token)
+
+
+def _take_host_error(token: int) -> BaseException | None:
+    with _host_err_lock:
+        return _host_errors.pop(token, None)
+
+
+def _expire_call_host_errors(call_id: int) -> None:
+    if not call_id:
+        return
+    with _host_err_lock:
+        for tok in _call_host_err_tokens.pop(call_id, ()):
+            _host_errors.pop(tok, None)
+
+
+def _expire_client_host_errors(client_handle: int) -> None:
+    if not client_handle:
+        return
+    with _host_err_lock:
+        for tok in _client_host_err_tokens.pop(client_handle, ()):
+            _host_errors.pop(tok, None)
+
+
+class _CbOpSpec:
+    __slots__ = ("fn", "decode_args", "encode_result", "failure_types", "encode_failure")
+
+    def __init__(
+        self,
+        fn: Callable[..., Any],
+        decode_args: Callable[[bytes], tuple[Any, ...]],
+        encode_result: Callable[[Any], bytes],
+        failure_types: tuple[type[BaseException], ...],
+        encode_failure: Callable[[BaseException], bytes] | None,
+    ) -> None:
+        self.fn = fn
+        self.decode_args = decode_args
+        self.encode_result = encode_result
+        self.failure_types = failure_types
+        self.encode_failure = encode_failure
+
+
+class _CallbackHandler:
+    __slots__ = ("mode", "loop", "ops", "client_handle")
+
+    def __init__(
+        self,
+        mode: str,
+        loop: asyncio.AbstractEventLoop | None,
+        ops: dict[int, _CbOpSpec],
+        client_handle: int = 0,
+    ) -> None:
+        self.mode = mode
+        self.loop = loop
+        self.ops = ops
+        self.client_handle = client_handle
+
+
+class _ActiveCallback:
+    __slots__ = ("cb_id", "owner", "mode", "loop", "task", "cancelled_by_bridge", "completed", "lock")
+
+    def __init__(
+        self, cb_id: int, owner: int, mode: str, loop: asyncio.AbstractEventLoop | None
+    ) -> None:
+        self.cb_id = cb_id
+        self.owner = owner
+        self.mode = mode
+        self.loop = loop
+        self.task: asyncio.Task[Any] | None = None
+        self.cancelled_by_bridge = False
+        self.completed = False
+        self.lock = threading.Lock()
+
+    def complete_once(self, op_status: int, payload: bytes = b"") -> tuple[int, int, int] | None:
+        with self.lock:
+            if self.completed:
+                return None
+            self.completed = True
+        with _cb_lock:
+            _active_cbs.pop(self.cb_id, None)
+        return _complete_callback_raw(self.owner, self.cb_id, op_status, payload)
+
+    def cancel_from_bridge(self) -> None:
+        with self.lock:
+            self.cancelled_by_bridge = True
+            if self.completed:
+                return
+            mode, loop, task = self.mode, self.loop, self.task
+        if mode == "async" and loop is not None:
+            if loop.is_closed():
+                self.complete_once(_ST_CANCELLED)
+                return
+            try:
+                loop.call_soon_threadsafe(task.cancel if task is not None else self._cancel_pending_task)
+            except RuntimeError:
+                self.complete_once(_ST_CANCELLED)
+
+    def _cancel_pending_task(self) -> None:
+        with self.lock:
+            task, done = self.task, self.completed
+        if not done and task is not None:
+            task.cancel()
+
+
+def _complete_callback_raw(owner: int, cb_id: int, op_status: int, payload: bytes) -> tuple[int, int, int]:
+    a = _accel
+    if a is not None:
+        return a.complete_callback(owner, cb_id, op_status, payload)
+    invoke_fn = _ensure_loaded()
+    in_buf = ctypes.create_string_buffer(payload, len(payload)) if payload else None
+    in_ptr = ctypes.addressof(in_buf) if in_buf is not None else 0
+    req = _make_request(
+        _SEL_CALLBACK_COMPLETE,
+        operation=op_status,
+        kind=_HANDLE_CALLBACK,
+        owner=owner,
+        handle=cb_id,
+        input_ptr=in_ptr,
+        input_size=len(payload),
+    )
+    rep = _BridgeReplyV1()
+    st = int(invoke_fn(ctypes.byref(req), ctypes.byref(rep)))
+    return st, int(rep.kind), int(rep.handle)
+
+
+def _finish_cb_exc(active: _ActiveCallback, spec: _CbOpSpec, exc: BaseException, call_id: int) -> None:
+    if spec.failure_types and spec.encode_failure is not None and isinstance(exc, spec.failure_types):
+        try:
+            err_bytes = spec.encode_failure(exc)
+        except TooLargeError:
+            active.complete_once(_ST_TOO_LARGE)
+            return
+        except BaseException:
+            res = active.complete_once(_ST_HOST_ERROR)
+            if res is not None and res[0] == _ST_SUCCESS and res[1] == _HANDLE_HOST_ERROR and res[2]:
+                _record_host_error(int(res[2]), exc, call_id)
+            return
+        active.complete_once(_ST_DECLARED_FAILURE, err_bytes)
+        return
+    if isinstance(exc, asyncio.CancelledError) and active.cancelled_by_bridge:
+        active.complete_once(_ST_CANCELLED)
+        return
+    res = active.complete_once(_ST_HOST_ERROR)
+    if res is not None and res[0] == _ST_SUCCESS and res[1] == _HANDLE_HOST_ERROR and res[2]:
+        _record_host_error(int(res[2]), exc, call_id)
+
+
+def _finish_cb_ok(active: _ActiveCallback, spec: _CbOpSpec, val: Any, call_id: int) -> None:
+    try:
+        res_bytes = spec.encode_result(val)
+    except TooLargeError:
+        active.complete_once(_ST_TOO_LARGE)
+        return
+    except BaseException as exc:
+        res = active.complete_once(_ST_HOST_ERROR)
+        if res is not None and res[0] == _ST_SUCCESS and res[1] == _HANDLE_HOST_ERROR and res[2]:
+            _record_host_error(int(res[2]), exc, call_id)
+        return
+    active.complete_once(_ST_SUCCESS, res_bytes)
+
+
+def _run_sync_callback(
+    active: _ActiveCallback, spec: _CbOpSpec, arg_bytes: bytes,
+    cb_depth: int, ancestors: frozenset[int], call_id: int,
+) -> None:
+    try:
+        args = spec.decode_args(arg_bytes)
+    except BaseException:
+        active.complete_once(_ST_PROTOCOL_ERROR)
+        return
+    tok = _cb_ctx.set((active.cb_id, cb_depth, ancestors))
+    try:
+        val = spec.fn(*args)
+    except BaseException as exc:
+        _finish_cb_exc(active, spec, exc, call_id)
+        return
+    finally:
+        _cb_ctx.reset(tok)
+    _finish_cb_ok(active, spec, val, call_id)
+
+
+async def _run_async_callback(
+    active: _ActiveCallback, spec: _CbOpSpec, arg_bytes: bytes,
+    cb_depth: int, ancestors: frozenset[int], call_id: int,
+) -> None:
+    try:
+        args = spec.decode_args(arg_bytes)
+    except BaseException:
+        active.complete_once(_ST_PROTOCOL_ERROR)
+        return
+    tok = _cb_ctx.set((active.cb_id, cb_depth, ancestors))
+    try:
+        val = spec.fn(*args)
+        if inspect.isawaitable(val):
+            val = await val
+    except BaseException as exc:
+        _finish_cb_exc(active, spec, exc, call_id)
+        return
+    finally:
+        _cb_ctx.reset(tok)
+    _finish_cb_ok(active, spec, val, call_id)
+
+
+def _schedule_async_callback(
+    active: _ActiveCallback, spec: _CbOpSpec, arg_bytes: bytes,
+    cb_depth: int, ancestors: frozenset[int], call_id: int,
+) -> None:
+    loop = active.loop
+    if loop is None or loop.is_closed():
+        active.complete_once(_ST_CANCELLED)
+        return
+    with active.lock:
+        done, cancelled = active.completed, active.cancelled_by_bridge
+    if done:
+        return
+    if cancelled:
+        active.complete_once(_ST_CANCELLED)
+        return
+    task = loop.create_task(_run_async_callback(active, spec, arg_bytes, cb_depth, ancestors, call_id))
+    with active.lock:
+        active.task = task
+        already_cancelled = active.cancelled_by_bridge
+    if already_cancelled:
+        task.cancel()
+
+
+_CB_FUNC_TYPE = ctypes.CFUNCTYPE(
+    ctypes.c_uint32, ctypes.POINTER(_BridgeRequestV1), ctypes.POINTER(_BridgeReplyV1)
+)
+
+
+def _cb_trampoline_impl(req_ptr: Any, _rep_ptr: Any) -> int:
+    try:
+        req = req_ptr.contents
+        selector = int(req.selector)
+        cb_id, owner = int(req.handle), int(req.owner)
+        if selector == _SEL_CALLBACK_CANCEL:
+            with _cb_lock:
+                active = _active_cbs.get(cb_id)
+            if active is not None:
+                active.cancel_from_bridge()
+            return _ST_SUCCESS
+        if selector != _SEL_CALLBACK:
+            return _ST_PROTOCOL_ERROR
+
+        in_size = int(req.input_size)
+        arg_bytes = ctypes.string_at(req.input, in_size) if (in_size > 0 and req.input) else b""
+        is_per_call = int(req.capacity) != 0
+        scope_id = int(req.destination or 0)
+
+        with _cb_lock:
+            handler = _call_callbacks.get(scope_id) if is_per_call else _client_callbacks.get(scope_id)
+        if handler is None:
+            return _ST_HOST_ERROR
+        spec = handler.ops.get(int(req.operation))
+        if spec is None:
+            return _ST_HOST_ERROR
+
+        parent_call_id = int(getattr(_thread_call_ctx, "call_id", 0))
+        ctx_entry: tuple[int, frozenset[int]] | None = None
+        with _cb_lock:
+            if not parent_call_id:
+                if is_per_call:
+                    parent_call_id = scope_id
+                else:
+                    cids = _client_active_calls.get(scope_id)
+                    if cids:
+                        parent_call_id = cids[-1]
+            if parent_call_id:
+                ctx_entry = _active_call_ctx.get(parent_call_id)
+        if ctx_entry is not None:
+            parent_depth, parent_ancestors = ctx_entry
+        else:
+            parent_depth = int(getattr(_thread_call_ctx, "depth", 0))
+            parent_ancestors = getattr(_thread_call_ctx, "ancestors", frozenset())
+        cb_depth = parent_depth + 1
+        ancestors = parent_ancestors | ({handler.client_handle} if handler.client_handle else set())
+
+        active = _ActiveCallback(cb_id, owner, handler.mode, handler.loop)
+        with _cb_lock:
+            _active_cbs[cb_id] = active
+
+        if handler.mode == "async":
+            loop = handler.loop
+            if loop is None or loop.is_closed():
+                with _cb_lock:
+                    _active_cbs.pop(cb_id, None)
+                return _ST_CANCELLED
+            try:
+                loop.call_soon_threadsafe(
+                    _schedule_async_callback, active, spec, arg_bytes, cb_depth, ancestors, parent_call_id
+                )
+            except RuntimeError:
+                with _cb_lock:
+                    _active_cbs.pop(cb_id, None)
+                return _ST_CANCELLED
+            return _ST_PENDING
+
+        _run_sync_callback(active, spec, arg_bytes, cb_depth, ancestors, parent_call_id)
+        return _ST_SUCCESS
+    except BaseException:
+        return _ST_HOST_ERROR
+
+
+_BRIDGE_CB_TRAMPOLINE = _CB_FUNC_TYPE(_cb_trampoline_impl)
+_BRIDGE_CB_PTR = ctypes.cast(_BRIDGE_CB_TRAMPOLINE, ctypes.c_void_p).value or 0
+"#
+
+priv const PY_RT_STATUS_TO_ERROR_HEAD: str = r#"def _status_to_error(
+    invoke_fn: Any, status: int, rep: _BridgeReplyV1,
+    decode_fail: Callable[[bytes], BaseException] | None, is_async: bool,
+) -> BaseException:
+    if status == _ST_DECLARED_FAILURE:
+        frame = _take_frame(invoke_fn, rep)
+        if decode_fail is None:
+            return ProtocolError("Unexpected declared failure for operation without failures.")
+        try:
+            return decode_fail(frame)
+        except BaseException as exc:
+            return exc
+    if status == _ST_VALIDATION_FAILURE:
+        try:
+            return _decode_validation_error(_take_frame(invoke_fn, rep))
+        except BaseException as exc:
+            return exc
+"#
+
+priv const PY_RT_STATUS_TO_ERROR_TAIL: str = r#"    if status in (_ST_TRAP, _ST_CRASHED):
+        return CrashedError(f"Native Blood call trapped or client retired (code={int(rep.trap_code)}).")
+    if status == _ST_CANCELLED:
+        return asyncio.CancelledError() if is_async else KeyboardInterrupt()
+    if status == _ST_CLOSED:
+        return ClosedError("Bridge client is closed.")
+    if status == _ST_BUSY:
+        return BusyError("Bridge concurrency or stream capacity limit reached.")
+    if status in (_ST_TOO_LARGE, _ST_ALLOCATION_FAILED):
+        return TooLargeError("Value exceeded Bridge frame, depth, node, or allocation budget.")
+    if status == _ST_WRONG_LIBRARY:
+        return WrongLibraryError("Native library identity mismatch. Regenerate with bridge generate.")
+    if status == _ST_REENTRANT:
+        return ReentrancyError("Forbidden reentrant Bridge call or close cycle.")
+    if status == _ST_ARGUMENT_ERROR:
+        return ArgumentError("Native argument validation failed.")
+    if status == _ST_INVALID_HANDLE:
+        return ProtocolError("Invalid or stale Bridge native handle.")
+    return ProtocolError(f"Unexpected native status code {status}.")
+
+
+"#
+
+priv const PY_RT_STATUS_TO_ERROR_ACCEL_HEAD: str = r#"def _status_to_error_accel(
+    status: int, kind: int, handle: int, data: bytes | None, trap_code: int,
+    decode_fail: Callable[[bytes], BaseException] | None, is_async: bool,
+) -> BaseException:
+    if status == _ST_DECLARED_FAILURE:
+        if data is None or decode_fail is None:
+            return ProtocolError("Unexpected declared failure for operation without failures.")
+        try:
+            return decode_fail(data)
+        except BaseException as exc:
+            return exc
+    if status == _ST_VALIDATION_FAILURE:
+        if data is None:
+            return ProtocolError("Missing validation failure payload.")
+        try:
+            return _decode_validation_error(data)
+        except BaseException as exc:
+            return exc
+"#
+
+priv const PY_RT_STATUS_TO_ERROR_ACCEL_TAIL: str = r#"    if status in (_ST_TRAP, _ST_CRASHED):
+        return CrashedError(f"Native Blood call trapped or client retired (code={trap_code}).")
+    if status == _ST_CANCELLED:
+        return asyncio.CancelledError() if is_async else KeyboardInterrupt()
+    if status == _ST_CLOSED:
+        return ClosedError("Bridge client is closed.")
+    if status == _ST_BUSY:
+        return BusyError("Bridge concurrency or stream capacity limit reached.")
+    if status in (_ST_TOO_LARGE, _ST_ALLOCATION_FAILED):
+        return TooLargeError("Value exceeded Bridge frame, depth, node, or allocation budget.")
+    if status == _ST_WRONG_LIBRARY:
+        return WrongLibraryError("Native library identity mismatch. Regenerate with bridge generate.")
+    if status == _ST_REENTRANT:
+        return ReentrancyError("Forbidden reentrant Bridge call or close cycle.")
+    if status == _ST_ARGUMENT_ERROR:
+        return ArgumentError("Native argument validation failed.")
+    if status == _ST_INVALID_HANDLE:
+        return ProtocolError("Invalid or stale Bridge native handle.")
+    return ProtocolError(f"Unexpected native status code {status}.")
+"#
+
+priv const PY_RT_CANCEL_CALL_RAW: str = r#"
+
+def _cancel_call_raw(owner: int, call_id: int) -> None:
+    a = _accel
+    if a is not None:
+        a.cancel_call(owner, call_id)
+        return
+    invoke_fn = _ensure_loaded()
+    req = _make_request(_SEL_CANCEL, kind=_HANDLE_CALL, owner=owner, handle=call_id)
+    rep = _BridgeReplyV1()
+    invoke_fn(ctypes.byref(req), ctypes.byref(rep))
+"#
+
+priv const PY_RT_CALL_LIFECYCLE_COMMON: str = r#"
+
+# ==================== COMMON ORDINARY CALL LIFECYCLE ====================
+
+def _admit_call(op_id: int, payload: bytes, uses_tasks: bool) -> tuple[int, int]:
+    _check_tasks_fork(uses_tasks)
+    if len(payload) > MAX_FRAME_BYTES:
+        raise TooLargeError(f"Request payload exceeds {MAX_FRAME_BYTES} byte limit.")
+    a = _accel
+    if a is not None:
+        return a.admit_call(op_id, payload, 0, 0, 0, 0)
+    invoke_fn = _ensure_loaded()
+    in_buf = ctypes.create_string_buffer(payload, len(payload)) if payload else None
+    req = _make_request(
+        _SEL_ADMIT,
+        operation=op_id,
+        input_ptr=ctypes.addressof(in_buf) if in_buf is not None else 0,
+        input_size=len(payload),
+    )
+    rep = _BridgeReplyV1()
+    status = int(invoke_fn(ctypes.byref(req), ctypes.byref(rep)))
+    if status in (_ST_ADMITTED, _ST_QUEUED):
+        if rep.kind != _HANDLE_CALL or not rep.owner or not rep.handle:
+            raise ProtocolError("Native ADMIT did not return a valid Call handle.")
+        return int(rep.owner), int(rep.handle)
+    raise _status_to_error(invoke_fn, status, rep, None, False)
+
+
+def _complete_worker(
+    call_owner: int, call_id: int, is_async: bool,
+    decode_ok: Callable[[bytes], Any] | None,
+    decode_fail: Callable[[bytes], BaseException] | None,
+    state: list[Any], state_lock: threading.Lock, on_done: Callable[[Any, BaseException | None], None],
+) -> None:
+    a = _accel
+    invoke_fn: Any = None
+    rep: Any = None
+    r_kind = 0
+    r_handle = 0
+    r_data: bytes | None = None
+    r_trap = 0
+    if a is not None:
+        status, r_kind, _r_owner, r_handle, r_data, r_trap = a.complete_call(call_owner, call_id, False)
+    else:
+        invoke_fn = _ensure_loaded()
+        req = _make_request(_SEL_COMPLETE, kind=_HANDLE_CALL, owner=call_owner, handle=call_id)
+        rep = _BridgeReplyV1()
+        status = int(invoke_fn(ctypes.byref(req), ctypes.byref(rep)))
+
+    with state_lock:
+        caller_gone = state[0]
+        if not caller_gone:
+            state[0] = True
+    if caller_gone:
+        if a is None and status in (_ST_SUCCESS, _ST_DECLARED_FAILURE, _ST_VALIDATION_FAILURE):
+            if rep.kind == _HANDLE_FRAME and rep.owner and rep.handle:
+                _discard_frame(invoke_fn, int(rep.owner), int(rep.handle))
+        return
+
+    val: Any = None
+    exc: BaseException | None = None
+    try:
+        if a is not None:
+            if status == _ST_SUCCESS:
+                if r_data is None:
+                    exc = ProtocolError("Native reply missing payload.")
+                else:
+                    val = decode_ok(r_data) if decode_ok is not None else None
+            else:
+                exc = _status_to_error_accel(status, r_kind, r_handle, r_data, r_trap, decode_fail, is_async)
+        elif status == _ST_SUCCESS:
+            frame = _take_frame(invoke_fn, rep)
+            val = decode_ok(frame) if decode_ok is not None else None
+        else:
+            exc = _status_to_error(invoke_fn, status, rep, decode_fail, is_async)
+    except BaseException as err:
+        exc = err
+    on_done(val, exc)
+
+
+def _run_call_sync(
+    op_id: int, payload: bytes, decode_ok: Callable[[bytes], Any] | None,
+    decode_fail: Callable[[bytes], BaseException] | None, *, uses_tasks: bool = False,
+) -> Any:
+    call_owner, call_id = _admit_call(op_id, payload, uses_tasks)
+    done_ev = threading.Event()
+    state_lock = threading.Lock()
+    state: list[Any] = [False, None, None]
+
+    def on_done(val: Any, exc: BaseException | None) -> None:
+        state[1], state[2] = val, exc
+        done_ev.set()
+
+    _run_daemon(
+        _complete_worker, call_owner, call_id, False,
+        decode_ok, decode_fail, state, state_lock, on_done,
+    )
+    try:
+        while not done_ev.wait(timeout=0.05):
+            pass
+    except BaseException:
+        with state_lock:
+            already, state[0] = state[0], True
+        if not already:
+            _cancel_call_raw(call_owner, call_id)
+        raise
+    if state[2] is not None:
+        raise state[2]
+    return state[1]
+
+
+async def _run_call_async(
+    op_id: int, payload: bytes, decode_ok: Callable[[bytes], Any] | None,
+    decode_fail: Callable[[bytes], BaseException] | None, *, uses_tasks: bool = False,
+) -> Any:
+    loop = asyncio.get_running_loop()
+    call_owner, call_id = _admit_call(op_id, payload, uses_tasks)
+    fut: asyncio.Future[Any] = loop.create_future()
+    state_lock = threading.Lock()
+    state: list[Any] = [False]
+
+    def deliver(val: Any, exc: BaseException | None) -> None:
+        if fut.done():
+            return
+        if exc is not None:
+            fut.set_exception(exc)
+        else:
+            fut.set_result(val)
+
+    def on_done(val: Any, exc: BaseException | None) -> None:
+        if loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(deliver, val, exc)
+        except RuntimeError:
+            pass
+
+    _run_daemon(
+        _complete_worker, call_owner, call_id, True,
+        decode_ok, decode_fail, state, state_lock, on_done,
+    )
+    try:
+        return await fut
+    except BaseException:
+        with state_lock:
+            already, state[0] = state[0], True
+        if not already:
+            _cancel_call_raw(call_owner, call_id)
+        raise
+"#
+
+priv const PY_RT_CLOSE_HANDLE_RAW: str = r#"def _close_handle_raw(owner: int, handle: int, explicit_cb_id: int = 0) -> tuple[int, _BridgeReplyV1 | None]:
+    a = _accel
+    if a is not None:
+        st, _data, _trap = a.close_client(owner, handle, explicit_cb_id)
+        return int(st), None
+    invoke_fn = _ensure_loaded()
+    in_buf = ctypes.create_string_buffer(_PACK_U64(explicit_cb_id), 8) if explicit_cb_id else None
+    req = _make_request(
+        _SEL_CLOSE,
+        kind=_HANDLE_CLIENT,
+        owner=owner,
+        handle=handle,
+        input_ptr=ctypes.addressof(in_buf) if in_buf is not None else 0,
+        input_size=8 if in_buf is not None else 0,
+    )
+    rep = _BridgeReplyV1()
+    return int(invoke_fn(ctypes.byref(req), ctypes.byref(rep))), rep
+"#
+
+priv const PY_RT_ADMIT_CALL_CLIENTS: str = r#"def _admit_call(
+    op_id: int, payload: bytes, client_owner: int, client_handle: int,
+    cb_ptr: int, depth: int, uses_tasks: bool,
+) -> tuple[int, int]:
+    _check_tasks_fork(uses_tasks)
+    if len(payload) > MAX_FRAME_BYTES:
+        raise TooLargeError(f"Request payload exceeds {MAX_FRAME_BYTES} byte limit.")
+    a = _accel
+    if a is not None:
+        return a.admit_call(op_id, payload, client_owner, client_handle, cb_ptr, depth)
+    invoke_fn = _ensure_loaded()
+    in_buf = ctypes.create_string_buffer(payload, len(payload)) if payload else None
+    req = _make_request(
+        _SEL_ADMIT,
+        operation=op_id,
+        kind=_HANDLE_CLIENT if client_handle else 0,
+        owner=client_owner if client_handle else 0,
+        handle=client_handle,
+        input_ptr=ctypes.addressof(in_buf) if in_buf is not None else 0,
+        input_size=len(payload),
+        capacity=depth,
+        callback_ptr=cb_ptr,
+    )
+    rep = _BridgeReplyV1()
+    status = int(invoke_fn(ctypes.byref(req), ctypes.byref(rep)))
+    if status in (_ST_ADMITTED, _ST_QUEUED):
+        if rep.kind != _HANDLE_CALL or not rep.owner or not rep.handle:
+            raise ProtocolError("Native ADMIT did not return a valid Call handle.")
+        return int(rep.owner), int(rep.handle)
+    raise _status_to_error(invoke_fn, status, rep, None, False)
+"#
+
+priv const PY_RT_COMPLETE_DECODE_CLIENT: str = r#"
+    val: Any = None
+    exc: BaseException | None = None
+    try:
+        if a is not None:
+            if status == _ST_SUCCESS:
+                if is_open:
+                    if r_kind != _HANDLE_CLIENT or not r_owner or not r_handle:
+                        exc = ProtocolError("Native OPEN did not return a valid Client handle.")
+                    else:
+                        val = (r_owner, r_handle)
+                else:
+                    if r_data is None:
+                        exc = ProtocolError("Native reply missing payload.")
+                    else:
+                        val = decode_ok(r_data) if decode_ok is not None else None
+            else:
+                exc = _status_to_error_accel(status, r_kind, r_handle, r_data, r_trap, decode_fail, is_async)
+        elif status == _ST_SUCCESS:
+            if is_open:
+                if rep.kind != _HANDLE_CLIENT or not rep.owner or not rep.handle:
+                    exc = ProtocolError("Native OPEN did not return a valid Client handle.")
+                else:
+                    val = (int(rep.owner), int(rep.handle))
+            else:
+                frame = _take_frame(invoke_fn, rep)
+                val = decode_ok(frame) if decode_ok is not None else None
+        else:
+            exc = _status_to_error(invoke_fn, status, rep, decode_fail, is_async)
+    except BaseException as err:
+        exc = err
+"#
+
+priv const PY_RT_RUN_CALL_SYNC_BODY: str = r#"
+    done_ev = threading.Event()
+    state_lock = threading.Lock()
+    state: list[Any] = [False, None, None]
+
+    def on_done(val: Any, exc: BaseException | None) -> None:
+        state[1], state[2] = val, exc
+        done_ev.set()
+
+    _run_daemon(
+        _complete_worker, call_owner, call_id, client_handle, is_open, False,
+        depth, ancestors, decode_ok, decode_fail, state, state_lock, on_done,
+    )
+    try:
+        while not done_ev.wait(timeout=0.05):
+            pass
+    except BaseException:
+        with state_lock:
+            already, state[0] = state[0], True
+        if not already:
+            _cancel_call_raw(call_owner, call_id)
+        elif is_open and state[2] is None and isinstance(state[1], tuple):
+            _close_handle_raw(state[1][0], state[1][1])
+        raise
+    if state[2] is not None:
+        raise state[2]
+    return state[1]
+"#
+
+priv const PY_RT_RUN_CALL_ASYNC_BODY: str = r#"
+    fut: asyncio.Future[Any] = loop.create_future()
+    state_lock = threading.Lock()
+    state: list[Any] = [False]
+
+    def deliver(val: Any, exc: BaseException | None) -> None:
+        if fut.done():
+            if is_open and exc is None and isinstance(val, tuple):
+                _run_daemon(_close_and_unregister_raw, val[0], val[1])
+            return
+        if exc is not None:
+            fut.set_exception(exc)
+        else:
+            fut.set_result(val)
+
+    def on_done(val: Any, exc: BaseException | None) -> None:
+        if loop.is_closed():
+            if is_open and exc is None and isinstance(val, tuple):
+                _close_and_unregister_raw(val[0], val[1])
+            return
+        try:
+            loop.call_soon_threadsafe(deliver, val, exc)
+        except RuntimeError:
+            if is_open and exc is None and isinstance(val, tuple):
+                _close_and_unregister_raw(val[0], val[1])
+
+    _run_daemon(
+        _complete_worker, call_owner, call_id, client_handle, is_open, True,
+        depth, ancestors, decode_ok, decode_fail, state, state_lock, on_done,
+    )
+    try:
+        return await fut
+    except BaseException:
+        with state_lock:
+            already, state[0] = state[0], True
+        if not already:
+            _cancel_call_raw(call_owner, call_id)
+        elif is_open and fut.done() and not fut.cancelled() and fut.exception() is None:
+            res_val = fut.result()
+            if isinstance(res_val, tuple):
+                _run_daemon(_close_handle_raw, res_val[0], res_val[1])
+        raise
+"#

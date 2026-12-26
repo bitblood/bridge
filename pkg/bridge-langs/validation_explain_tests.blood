@@ -1,0 +1,213 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Cross-target validation placement tests (S02):
+// Verify supported, deferred, unsupported, and mixed rules on renamed fields
+// (including narrowed primitive integer ranges like u8 with min=18) across
+// Python, Node, and Go in both `native` and `validated` modes, ensuring
+// `Rendered.deferred`, `Rendered.preview`, and `README.md` agree 100%.
+// ---------------------------------------------------------------------------
+
+priv fn val_explain_abi() -> bridge_core.Interface {
+    let id = bridge_core.LibraryIdentity {
+        target: "darwin-arm64",
+        api: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        implementation: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        build: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    }
+    bridge_build.describe_native(id, false)
+}
+
+priv fn val_explain_find_readme(r: bridge_core.Rendered) -> str {
+    for f in r.files {
+        if f.path == "README.md" {
+            return std.text.from_utf8(f.bytes) ?? ""
+        }
+    }
+    ""
+}
+
+priv fn val_explain_has_deferred(r: bridge_core.Rendered, origin: str, rule: str) -> bool {
+    for d in r.deferred {
+        if d.origin == origin && d.rule == rule { return true }
+    }
+    false
+}
+
+priv fn val_explain_description() -> bridge_core.Description {
+    bridge_core.Description {
+        versions: bridge_core.versions(),
+        package: "accounts",
+        version: "0.2.0",
+        entries: [bridge_core.Declaration {
+            origin: "accounts.create_member",
+            kind: .Function,
+            operations: [bridge_core.Operation {
+                origin: "accounts.create_member",
+                params: [bridge_core.Field { name: "member", ty: "accounts.Member" }],
+                result: "bool",
+                dispatch: 1,
+            }],
+        }],
+        values: [
+            bridge_core.Value {
+                origin: "accounts.Member",
+                kind: .Record,
+                fields: [
+                    bridge_core.Field { name: "handle", ty: "str" },
+                    bridge_core.Field { name: "age", ty: "u8" },
+                    bridge_core.Field { name: "note", ty: "str" },
+                ],
+            },
+        ],
+        sources: [
+            bridge_core.Source {
+                origin: "accounts.Member",
+                shape: true,
+                validation: [
+                    bridge_core.Validation { field: "", rule: "model_check", deferred: true },
+                ],
+            },
+            bridge_core.Source {
+                origin: "accounts.Member.handle",
+                validation: [
+                    bridge_core.Validation { field: "handle", rule: "min_len", arguments: ["3"] },
+                    bridge_core.Validation { field: "handle", rule: "pattern", arguments: ["^[a-z0-9_]+$"] },
+                ],
+            },
+            bridge_core.Source {
+                origin: "accounts.Member.age",
+                validation: [
+                    bridge_core.Validation { field: "age", rule: "min", arguments: ["18"] },
+                    bridge_core.Validation { field: "age", rule: "age_policy", deferred: true },
+                ],
+            },
+            bridge_core.Source {
+                origin: "accounts.Member.note",
+                validation: [
+                    bridge_core.Validation { field: "note", rule: "format", arguments: ["custom_slug"] },
+                ],
+            },
+        ],
+    }
+}
+
+priv fn val_explain_target_config(id: bridge_core.TargetId, models: bridge_core.ModelStyle)
+        -> bridge_build.TargetConfig {
+    let (h_name, a_name, n_name) = match id {
+        .Python => ("user_handle", "member_age", "bio_note")
+        .Node => ("userHandle", "memberAge", "bioNote")
+        .Go => ("UserHandle", "MemberAge", "BioNote")
+    }
+    let cfg = bridge_build.TargetConfig {
+        target: id,
+        configured: true,
+        common: bridge_core.CommonSettings {
+            models,
+            formatter: .None,
+            renames: [
+                bridge_core.Rename { origin: "accounts.Member.handle", name: h_name, location: "test:1:1" },
+                bridge_core.Rename { origin: "accounts.Member.age", name: a_name, location: "test:2:1" },
+                bridge_core.Rename { origin: "accounts.Member.note", name: n_name, location: "test:3:1" },
+            ],
+        },
+    }
+    if id == .Go {
+        cfg.module_path = "example.com/accounts"
+    }
+    cfg
+}
+
+priv fn assert_readme_and_deferred_agree(r: bridge_core.Rendered, readme: str) {
+    assert readme.contains("## Validation")
+    assert readme.contains("## Deferred Validation Rules")
+    for d in r.deferred {
+        assert readme.contains("- `${d.origin}`: `${d.rule}` (validated in Blood)")
+    }
+}
+
+test "validation placement in native mode reports all rules as Blood-enforced on renamed fields across all targets" {
+    let d = val_explain_description()
+    let abi = val_explain_abi()
+
+    for info in available_targets() {
+        let cfg = val_explain_target_config(info.id, .Native)
+        let r = render_target(info.id, d, cfg, abi) catch { _ => { assert false; return } }
+        let readme = val_explain_find_readme(r)
+        assert_readme_and_deferred_agree(r, readme)
+
+        // Every Shape rule runs in Blood in native mode — none advertised as host-enforced.
+        assert !readme.contains("host:")
+        assert !r.preview.contains("host:")
+        assert readme.contains("Model mode is `native`")
+        assert r.preview.contains("Validation (native):")
+
+        assert val_explain_has_deferred(r, "accounts.Member", "model_check")
+        assert val_explain_has_deferred(r, "accounts.Member.handle", "min_len(3)")
+        assert val_explain_has_deferred(r, "accounts.Member.handle", "pattern(^[a-z0-9_]+$)")
+        assert val_explain_has_deferred(r, "accounts.Member.age", "min(18)")
+        assert val_explain_has_deferred(r, "accounts.Member.age", "age_policy")
+        assert val_explain_has_deferred(r, "accounts.Member.note", "format(custom_slug)")
+
+        let (h_name, a_name, n_name) = match info.id {
+            .Python => ("user_handle", "member_age", "bio_note")
+            .Node => ("userHandle", "memberAge", "bioNote")
+            .Go => ("UserHandle", "MemberAge", "BioNote")
+        }
+        assert readme.contains("`Member.$h_name` — Blood: min_len(3), pattern(^[a-z0-9_]+$)")
+        assert readme.contains("`Member.$a_name` — Blood: min(18), age_policy")
+        assert readme.contains("`Member.$n_name` — Blood: format(custom_slug)")
+        assert r.preview.contains("Member.$h_name — Blood: min_len(3), pattern(^[a-z0-9_]+$)")
+        assert r.preview.contains("Member.$a_name — Blood: min(18), age_policy")
+    }
+}
+
+test "validation placement in validated mode distinguishes host vs Blood rules per target on renamed fields" {
+    let d = val_explain_description()
+    let abi = val_explain_abi()
+
+    for info in available_targets() {
+        let cfg = val_explain_target_config(info.id, .Validated)
+        let r = render_target(info.id, d, cfg, abi) catch { _ => { assert false; return } }
+        let readme = val_explain_find_readme(r)
+        assert_readme_and_deferred_agree(r, readme)
+
+        assert readme.contains("Model mode is `validated`")
+        assert r.preview.contains("Validation (validated):")
+
+        // Deferred / unsupported rules are ALWAYS in deferred and NEVER host-enforced.
+        assert val_explain_has_deferred(r, "accounts.Member", "model_check")
+        assert val_explain_has_deferred(r, "accounts.Member.age", "age_policy")
+        assert val_explain_has_deferred(r, "accounts.Member.note", "format(custom_slug)")
+
+        // Supported rules on all targets (min_len and narrowed u8 min=18) are NOT in deferred.
+        assert !val_explain_has_deferred(r, "accounts.Member.handle", "min_len(3)")
+        assert !val_explain_has_deferred(r, "accounts.Member.age", "min(18)")
+
+        let (h_name, a_name, n_name) = match info.id {
+            .Python => ("user_handle", "member_age", "bio_note")
+            .Node => ("userHandle", "memberAge", "bioNote")
+            .Go => ("UserHandle", "MemberAge", "BioNote")
+        }
+
+        // Narrowed primitive u8 range (min=18 -> 18..=255) + mixed deferred rule on renamed field.
+        assert readme.contains("`Member.$a_name` — host: min(18) (u8 narrowed to 18..=255); Blood: age_policy")
+        assert r.preview.contains("Member.$a_name — host: min(18) (u8 narrowed to 18..=255); Blood: age_policy")
+        assert readme.contains("`Member.$n_name` — Blood: format(custom_slug)")
+        assert !readme.contains("host: format(custom_slug)")
+
+        // Target-specific honesty: Python & Node enforce `pattern`, Go defers `pattern` to Blood!
+        match info.id {
+            .Python | .Node => {
+                assert !val_explain_has_deferred(r, "accounts.Member.handle", "pattern(^[a-z0-9_]+$)")
+                assert readme.contains("`Member.$h_name` — host: min_len(3), pattern(^[a-z0-9_]+$)")
+                assert r.preview.contains("Member.$h_name — host: min_len(3), pattern(^[a-z0-9_]+$)")
+            }
+            .Go => {
+                assert val_explain_has_deferred(r, "accounts.Member.handle", "pattern(^[a-z0-9_]+$)")
+                assert readme.contains("`Member.$h_name` — host: min_len(3); Blood: pattern(^[a-z0-9_]+$)")
+                assert r.preview.contains("Member.$h_name — host: min_len(3); Blood: pattern(^[a-z0-9_]+$)")
+            }
+        }
+    }
+}

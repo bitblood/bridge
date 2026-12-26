@@ -1,0 +1,242 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Central language target registry & dispatch
+// ---------------------------------------------------------------------------
+
+/// Return static descriptor metadata for a host language target.
+pub fn target_info(id: bridge_core.TargetId) -> TargetInfo {
+    match id {
+        .Python => TargetInfo {
+            id: .Python,
+            display_name: "Python",
+            default_subdir: "python",
+            library_kind: .Shared,
+            default_models: "dataclass",
+            validated_models: "pydantic",
+            formatter_tool: "ruff",
+            install_hint: "python3 -m pip install ./bridge-out/python/*.whl",
+        }
+        .Node => TargetInfo {
+            id: .Node,
+            display_name: "Node.js / TypeScript",
+            default_subdir: "node",
+            library_kind: .Static,
+            default_models: "types",
+            validated_models: "zod",
+            formatter_tool: "prettier",
+            install_hint: "npm install --ignore-scripts ./bridge-out/node",
+        }
+        .Go => TargetInfo {
+            id: .Go,
+            display_name: "Go",
+            default_subdir: "go",
+            library_kind: .Static,
+            default_models: "struct",
+            validated_models: "validate",
+            formatter_tool: "gofmt",
+            install_hint: "go get <module>",
+        }
+    }
+}
+
+/// Return descriptor metadata for every registered host language target.
+pub fn available_targets() -> Vec<TargetInfo> {
+    [target_info(id) for id in bridge_core.TargetId.all()]
+}
+
+/// Validated, target-specific normalized settings inside a prepared `TargetPlan`.
+@derive(std.Json, std.Eq)
+pub enum ResolvedSettings {
+    Python { settings: PySettings }
+    Node { settings: NodeSettings }
+    Go { settings: GoSettings }
+}
+
+/// Unified, pure target-preparation plan shared across `preview`, `generate`,
+/// and `check`. Constructed once before any native compilation or rendering.
+pub struct TargetPlan {
+    pub info: TargetInfo
+    pub config: bridge_build.TargetConfig
+    pub selection: bridge_core.Selection
+    pub selected: bridge_core.Description
+    pub selected_origins: Vec<str>
+    pub dispatch_ids: Vec<bridge_core.DispatchEntry>
+    pub needs: bridge_core.RuntimeNeeds
+    pub renames: Vec<bridge_core.Rename>
+    pub settings: ResolvedSettings
+    pub surface: str
+}
+
+/// Pure, single-pass target preparation: validates exclusions, selection,
+/// dispatch IDs, renames, target settings, and host naming rules once.
+pub fn prepare_target_plan(
+    id: bridge_core.TargetId,
+    d: bridge_core.Description,
+    config: bridge_build.TargetConfig,
+) -> TargetPlan fails { bridge_core.Problem } {
+    let info = target_info(id)
+    match id {
+        .Python => {
+            let (sel_plan, settings) = py_prepare(d, config)?
+            let surface = py_settings_surface(settings)
+            let renames = settings.renames.clone()
+            TargetPlan {
+                info,
+                config: config.clone(),
+                selection: sel_plan.selection,
+                selected: sel_plan.selected,
+                selected_origins: sel_plan.selected_origins,
+                dispatch_ids: sel_plan.dispatch_ids,
+                needs: sel_plan.needs,
+                renames,
+                settings: .Python { settings },
+                surface,
+            }
+        }
+        .Node => {
+            let (sel_plan, settings) = node_prepare(d, config)?
+            let surface = node_settings_surface(settings)
+            let renames = settings.renames.clone()
+            TargetPlan {
+                info,
+                config: config.clone(),
+                selection: sel_plan.selection,
+                selected: sel_plan.selected,
+                selected_origins: sel_plan.selected_origins,
+                dispatch_ids: sel_plan.dispatch_ids,
+                needs: sel_plan.needs,
+                renames,
+                settings: .Node { settings },
+                surface,
+            }
+        }
+        .Go => {
+            let (sel_plan, settings) = go_prepare(d, config)?
+            let surface = go_settings_surface(settings)
+            let renames = settings.renames.clone()
+            TargetPlan {
+                info,
+                config: config.clone(),
+                selection: sel_plan.selection,
+                selected: sel_plan.selected,
+                selected_origins: sel_plan.selected_origins,
+                dispatch_ids: sel_plan.dispatch_ids,
+                needs: sel_plan.needs,
+                renames,
+                settings: .Go { settings },
+                surface,
+            }
+        }
+    }
+}
+
+/// Render all in-memory SDK source files, signatures, examples, deferred
+/// validation notes, formatting instructions, and preview text from a prepared `TargetPlan`.
+pub fn render_target_plan(
+    plan: TargetPlan,
+    abi: bridge_core.Interface,
+) -> bridge_core.Rendered fails { bridge_core.Problem } {
+    match plan.settings {
+        .Python { settings } => py_render_with_settings(plan.selected, settings, plan.needs, abi)?
+        .Node { settings } => node_render_with_settings(plan.selected, settings, plan.needs, abi)?
+        .Go { settings } => go_render_with_settings(plan.selected, settings, plan.needs, abi)?
+    }
+}
+
+priv fn format_target_plan(
+    p: bridge_build.Project,
+    plan: TargetPlan,
+    mut rendered: bridge_core.Rendered,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    match plan.settings {
+        .Python { settings } => py_format_rendered(p, settings, mut rendered)?
+        .Node { settings } => node_format_rendered(p, settings, mut rendered)?
+        .Go { settings } => go_format_rendered(p, settings, mut rendered)?
+    }
+}
+
+/// Render, optionally format, and package a prepared `TargetPlan` together with
+/// a compiled native library into a publishable `bridge_build.Generation`.
+pub fn pack_target_plan(
+    p: bridge_build.Project,
+    plan: TargetPlan,
+    built: bridge_build.BuiltLibrary,
+) -> bridge_build.Generation
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    match plan.settings {
+        .Python { settings } => py_pack_plan(p, plan.selected, settings, plan.needs, plan.surface, built)?
+        .Node { settings } => node_pack_plan(p, plan.selected, settings, plan.needs, plan.surface, built)?
+        .Go { settings } => go_pack_plan(p, plan.selected, settings, plan.needs, plan.surface, built)?
+    }
+}
+
+/// Render and assemble an expected `bridge_build.Generation` for `bridge check`
+/// from a prepared `TargetPlan` without requiring a compiled native library.
+pub fn pack_target_plan_check(
+    p: bridge_build.Project,
+    plan: TargetPlan,
+    abi: bridge_core.Interface,
+) -> bridge_build.Generation
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let rendered = render_target_plan(plan, abi)?
+    format_target_plan(p, plan, mut rendered)?
+    bridge_build.Generation {
+        language: bridge_core.TargetId.as_str(plan.info.id),
+        description: plan.selected.clone(),
+        inputs: p.inputs.clone(),
+        rendered,
+        artifact: bridge_build.expected_artifact(abi.identity, plan.info.library_kind),
+        surface: plan.surface.clone(),
+    }
+}
+
+/// Validate target-specific settings, exclusions, renames, and host naming
+/// rules, returning the canonical `bridge_core.Selection` for `d`.
+pub fn validate_target(
+    id: bridge_core.TargetId,
+    d: bridge_core.Description,
+    config: bridge_build.TargetConfig,
+) -> bridge_core.Selection fails { bridge_core.Problem } {
+    prepare_target_plan(id, d, config)?.selection
+}
+
+/// Render all in-memory SDK source files, signatures, examples, deferred
+/// validation notes, formatting instructions, and preview text for `id`.
+pub fn render_target(
+    id: bridge_core.TargetId,
+    d: bridge_core.Description,
+    config: bridge_build.TargetConfig,
+    abi: bridge_core.Interface,
+) -> bridge_core.Rendered fails { bridge_core.Problem } {
+    let plan = prepare_target_plan(id, d, config)?
+    render_target_plan(plan, abi)?
+}
+
+/// Render, optionally format, and package a target SDK together with a
+/// compiled native library into a publishable `bridge_build.Generation`.
+pub fn pack_target(
+    id: bridge_core.TargetId,
+    p: bridge_build.Project,
+    d: bridge_core.Description,
+    config: bridge_build.TargetConfig,
+    built: bridge_build.BuiltLibrary,
+) -> bridge_build.Generation
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let plan = prepare_target_plan(id, d, config)?
+    pack_target_plan(p, plan, built)?
+}
+
+/// Render and assemble an expected `bridge_build.Generation` for `bridge check`
+/// without requiring a freshly compiled native library.
+pub fn pack_target_check(
+    id: bridge_core.TargetId,
+    p: bridge_build.Project,
+    d: bridge_core.Description,
+    config: bridge_build.TargetConfig,
+    abi: bridge_core.Interface,
+) -> bridge_build.Generation
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let plan = prepare_target_plan(id, d, config)?
+    pack_target_plan_check(p, plan, abi)?
+}

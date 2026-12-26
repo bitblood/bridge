@@ -1,0 +1,485 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Unit tests for Python sample / README usage example synthesis
+// ---------------------------------------------------------------------------
+
+priv fn pack_test_versions(features: Vec<str>) -> bridge_core.Versions {
+    bridge_core.Versions {
+        blood: bridge_core.BLOOD_VERSION,
+        producer: bridge_core.VERSION,
+        schema: 1,
+        abi: 1,
+        features: features.clone(),
+    }
+}
+
+priv fn pack_test_abi(include_arrow: bool) -> bridge_core.Interface {
+    let id = bridge_core.LibraryIdentity {
+        target: "darwin-arm64",
+        api: "1111111111111111111111111111111111111111111111111111111111111111",
+        implementation: "2222222222222222222222222222222222222222222222222222222222222222",
+        build: "3333333333333333333333333333333333333333333333333333333333333333",
+    }
+    bridge_build.describe_native(id, include_arrow)
+}
+
+priv fn pack_test_find_file(r: bridge_core.Rendered, path: str) -> str {
+    for f in r.files {
+        if f.path == path {
+            return std.text.from_utf8(f.bytes) ?? ""
+        }
+    }
+    ""
+}
+
+test "python README sample qualifies records, enums, patches, results, and imports datetime when needed" {
+    let values: Vec<bridge_core.Value> = [
+        bridge_core.Value {
+            origin: "demo.Tag",
+            kind: .Enum,
+            variants: [
+                bridge_core.Variant { name: "Alpha", fields: [], positional: false, doc: "" },
+            ],
+        },
+        bridge_core.Value {
+            origin: "demo.Event",
+            kind: .Enum,
+            variants: [
+                bridge_core.Variant {
+                    name: "Created",
+                    fields: [
+                        bridge_core.Field { name: "when", ty: "std.time.Timestamp" },
+                        bridge_core.Field { name: "note", ty: "opt<str>", fallback: .Literal { kind: "none", value: "none" } },
+                    ],
+                    positional: false,
+                    doc: "",
+                },
+            ],
+        },
+        bridge_core.Value {
+            origin: "demo.Req",
+            kind: .Record,
+            fields: [
+                bridge_core.Field { name: "tag", ty: "demo.Tag" },
+                bridge_core.Field { name: "event", ty: "demo.Event" },
+                bridge_core.Field { name: "patch", ty: "patch<str>" },
+                bridge_core.Field { name: "check", ty: "res<i64, str>" },
+                bridge_core.Field { name: "opt_field", ty: "opt<str>", fallback: .Literal { kind: "none", value: "none" } },
+            ],
+        },
+        bridge_core.Value { origin: "std.time.Timestamp", kind: .Timestamp },
+        bridge_core.Value { origin: "opt<str>", kind: .Option, args: ["str"] },
+        bridge_core.Value { origin: "patch<str>", kind: .Patch, args: ["str"] },
+        bridge_core.Value { origin: "res<i64, str>", kind: .Result, args: ["i64", "str"] },
+    ]
+    let d = bridge_core.Description {
+        versions: pack_test_versions([]),
+        package: "demo_pkg",
+        version: "0.1.0",
+        entries: [bridge_core.Declaration {
+            origin: "demo.submit",
+            kind: .Function,
+            operations: [bridge_core.Operation {
+                origin: "demo.submit",
+                params: [bridge_core.Field { name: "req", ty: "demo.Req" }],
+                result: "()",
+                dispatch: 1,
+            }],
+        }],
+        values,
+    }
+    let cfg = bridge_build.TargetConfig { target: .Python }
+    let rendered = py_render(d, cfg, pack_test_abi(false)) catch { _ => { assert false; return } }
+    assert rendered.examples.len() == 1
+    let code = rendered.examples[0].code
+    assert code.starts_with("import datetime\nimport demo_pkg\n")
+    assert code.contains("demo_pkg.submit(demo_pkg.Req(")
+    assert code.contains("tag=demo_pkg.Tag.Alpha")
+    assert code.contains("event=demo_pkg.EventCreated(when=datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc))")
+    assert code.contains("patch=demo_pkg.UNSET")
+    assert code.contains("check=demo_pkg.Ok(1)")
+    assert !code.contains("opt_field=")
+
+    let readme = pack_test_find_file(rendered, "README.md")
+    assert readme.contains("## Usage\n\n```python\n$code\n```")
+}
+
+test "python README omits unsynthesizable ArrowBatch example with a reason" {
+    let d = bridge_core.Description {
+        versions: pack_test_versions(["arrow"]),
+        package: "arrow_only",
+        version: "0.1.0",
+        entries: [bridge_core.Declaration {
+            origin: "arrow_only.ingest",
+            kind: .Function,
+            operations: [bridge_core.Operation {
+                origin: "arrow_only.ingest",
+                params: [bridge_core.Field { name: "batch", ty: "bridge_core.ArrowBatch" }],
+                result: "u64",
+                dispatch: 1,
+            }],
+        }],
+        values: [
+            bridge_core.Value { origin: "bridge_core.ArrowBatch", kind: .ArrowBatch },
+        ],
+    }
+    let cfg = bridge_build.TargetConfig {
+        target: .Python,
+        common: bridge_core.CommonSettings { arrow: true },
+    }
+    let rendered = py_render(d, cfg, pack_test_abi(true)) catch { _ => { assert false; return } }
+    assert rendered.examples.is_empty()
+    let readme = pack_test_find_file(rendered, "README.md")
+    assert !readme.contains("```python")
+    assert readme.contains("## Usage\n\nUsage example omitted:")
+    assert readme.contains("ArrowBatch")
+}
+
+test "python README omits recursive required record example with a reason" {
+    let d = bridge_core.Description {
+        versions: pack_test_versions([]),
+        package: "cycle_pkg",
+        version: "0.1.0",
+        entries: [bridge_core.Declaration {
+            origin: "cycle_pkg.walk",
+            kind: .Function,
+            operations: [bridge_core.Operation {
+                origin: "cycle_pkg.walk",
+                params: [bridge_core.Field { name: "node", ty: "cycle_pkg.Node" }],
+                result: "()",
+                dispatch: 1,
+            }],
+        }],
+        values: [
+            bridge_core.Value {
+                origin: "cycle_pkg.Node",
+                kind: .Record,
+                fields: [bridge_core.Field { name: "next", ty: "cycle_pkg.Node" }],
+            },
+        ],
+    }
+    let cfg = bridge_build.TargetConfig { target: .Python }
+    let rendered = py_render(d, cfg, pack_test_abi(false)) catch { _ => { assert false; return } }
+    assert rendered.examples.is_empty()
+    let readme = pack_test_find_file(rendered, "README.md")
+    assert !readme.contains("```python")
+    assert readme.contains("## Usage\n\nUsage example omitted:")
+    assert readme.contains("recursive type `Node`")
+}
+
+test "python scalar runtime omits stream, callback, page, and client infrastructure" {
+    let d = bridge_core.Description {
+        versions: pack_test_versions([]),
+        package: "scalar_trim",
+        version: "0.1.0",
+        entries: [bridge_core.Declaration {
+            origin: "scalar_trim.add",
+            kind: .Function,
+            operations: [bridge_core.Operation {
+                origin: "scalar_trim.add",
+                params: [
+                    bridge_core.Field { name: "a", ty: "i64" },
+                    bridge_core.Field { name: "b", ty: "i64" },
+                ],
+                result: "i64",
+                dispatch: 1,
+            }],
+        }],
+        values: [],
+    }
+    let cfg = bridge_build.TargetConfig { target: .Python }
+    let rendered = py_render(d, cfg, pack_test_abi(false)) catch { _ => { assert false; return } }
+
+    assert pack_test_find_file(rendered, "scalar_trim/_clients.py") == ""
+    let init_py = pack_test_find_file(rendered, "scalar_trim/__init__.py")
+    assert !init_py.contains("_cb_ctx")
+
+    let runtime_py = pack_test_find_file(rendered, "scalar_trim/_runtime.py")
+    assert !runtime_py.is_empty()
+
+    // Stream implementations omitted
+    assert !runtime_py.contains("_StreamReader")
+    assert !runtime_py.contains("_AsyncStreamReader")
+    assert !runtime_py.contains("_stream_start_raw")
+    assert !runtime_py.contains("_stream_demand_worker")
+    assert !runtime_py.contains("_SEL_STREAM_START")
+
+    // Callback implementations omitted
+    assert !runtime_py.contains("_CallbackHandler")
+    assert !runtime_py.contains("_CbOpSpec")
+    assert !runtime_py.contains("_ActiveCallback")
+    assert !runtime_py.contains("_cb_trampoline_impl")
+    assert !runtime_py.contains("_cb_ctx")
+    assert !runtime_py.contains("_SEL_CALLBACK")
+
+    // Page implementations omitted
+    assert !runtime_py.contains("_PageIterator")
+    assert !runtime_py.contains("_AsyncPageIterator")
+    assert !runtime_py.contains("_validate_page")
+    assert !runtime_py.contains("_SEL_PAGE")
+
+    // Client close/finalizer helpers omitted
+    assert !runtime_py.contains("_close_sync")
+    assert !runtime_py.contains("_close_async")
+    assert !runtime_py.contains("_close_handle_raw")
+    assert !runtime_py.contains("_close_and_unregister_raw")
+    assert !runtime_py.contains("_finish_close_worker")
+    assert !runtime_py.contains("_SEL_OPEN")
+    assert !runtime_py.contains("_SEL_CLOSE")
+
+    // Unused stdlib imports omitted
+    assert !runtime_py.contains("import contextvars")
+    assert !runtime_py.contains("import inspect")
+    assert !runtime_py.contains("import warnings")
+
+    // Common sync, async, error, and fork handling preserved
+    assert runtime_py.contains("def _call_quick(")
+    assert runtime_py.contains("def _call_sync_direct(")
+    assert runtime_py.contains("def _call_ordinary_sync(")
+    assert runtime_py.contains("async def _call_ordinary_async(")
+    assert runtime_py.contains("def _run_call_sync(")
+    assert runtime_py.contains("async def _run_call_async(")
+    assert runtime_py.contains("def _admit_call(")
+    assert runtime_py.contains("def _complete_worker(")
+    assert runtime_py.contains("def _cancel_call_raw(")
+    assert runtime_py.contains("def _on_fork_child(")
+    assert runtime_py.contains("def _status_to_error(")
+    assert runtime_py.contains("def _status_to_error_accel(")
+}
+
+test "python client-only runtime omits callback, stream, and page infrastructure" {
+    let open_op = bridge_core.Operation {
+        origin: "client_only.Store.open",
+        params: [],
+        result: "()",
+        dispatch: 1,
+    }
+    let ping_op = bridge_core.Operation {
+        origin: "client_only.Store.ping",
+        params: [bridge_core.Field { name: "x", ty: "i64" }],
+        result: "i64",
+        dispatch: 2,
+    }
+    let d = bridge_core.Description {
+        versions: pack_test_versions([]),
+        package: "client_only",
+        version: "0.1.0",
+        entries: [bridge_core.Declaration {
+            origin: "client_only.Store",
+            kind: .Client,
+            operations: [ping_op],
+        }],
+        clients: [bridge_core.ClientFacts {
+            origin: "client_only.Store",
+            layer: "client_only.Store",
+            state: "client_only.State",
+            by_view: false,
+            shareable: true,
+            needs_cleanup: false,
+            open: open_op,
+            close: .None,
+        }],
+        values: [],
+    }
+    let cfg = bridge_build.TargetConfig { target: .Python }
+    let rendered = py_render(d, cfg, pack_test_abi(false)) catch { _ => { assert false; return } }
+
+    let clients_py = pack_test_find_file(rendered, "client_only/_clients.py")
+    assert !clients_py.is_empty()
+    assert !clients_py.contains("_StreamReader")
+    assert !clients_py.contains("_PageIterator")
+    assert !clients_py.contains("_CallbackHandler")
+    assert !clients_py.contains("_CbOpSpec")
+
+    let runtime_py = pack_test_find_file(rendered, "client_only/_runtime.py")
+    assert runtime_py.contains("def _close_sync(")
+    assert runtime_py.contains("async def _close_async(")
+    assert !runtime_py.contains("_StreamReader")
+    assert !runtime_py.contains("_PageIterator")
+    assert !runtime_py.contains("_CallbackHandler")
+    assert !runtime_py.contains("_cb_trampoline_impl")
+    assert !runtime_py.contains("_cb_ctx")
+}
+
+priv const PY_TRIM_E2E_SOURCE: str = r#"
+namespace scalar_rt
+
+pub enum MathError {
+    DivideByZero
+    Negative { value: i64 }
+}
+
+pub fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+pub fn safe_div(a: i64, b: i64) -> i64 fails { MathError } {
+    if b == 0 {
+        fail .DivideByZero
+    }
+    if a < 0 {
+        fail .Negative { value: a }
+    }
+    a / b
+}
+
+pub fn repeat_text(s: str, count: u32) -> str {
+    let out = ""
+    for _ in 0..count.to_u64() {
+        out.push(s)
+    }
+    out
+}
+"#
+
+priv const PY_TRIM_E2E_TOML: str = r#"
+exports = ["scalar_rt.*"]
+
+[targets.python]
+package = "scalar-rt"
+models = "native"
+formatter = "none"
+"#
+
+priv const PY_TRIM_E2E_SCRIPT: str = r#"
+import asyncio
+import scalar_rt
+from scalar_rt import _runtime
+
+assert _runtime._accel is not None, "expected abi3 accelerator to load"
+assert not hasattr(_runtime, "_StreamReader"), "trimmed runtime must not define _StreamReader"
+assert not hasattr(_runtime, "_CallbackHandler"), "trimmed runtime must not define _CallbackHandler"
+assert not hasattr(_runtime, "_PageIterator"), "trimmed runtime must not define _PageIterator"
+assert not hasattr(_runtime, "_close_sync"), "trimmed runtime must not define _close_sync"
+assert not hasattr(_runtime, "_cb_ctx"), "trimmed runtime must not define _cb_ctx"
+
+def check_sync(label: str) -> None:
+    assert scalar_rt.add(19, 23) == 42, label
+    assert scalar_rt.safe_div(20, 4) == 5, label
+    try:
+        scalar_rt.safe_div(10, 0)
+        raise AssertionError(f"expected MathDivideByZeroError ({label})")
+    except scalar_rt.MathDivideByZeroError as e:
+        assert isinstance(e, scalar_rt.MathError), label
+    try:
+        scalar_rt.safe_div(-7, 2)
+        raise AssertionError(f"expected MathNegativeError ({label})")
+    except scalar_rt.MathNegativeError as e:
+        assert isinstance(e, scalar_rt.MathError), label
+        assert e.value == -7, label
+    # Overflow (> 4 KiB inline buffer)
+    big = scalar_rt.repeat_text("abcd1234", 1024)
+    assert len(big) == 8192 and big.startswith("abcd1234") and big.endswith("abcd1234"), label
+
+async def check_async(label: str) -> None:
+    assert await scalar_rt.add_async(19, 23) == 42, label
+    assert await scalar_rt.safe_div_async(20, 4) == 5, label
+    try:
+        await scalar_rt.safe_div_async(10, 0)
+        raise AssertionError(f"expected async MathDivideByZeroError ({label})")
+    except scalar_rt.MathDivideByZeroError as e:
+        assert isinstance(e, scalar_rt.MathError), label
+    try:
+        await scalar_rt.safe_div_async(-9, 3)
+        raise AssertionError(f"expected async MathNegativeError ({label})")
+    except scalar_rt.MathNegativeError as e:
+        assert isinstance(e, scalar_rt.MathError), label
+        assert e.value == -9, label
+    # Async overflow (> 4 KiB inline buffer)
+    big = await scalar_rt.repeat_text_async("wxyz5678", 1024)
+    assert len(big) == 8192 and big.startswith("wxyz5678") and big.endswith("wxyz5678"), label
+
+# 1. CPython abi3 path
+check_sync("abi3")
+asyncio.run(check_async("abi3"))
+
+# 2. ctypes fallback path
+saved = _runtime._accel
+_runtime._accel = None
+try:
+    check_sync("ctypes")
+    asyncio.run(check_async("ctypes"))
+finally:
+    _runtime._accel = saved
+"#
+
+priv fn pack_test_resolve_python() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path_env) = std.sys.Env.var_non_empty("PATH") else { return .None }
+    for dir in path_env.split(":") {
+        if dir.is_empty() { continue }
+        let candidate = std.path.join(dir, "python3")
+        if (try std.sys.Fs.resolve(candidate)) is .Ok(resolved) {
+            if (try std.sys.Fs.stat(resolved)) is .Ok(st) && st.kind is .File {
+                return .Some(resolved)
+            }
+        }
+    }
+    .None
+}
+
+priv fn run_python_trimmed_scalar_e2e() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(python_bin) = pack_test_resolve_python() else {
+        assert false
+        return
+    }
+    let stamp = std.sys.Clock.now()
+    let root = std.path.join("/tmp", "bridge-py-trim-$stamp")
+    std.sys.Fs.make_dir_all(root) catch { _ => { assert false; return } }
+    defer {
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+    let pkg_blood = "Package {\n    name: \"scalar_rt\"\n    version: \"0.1.0\"\n}\n"
+    std.sys.Fs.write(std.path.join(root, "package.blood"), std.bytes.of_str(pkg_blood)) catch { _ => { assert false; return } }
+    std.sys.Fs.write(std.path.join(root, "scalar_rt.blood"), std.bytes.of_str(PY_TRIM_E2E_SOURCE)) catch { _ => { assert false; return } }
+    std.sys.Fs.write(std.path.join(root, "bridge.toml"), std.bytes.of_str(PY_TRIM_E2E_TOML)) catch { _ => { assert false; return } }
+
+    let req = bridge_build.CliRequest { action: .Generate, project_dir: root.clone() }
+    let project = bridge_build.open_project(req) catch { _ => { assert false; return } }
+    defer project.close()
+
+    let info = target_info(.Python)
+    let config = project.config().target_config(.Python)
+    let full = project.description()
+    let sel = validate_target(.Python, full, config) catch { _ => { assert false; return } }
+    let selected = bridge_core.select(full, sel) catch { _ => { assert false; return } }
+    let built = bridge_build.build_library(project, selected, info.library_kind) catch { _ => { assert false; return } }
+    let gen = pack_target(.Python, project, full, config, built) catch { _ => { assert false; return } }
+    let out_dir = std.path.join(root, "out/python")
+    let published = bridge_build.publish_output(out_dir, move gen) catch { _ => { assert false; return } }
+
+    let whl_path = ""
+    let entries = std.sys.Fs.list(published.root) catch { _ => { assert false; return } }
+    for entry in entries {
+        if entry.name.ends_with(".whl") {
+            whl_path = std.path.join(published.root, entry.name)
+            break
+        }
+    }
+    assert !whl_path.is_empty()
+
+    let site_dir = std.path.join(root, "py-site")
+    std.sys.Fs.make_dir_all(site_dir) catch { _ => { assert false; return } }
+
+    let unpack_cmd = std.sys.command(python_bin)
+    unpack_cmd.cwd = root.clone()
+    unpack_cmd.args = ["-m", "zipfile", "-e", whl_path, site_dir.clone()]
+    let unpack = bridge_build.run(unpack_cmd) catch { _ => { assert false; return } }
+    assert unpack.status is .Code { code } && code == 0
+
+    let exec_cmd = std.sys.command(python_bin)
+    exec_cmd.cwd = root.clone()
+    exec_cmd.args = ["-c", PY_TRIM_E2E_SCRIPT]
+    exec_cmd.env = .Some(["PYTHONPATH=$site_dir", "PYTHONDONTWRITEBYTECODE=1"])
+    let exec = bridge_build.run(exec_cmd) catch { _ => { assert false; return } }
+    if !(exec.status is .Code { code } && code == 0) {
+        dbg(std.text.from_utf8(exec.stderr) ?? "")
+        assert false
+    }
+}
+
+test "python trimmed scalar SDK executes sync, async, typed errors, and overflow on abi3 and ctypes" {
+    provide { std.sys.Host } {
+        run_python_trimmed_scalar_e2e()
+    }
+}

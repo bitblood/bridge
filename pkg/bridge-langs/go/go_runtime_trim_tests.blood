@@ -1,0 +1,551 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// R04: Go Runtime Trimming Unit + Real cgo E2E Tests
+//   1. Scalar-only, async-only, and client-without-callbacks render trimming
+//   2. Scalar-only Go module E2E: compiled libbridge.a, `go test -v ./...`
+//      with CGO_ENABLED=1, GOPROXY=off, blood stripped from PATH, fresh check
+//   3. Client + callback Go module E2E: compiled libbridge.a, `go test -v ./...`
+//      verifying callback success, error propagation, and clean close
+// ---------------------------------------------------------------------------
+
+priv fn go_trim_has_file(r: bridge_core.Rendered, path: str) -> bool {
+    for f in r.files {
+        if f.path == path { return true }
+    }
+    false
+}
+
+priv fn go_trim_format_paths(r: bridge_core.Rendered) -> Vec<str> {
+    let out: Vec<str> = []
+    for fmt in r.formatting {
+        for p in fmt.paths { out.push(p.clone()) }
+    }
+    out
+}
+
+priv fn go_trim_consumer_env() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let raw = std.sys.Env.var_non_empty("PATH") ?? ""
+    let kept: Vec<str> = []
+    for part in raw.split(":") {
+        if part.is_empty() { continue }
+        if (try std.sys.Fs.stat(std.path.join(part, "blood"))) is .Ok(_) { continue }
+        kept.push(part.clone())
+    }
+    let env: Vec<str> = [
+        "LC_ALL=C",
+        "CGO_ENABLED=1",
+        "GOPROXY=off",
+        "GOTOOLCHAIN=local",
+        "PATH=${std.text.join(kept, ":")}",
+    ]
+    for key in ["HOME", "TMPDIR", "GOCACHE", "GOPATH"] {
+        if std.sys.Env.var_non_empty(key) is .Some(v) {
+            env.push("$key=$v")
+        }
+    }
+    env
+}
+
+priv fn go_trim_find_go_bin() -> str needs { std.sys.Env, std.sys.Fs } {
+    let raw = std.sys.Env.var_non_empty("PATH") ?? ""
+    for part in raw.split(":") {
+        if part.is_empty() { continue }
+        let candidate = std.path.join(part, "go")
+        if (try std.sys.Fs.stat(candidate)) is .Ok(_) {
+            return candidate
+        }
+    }
+    "go"
+}
+
+priv fn go_trim_copy_bridge_core(dst_dir: str) needs { std.sys.Fs } {
+    let src_dir = "pkg/bridge-core"
+    let entries = std.sys.Fs.list(src_dir) catch { _ => { assert false; return } }
+    std.sys.Fs.make_dir_all(dst_dir) catch { _ => { assert false; return } }
+    for entry in entries {
+        if !(entry.kind is .File) { continue }
+        if !entry.name.ends_with(".blood") || entry.name.ends_with("_tests.blood") { continue }
+        let bytes = std.sys.Fs.read(std.path.join(src_dir, entry.name)) catch { _ => { assert false; return } }
+        std.sys.Fs.write(std.path.join(dst_dir, entry.name), bytes) catch { _ => { assert false; return } }
+    }
+}
+
+priv fn go_trim_build_publish_and_check(
+    pkg_dir: str,
+    out_dir: str,
+) -> bridge_build.PublishedOutput
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let req = bridge_build.CliRequest { action: .Generate, project_dir: pkg_dir.clone() }
+    let project = bridge_build.open_project(req)?
+    defer project.close()
+
+    let info = target_info(.Go)
+    let config = project.config().target_config(.Go)
+    let full = project.description()
+    let sel = validate_target(.Go, full, config)?
+    let selected = bridge_core.select(full, sel)?
+    let built = bridge_build.build_library(project, selected, info.library_kind)?
+    let gen = pack_target(.Go, project, full, config, built)?
+    let published = bridge_build.publish_output(out_dir, move gen)?
+
+    let host = bridge_build.host_target(project.work)?
+    let plan = prepare_target_plan(.Go, full, config)?
+    let abi = bridge_build.native_interface_for_target(project, plan.selected, info.library_kind, host)?
+    let expected = pack_target_plan_check(project, plan, abi)?
+    let chk = bridge_build.check_output(out_dir, expected, true)?
+    assert chk.status == 0
+    assert !chk.stale
+    assert chk.report.diagnostics.is_empty()
+    assert chk.report.changes.is_empty()
+    published
+}
+
+priv fn go_trim_run_consumer(
+    consumer_dir: str,
+    mod_path: str,
+    sdk_dir: str,
+    test_src: str,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    std.sys.Fs.make_dir_all(consumer_dir) catch { _ => { assert false; return "" } }
+    let go_mod = "module example.com/consumer\n\ngo 1.26\n\nrequire $mod_path v0.0.0\n\nreplace $mod_path => $sdk_dir\n"
+    std.sys.write_text(std.path.join(consumer_dir, "go.mod"), go_mod) catch { _ => { assert false; return "" } }
+    std.sys.write_text(std.path.join(consumer_dir, "consumer_test.go"), test_src) catch { _ => { assert false; return "" } }
+
+    let go_bin = go_trim_find_go_bin()
+    let env = go_trim_consumer_env()
+    let cmd = std.sys.command(go_bin)
+    cmd.cwd = consumer_dir.clone()
+    cmd.args = ["test", "-v", "./..."]
+    cmd.env = .Some(env)
+    let out = bridge_build.run(cmd) catch {
+        e => { dbg("go test failed: ${e.diagnostics[0].message}"); assert false; return "" }
+    }
+    let stdout = std.text.from_utf8_lossy(out.stdout)
+    let stderr = std.text.from_utf8_lossy(out.stderr)
+    let ok = out.status is .Code { code } && code == 0
+    if !ok {
+        dbg("go test stdout:\n$stdout")
+        dbg("go test stderr:\n$stderr")
+    }
+    assert ok
+    stdout
+}
+
+test "go runtime trimming omits unused files, helpers, and imports per RuntimeNeeds" {
+    let abi = go_pack_test_abi(false)
+    let cfg = bridge_build.TargetConfig {
+        target: .Go,
+        module_path: "example.com/trim",
+        common: bridge_core.CommonSettings { formatter: .Auto },
+    }
+
+    // 1. Scalar-only: no callback_export.go, no runtime.go, no time import in wire.go
+    let d_scalar = bridge_core.Description {
+        versions: go_pack_test_versions([]),
+        package: "trim_scalar",
+        version: "0.1.0",
+        entries: [bridge_core.Declaration {
+            origin: "trim_scalar.add",
+            kind: .Function,
+            operations: [bridge_core.Operation {
+                origin: "trim_scalar.add",
+                params: [
+                    bridge_core.Field { name: "a", ty: "i64" },
+                    bridge_core.Field { name: "b", ty: "i64" },
+                ],
+                result: "i64",
+                dispatch: 1,
+            }],
+        }],
+    }
+    let r_scalar = render_target(.Go, d_scalar, cfg, abi) catch { _ => { assert false; return } }
+    assert !go_trim_has_file(r_scalar, "internal/bridgeabi/callback_export.go")
+    assert !go_trim_has_file(r_scalar, "internal/bridgeabi/runtime.go")
+    let fmt_scalar = go_trim_format_paths(r_scalar)
+    assert !fmt_scalar.contains("internal/bridgeabi/callback_export.go")
+    assert !fmt_scalar.contains("internal/bridgeabi/runtime.go")
+    let abi_scalar = go_pack_test_find_file(r_scalar, "internal/bridgeabi/abi.go")
+    assert !abi_scalar.contains("bridgeGoCallbackDispatch")
+    assert !abi_scalar.contains("bridge_admit_call")
+    assert !abi_scalar.contains("bridge_close_client_inline")
+    assert !abi_scalar.contains("bridge_stream_start")
+    assert !abi_scalar.contains("CallAdmittedInto")
+    let wire_scalar = go_pack_test_find_file(r_scalar, "internal/bridgeabi/wire.go")
+    assert !wire_scalar.contains("\"time\"")
+    assert !wire_scalar.contains("WriteTimestampNative")
+    assert !wire_scalar.contains("WriteDurationNative")
+
+    // 2. Async-only top-level op: runtime.go without sync/callback/client/stream imports or helpers
+    let d_async = bridge_core.Description {
+        versions: go_pack_test_versions([]),
+        package: "trim_async",
+        version: "0.1.0",
+        entries: [bridge_core.Declaration {
+            origin: "trim_async.work",
+            kind: .Function,
+            operations: [bridge_core.Operation {
+                origin: "trim_async.work",
+                params: [bridge_core.Field { name: "x", ty: "i64" }],
+                result: "i64",
+                uses_tasks: true,
+                dispatch: 1,
+            }],
+        }],
+    }
+    let r_async = render_target(.Go, d_async, cfg, abi) catch { _ => { assert false; return } }
+    assert !go_trim_has_file(r_async, "internal/bridgeabi/callback_export.go")
+    assert go_trim_has_file(r_async, "internal/bridgeabi/runtime.go")
+    let rt_async = go_pack_test_find_file(r_async, "internal/bridgeabi/runtime.go")
+    assert rt_async.contains("func CallAdmittedInto(")
+    assert !rt_async.contains("\"sync\"")
+    assert !rt_async.contains("\"runtime\"")
+    assert !rt_async.contains("\"strconv\"")
+    assert !rt_async.contains("CallbackHandler")
+    assert !rt_async.contains("OpenClient")
+    assert !rt_async.contains("StreamStart")
+
+    // 3. ArrowBatch stores runtime.Cleanup and stops it in TakeCData and Close
+    let types_arrow = go_render_types(true)
+    assert types_arrow.contains("cleanup  runtime.Cleanup")
+    assert types_arrow.contains("b.cleanup = runtime.AddCleanup(b, releaseArrowBatchBestEffort, handle)")
+    assert types_arrow.contains("cleanup.Stop()\n\treturn ArrowTake(h, schemaPtr, arrayPtr)")
+    assert types_arrow.contains("cleanup.Stop()\n\tif h == 0 {")
+}
+
+priv const GO_SCALAR_TRIM_SOURCE: str = r#"
+namespace scalar_go
+
+pub struct NegativeInput {
+    pub value: i64
+}
+
+pub fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+pub fn echo(text: str) -> str {
+    text.clone()
+}
+
+pub fn check_positive(x: i64) -> i64 fails { NegativeInput } {
+    if x < 0 {
+        fail NegativeInput { value: x }
+    }
+    x
+}
+"#
+
+priv const GO_SCALAR_TRIM_TOML: str = r#"
+exports = ["scalar_go.*"]
+
+[targets.go]
+module = "example.com/scalar_go"
+package = "scalargo"
+models = "native"
+formatter = "none"
+"#
+
+priv const GO_SCALAR_TRIM_TEST_GO: str = r#"package consumer_test
+
+import (
+	"errors"
+	"os/exec"
+	"strings"
+	"testing"
+
+	"example.com/scalar_go"
+)
+
+func TestNoBloodOnPath(t *testing.T) {
+	if p, err := exec.LookPath("blood"); err == nil {
+		t.Fatalf("blood must not be on consumer PATH, found: %s", p)
+	}
+}
+
+func TestScalarCallsAndTypedError(t *testing.T) {
+	sum, err := scalargo.Add(20, 22)
+	if err != nil {
+		t.Fatalf("Add failed: %v", err)
+	}
+	if sum != 42 {
+		t.Fatalf("Add = %d, want 42", sum)
+	}
+
+	got, err := scalargo.Echo("hello-trimmed-go")
+	if err != nil {
+		t.Fatalf("Echo failed: %v", err)
+	}
+	if got != "hello-trimmed-go" {
+		t.Fatalf("Echo = %q, want %q", got, "hello-trimmed-go")
+	}
+
+	okVal, err := scalargo.CheckPositive(7)
+	if err != nil || okVal != 7 {
+		t.Fatalf("CheckPositive(7) = (%d, %v), want (7, nil)", okVal, err)
+	}
+
+	_, err = scalargo.CheckPositive(-9)
+	var neg *scalargo.NegativeInput
+	if !errors.As(err, &neg) || neg.Value != -9 {
+		t.Fatalf("CheckPositive(-9) err = %T (%v), want *NegativeInput{Value: -9}", err, err)
+	}
+}
+
+func TestOverflowRejected(t *testing.T) {
+	huge := strings.Repeat("x", 17*1024*1024)
+	_, err := scalargo.Echo(huge)
+	if !errors.Is(err, scalargo.ErrTooLarge) {
+		t.Fatalf("Echo(17MiB) err = %v, want ErrTooLarge", err)
+	}
+}
+"#
+
+test "go scalar-only module omits client/callback/stream glue, compiles and runs under cgo, and passes fresh check" {
+    provide { std.sys.Host } {
+        run_go_scalar_trim_e2e()
+    }
+}
+
+priv fn run_go_scalar_trim_e2e()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-go-scalar-trim-") catch { _ => { assert false; return } }
+    defer tmp.close_quiet()
+    let root = tmp.path()
+
+    std.sys.write_text(std.path.join(root, "package.blood"), "Package {\n    name: \"scalar_go\"\n    version: \"0.1.0\"\n}\n") catch { _ => { assert false; return } }
+    std.sys.write_text(std.path.join(root, "scalar_go.blood"), GO_SCALAR_TRIM_SOURCE) catch { _ => { assert false; return } }
+    std.sys.write_text(std.path.join(root, "bridge.toml"), GO_SCALAR_TRIM_TOML) catch { _ => { assert false; return } }
+
+    let out_dir = std.path.join(root, "out/go")
+    let published = go_trim_build_publish_and_check(root, out_dir) catch {
+        e => { dbg("${e.diagnostics[0].message}"); assert false; return }
+    }
+
+    assert (try std.sys.Fs.exists(std.path.join(published.root, "internal/bridgeabi/callback_export.go"))) is .Ok(false)
+    assert (try std.sys.Fs.exists(std.path.join(published.root, "internal/bridgeabi/runtime.go"))) is .Ok(false)
+    let abi_src = std.sys.Fs.read_text(std.path.join(published.root, "internal/bridgeabi/abi.go")) catch { _ => { assert false; return } }
+    assert !abi_src.contains("bridgeGoCallbackDispatch")
+    assert !abi_src.contains("bridge_admit_call")
+    assert !abi_src.contains("bridge_stream_start")
+    assert !abi_src.contains("cgoStreamStart")
+
+    let stdout = go_trim_run_consumer(
+        std.path.join(root, "consumer"),
+        "example.com/scalar_go",
+        published.root,
+        GO_SCALAR_TRIM_TEST_GO,
+    )
+    assert stdout.contains("--- PASS: TestNoBloodOnPath")
+    assert stdout.contains("--- PASS: TestScalarCallsAndTypedError")
+    assert stdout.contains("--- PASS: TestOverflowRejected")
+}
+
+priv const GO_CLIENT_CB_SOURCE: str = r#"
+namespace ledger_go
+
+pub struct LedgerState {
+    pub total: std.sync.Atomic<i64>
+    pub label: str
+}
+
+pub struct Snapshot {
+    pub label: str
+    pub total: i64
+}
+
+pub fn open_ledger(label: str, initial: i64) -> LedgerState {
+    LedgerState {
+        total: std.sync.Atomic.new<i64>(initial),
+        label: label.clone(),
+    }
+}
+
+pub fn close_ledger(move state: LedgerState) {
+    let _ = state
+}
+
+@derive(bridge_core.Api)
+@bridge_core.Api(callback: true)
+pub service Hooks {
+    fn on_delta(label: str, delta: i64) -> i64 fails { bridge_core.HostError }
+}
+
+@derive(bridge_core.Api)
+@bridge_core.Api(
+    open: "ledger_go.open_ledger",
+    layer: "ledger_go.LedgerLayer",
+    close: "ledger_go.close_ledger",
+    callbacks: "ledger_go.Hooks"
+)
+pub service Ledger {
+    fn apply(delta: i64) -> i64 fails { bridge_core.HostError }
+    fn snapshot() -> Snapshot
+}
+
+pub fn LedgerState.add_total(s: LedgerState, delta: i64) -> i64 {
+    let prev = s.total.fetch_add(delta, .SeqCst)
+    prev + delta
+}
+
+pub fn LedgerState.get_total(s: LedgerState) -> i64 {
+    s.total.load(.SeqCst)
+}
+
+pub layer LedgerLayer(state: view LedgerState): Ledger needs { Hooks } {
+    fn apply(delta: i64) -> i64 fails { bridge_core.HostError } {
+        let adjusted = Hooks.on_delta(state.label, delta)?
+        state.add_total(adjusted)
+    }
+
+    fn snapshot() -> Snapshot {
+        Snapshot {
+            label: state.label.clone(),
+            total: state.get_total(),
+        }
+    }
+}
+"#
+
+priv const GO_CLIENT_CB_TOML: str = r#"
+[targets.go]
+module = "example.com/ledger_go"
+package = "ledgergo"
+models = "native"
+formatter = "none"
+"#
+
+priv const GO_CLIENT_CB_TEST_GO: str = r#"package consumer_test
+
+import (
+	"context"
+	"errors"
+	"os/exec"
+	"testing"
+
+	"example.com/ledger_go"
+)
+
+var errHookBoom = errors.New("hook boom from Go")
+
+func TestNoBloodOnPath(t *testing.T) {
+	if p, err := exec.LookPath("blood"); err == nil {
+		t.Fatalf("blood must not be on consumer PATH, found: %s", p)
+	}
+}
+
+func TestClientCallbacksAndCleanClose(t *testing.T) {
+	ctx := context.Background()
+	var seen []int64
+	client, err := ledgergo.OpenLedger(ctx, "acct", 100, ledgergo.LedgerCallbacks{
+		OnDelta: func(cbCtx context.Context, label string, delta int64) (int64, error) {
+			if cbCtx == nil || label != "acct" {
+				t.Errorf("unexpected callback args: ctx=%v label=%q", cbCtx, label)
+			}
+			seen = append(seen, delta)
+			if delta < 0 {
+				return 0, errHookBoom
+			}
+			return delta * 2, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+
+	// 1. Callback success updates state.
+	got, err := client.Apply(ctx, 5)
+	if err != nil {
+		t.Fatalf("Apply(5) failed: %v", err)
+	}
+	if got != 110 {
+		t.Fatalf("Apply(5) = %d, want 110", got)
+	}
+	snap, err := client.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("Snapshot failed: %v", err)
+	}
+	if snap.Label != "acct" || snap.Total != 110 {
+		t.Fatalf("Snapshot = %+v, want {Label:acct Total:110}", snap)
+	}
+
+	// 2. Callback error propagates back without mutating state.
+	_, err = client.Apply(ctx, -1)
+	if !errors.Is(err, errHookBoom) {
+		t.Fatalf("Apply(-1) err = %v, want errors.Is(_, errHookBoom)", err)
+	}
+	snapAfter, err := client.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("Snapshot after error failed: %v", err)
+	}
+	if snapAfter.Total != 110 {
+		t.Fatalf("Snapshot after error = %+v, want Total:110", snapAfter)
+	}
+	if len(seen) != 2 || seen[0] != 5 || seen[1] != -1 {
+		t.Fatalf("seen = %v, want [5 -1]", seen)
+	}
+
+	// 3. Clean idempotent close and use-after-close rejection.
+	if err := client.Close(); err != nil {
+		t.Fatalf("first Close failed: %v", err)
+	}
+	if err := client.Close(); err != nil {
+		t.Fatalf("second Close failed: %v", err)
+	}
+	if _, err := client.Snapshot(ctx); !errors.Is(err, ledgergo.ErrClosed) {
+		t.Fatalf("Snapshot after Close err = %v, want ErrClosed", err)
+	}
+}
+"#
+
+test "go client with callbacks compiles and runs under cgo with success, error propagation, and clean close" {
+    provide { std.sys.Host } {
+        run_go_client_callback_e2e()
+    }
+}
+
+priv fn run_go_client_callback_e2e()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-go-client-cb-") catch { _ => { assert false; return } }
+    defer tmp.close_quiet()
+    let root = tmp.path()
+
+    let pkg_dir = std.path.join(root, "pkg/ledger-go")
+    std.sys.Fs.make_dir_all(pkg_dir) catch { _ => { assert false; return } }
+    go_trim_copy_bridge_core(std.path.join(root, "pkg/bridge-core"))
+    std.sys.write_text(
+        std.path.join(root, "workspace.blood"),
+        "Workspace {\n    members: [\"pkg/bridge-core\", \"pkg/ledger-go\"]\n}\n",
+    ) catch { _ => { assert false; return } }
+    std.sys.write_text(
+        std.path.join(pkg_dir, "package.blood"),
+        "Package {\n    name: \"ledger_go\"\n    version: \"0.1.0\"\n    deps: [Dep { name: \"bridge_core\" }]\n}\n",
+    ) catch { _ => { assert false; return } }
+    std.sys.write_text(std.path.join(pkg_dir, "ledger_go.blood"), GO_CLIENT_CB_SOURCE) catch { _ => { assert false; return } }
+    std.sys.write_text(std.path.join(pkg_dir, "bridge.toml"), GO_CLIENT_CB_TOML) catch { _ => { assert false; return } }
+
+    let out_dir = std.path.join(root, "out/go")
+    let published = go_trim_build_publish_and_check(pkg_dir, out_dir) catch {
+        e => { dbg("${e.diagnostics[0].message}"); assert false; return }
+    }
+
+    assert (try std.sys.Fs.exists(std.path.join(published.root, "internal/bridgeabi/callback_export.go"))) is .Ok(true)
+    assert (try std.sys.Fs.exists(std.path.join(published.root, "internal/bridgeabi/runtime.go"))) is .Ok(true)
+    let rt_src = std.sys.Fs.read_text(std.path.join(published.root, "internal/bridgeabi/runtime.go")) catch { _ => { assert false; return } }
+    assert rt_src.contains("CallbackHandler")
+    assert !rt_src.contains("StreamStart")
+    assert !rt_src.contains("StreamHandle")
+    let pkg_src = std.sys.Fs.read_text(std.path.join(published.root, "ledgergo.go")) catch { _ => { assert false; return } }
+    assert pkg_src.contains("cleanup runtime.Cleanup")
+    assert pkg_src.contains("c.cleanup = runtime.AddCleanup(c, bridgeabi.CloseClientBestEffort, _handle)")
+    assert pkg_src.contains("c.cleanup.Stop()")
+
+    let stdout = go_trim_run_consumer(
+        std.path.join(root, "consumer"),
+        "example.com/ledger_go",
+        published.root,
+        GO_CLIENT_CB_TEST_GO,
+    )
+    assert stdout.contains("--- PASS: TestNoBloodOnPath")
+    assert stdout.contains("--- PASS: TestClientCallbacksAndCleanClose")
+}

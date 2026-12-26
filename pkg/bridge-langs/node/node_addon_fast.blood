@@ -1,0 +1,949 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Node.js N-API C11 Sync Fast Path (`fastOp_<dispatch>` + `callSyncInline`)
+// - Tier A: Direct typed N-API entrypoints (zero ArrayBuffer, zero _WireOut/_WireIn)
+// - Tier B: Generic inline wire call (`callSyncInline`) with 4 KiB stack buffer
+// ---------------------------------------------------------------------------
+
+/// True when a top-level operation can execute synchronously inline without workers.
+pub fn node_is_pure_sync_op(kind: bridge_core.Kind, op: bridge_core.Operation) -> bool {
+    bridge_core.is_direct_sync_op(kind, op)
+}
+
+/// Return the direct primitive signature for `op` when eligible for Node Tier A
+/// `fastOp_<dispatch>` specialization (Node can decline backend-specific cases here).
+priv fn node_fast_primitive_signature(
+    d: bridge_core.Description,
+    kind: bridge_core.Kind,
+    op: bridge_core.Operation,
+) -> Option<bridge_core.DirectPrimitiveSignature> {
+    match bridge_core.classify_direct_call(d, kind, op) {
+        .DirectPrimitive { signature } => .Some(signature)
+        _ => .None
+    }
+}
+
+/// True when `op` qualifies for a direct typed N-API C11 `fastOp_<dispatch>` entrypoint.
+pub fn node_is_fast_primitive_op(
+    d: bridge_core.Description,
+    kind: bridge_core.Kind,
+    op: bridge_core.Operation,
+) -> bool {
+    node_fast_primitive_signature(d, kind, op).is_some()
+}
+
+priv fn node_fast_emit_param_parse(mut out: str, idx: u64, prim: bridge_core.PrimitiveWireType, result_flag: str, disp: u32) {
+    match prim {
+        .Unit => {
+            out.push("    if (!parse_napi_unit(env, es, argv[$idx])) goto cleanup;\n")
+        }
+        .Bool => {
+            out.push("    uint8_t a$idx = 0;\n")
+            out.push("    if (!parse_napi_bool(env, es, argv[$idx], &a$idx)) goto cleanup;\n")
+        }
+        .I8 => {
+            out.push("    int64_t t$idx = 0;\n")
+            out.push("    if (!parse_napi_int(env, es, argv[$idx], -128.0, 127.0, &t$idx)) goto cleanup;\n")
+            out.push("    int8_t a$idx = (int8_t)t$idx;\n")
+        }
+        .U8 => {
+            out.push("    int64_t t$idx = 0;\n")
+            out.push("    if (!parse_napi_int(env, es, argv[$idx], 0.0, 255.0, &t$idx)) goto cleanup;\n")
+            out.push("    uint8_t a$idx = (uint8_t)t$idx;\n")
+        }
+        .I16 => {
+            out.push("    int64_t t$idx = 0;\n")
+            out.push("    if (!parse_napi_int(env, es, argv[$idx], -32768.0, 32767.0, &t$idx)) goto cleanup;\n")
+            out.push("    int16_t a$idx = (int16_t)t$idx;\n")
+        }
+        .U16 => {
+            out.push("    int64_t t$idx = 0;\n")
+            out.push("    if (!parse_napi_int(env, es, argv[$idx], 0.0, 65535.0, &t$idx)) goto cleanup;\n")
+            out.push("    uint16_t a$idx = (uint16_t)t$idx;\n")
+        }
+        .I32 => {
+            out.push("    int64_t t$idx = 0;\n")
+            out.push("    if (!parse_napi_int(env, es, argv[$idx], -2147483648.0, 2147483647.0, &t$idx)) goto cleanup;\n")
+            out.push("    int32_t a$idx = (int32_t)t$idx;\n")
+        }
+        .U32 => {
+            out.push("    int64_t t$idx = 0;\n")
+            out.push("    if (!parse_napi_int(env, es, argv[$idx], 0.0, 4294967295.0, &t$idx)) goto cleanup;\n")
+            out.push("    uint32_t a$idx = (uint32_t)t$idx;\n")
+        }
+        .I64 => {
+            out.push("    int64_t a$idx = 0;\n")
+            out.push("    if (!parse_napi_i64(env, es, argv[$idx], &a$idx)) goto cleanup;\n")
+        }
+        .U64 => {
+            out.push("    uint64_t a$idx = 0;\n")
+            out.push("    if (!parse_napi_u64(env, es, argv[$idx], &a$idx)) goto cleanup;\n")
+        }
+        .F32 => {
+            out.push("    float a$idx = 0.0f;\n")
+            out.push("    if (!parse_napi_f32(env, es, argv[$idx], &a$idx)) goto cleanup;\n")
+        }
+        .F64 => {
+            out.push("    double a$idx = 0.0;\n")
+            out.push("    if (!parse_napi_f64(env, es, argv[$idx], &a$idx)) goto cleanup;\n")
+        }
+        .Str => {
+            out.push("    int sr$idx = parse_napi_str(env, es, argv[$idx], &s$idx);\n")
+            out.push("    if (sr$idx == -1) { ret = call_js_error_mapper(env, es, ${disp}u, ST_TOO_LARGE, NULL, 0, 0, $result_flag); goto cleanup; }\n")
+            out.push("    if (sr$idx == -2) { ret = call_js_error_mapper(env, es, ${disp}u, ST_ALLOCATION_FAILED, NULL, 0, 0, $result_flag); goto cleanup; }\n")
+            out.push("    if (sr$idx == 0) goto cleanup;\n")
+        }
+        .Bytes => {
+            out.push("    const uint8_t *bp$idx = NULL;\n")
+            out.push("    uint32_t bl$idx = 0;\n")
+            out.push("    int br$idx = parse_napi_bytes(env, es, argv[$idx], &bp$idx, &bl$idx);\n")
+            out.push("    if (br$idx < 0) { ret = call_js_error_mapper(env, es, ${disp}u, ST_TOO_LARGE, NULL, 0, 0, $result_flag); goto cleanup; }\n")
+            out.push("    if (br$idx == 0) goto cleanup;\n")
+        }
+    }
+}
+
+priv fn node_fast_emit_pack_param(mut out: str, idx: u64, prim: bridge_core.PrimitiveWireType, buf_name: str) {
+    match prim {
+        .Unit => ()
+        .Str => {
+            out.push("    memcpy($buf_name + pos, &s$idx.len, 4); pos += 4;\n")
+            out.push("    if (s$idx.len > 0) { memcpy($buf_name + pos, s$idx.ptr, s$idx.len); pos += s$idx.len; }\n")
+        }
+        .Bytes => {
+            out.push("    memcpy($buf_name + pos, &bl$idx, 4); pos += 4;\n")
+            out.push("    if (bl$idx > 0) { memcpy($buf_name + pos, bp$idx, bl$idx); pos += bl$idx; }\n")
+        }
+        _ => {
+            let w = bridge_core.PrimitiveWireType.fixed_wire_width(prim) ?? 0
+            out.push("    memcpy($buf_name + pos, &a$idx, $w); pos += $w;\n")
+        }
+    }
+}
+
+priv fn node_fast_emit_op(
+    mut out: str,
+    settings: NodeSettings,
+    op: bridge_core.Operation,
+    is_quick: bool,
+    sig: bridge_core.DirectPrimitiveSignature,
+) {
+    let disp = op.dispatch
+    let sel = if is_quick { "SEL_QUICK" } else { "SEL_DISPATCH" }
+    let ret_tag = bridge_core.PrimitiveWireType.tag(sig.result)
+    let param_types = sig.params
+    let nparams = param_types.len()
+    let has_result_wrap = settings.errors == "result" && !op.failures.is_empty()
+    let result_flag = if has_result_wrap { "true" } else { "false" }
+
+    let has_var = false
+    let fixed_bytes: u32 = 0
+    for t in param_types {
+        match bridge_core.PrimitiveWireType.fixed_wire_width(t) {
+            .Some(w) => { fixed_bytes += w }
+            .None => { has_var = true }
+        }
+    }
+
+    out.push("static napi_value fastOp_$disp(napi_env env, napi_callback_info info) {\n")
+    out.push("    env_state_t *es = NULL;\n")
+    out.push("    napi_value ret = NULL;\n")
+    out.push("    uint8_t *heap_in = NULL;\n")
+    out.push("    uint8_t *heap_out = NULL;\n")
+    for i in 0..nparams {
+        if param_types[i] is .Str {
+            out.push("    fast_str_t s$i;\n")
+            out.push("    s$i.heap = NULL; s$i.ptr = NULL; s$i.len = 0;\n")
+        }
+    }
+    if nparams > 0 {
+        out.push("    size_t argc = $nparams;\n")
+        out.push("    napi_value argv[$nparams];\n")
+        out.push("    if (napi_get_cb_info(env, info, &argc, argv, NULL, (void **)&es) != napi_ok) goto cleanup;\n")
+        out.push("    if (argc < $nparams) {\n")
+        out.push("        napi_value undef = NULL;\n")
+        out.push("        napi_get_undefined(env, &undef);\n")
+        out.push("        for (size_t i = argc; i < $nparams; i++) argv[i] = undef;\n")
+        out.push("    }\n")
+    } else {
+        out.push("    if (napi_get_cb_info(env, info, NULL, NULL, NULL, (void **)&es) != napi_ok) goto cleanup;\n")
+    }
+
+    for i in 0..nparams {
+        node_fast_emit_param_parse(mut out, i, param_types[i], result_flag, disp)
+    }
+
+    if has_var {
+        out.push("    size_t total_in = ${fixed_bytes}u;\n")
+        for i in 0..nparams {
+            if param_types[i] is .Str {
+                out.push("    total_in += 4u + (size_t)s$i.len;\n")
+            } else if param_types[i] is .Bytes {
+                out.push("    total_in += 4u + (size_t)bl$i;\n")
+            }
+        }
+        out.push("    if (total_in > LIMIT_FRAME_BYTES) {\n")
+        out.push("        ret = call_js_error_mapper(env, es, ${disp}u, ST_TOO_LARGE, NULL, 0, 0, $result_flag);\n")
+        out.push("        goto cleanup;\n")
+        out.push("    }\n")
+        out.push("    uint8_t stack_in[INLINE_IN_CAP];\n")
+        out.push("    uint8_t *in_ptr = stack_in;\n")
+        out.push("    if (total_in > INLINE_IN_CAP) {\n")
+        out.push("        heap_in = (uint8_t *)malloc(total_in);\n")
+        out.push("        if (!heap_in) {\n")
+        out.push("            ret = call_js_error_mapper(env, es, ${disp}u, ST_ALLOCATION_FAILED, NULL, 0, 0, $result_flag);\n")
+        out.push("            goto cleanup;\n")
+        out.push("        }\n")
+        out.push("        in_ptr = heap_in;\n")
+        out.push("    }\n")
+        out.push("    size_t pos = 0;\n")
+        for i in 0..nparams {
+            node_fast_emit_pack_param(mut out, i, param_types[i], "in_ptr")
+        }
+        out.push("    const uint8_t *call_in = total_in > 0 ? in_ptr : NULL;\n")
+        out.push("    uint32_t call_in_len = (uint32_t)total_in;\n")
+    } else if fixed_bytes > 0 {
+        out.push("    uint8_t in_buf[$fixed_bytes];\n")
+        out.push("    size_t pos = 0;\n")
+        for i in 0..nparams {
+            node_fast_emit_pack_param(mut out, i, param_types[i], "in_buf")
+        }
+        out.push("    const uint8_t *call_in = in_buf;\n")
+        out.push("    uint32_t call_in_len = ${fixed_bytes}u;\n")
+    } else {
+        out.push("    const uint8_t *call_in = NULL;\n")
+        out.push("    uint32_t call_in_len = 0u;\n")
+    }
+
+    out.push("    uint8_t out_buf[INLINE_OUT_CAP];\n")
+    out.push("    bridge_request_v1 q = make_request($sel);\n")
+    out.push("    q.operation = ${disp}u;\n")
+    out.push("    q.input = call_in;\n")
+    out.push("    q.input_size = call_in_len;\n")
+    out.push("    q.destination = out_buf;\n")
+    out.push("    q.capacity = INLINE_OUT_CAP;\n")
+    out.push("    bridge_reply_v1 r;\n")
+    out.push("    memset(&r, 0, sizeof(r));\n")
+    out.push("    uint32_t st = BRIDGE_INVOKE_FN(&q, &r);\n")
+    out.push("    const uint8_t *out_data = NULL;\n")
+    out.push("    uint32_t out_len = 0;\n")
+    out.push("    if (!identity_matches(&r)) {\n")
+    out.push("        if (r.kind == HANDLE_FRAME) discard_frame(&r);\n")
+    out.push("        ret = call_js_error_mapper(env, es, ${disp}u, ST_PROTOCOL_ERROR, NULL, 0, 0, $result_flag);\n")
+    out.push("        goto cleanup;\n")
+    out.push("    }\n")
+    out.push("    if (reply_expects_frame(st)) {\n")
+    out.push("        uint32_t ex_st = extract_reply_inline_or_take(&r, out_buf, INLINE_OUT_CAP, &out_data, &out_len, &heap_out);\n")
+    out.push("        if (ex_st != ST_SUCCESS) {\n")
+    out.push("            ret = call_js_error_mapper(env, es, ${disp}u, ex_st, NULL, 0, 0, $result_flag);\n")
+    out.push("            goto cleanup;\n")
+    out.push("        }\n")
+    out.push("        if (st == ST_SUCCESS) {\n")
+    out.push("            ret = decode_napi_$ret_tag(env, es, ${disp}u, out_data, out_len, $result_flag);\n")
+    if has_result_wrap {
+        out.push("            if (ret != NULL) ret = wrap_ok_result(env, ret);\n")
+    }
+    out.push("        } else {\n")
+    out.push("            ret = call_js_error_mapper(env, es, ${disp}u, st, out_data, out_len, 0, $result_flag);\n")
+    out.push("        }\n")
+    out.push("    } else {\n")
+    out.push("        ret = call_js_error_mapper(env, es, ${disp}u, st, NULL, 0, st == ST_TRAP ? r.trap_code : 0, $result_flag);\n")
+    out.push("    }\n")
+    out.push("cleanup:\n")
+    out.push("    free(heap_out);\n")
+    out.push("    free(heap_in);\n")
+    for i in 0..nparams {
+        if param_types[i] is .Str {
+            out.push("    free(s$i.heap);\n")
+        }
+    }
+    out.push("    return ret;\n")
+    out.push("}\n\n")
+}
+
+/// Emit all Tier A `fastOp_<dispatch>` C functions and return `(c_code, export_names)`.
+pub fn node_render_fast_ops(
+    d: bridge_core.Description,
+    settings: NodeSettings,
+) -> (str, Vec<str>) {
+    let entries = d.entries.clone()
+    entries.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
+    let out = ""
+    let exports: Vec<str> = []
+    for entry in entries {
+        if !(entry.kind is .Function || entry.kind is .Quick) { continue }
+        let is_quick = entry.kind is .Quick
+        for op in entry.operations {
+            if node_fast_primitive_signature(d, entry.kind, op) is .Some(sig) {
+                node_fast_emit_op(mut out, settings, op, is_quick, sig)
+                exports.push("fastOp_${op.dispatch}")
+            }
+        }
+    }
+    (out, exports)
+}
+
+pub const NODE_ADDON_FAST_HELPERS: str = r#"typedef struct fast_str_s {
+    uint8_t stack[512];
+    uint8_t *heap;
+    const uint8_t *ptr;
+    uint32_t len;
+} fast_str_t;
+
+static void throw_arg_error(napi_env env, env_state_t *es, const char *msg) {
+    if (es && es->arg_err_ref) {
+        napi_value ctor = NULL;
+        if (napi_get_reference_value(env, es->arg_err_ref, &ctor) == napi_ok && ctor) {
+            napi_value msg_val = NULL;
+            napi_value err_obj = NULL;
+            if (napi_create_string_utf8(env, msg, NAPI_AUTO_LENGTH, &msg_val) == napi_ok &&
+                napi_new_instance(env, ctor, 1, &msg_val, &err_obj) == napi_ok) {
+                napi_throw(env, err_obj);
+                return;
+            }
+        }
+    }
+    napi_throw_type_error(env, NULL, msg);
+}
+
+static napi_value call_js_error_mapper(
+    napi_env env,
+    env_state_t *es,
+    uint32_t op_id,
+    uint32_t status,
+    const uint8_t *data,
+    uint32_t len,
+    uint32_t trap_code,
+    bool result_mode
+) {
+    if (!es || !es->err_mapper_ref) {
+        napi_throw_error(env, NULL, "Bridge native error");
+        return NULL;
+    }
+    napi_value mapper = NULL;
+    if (napi_get_reference_value(env, es->err_mapper_ref, &mapper) != napi_ok || !mapper) {
+        napi_throw_error(env, NULL, "Bridge native error");
+        return NULL;
+    }
+    napi_value argv[5] = {NULL, NULL, NULL, NULL, NULL};
+    napi_create_uint32(env, op_id, &argv[0]);
+    napi_create_uint32(env, status, &argv[1]);
+    if (data != NULL) {
+        void *ab_data = NULL;
+        napi_value ab = NULL;
+        if (napi_create_arraybuffer(env, len, &ab_data, &ab) == napi_ok) {
+            if (len > 0) memcpy(ab_data, data, len);
+            if (napi_create_typedarray(env, napi_uint8_array, len, ab, 0, &argv[2]) != napi_ok) {
+                napi_get_null(env, &argv[2]);
+            }
+        } else {
+            napi_get_null(env, &argv[2]);
+        }
+    } else {
+        napi_get_null(env, &argv[2]);
+    }
+    napi_create_uint32(env, trap_code, &argv[3]);
+    napi_get_boolean(env, result_mode, &argv[4]);
+    napi_value global = NULL;
+    napi_get_global(env, &global);
+    napi_value ret = NULL;
+    if (napi_call_function(env, global, mapper, 5, argv, &ret) != napi_ok) {
+        return NULL;
+    }
+    return ret;
+}
+
+static napi_value wrap_ok_result(napi_env env, napi_value val) {
+    napi_value obj = NULL;
+    if (napi_create_object(env, &obj) != napi_ok) return NULL;
+    napi_value v_true = NULL;
+    napi_get_boolean(env, true, &v_true);
+    napi_set_named_property(env, obj, "ok", v_true);
+    napi_set_named_property(env, obj, "value", val);
+    return obj;
+}
+
+static inline bool utf8_has_replacement_char(const uint8_t *p, size_t n) {
+    const uint8_t *end = p + n;
+    while (p + 3 <= end) {
+        const uint8_t *hit = (const uint8_t *)memchr(p, 0xEF, (size_t)(end - p - 2));
+        if (!hit) return false;
+        if (hit[1] == 0xBF && hit[2] == 0xBD) return true;
+        p = hit + 1;
+    }
+    return false;
+}
+
+static int js_string_has_lone_surrogate(napi_env env, napi_value val) {
+    size_t u16_len = 0;
+    if (napi_get_value_string_utf16(env, val, NULL, 0, &u16_len) != napi_ok) return 0;
+    char16_t stack_u16[256];
+    char16_t *heap_u16 = NULL;
+    char16_t *buf = stack_u16;
+    if (u16_len + 1u > 256u) {
+        heap_u16 = (char16_t *)malloc((u16_len + 1u) * sizeof(char16_t));
+        if (!heap_u16) return -2;
+        buf = heap_u16;
+    }
+    size_t copied = 0;
+    int bad = 0;
+    if (napi_get_value_string_utf16(env, val, buf, u16_len + 1u, &copied) == napi_ok) {
+        for (size_t i = 0; i < copied; i++) {
+            uint16_t c = (uint16_t)buf[i];
+            if (c >= 0xD800u && c <= 0xDBFFu) {
+                if (i + 1u >= copied) { bad = 1; break; }
+                uint16_t next = (uint16_t)buf[i + 1u];
+                if (next < 0xDC00u || next > 0xDFFFu) { bad = 1; break; }
+                i++;
+            } else if (c >= 0xDC00u && c <= 0xDFFFu) {
+                bad = 1;
+                break;
+            }
+        }
+    }
+    free(heap_u16);
+    return bad;
+}
+
+static bool is_valid_utf8(const uint8_t *s, size_t n) {
+    size_t i = 0;
+    while (i < n) {
+        uint8_t b = s[i];
+        if (b < 0x80u) { i++; continue; }
+        if (b >= 0xC2u && b <= 0xDFu) {
+            if (i + 1u >= n || (s[i + 1u] & 0xC0u) != 0x80u) return false;
+            i += 2u;
+        } else if (b == 0xE0u) {
+            if (i + 2u >= n || s[i + 1u] < 0xA0u || s[i + 1u] > 0xBFu || (s[i + 2u] & 0xC0u) != 0x80u) return false;
+            i += 3u;
+        } else if ((b >= 0xE1u && b <= 0xECu) || (b >= 0xEEu && b <= 0xEFu)) {
+            if (i + 2u >= n || (s[i + 1u] & 0xC0u) != 0x80u || (s[i + 2u] & 0xC0u) != 0x80u) return false;
+            i += 3u;
+        } else if (b == 0xEDu) {
+            if (i + 2u >= n || s[i + 1u] < 0x80u || s[i + 1u] > 0x9Fu || (s[i + 2u] & 0xC0u) != 0x80u) return false;
+            i += 3u;
+        } else if (b == 0xF0u) {
+            if (i + 3u >= n || s[i + 1u] < 0x90u || s[i + 1u] > 0xBFu ||
+                (s[i + 2u] & 0xC0u) != 0x80u || (s[i + 3u] & 0xC0u) != 0x80u) return false;
+            i += 4u;
+        } else if (b >= 0xF1u && b <= 0xF3u) {
+            if (i + 3u >= n || (s[i + 1u] & 0xC0u) != 0x80u ||
+                (s[i + 2u] & 0xC0u) != 0x80u || (s[i + 3u] & 0xC0u) != 0x80u) return false;
+            i += 4u;
+        } else if (b == 0xF4u) {
+            if (i + 3u >= n || s[i + 1u] < 0x80u || s[i + 1u] > 0x8Fu ||
+                (s[i + 2u] & 0xC0u) != 0x80u || (s[i + 3u] & 0xC0u) != 0x80u) return false;
+            i += 4u;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+static inline bool parse_napi_unit(napi_env env, env_state_t *es, napi_value val) {
+    napi_valuetype t = napi_undefined;
+    if (napi_typeof(env, val, &t) != napi_ok || t != napi_undefined) {
+        throw_arg_error(env, es, "Expected undefined for unit value");
+        return false;
+    }
+    return true;
+}
+
+static inline bool parse_napi_bool(napi_env env, env_state_t *es, napi_value val, uint8_t *out) {
+    napi_valuetype t = napi_undefined;
+    if (napi_typeof(env, val, &t) != napi_ok || t != napi_boolean) {
+        throw_arg_error(env, es, "Expected boolean");
+        return false;
+    }
+    bool b = false;
+    if (napi_get_value_bool(env, val, &b) != napi_ok) return false;
+    *out = b ? 1u : 0u;
+    return true;
+}
+
+static inline bool parse_napi_int(napi_env env, env_state_t *es, napi_value val,
+                                  double lo, double hi, int64_t *out) {
+    napi_valuetype t = napi_undefined;
+    if (napi_typeof(env, val, &t) != napi_ok || t != napi_number) {
+        throw_arg_error(env, es, "Expected integer in range");
+        return false;
+    }
+    double d = 0.0;
+    if (napi_get_value_double(env, val, &d) != napi_ok ||
+        !isfinite(d) || trunc(d) != d || d < lo || d > hi) {
+        throw_arg_error(env, es, "Expected integer in range");
+        return false;
+    }
+    *out = (int64_t)d;
+    return true;
+}
+
+static inline bool parse_napi_i64(napi_env env, env_state_t *es, napi_value val, int64_t *out) {
+    napi_valuetype t = napi_undefined;
+    if (napi_typeof(env, val, &t) != napi_ok) return false;
+    if (t == napi_bigint) {
+        bool lossless = false;
+        int64_t v = 0;
+        if (napi_get_value_bigint_int64(env, val, &v, &lossless) != napi_ok || !lossless) {
+            throw_arg_error(env, es, "Signed 64-bit integer out of range");
+            return false;
+        }
+        *out = v;
+        return true;
+    }
+    if (t == napi_number) {
+        double d = 0.0;
+        if (napi_get_value_double(env, val, &d) != napi_ok ||
+            !isfinite(d) || trunc(d) != d ||
+            d < -9007199254740991.0 || d > 9007199254740991.0) {
+            throw_arg_error(env, es, "Expected safe integer or bigint");
+            return false;
+        }
+        *out = (int64_t)d;
+        return true;
+    }
+    throw_arg_error(env, es, "Expected safe integer or bigint");
+    return false;
+}
+
+static inline bool parse_napi_u64(napi_env env, env_state_t *es, napi_value val, uint64_t *out) {
+    napi_valuetype t = napi_undefined;
+    if (napi_typeof(env, val, &t) != napi_ok) return false;
+    if (t == napi_bigint) {
+        bool lossless = false;
+        uint64_t v = 0;
+        if (napi_get_value_bigint_uint64(env, val, &v, &lossless) != napi_ok || !lossless) {
+            throw_arg_error(env, es, "Unsigned 64-bit integer out of range");
+            return false;
+        }
+        *out = v;
+        return true;
+    }
+    if (t == napi_number) {
+        double d = 0.0;
+        if (napi_get_value_double(env, val, &d) != napi_ok ||
+            !isfinite(d) || trunc(d) != d ||
+            d < 0.0 || d > 9007199254740991.0) {
+            throw_arg_error(env, es, "Expected safe integer or bigint");
+            return false;
+        }
+        *out = (uint64_t)d;
+        return true;
+    }
+    throw_arg_error(env, es, "Expected safe integer or bigint");
+    return false;
+}
+
+static inline bool parse_napi_f32(napi_env env, env_state_t *es, napi_value val, float *out) {
+    napi_valuetype t = napi_undefined;
+    if (napi_typeof(env, val, &t) != napi_ok || t != napi_number) {
+        throw_arg_error(env, es, "Expected number for f32");
+        return false;
+    }
+    double d = 0.0;
+    if (napi_get_value_double(env, val, &d) != napi_ok) return false;
+    if (isfinite(d) && (d > (double)FLT_MAX || d < -(double)FLT_MAX)) {
+        throw_arg_error(env, es, "Finite number overflows f32 range");
+        return false;
+    }
+    *out = (float)d;
+    return true;
+}
+
+static inline bool parse_napi_f64(napi_env env, env_state_t *es, napi_value val, double *out) {
+    napi_valuetype t = napi_undefined;
+    if (napi_typeof(env, val, &t) != napi_ok || t != napi_number) {
+        throw_arg_error(env, es, "Expected number for f64");
+        return false;
+    }
+    double d = 0.0;
+    if (napi_get_value_double(env, val, &d) != napi_ok) return false;
+    *out = d;
+    return true;
+}
+
+static int parse_napi_str(napi_env env, env_state_t *es, napi_value val, fast_str_t *out) {
+    napi_valuetype t = napi_undefined;
+    if (napi_typeof(env, val, &t) != napi_ok || t != napi_string) {
+        throw_arg_error(env, es, "Expected string");
+        return 0;
+    }
+    size_t written = 0;
+    if (napi_get_value_string_utf8(env, val, (char *)out->stack, sizeof(out->stack), &written) != napi_ok) {
+        return 0;
+    }
+    // napi_get_value_string_utf8 never splits a multi-byte UTF-8 sequence (up to 4 bytes),
+    // so truncation can leave up to 3 unused bytes before the NUL terminator.
+    if (written < sizeof(out->stack) - 4u) {
+        out->ptr = out->stack;
+        out->len = (uint32_t)written;
+    } else {
+        size_t full_len = 0;
+        if (napi_get_value_string_utf8(env, val, NULL, 0, &full_len) != napi_ok) return 0;
+        if (full_len == written) {
+            out->ptr = out->stack;
+            out->len = (uint32_t)written;
+        } else {
+            if (full_len > (size_t)(LIMIT_FRAME_BYTES - 4u)) return -1;
+            out->heap = (uint8_t *)malloc(full_len + 1u);
+            if (!out->heap) return -2;
+            if (napi_get_value_string_utf8(env, val, (char *)out->heap, full_len + 1u, &written) != napi_ok) {
+                return 0;
+            }
+            out->ptr = out->heap;
+            out->len = (uint32_t)written;
+        }
+    }
+    if (utf8_has_replacement_char(out->ptr, out->len)) {
+        int ls = js_string_has_lone_surrogate(env, val);
+        if (ls == -2) return -2;
+        if (ls == 1) {
+            throw_arg_error(env, es, "String contains lone UTF-16 surrogate");
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static inline int parse_napi_bytes(napi_env env, env_state_t *es, napi_value val,
+                                   const uint8_t **ptr_out, uint32_t *len_out) {
+    bool is_ta = false;
+    if (napi_is_typedarray(env, val, &is_ta) != napi_ok || !is_ta) {
+        throw_arg_error(env, es, "Expected Uint8Array");
+        return 0;
+    }
+    napi_typedarray_type ta_type;
+    size_t byte_len = 0;
+    void *data = NULL;
+    if (napi_get_typedarray_info(env, val, &ta_type, &byte_len, &data, NULL, NULL) != napi_ok ||
+        ta_type != napi_uint8_array) {
+        throw_arg_error(env, es, "Expected Uint8Array");
+        return 0;
+    }
+    if (byte_len > (size_t)(LIMIT_FRAME_BYTES - 4u)) return -1;
+    *ptr_out = (const uint8_t *)data;
+    *len_out = (uint32_t)byte_len;
+    return 1;
+}
+
+static inline napi_value decode_napi_unit(napi_env env, env_state_t *es, uint32_t op_id,
+                                          const uint8_t *data, uint32_t len, bool rm) {
+    (void)data;
+    if (len != 0) return call_js_error_mapper(env, es, op_id, ST_PROTOCOL_ERROR, NULL, 0, 0, rm);
+    napi_value v = NULL;
+    napi_get_undefined(env, &v);
+    return v;
+}
+
+static inline napi_value decode_napi_bool(napi_env env, env_state_t *es, uint32_t op_id,
+                                          const uint8_t *data, uint32_t len, bool rm) {
+    if (len != 1 || data[0] > 1) return call_js_error_mapper(env, es, op_id, ST_PROTOCOL_ERROR, NULL, 0, 0, rm);
+    napi_value v = NULL;
+    napi_get_boolean(env, data[0] == 1, &v);
+    return v;
+}
+
+static inline napi_value decode_napi_i8(napi_env env, env_state_t *es, uint32_t op_id,
+                                        const uint8_t *data, uint32_t len, bool rm) {
+    if (len != 1) return call_js_error_mapper(env, es, op_id, ST_PROTOCOL_ERROR, NULL, 0, 0, rm);
+    int8_t x = 0; memcpy(&x, data, 1);
+    napi_value v = NULL; napi_create_int32(env, (int32_t)x, &v); return v;
+}
+
+static inline napi_value decode_napi_u8(napi_env env, env_state_t *es, uint32_t op_id,
+                                        const uint8_t *data, uint32_t len, bool rm) {
+    if (len != 1) return call_js_error_mapper(env, es, op_id, ST_PROTOCOL_ERROR, NULL, 0, 0, rm);
+    napi_value v = NULL; napi_create_uint32(env, (uint32_t)data[0], &v); return v;
+}
+
+static inline napi_value decode_napi_i16(napi_env env, env_state_t *es, uint32_t op_id,
+                                         const uint8_t *data, uint32_t len, bool rm) {
+    if (len != 2) return call_js_error_mapper(env, es, op_id, ST_PROTOCOL_ERROR, NULL, 0, 0, rm);
+    int16_t x = 0; memcpy(&x, data, 2);
+    napi_value v = NULL; napi_create_int32(env, (int32_t)x, &v); return v;
+}
+
+static inline napi_value decode_napi_u16(napi_env env, env_state_t *es, uint32_t op_id,
+                                         const uint8_t *data, uint32_t len, bool rm) {
+    if (len != 2) return call_js_error_mapper(env, es, op_id, ST_PROTOCOL_ERROR, NULL, 0, 0, rm);
+    uint16_t x = 0; memcpy(&x, data, 2);
+    napi_value v = NULL; napi_create_uint32(env, (uint32_t)x, &v); return v;
+}
+
+static inline napi_value decode_napi_i32(napi_env env, env_state_t *es, uint32_t op_id,
+                                         const uint8_t *data, uint32_t len, bool rm) {
+    if (len != 4) return call_js_error_mapper(env, es, op_id, ST_PROTOCOL_ERROR, NULL, 0, 0, rm);
+    int32_t x = 0; memcpy(&x, data, 4);
+    napi_value v = NULL; napi_create_int32(env, x, &v); return v;
+}
+
+static inline napi_value decode_napi_u32(napi_env env, env_state_t *es, uint32_t op_id,
+                                         const uint8_t *data, uint32_t len, bool rm) {
+    if (len != 4) return call_js_error_mapper(env, es, op_id, ST_PROTOCOL_ERROR, NULL, 0, 0, rm);
+    uint32_t x = 0; memcpy(&x, data, 4);
+    napi_value v = NULL; napi_create_uint32(env, x, &v); return v;
+}
+
+static inline napi_value decode_napi_i64(napi_env env, env_state_t *es, uint32_t op_id,
+                                         const uint8_t *data, uint32_t len, bool rm) {
+    if (len != 8) return call_js_error_mapper(env, es, op_id, ST_PROTOCOL_ERROR, NULL, 0, 0, rm);
+    int64_t x = 0; memcpy(&x, data, 8);
+    napi_value v = NULL; napi_create_bigint_int64(env, x, &v); return v;
+}
+
+static inline napi_value decode_napi_u64(napi_env env, env_state_t *es, uint32_t op_id,
+                                         const uint8_t *data, uint32_t len, bool rm) {
+    if (len != 8) return call_js_error_mapper(env, es, op_id, ST_PROTOCOL_ERROR, NULL, 0, 0, rm);
+    uint64_t x = 0; memcpy(&x, data, 8);
+    napi_value v = NULL; napi_create_bigint_uint64(env, x, &v); return v;
+}
+
+static inline napi_value decode_napi_f32(napi_env env, env_state_t *es, uint32_t op_id,
+                                         const uint8_t *data, uint32_t len, bool rm) {
+    if (len != 4) return call_js_error_mapper(env, es, op_id, ST_PROTOCOL_ERROR, NULL, 0, 0, rm);
+    float x = 0.0f; memcpy(&x, data, 4);
+    napi_value v = NULL; napi_create_double(env, (double)x, &v); return v;
+}
+
+static inline napi_value decode_napi_f64(napi_env env, env_state_t *es, uint32_t op_id,
+                                         const uint8_t *data, uint32_t len, bool rm) {
+    if (len != 8) return call_js_error_mapper(env, es, op_id, ST_PROTOCOL_ERROR, NULL, 0, 0, rm);
+    double x = 0.0; memcpy(&x, data, 8);
+    napi_value v = NULL; napi_create_double(env, x, &v); return v;
+}
+
+static inline napi_value decode_napi_str(napi_env env, env_state_t *es, uint32_t op_id,
+                                         const uint8_t *data, uint32_t len, bool rm) {
+    if (len < 4) return call_js_error_mapper(env, es, op_id, ST_PROTOCOL_ERROR, NULL, 0, 0, rm);
+    uint32_t n = 0; memcpy(&n, data, 4);
+    if (n != len - 4u || !is_valid_utf8(data + 4, n)) {
+        return call_js_error_mapper(env, es, op_id, ST_PROTOCOL_ERROR, NULL, 0, 0, rm);
+    }
+    napi_value v = NULL;
+    napi_create_string_utf8(env, (const char *)(data + 4), n, &v);
+    return v;
+}
+
+static inline napi_value decode_napi_bytes(napi_env env, env_state_t *es, uint32_t op_id,
+                                           const uint8_t *data, uint32_t len, bool rm) {
+    if (len < 4) return call_js_error_mapper(env, es, op_id, ST_PROTOCOL_ERROR, NULL, 0, 0, rm);
+    uint32_t n = 0; memcpy(&n, data, 4);
+    if (n != len - 4u) return call_js_error_mapper(env, es, op_id, ST_PROTOCOL_ERROR, NULL, 0, 0, rm);
+    void *ab_data = NULL;
+    napi_value ab = NULL;
+    if (napi_create_arraybuffer(env, n, &ab_data, &ab) != napi_ok) {
+        return call_js_error_mapper(env, es, op_id, ST_ALLOCATION_FAILED, NULL, 0, 0, rm);
+    }
+    if (n > 0) memcpy(ab_data, data + 4, n);
+    napi_value ta = NULL;
+    if (napi_create_typedarray(env, napi_uint8_array, n, ab, 0, &ta) != napi_ok) {
+        return call_js_error_mapper(env, es, op_id, ST_ALLOCATION_FAILED, NULL, 0, 0, rm);
+    }
+    return ta;
+}
+
+static napi_value exec_sync_inline_wire(napi_env env, uint32_t selector, uint32_t operation,
+                                        const uint8_t *data, size_t byte_len) {
+    napi_value obj = NULL;
+    napi_create_object(env, &obj);
+    if (byte_len > LIMIT_FRAME_BYTES) {
+        napi_value v_st, v_null, v_trap;
+        napi_create_uint32(env, ST_TOO_LARGE, &v_st);
+        napi_get_null(env, &v_null);
+        napi_create_uint32(env, 0, &v_trap);
+        napi_set_named_property(env, obj, "status", v_st);
+        napi_set_named_property(env, obj, "bytes", v_null);
+        napi_set_named_property(env, obj, "trapCode", v_trap);
+        return obj;
+    }
+    uint8_t stack_out[INLINE_OUT_CAP];
+    bridge_request_v1 q = make_request(selector);
+    q.operation = operation;
+    q.input = byte_len > 0 ? data : NULL;
+    q.input_size = (uint32_t)byte_len;
+    q.destination = stack_out;
+    q.capacity = INLINE_OUT_CAP;
+    bridge_reply_v1 r;
+    memset(&r, 0, sizeof(r));
+    uint32_t st = BRIDGE_INVOKE_FN(&q, &r);
+
+    uint32_t out_status = st;
+    uint32_t out_trap = 0;
+    napi_value out_bytes = NULL;
+    napi_get_null(env, &out_bytes);
+
+    if (!identity_matches(&r)) {
+        if (r.kind == HANDLE_FRAME) discard_frame(&r);
+        out_status = ST_PROTOCOL_ERROR;
+    } else if (reply_expects_frame(st)) {
+        const uint8_t *rep_data = NULL;
+        uint32_t rep_len = 0;
+        uint8_t *heap_out = NULL;
+        uint32_t ex_st = extract_reply_inline_or_take(&r, stack_out, INLINE_OUT_CAP, &rep_data, &rep_len, &heap_out);
+        if (ex_st == ST_SUCCESS) {
+            void *ab_data = NULL;
+            napi_value ab = NULL;
+            if (napi_create_arraybuffer(env, rep_len, &ab_data, &ab) == napi_ok) {
+                if (rep_len > 0 && rep_data != NULL) memcpy(ab_data, rep_data, rep_len);
+                if (napi_create_typedarray(env, napi_uint8_array, rep_len, ab, 0, &out_bytes) != napi_ok) {
+                    napi_get_null(env, &out_bytes);
+                    out_status = ST_ALLOCATION_FAILED;
+                }
+            } else {
+                out_status = ST_ALLOCATION_FAILED;
+            }
+            free(heap_out);
+        } else {
+            out_status = ex_st;
+        }
+    } else if (st == ST_TRAP) {
+        out_trap = r.trap_code;
+    }
+
+    napi_value v_st, v_trap;
+    napi_create_uint32(env, out_status, &v_st);
+    napi_create_uint32(env, out_trap, &v_trap);
+    napi_set_named_property(env, obj, "status", v_st);
+    napi_set_named_property(env, obj, "bytes", out_bytes);
+    napi_set_named_property(env, obj, "trapCode", v_trap);
+    return obj;
+}
+
+static napi_value js_call_sync_inline(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value argv[3];
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 3) {
+        napi_throw_type_error(env, NULL, "callSyncInline requires (selector, operation, input)");
+        return NULL;
+    }
+    uint32_t selector = 0;
+    uint32_t operation = 0;
+    if (napi_get_value_uint32(env, argv[0], &selector) != napi_ok ||
+        napi_get_value_uint32(env, argv[1], &operation) != napi_ok) {
+        napi_throw_type_error(env, NULL, "selector and operation must be uint32");
+        return NULL;
+    }
+    napi_typedarray_type ta_type;
+    size_t byte_len = 0;
+    void *data = NULL;
+    if (napi_get_typedarray_info(env, argv[2], &ta_type, &byte_len, &data, NULL, NULL) != napi_ok ||
+        ta_type != napi_uint8_array) {
+        napi_throw_type_error(env, NULL, "input must be Uint8Array");
+        return NULL;
+    }
+    return exec_sync_inline_wire(env, selector, operation, (const uint8_t *)data, byte_len);
+}
+
+"#
+
+pub const NODE_ADDON_SYNC_ENTRYPOINTS: str = r#"static napi_value js_init_runtime(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value argv[3];
+    env_state_t *es = NULL;
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, (void **)&es) != napi_ok || argc < 3 || !es) {
+        napi_throw_type_error(env, NULL, "initRuntime requires (errMapper, argErrCtor, asyncDispatch)");
+        return NULL;
+    }
+    if (es->err_mapper_ref != NULL) {
+        napi_delete_reference(env, es->err_mapper_ref);
+        es->err_mapper_ref = NULL;
+    }
+    if (es->arg_err_ref != NULL) {
+        napi_delete_reference(env, es->arg_err_ref);
+        es->arg_err_ref = NULL;
+    }
+    napi_create_reference(env, argv[0], 1, &es->err_mapper_ref);
+    napi_create_reference(env, argv[1], 1, &es->arg_err_ref);
+
+    if (es->done_tsfn == NULL) {
+        napi_threadsafe_function tsfn = NULL;
+        napi_value res_name = NULL;
+        napi_create_string_utf8(env, "bridge_node_async", NAPI_AUTO_LENGTH, &res_name);
+        if (napi_create_threadsafe_function(
+                env, argv[2], NULL, res_name, 0, 1, NULL, NULL, es,
+                call_js_done_persistent, &tsfn) != napi_ok) {
+            napi_throw_error(env, NULL, "failed to create persistent async tsfn");
+            return NULL;
+        }
+        napi_unref_threadsafe_function(env, tsfn);
+        pthread_mutex_lock(&es->mu);
+        es->done_tsfn = tsfn;
+        pthread_mutex_unlock(&es->mu);
+    }
+    napi_value undef = NULL;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
+static napi_value js_identity(napi_env env, napi_callback_info info) {
+    (void)info;
+    bridge_request_v1 q;
+    memset(&q, 0, sizeof(q));
+    q.version = BRIDGE_EXPECTED_VERSION;
+    q.selector = SEL_IDENTITY;
+    q.target = BRIDGE_EXPECTED_TARGET;
+    q.api = BRIDGE_EXPECTED_API;
+    q.implementation = BRIDGE_EXPECTED_IMPL;
+    q.build = BRIDGE_EXPECTED_BUILD;
+    bridge_reply_v1 r;
+    memset(&r, 0, sizeof(r));
+    uint32_t st = BRIDGE_INVOKE_FN(&q, &r);
+    bool matched = (st == ST_SUCCESS && r.version == BRIDGE_EXPECTED_VERSION &&
+                    r.target && strcmp(r.target, BRIDGE_EXPECTED_TARGET) == 0 &&
+                    r.api && strcmp(r.api, BRIDGE_EXPECTED_API) == 0 &&
+                    r.implementation && strcmp(r.implementation, BRIDGE_EXPECTED_IMPL) == 0 &&
+                    r.build && strcmp(r.build, BRIDGE_EXPECTED_BUILD) == 0);
+    if (matched) {
+        g_target = r.target;
+        g_api = r.api;
+        g_impl = r.implementation;
+        g_build = r.build;
+        if (r.owner != 0) record_owner(r.owner);
+        atomic_store_explicit(&g_identity_ok, true, memory_order_release);
+    }
+    napi_value obj = NULL;
+    napi_create_object(env, &obj);
+    napi_value v_st, v_ver, v_target, v_api, v_impl, v_build, v_ok;
+    napi_create_uint32(env, st, &v_st);
+    napi_create_uint32(env, r.version, &v_ver);
+    napi_create_string_utf8(env, r.target ? r.target : "", NAPI_AUTO_LENGTH, &v_target);
+    napi_create_string_utf8(env, r.api ? r.api : "", NAPI_AUTO_LENGTH, &v_api);
+    napi_create_string_utf8(env, r.implementation ? r.implementation : "", NAPI_AUTO_LENGTH, &v_impl);
+    napi_create_string_utf8(env, r.build ? r.build : "", NAPI_AUTO_LENGTH, &v_build);
+    napi_get_boolean(env, matched, &v_ok);
+    napi_set_named_property(env, obj, "status", v_st);
+    napi_set_named_property(env, obj, "version", v_ver);
+    napi_set_named_property(env, obj, "target", v_target);
+    napi_set_named_property(env, obj, "api", v_api);
+    napi_set_named_property(env, obj, "implementation", v_impl);
+    napi_set_named_property(env, obj, "build", v_build);
+    napi_set_named_property(env, obj, "ok", v_ok);
+    return obj;
+}
+
+static napi_value js_call_quick(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2];
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 2) {
+        napi_throw_type_error(env, NULL, "callQuick requires (operation, input)");
+        return NULL;
+    }
+    uint32_t operation = 0;
+    if (napi_get_value_uint32(env, argv[0], &operation) != napi_ok) {
+        napi_throw_type_error(env, NULL, "operation must be uint32");
+        return NULL;
+    }
+    napi_typedarray_type ta_type;
+    size_t byte_len = 0;
+    void *data = NULL;
+    if (napi_get_typedarray_info(env, argv[1], &ta_type, &byte_len, &data, NULL, NULL) != napi_ok
+        || ta_type != napi_uint8_array) {
+        napi_throw_type_error(env, NULL, "input must be Uint8Array");
+        return NULL;
+    }
+    return exec_sync_inline_wire(env, SEL_QUICK, operation, (const uint8_t *)data, byte_len);
+}
+
+"#

@@ -1,0 +1,480 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Unit & E2E parity tests for specialized Python `abi3` record codec
+// ---------------------------------------------------------------------------
+
+priv fn accel_rec_test_desc() -> bridge_core.Description {
+    bridge_core.Description {
+        package: "calc",
+        version: "0.1.0",
+        versions: bridge_core.Versions {
+            blood: bridge_core.BLOOD_VERSION,
+            producer: bridge_core.VERSION,
+            schema: 1,
+            abi: 1,
+            features: [],
+        },
+        values: [
+            bridge_core.Value { origin: "opt<str>", kind: .Option, args: ["str"] },
+            bridge_core.Value { origin: "list<str>", kind: .List, args: ["str"] },
+            bridge_core.Value { origin: "map<str,list<str>>", kind: .Map, args: ["str", "list<str>"] },
+            bridge_core.Value {
+                origin: "calc.User",
+                kind: .Record,
+                fields: [
+                    bridge_core.Field { name: "id", ty: "u64" },
+                    bridge_core.Field { name: "name", ty: "str" },
+                    bridge_core.Field { name: "email", ty: "opt<str>" },
+                    bridge_core.Field { name: "age", ty: "u8" },
+                    bridge_core.Field { name: "active", ty: "bool" },
+                    bridge_core.Field { name: "roles", ty: "list<str>" },
+                ],
+            },
+            bridge_core.Value {
+                origin: "calc.CalcErr",
+                kind: .Record,
+                fields: [
+                    bridge_core.Field { name: "msg", ty: "str" },
+                ],
+            },
+        ],
+        entries: [
+            bridge_core.Declaration {
+                origin: "calc.make_user",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "calc.make_user",
+                    params: [
+                        bridge_core.Field { name: "id", ty: "u64" },
+                        bridge_core.Field { name: "name", ty: "str" },
+                        bridge_core.Field { name: "email", ty: "opt<str>" },
+                        bridge_core.Field { name: "age", ty: "u8" },
+                        bridge_core.Field { name: "roles", ty: "list<str>" },
+                    ],
+                    result: "calc.User",
+                    dispatch: 1,
+                }],
+            },
+            bridge_core.Declaration {
+                origin: "calc.make_user_fail",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "calc.make_user_fail",
+                    params: [bridge_core.Field { name: "id", ty: "u64" }],
+                    result: "calc.User",
+                    failures: ["calc.CalcErr"],
+                    dispatch: 2,
+                }],
+            },
+            bridge_core.Declaration {
+                origin: "calc.make_user_tasks",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "calc.make_user_tasks",
+                    params: [bridge_core.Field { name: "id", ty: "u64" }],
+                    result: "calc.User",
+                    uses_tasks: true,
+                    dispatch: 3,
+                }],
+            },
+            bridge_core.Declaration {
+                origin: "calc.echo_tags",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "calc.echo_tags",
+                    params: [bridge_core.Field { name: "tags", ty: "map<str,list<str>>" }],
+                    result: "map<str,list<str>>",
+                    dispatch: 4,
+                }],
+            },
+        ],
+    }
+}
+
+priv fn accel_rec_test_abi() -> bridge_core.Interface {
+    let id = bridge_core.LibraryIdentity {
+        target: "darwin-arm64",
+        api: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        implementation: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        build: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    }
+    bridge_build.describe_native(id, false)
+}
+
+test "python specialized record codec eligibility and C/Python codegen" {
+    let d = accel_rec_test_desc()
+    let make_op = d.entries[0].operations[0]
+    let fail_op = d.entries[1].operations[0]
+    let task_op = d.entries[2].operations[0]
+    let map_op = d.entries[3].operations[0]
+
+    assert py_accel_record_signature(d, .Function, make_op).is_some()
+    assert py_accel_record_signature(d, .Function, fail_op).is_none()
+    assert py_accel_record_signature(d, .Function, task_op).is_none()
+    assert py_accel_record_signature(d, .Function, map_op).is_none()
+
+    // Native (dataclass) mode uses `_accel.op_1(User, ...)` and preserves keyword params + fallback.
+    let native_cfg = bridge_build.TargetConfig {
+        target: .Python,
+        common: bridge_core.CommonSettings { package_name: "calc", models: .Native },
+    }
+    let native_settings = py_configure(d, native_cfg) catch { _ => { assert false; return } }
+    let native_plan = py_plan_names(d, native_settings) catch { _ => { assert false; return } }
+    let native_init = py_render_init(d, native_plan, native_settings)
+    assert native_init.contains("def make_user(id: int, name: str, email: str | None, age: int, roles: list[str]) -> User:")
+    assert native_init.contains("return _bridge_acc.op_1(User, id, name, email, age, roles)")
+    assert native_init.contains("_payload = _encode_op_1(id, name, email, age, roles)")
+    assert native_init.contains("async def make_user_async(")
+    assert !native_init.contains("_bridge_acc.op_2(")
+    assert !native_init.contains("_bridge_acc.op_3(")
+    assert !native_init.contains("_bridge_acc.op_4(")
+
+    // Validated (Pydantic) mode stays on generic path so Pydantic validation always runs.
+    let pyd_cfg = bridge_build.TargetConfig {
+        target: .Python,
+        common: bridge_core.CommonSettings { package_name: "calc", models: .Validated },
+    }
+    let pyd_settings = py_configure(d, pyd_cfg) catch { _ => { assert false; return } }
+    let pyd_plan = py_plan_names(d, pyd_settings) catch { _ => { assert false; return } }
+    let pyd_init = py_render_init(d, pyd_plan, pyd_settings)
+    assert !pyd_init.contains("_bridge_acc.op_1(")
+
+    // Renamed record field safely falls back to generic path.
+    let ren_cfg = bridge_build.TargetConfig {
+        target: .Python,
+        common: bridge_core.CommonSettings {
+            package_name: "calc",
+            models: .Native,
+            renames: [bridge_core.Rename { origin: "calc.User.name", name: "full_name" }],
+        },
+    }
+    let ren_settings = py_configure(d, ren_cfg) catch { _ => { assert false; return } }
+    let ren_plan = py_plan_names(d, ren_settings) catch { _ => { assert false; return } }
+    let ren_init = py_render_init(d, ren_plan, ren_settings)
+    assert !ren_init.contains("_bridge_acc.op_1(")
+
+    // C source emits specialized `op_1`, helpers, and interned keys.
+    let c_src = py_render_accel_c(d, accel_rec_test_abi())
+    assert c_src.contains("static PyObject *op_1(PyObject *self, PyObject *const *args, Py_ssize_t nargs)")
+    assert c_src.contains("parse_arg_opt_str(")
+    assert c_src.contains("parse_arg_str_list(")
+    assert c_src.contains("rec_read_u64(")
+    assert c_src.contains("rec_read_opt_str(")
+    assert c_src.contains("rec_read_list_str(")
+    assert c_src.contains("rec_build_obj(args[0],")
+    assert c_src.contains("{\"op_1\", (PyCFunction)(void (*)(void))op_1, METH_FASTCALL, \"Direct typed record call.\"}")
+    assert !c_src.contains("static PyObject *op_2(")
+    assert !c_src.contains("static PyObject *op_4(")
+}
+
+test "python accel C and runtime safety guards" {
+    let arrow_desc = bridge_core.Description {
+        package: "tbl",
+        version: "0.1.0",
+        versions: bridge_core.Versions {
+            blood: bridge_core.BLOOD_VERSION,
+            producer: bridge_core.VERSION,
+            schema: 1,
+            abi: 1,
+            features: ["arrow"],
+        },
+        entries: [
+            bridge_core.Declaration {
+                origin: "tbl.make_batch",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "tbl.make_batch",
+                    params: [],
+                    result: "bridge_core.ArrowBatch",
+                    dispatch: 1,
+                }],
+            },
+        ],
+        values: [
+            bridge_core.Value { origin: "bridge_core.ArrowBatch", kind: .ArrowBatch },
+        ],
+    }
+    let abi = accel_rec_test_abi()
+    let c_src = py_render_accel_c(arrow_desc, abi)
+
+    // 1. Concurrent py_accel_init guarded by pthread_mutex_t g_init_lock.
+    assert c_src.contains("static pthread_mutex_t g_init_lock = PTHREAD_MUTEX_INITIALIZER;")
+    assert c_src.contains("pthread_mutex_lock(&g_init_lock);")
+    assert c_src.contains("pthread_mutex_unlock(&g_init_lock);")
+
+    // 2. Raw payload entrypoints require immutable bytes before GIL release.
+    assert c_src.contains("if (!PyBytes_Check(o)) {\n        PyErr_SetString(PyExc_TypeError, \"Expected immutable bytes payload.\");")
+    assert c_src.contains("int pr = parse_payload_bytes(args[2], &call_in, &in_len);")
+
+    // 3. Arrow take/release release the GIL and clean up schema/array on bad reply id.
+    let take_idx = c_src.find("py_accel_arrow_take_capsules(")?
+    let rel_idx = c_src.find("py_accel_arrow_release(")?
+    let take_slice = c_src[take_idx..rel_idx]
+    let rel_slice = c_src[rel_idx..c_src.len()]
+    assert take_slice.contains("Py_BEGIN_ALLOW_THREADS\n    st = g_invoke(&q, &r);\n    record_owner_nogil(r.owner);\n    Py_END_ALLOW_THREADS")
+    assert take_slice.contains("if (schema->release != NULL) { schema->release(schema); schema->release = NULL; }")
+    assert take_slice.contains("if (array->release != NULL) { array->release(array); array->release = NULL; }")
+    assert rel_slice.contains("Py_BEGIN_ALLOW_THREADS\n        st = g_invoke(&q, &r);\n        record_owner_nogil(r.owner);\n        Py_END_ALLOW_THREADS")
+
+    // 4. Runtime write_f32 OverflowError -> ArgumentError & Arrow PyCapsule error cleanup.
+    let cfg = bridge_build.TargetConfig {
+        target: .Python,
+        common: bridge_core.CommonSettings { package_name: "tbl", models: .Native, arrow: true },
+    }
+    let settings = py_configure(arrow_desc, cfg) catch { _ => { assert false; return } }
+    let rt_py = py_render_runtime(settings, bridge_core.derive_runtime_needs(arrow_desc, settings.arrow), abi)
+    assert rt_py.contains("except OverflowError as exc:\n                raise ArgumentError(\"Finite float overflows f32 range.\") from exc")
+    assert rt_py.contains("schema_cap = _PyCapsule_New(schema_ptr, b\"arrow_schema\", _CAPSULE_SCHEMA_DTOR)")
+    assert rt_py.contains("if schema_cap is None:\n                _free_arrow_schema_ptr(schema_ptr)\n            _free_arrow_array_ptr(array_ptr)")
+}
+
+priv const ACCEL_REC_E2E_BLOOD: str = r#"
+namespace calc
+
+pub struct User {
+    pub id: u64
+    pub name: str
+    pub email: Option<str>
+    pub age: u8
+    pub active: bool
+    pub roles: Vec<str>
+}
+
+pub fn make_user(
+    id: u64,
+    name: str,
+    email: Option<str>,
+    age: u8,
+    roles: Vec<str>,
+) -> User {
+    User {
+        id,
+        name: name.clone(),
+        email: email.clone(),
+        age,
+        active: true,
+        roles: roles.clone(),
+    }
+}
+
+pub fn echo_tags(tags: Map<str, Vec<str>>) -> Map<str, Vec<str>> {
+    tags.clone()
+}
+
+pub fn echo_f32(x: f32) -> f32 {
+    x
+}
+"#
+
+priv const ACCEL_REC_E2E_TOML: str = r#"
+exports = ["calc.*"]
+
+[targets.python]
+package = "calc"
+models = "native"
+formatter = "none"
+"#
+
+priv const ACCEL_REC_E2E_PY: str = r#"
+import asyncio
+import inspect
+import shutil
+import calc
+from calc import _runtime
+
+assert shutil.which("blood") is None, "blood must not be on consumer PATH"
+assert _runtime._accel is not None, "_bridge_accel abi3 extension must be loaded"
+
+src = inspect.getsource(calc.make_user)
+assert ".op_" in src and "(User, id, name, email, age, roles)" in src, f"unexpected make_user source:\n{src}"
+
+# Verify specialized abi3 entrypoints are registered on _accel
+accel_mod = _runtime._accel
+accel_ops = [n for n in dir(accel_mod) if n.startswith("op_")]
+assert len(accel_ops) == 2, f"expected 2 specialized ops on _accel, got {accel_ops}"
+
+# Verify raw accel payload entrypoints reject mutable bytearray before releasing the GIL
+try:
+    accel_mod.call_inline(2, 1, bytearray(b""))
+    raise AssertionError("call_inline must reject mutable bytearray")
+except TypeError:
+    pass
+
+# Verify f32 huge-int OverflowError -> ArgumentError parity on both abi3 and ctypes fallback
+for mode, acc in (("abi3", accel_mod), ("ctypes", None)):
+    _runtime._accel = acc
+    try:
+        calc.echo_f32(10**400)
+        raise AssertionError(f"{mode}: echo_f32(10**400) must raise ArgumentError")
+    except calc.ArgumentError:
+        pass
+_runtime._accel = accel_mod
+
+VALID_CASES = [
+    ("ascii_none", (7, "Ada Lovelace", None, 36, ["admin", "dev"])),
+    ("empty_roles_none", (0, "", None, 0, [])),
+    ("unicode_some", (42, "Ada Lovelace — 日本語 🚀✨", "日本語@example.jp", 255, ["admin", "開発者", "🔥"])),
+    ("large_u64", (9007199254740993, "Łódź / Zürich", "ada@example.com", 32, ["owner"])),
+    ("many_roles", (123456, "Team Lead", "lead@example.com", 41, [f"role_{i}_日本語" for i in range(70)])),
+    ("overflow_4k", (999999, "Ada " + ("x" * 2048), "overflow@example.com", 99, ["r_" + ("y" * 600) for _ in range(6)])),
+]
+
+for label, args in VALID_CASES:
+    _runtime._accel = accel_mod
+    fast = calc.make_user(*args)
+    _runtime._accel = None
+    slow = calc.make_user(*args)
+    _runtime._accel = accel_mod
+    assert type(fast) is calc.User and type(slow) is calc.User, f"type mismatch on {label}"
+    assert fast == slow, f"value mismatch on {label}: {fast!r} != {slow!r}"
+    assert fast.active is True
+
+# Keyword arguments (reordered) parity
+_runtime._accel = accel_mod
+kw_fast = calc.make_user(roles=["ops", "日本語"], age=29, email="kw@example.com", name="Grace", id=88)
+_runtime._accel = None
+kw_slow = calc.make_user(roles=["ops", "日本語"], age=29, email="kw@example.com", name="Grace", id=88)
+_runtime._accel = accel_mod
+assert kw_fast == kw_slow and kw_fast.id == 88 and kw_fast.name == "Grace"
+
+# Async call still works
+async_res = asyncio.run(calc.make_user_async(7, "Ada", None, 36, ["admin"]))
+assert async_res == calc.make_user(7, "Ada", None, 36, ["admin"])
+
+# Unsupported shape (`Map<str, Vec<str>>`) still works on generic path
+tags = {"team": ["core", "日本語"], "empty": []}
+assert calc.echo_tags(tags) == tags
+
+INVALID_CASES = [
+    ("id_bool", (True, "Ada", None, 32, []), calc.ArgumentError),
+    ("id_neg", (-1, "Ada", None, 32, []), calc.ArgumentError),
+    ("id_overflow", (1 << 64, "Ada", None, 32, []), calc.ArgumentError),
+    ("id_str", ("7", "Ada", None, 32, []), calc.ArgumentError),
+    ("name_int", (7, 123, None, 32, []), calc.ArgumentError),
+    ("name_surrogate", (7, "\ud800", None, 32, []), calc.ArgumentError),
+    ("email_int", (7, "Ada", 42, 32, []), calc.ArgumentError),
+    ("email_surrogate", (7, "Ada", "\ud800", 32, []), calc.ArgumentError),
+    ("age_bool", (7, "Ada", None, True, []), calc.ArgumentError),
+    ("age_overflow", (7, "Ada", None, 256, []), calc.ArgumentError),
+    ("age_neg", (7, "Ada", None, -1, []), calc.ArgumentError),
+    ("roles_str", (7, "Ada", None, 32, "admin"), calc.ArgumentError),
+    ("roles_tuple", (7, "Ada", None, 32, ("admin",)), calc.ArgumentError),
+    ("roles_item_int", (7, "Ada", None, 32, ["admin", 42]), calc.ArgumentError),
+    ("roles_item_surrogate", (7, "Ada", None, 32, ["\ud800"]), calc.ArgumentError),
+    ("arity_few", (7, "Ada"), TypeError),
+    ("arity_many", (7, "Ada", None, 32, [], "extra"), TypeError),
+]
+
+for label, args, expected in INVALID_CASES:
+    _runtime._accel = accel_mod
+    fast_exc = None
+    try:
+        calc.make_user(*args)
+    except Exception as exc:
+        fast_exc = type(exc)
+    _runtime._accel = None
+    slow_exc = None
+    try:
+        calc.make_user(*args)
+    except Exception as exc:
+        slow_exc = type(exc)
+    _runtime._accel = accel_mod
+    assert fast_exc is expected, f"{label}: accel raised {fast_exc}, expected {expected}"
+    assert slow_exc is expected, f"{label}: ctypes raised {slow_exc}, expected {expected}"
+
+print("ACCEL_RECORD_PARITY_OK")
+"#
+
+priv fn accel_test_clean_env(extra: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    if std.sys.Env.var_non_empty("HOME") is .Some(v) { out.push("HOME=$v") }
+    if std.sys.Env.var_non_empty("TMPDIR") is .Some(v) { out.push("TMPDIR=$v") }
+    out.push("PATH=/usr/bin:/bin")
+    for e in extra { out.push(e.clone()) }
+    out
+}
+
+priv fn accel_find_wheel(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return .None }
+    for e in entries {
+        if e.name.ends_with(".whl") {
+            return .Some(std.path.join(dir, e.name))
+        }
+    }
+    .None
+}
+
+priv fn run_accel_rec_e2e() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if !bridge_build.tool_available("python3") || !bridge_build.tool_available("clang") {
+        return
+    }
+    let tmp = std.r#test.TempDir.with_prefix("bridge-py-rec-accel-") catch {
+        std.sys.IoError { .. } => { assert false; return }
+    }
+    defer { let _ = try tmp.close() }
+    let root = tmp.path()
+
+    if py_find_python_include(root).is_none() { return }
+
+    let pkg_blood = "Package {\n    name: \"calc\"\n    version: \"0.1.0\"\n}\n"
+    let ok_w1 = (try std.sys.write_text(std.path.join(root, "package.blood"), pkg_blood)).is_ok()
+    let ok_w2 = (try std.sys.write_text(std.path.join(root, "calc.blood"), ACCEL_REC_E2E_BLOOD)).is_ok()
+    let ok_w3 = (try std.sys.write_text(std.path.join(root, "bridge.toml"), ACCEL_REC_E2E_TOML)).is_ok()
+    assert ok_w1 && ok_w2 && ok_w3
+
+    let req = bridge_build.CliRequest { action: .Generate, project_dir: root.clone() }
+    let project = bridge_build.open_project(req) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    defer project.close()
+
+    let info = target_info(.Python)
+    let config = project.config().target_config(.Python)
+    let full = project.description()
+    let sel = validate_target(.Python, full, config) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    let selected = bridge_core.select(full, sel) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    let built = bridge_build.build_library(project, selected, info.library_kind) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    let gen = pack_target(.Python, project, full, config, built) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+
+    let out_dir = std.path.join(root, "out/python")
+    let published = bridge_build.publish_output(out_dir, move gen) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    let .Some(whl_path) = accel_find_wheel(published.root) else {
+        dbg("No wheel produced in ${published.root}")
+        assert false
+        return
+    }
+
+    let site_dir = std.path.join(root, "py-site")
+    let mk_ok = (try std.sys.Fs.make_dir_all(site_dir)).is_ok()
+    assert mk_ok
+
+    let env = accel_test_clean_env(["PYTHONPATH=$site_dir", "PYTHONDONTWRITEBYTECODE=1"])
+    let py_exe_out = bridge_build.run_tool("python3", ["-c", "import sys; print(sys.executable)"], root, []) catch {
+        e => { dbg("${e.diagnostics[0].message}"); assert false; return }
+    }
+    let py_bin = std.text.from_utf8_lossy(py_exe_out.stdout).trim()
+    if py_bin.is_empty() { return }
+
+    let unpack_cmd = std.sys.command(py_bin)
+    unpack_cmd.cwd = root.clone()
+    unpack_cmd.args = ["-m", "zipfile", "-e", whl_path, site_dir.clone()]
+    unpack_cmd.env = .Some(env.clone())
+    let unpack_res = bridge_build.run(unpack_cmd) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    assert unpack_res.status is .Code { code } && code == 0
+
+    let run_cmd = std.sys.command(py_bin)
+    run_cmd.cwd = root.clone()
+    run_cmd.args = ["-c", ACCEL_REC_E2E_PY]
+    run_cmd.env = .Some(env)
+    let run_res = bridge_build.run(run_cmd) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    let stdout = std.text.from_utf8_lossy(run_res.stdout)
+    let stderr = std.text.from_utf8_lossy(run_res.stderr)
+    if !(run_res.status is .Code { code } && code == 0) {
+        dbg("python stdout: $stdout\npython stderr: $stderr")
+        assert false
+    }
+    assert stdout.contains("ACCEL_RECORD_PARITY_OK")
+}
+
+test "python specialized abi3 record codec e2e parity with ctypes fallback" {
+    provide { std.sys.Host } { run_accel_rec_e2e() }
+}

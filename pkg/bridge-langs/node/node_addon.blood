@@ -1,0 +1,1195 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Node.js N-API C11 addon emitter (`addon.c`) — core runtime, callback bridge,
+// identity, quick call, async call admission & cancellation
+// ---------------------------------------------------------------------------
+
+/// Emit the self-contained N-API v8 C11 addon source linking static `libbridge.a`.
+/// Uses only `abi.declarations`, `abi.invoke`, `abi.identity`, and frozen v1 protocol codes.
+/// Emits Arrow C Data Interface bindings (`arrowTake`/`arrowRelease`) ONLY when `include_arrow` is true.
+pub fn node_render_addon_c(abi: bridge_core.Interface, include_arrow: bool) -> str {
+    node_render_addon_c_impl(abi, include_arrow, "", [])
+}
+
+/// Emit the N-API v8 C11 addon source with direct typed `fastOp_<dispatch>` entrypoints
+/// for all qualifying pure primitive operations in `d`.
+pub fn node_render_addon_c_for(
+    d: bridge_core.Description,
+    abi: bridge_core.Interface,
+    settings: NodeSettings,
+) -> str {
+    let (fast_c, fast_exports) = node_render_fast_ops(d, settings)
+    node_render_addon_c_impl(abi, settings.arrow, fast_c, fast_exports)
+}
+
+priv fn node_render_addon_c_impl(
+    abi: bridge_core.Interface,
+    include_arrow: bool,
+    fast_c: str,
+    fast_exports: Vec<str>,
+) -> str {
+    let out = ""
+    out.push("#define NAPI_VERSION 8\n")
+    out.push("#include <node_api.h>\n")
+    out.push("#include <float.h>\n")
+    out.push("#include <limits.h>\n")
+    out.push("#include <math.h>\n")
+    out.push("#include <pthread.h>\n")
+    out.push("#include <stdatomic.h>\n")
+    out.push("#include <stdbool.h>\n")
+    push_c_abi_header(mut out, abi)
+
+    out.push(NODE_ADDON_ENUMS)
+    if include_arrow {
+        out.push(NODE_ADDON_ARROW_ENUMS)
+    }
+    out.push(NODE_ADDON_CORE_RUNTIME)
+    out.push(NODE_ADDON_FAST_HELPERS)
+    if !fast_c.is_empty() {
+        out.push(fast_c)
+    }
+    out.push(NODE_ADDON_WORKERS_AND_CLEANUP)
+    out.push(NODE_ADDON_SYNC_ENTRYPOINTS)
+    out.push(NODE_ADDON_CORE_ENTRYPOINTS)
+    out.push(NODE_ADDON_CLIENT_ENTRYPOINTS)
+    if include_arrow {
+        out.push(NODE_ADDON_ARROW_ENTRYPOINTS)
+    }
+    out.push(node_render_addon_init(include_arrow, fast_exports))
+    out
+}
+
+priv const NODE_ADDON_ENUMS: str = r#"enum {
+    SEL_IDENTITY = 1,
+    SEL_DISPATCH = 2,
+    SEL_QUICK = 3,
+    SEL_SIZE = 4,
+    SEL_TAKE = 5,
+    SEL_DISCARD = 6,
+    SEL_OPEN = 7,
+    SEL_ADMIT = 8,
+    SEL_COMPLETE = 9,
+    SEL_CANCEL = 10,
+    SEL_CLOSE = 11,
+    SEL_CALLBACK = 12,
+    SEL_CALLBACK_COMPLETE = 13,
+    SEL_CALLBACK_CANCEL = 14,
+    SEL_PAGE = 15,
+    SEL_STREAM_START = 16,
+    SEL_STREAM_DEMAND = 17,
+    SEL_STREAM_ITEM = 18,
+    SEL_STREAM_COMMIT = 19,
+    SEL_STREAM_TERMINAL = 20,
+    SEL_STREAM_STOP = 21,
+    SEL_STREAM_RELEASE = 22
+};
+
+enum {
+    ST_TRAP = 0,
+    ST_SUCCESS = 1,
+    ST_DECLARED_FAILURE = 2,
+    ST_VALIDATION_FAILURE = 3,
+    ST_ARGUMENT_ERROR = 4,
+    ST_CANCELLED = 5,
+    ST_CLOSED = 6,
+    ST_BUSY = 7,
+    ST_TOO_LARGE = 8,
+    ST_WRONG_LIBRARY = 9,
+    ST_CRASHED = 10,
+    ST_PROTOCOL_ERROR = 11,
+    ST_REENTRANT = 12,
+    ST_HOST_ERROR = 13,
+    ST_UNSUPPORTED = 14,
+    ST_INVALID_HANDLE = 15,
+    ST_SHORT_BUFFER = 16,
+    ST_ALLOCATION_FAILED = 17,
+    ST_QUEUED = 18,
+    ST_ADMITTED = 19,
+    ST_PENDING = 20,
+    ST_STREAM_ITEM = 21,
+    ST_STREAM_END = 22,
+    ST_STREAM_STOPPED = 23
+};
+
+enum {
+    HANDLE_CLIENT = 1,
+    HANDLE_CALL = 2,
+    HANDLE_STREAM = 3,
+    HANDLE_CALLBACK = 4,
+    HANDLE_FRAME = 5,
+    HANDLE_HOST_ERROR = 6
+};
+
+enum {
+    LIMIT_FRAME_BYTES = 16 * 1024 * 1024,
+    LIMIT_ORDINARY_THREADS = 32,
+    LIMIT_NESTED_THREADS = 8,
+    INLINE_IN_CAP = 4096,
+    INLINE_OUT_CAP = 4096,
+    SMALL_INLINE_CAP = 256
+};
+
+"#
+
+priv const NODE_ADDON_ARROW_ENUMS: str = r#"enum {
+    CMD_ARROW_TAKE = 23,
+    CMD_ARROW_RELEASE = 24,
+    HANDLE_ARROW_BATCH = 7
+};
+
+"#
+
+priv const NODE_ADDON_CORE_RUNTIME: str = r#"static _Atomic uint64_t g_owner = 0;
+static const char *g_target = BRIDGE_EXPECTED_TARGET;
+static const char *g_api = BRIDGE_EXPECTED_API;
+static const char *g_impl = BRIDGE_EXPECTED_IMPL;
+static const char *g_build = BRIDGE_EXPECTED_BUILD;
+static _Atomic bool g_identity_ok = false;
+
+static void record_owner(uint64_t owner) {
+    if (owner != 0 && atomic_load_explicit(&g_owner, memory_order_relaxed) == 0) {
+        atomic_store_explicit(&g_owner, owner, memory_order_release);
+    }
+}
+
+static uint64_t load_owner(void) {
+    return atomic_load_explicit(&g_owner, memory_order_acquire);
+}
+
+static bool init_cached_identity(void) {
+    if (atomic_load_explicit(&g_identity_ok, memory_order_acquire)) return true;
+    bridge_request_v1 q;
+    memset(&q, 0, sizeof(q));
+    q.version = BRIDGE_EXPECTED_VERSION;
+    q.selector = SEL_IDENTITY;
+    q.target = BRIDGE_EXPECTED_TARGET;
+    q.api = BRIDGE_EXPECTED_API;
+    q.implementation = BRIDGE_EXPECTED_IMPL;
+    q.build = BRIDGE_EXPECTED_BUILD;
+    bridge_reply_v1 r;
+    memset(&r, 0, sizeof(r));
+    uint32_t st = BRIDGE_INVOKE_FN(&q, &r);
+    if (st == ST_SUCCESS && r.version == BRIDGE_EXPECTED_VERSION &&
+        r.target && strcmp(r.target, BRIDGE_EXPECTED_TARGET) == 0 &&
+        r.api && strcmp(r.api, BRIDGE_EXPECTED_API) == 0 &&
+        r.implementation && strcmp(r.implementation, BRIDGE_EXPECTED_IMPL) == 0 &&
+        r.build && strcmp(r.build, BRIDGE_EXPECTED_BUILD) == 0) {
+        g_target = r.target;
+        g_api = r.api;
+        g_impl = r.implementation;
+        g_build = r.build;
+        if (r.owner != 0) record_owner(r.owner);
+        atomic_store_explicit(&g_identity_ok, true, memory_order_release);
+        return true;
+    }
+    return false;
+}
+
+static inline bridge_request_v1 make_request(uint32_t selector) {
+    bridge_request_v1 q;
+    memset(&q, 0, sizeof(q));
+    q.version = BRIDGE_EXPECTED_VERSION;
+    q.selector = selector;
+    q.target = g_target;
+    q.api = g_api;
+    q.implementation = g_impl;
+    q.build = g_build;
+    return q;
+}
+
+static inline bool identity_matches(const bridge_reply_v1 *r) {
+    if (!r || r->version != BRIDGE_EXPECTED_VERSION) return false;
+    if (r->target == g_target && r->api == g_api &&
+        r->implementation == g_impl && r->build == g_build &&
+        atomic_load_explicit(&g_identity_ok, memory_order_relaxed)) {
+        return true;
+    }
+    if (!r->target || strcmp(r->target, BRIDGE_EXPECTED_TARGET) != 0) return false;
+    if (!r->api || strcmp(r->api, BRIDGE_EXPECTED_API) != 0) return false;
+    if (!r->implementation || strcmp(r->implementation, BRIDGE_EXPECTED_IMPL) != 0) return false;
+    if (!r->build || strcmp(r->build, BRIDGE_EXPECTED_BUILD) != 0) return false;
+    return true;
+}
+
+static inline bool reply_expects_frame(uint32_t status) {
+    return status == ST_SUCCESS || status == ST_DECLARED_FAILURE || status == ST_VALIDATION_FAILURE;
+}
+
+static void discard_frame(const bridge_reply_v1 *r) {
+    if (!r || r->kind != HANDLE_FRAME || r->owner == 0 || r->handle == 0) return;
+    bridge_request_v1 q = make_request(SEL_DISCARD);
+    q.owner = r->owner;
+    q.handle = r->handle;
+    q.kind = r->kind;
+    bridge_reply_v1 ignored;
+    memset(&ignored, 0, sizeof(ignored));
+    (void)BRIDGE_INVOKE_FN(&q, &ignored);
+}
+
+static uint32_t take_frame_bytes(const bridge_reply_v1 *r, uint8_t **out_bytes, uint32_t *out_len) {
+    *out_bytes = NULL;
+    *out_len = 0;
+    if (!r || r->kind != HANDLE_FRAME || r->owner == 0 || r->handle == 0) {
+        return ST_PROTOCOL_ERROR;
+    }
+    record_owner(r->owner);
+    uint32_t sz = r->size;
+    if (sz > LIMIT_FRAME_BYTES) {
+        discard_frame(r);
+        return ST_TOO_LARGE;
+    }
+    uint8_t *buf = NULL;
+    if (sz > 0) {
+        buf = (uint8_t *)malloc(sz);
+        if (!buf) {
+            discard_frame(r);
+            return ST_ALLOCATION_FAILED;
+        }
+    }
+    bridge_request_v1 q = make_request(SEL_TAKE);
+    q.owner = r->owner;
+    q.handle = r->handle;
+    q.kind = r->kind;
+    q.destination = buf;
+    q.capacity = sz;
+    bridge_reply_v1 tr;
+    memset(&tr, 0, sizeof(tr));
+    uint32_t st = BRIDGE_INVOKE_FN(&q, &tr);
+    if (st != ST_SUCCESS || tr.size != sz || tr.handle != 0 || tr.owner != 0 || tr.kind != 0) {
+        free(buf);
+        if (st == ST_SHORT_BUFFER) {
+            discard_frame(r);
+        }
+        return ST_PROTOCOL_ERROR;
+    }
+    *out_bytes = buf;
+    *out_len = sz;
+    return ST_SUCCESS;
+}
+
+static inline uint32_t extract_reply_inline_or_take(
+    const bridge_reply_v1 *r,
+    const uint8_t *inline_buf,
+    uint32_t inline_cap,
+    const uint8_t **out_data,
+    uint32_t *out_len,
+    uint8_t **heap_out
+) {
+    *out_data = NULL;
+    *out_len = 0;
+    *heap_out = NULL;
+    if (r->kind == 0 && r->handle == 0) {
+        if (r->owner != 0) record_owner(r->owner);
+        if (r->size > inline_cap) return ST_PROTOCOL_ERROR;
+        *out_data = inline_buf;
+        *out_len = r->size;
+        return ST_SUCCESS;
+    }
+    if (r->kind == HANDLE_FRAME && r->handle != 0) {
+        uint8_t *buf = NULL;
+        uint32_t sz = 0;
+        uint32_t take_st = take_frame_bytes(r, &buf, &sz);
+        if (take_st != ST_SUCCESS) return take_st;
+        *out_data = buf ? buf : inline_buf;
+        *out_len = sz;
+        *heap_out = buf;
+        return ST_SUCCESS;
+    }
+    return ST_PROTOCOL_ERROR;
+}
+
+static int spawn_detached(void *(*fn)(void *), void *arg) {
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attr, 8u * 1024u * 1024u);
+    pthread_t th;
+    int rc = pthread_create(&th, &attr, fn, arg);
+    pthread_attr_destroy(&attr);
+    return rc;
+}
+
+typedef struct env_state_s {
+    pthread_mutex_t mu;
+    bool alive;
+    napi_env env;
+    napi_threadsafe_function done_tsfn;
+    uint64_t pending_count;
+    napi_ref err_mapper_ref;
+    napi_ref arg_err_ref;
+} env_state_t;
+
+typedef struct cb_reg_s {
+    struct cb_reg_s *next;
+    uint64_t key;
+    env_state_t *env_state;
+    napi_threadsafe_function tsfn;
+} cb_reg_t;
+
+typedef struct active_cb_s {
+    struct active_cb_s *next;
+    uint64_t cb_id;
+    env_state_t *env_state;
+} active_cb_t;
+
+typedef struct owned_handle_s {
+    struct owned_handle_s *next;
+    uint64_t handle;
+    env_state_t *env_state;
+} owned_handle_t;
+
+typedef struct cb_dispatch_s {
+    bool is_cancel;
+    uint64_t cb_id;
+    uint32_t op_dispatch;
+    uint64_t scope_id;
+    uint32_t is_per_call;
+    uint32_t cb_depth;
+    uint8_t *args;
+    uint32_t args_size;
+} cb_dispatch_t;
+
+static _Thread_local uint32_t tls_pool_depth = 0;
+
+typedef struct call_result_s {
+    uint64_t req_id;
+    uint32_t status;
+    uint32_t trap_code;
+    uint64_t handle_or_token;
+    uint8_t *heap_bytes;
+    uint32_t bytes_size;
+    bool expect_bytes;
+    bool keep_alive;
+    uint8_t small_bytes[SMALL_INLINE_CAP];
+} call_result_t;
+
+static inline void fill_call_result_from_reply(
+    call_result_t *res,
+    uint32_t st,
+    const bridge_reply_v1 *r,
+    const uint8_t *inline_buf,
+    uint32_t inline_cap
+) {
+    const uint8_t *rep_data = NULL;
+    uint32_t rep_len = 0;
+    uint8_t *heap_out = NULL;
+    uint32_t ex_st = extract_reply_inline_or_take(r, inline_buf, inline_cap, &rep_data, &rep_len, &heap_out);
+    if (ex_st != ST_SUCCESS) {
+        res->status = ex_st;
+        return;
+    }
+    res->status = st;
+    res->bytes_size = rep_len;
+    res->expect_bytes = true;
+    if (heap_out != NULL) {
+        res->heap_bytes = heap_out;
+    } else if (rep_len <= SMALL_INLINE_CAP) {
+        if (rep_len > 0 && rep_data != NULL) memcpy(res->small_bytes, rep_data, rep_len);
+    } else {
+        uint8_t *copy = (uint8_t *)malloc(rep_len);
+        if (!copy) {
+            res->status = ST_ALLOCATION_FAILED;
+            res->bytes_size = 0;
+            res->expect_bytes = false;
+            return;
+        }
+        memcpy(copy, rep_data, rep_len);
+        res->heap_bytes = copy;
+    }
+}
+
+typedef struct addon_call_s {
+    struct addon_call_s *next;
+    struct addon_call_s *prev;
+    struct addon_call_s *active_next;
+    struct addon_call_s *active_prev;
+    uint64_t call_id;
+    uint64_t owner;
+    uint64_t client_handle;
+    uint64_t req_id;
+    uint32_t operation;
+    int pool;
+    bool is_direct_dispatch;
+    bool is_open;
+    bool has_call_cb;
+    bool queued;
+    bool cancelled;
+    bool unrefed_on_cancel;
+    env_state_t *env_state;
+    napi_threadsafe_function pending_client_cb_tsfn;
+    uint8_t *heap_input;
+    uint32_t input_size;
+    uint8_t small_input[SMALL_INLINE_CAP];
+} addon_call_t;
+
+typedef struct worker_pool_s {
+    pthread_cond_t cv;
+    addon_call_t *head;
+    addon_call_t *tail;
+    addon_call_t *active_head;
+    uint32_t started_threads;
+    uint32_t busy_threads;
+    uint32_t queued_count;
+    uint32_t max_threads;
+} worker_pool_t;
+
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static worker_pool_t g_pools[2] = {
+    { .cv = PTHREAD_COND_INITIALIZER, .max_threads = LIMIT_ORDINARY_THREADS },
+    { .cv = PTHREAD_COND_INITIALIZER, .max_threads = LIMIT_NESTED_THREADS },
+};
+static cb_reg_t *g_client_cbs = NULL;
+static cb_reg_t *g_call_cbs = NULL;
+static active_cb_t *g_active_cbs = NULL;
+static owned_handle_t *g_owned_clients = NULL;
+static owned_handle_t *g_owned_streams = NULL;
+
+#define MAX_STREAM_CB_SLOTS 32
+
+typedef struct stream_cb_slot_s {
+    bool in_use;
+    uint64_t stream_handle;
+    env_state_t *env_state;
+    napi_threadsafe_function tsfn;
+} stream_cb_slot_t;
+
+static stream_cb_slot_t g_stream_cb_slots[MAX_STREAM_CB_SLOTS];
+static uint32_t g_stream_cb_cursor = 0;
+
+static uint32_t addon_stream_callback_slot(uint32_t slot_idx, const bridge_request_v1 *q, bridge_reply_v1 *r);
+
+#define DEFINE_STREAM_CB_TRAMPOLINE(N) \
+    static uint32_t stream_cb_trampoline_##N(const bridge_request_v1 *q, bridge_reply_v1 *r) { \
+        return addon_stream_callback_slot((N), q, r); \
+    }
+
+DEFINE_STREAM_CB_TRAMPOLINE(0)
+DEFINE_STREAM_CB_TRAMPOLINE(1)
+DEFINE_STREAM_CB_TRAMPOLINE(2)
+DEFINE_STREAM_CB_TRAMPOLINE(3)
+DEFINE_STREAM_CB_TRAMPOLINE(4)
+DEFINE_STREAM_CB_TRAMPOLINE(5)
+DEFINE_STREAM_CB_TRAMPOLINE(6)
+DEFINE_STREAM_CB_TRAMPOLINE(7)
+DEFINE_STREAM_CB_TRAMPOLINE(8)
+DEFINE_STREAM_CB_TRAMPOLINE(9)
+DEFINE_STREAM_CB_TRAMPOLINE(10)
+DEFINE_STREAM_CB_TRAMPOLINE(11)
+DEFINE_STREAM_CB_TRAMPOLINE(12)
+DEFINE_STREAM_CB_TRAMPOLINE(13)
+DEFINE_STREAM_CB_TRAMPOLINE(14)
+DEFINE_STREAM_CB_TRAMPOLINE(15)
+DEFINE_STREAM_CB_TRAMPOLINE(16)
+DEFINE_STREAM_CB_TRAMPOLINE(17)
+DEFINE_STREAM_CB_TRAMPOLINE(18)
+DEFINE_STREAM_CB_TRAMPOLINE(19)
+DEFINE_STREAM_CB_TRAMPOLINE(20)
+DEFINE_STREAM_CB_TRAMPOLINE(21)
+DEFINE_STREAM_CB_TRAMPOLINE(22)
+DEFINE_STREAM_CB_TRAMPOLINE(23)
+DEFINE_STREAM_CB_TRAMPOLINE(24)
+DEFINE_STREAM_CB_TRAMPOLINE(25)
+DEFINE_STREAM_CB_TRAMPOLINE(26)
+DEFINE_STREAM_CB_TRAMPOLINE(27)
+DEFINE_STREAM_CB_TRAMPOLINE(28)
+DEFINE_STREAM_CB_TRAMPOLINE(29)
+DEFINE_STREAM_CB_TRAMPOLINE(30)
+DEFINE_STREAM_CB_TRAMPOLINE(31)
+
+#undef DEFINE_STREAM_CB_TRAMPOLINE
+
+static bridge_callback_v1 g_stream_cb_trampolines[MAX_STREAM_CB_SLOTS] = {
+    stream_cb_trampoline_0,  stream_cb_trampoline_1,  stream_cb_trampoline_2,  stream_cb_trampoline_3,
+    stream_cb_trampoline_4,  stream_cb_trampoline_5,  stream_cb_trampoline_6,  stream_cb_trampoline_7,
+    stream_cb_trampoline_8,  stream_cb_trampoline_9,  stream_cb_trampoline_10, stream_cb_trampoline_11,
+    stream_cb_trampoline_12, stream_cb_trampoline_13, stream_cb_trampoline_14, stream_cb_trampoline_15,
+    stream_cb_trampoline_16, stream_cb_trampoline_17, stream_cb_trampoline_18, stream_cb_trampoline_19,
+    stream_cb_trampoline_20, stream_cb_trampoline_21, stream_cb_trampoline_22, stream_cb_trampoline_23,
+    stream_cb_trampoline_24, stream_cb_trampoline_25, stream_cb_trampoline_26, stream_cb_trampoline_27,
+    stream_cb_trampoline_28, stream_cb_trampoline_29, stream_cb_trampoline_30, stream_cb_trampoline_31,
+};
+
+typedef struct demand_job_s {
+    struct demand_job_s *next;
+    uint64_t stream_handle;
+    uint32_t depth;
+    uint64_t req_id;
+    env_state_t *env_state;
+} demand_job_t;
+
+static struct {
+    pthread_cond_t cv;
+    demand_job_t *head;
+    demand_job_t *tail;
+    uint32_t started_threads;
+    uint32_t busy_threads;
+    uint32_t queued_count;
+    uint32_t max_threads;
+} g_demand_pool = {
+    .cv = PTHREAD_COND_INITIALIZER,
+    .head = NULL,
+    .tail = NULL,
+    .started_threads = 0,
+    .busy_threads = 0,
+    .queued_count = 0,
+    .max_threads = 8,
+};
+
+static cb_reg_t *find_cb_reg_locked(cb_reg_t *head, uint64_t key) {
+    for (cb_reg_t *cur = head; cur != NULL; cur = cur->next) {
+        if (cur->key == key) return cur;
+    }
+    return NULL;
+}
+
+static cb_reg_t *remove_cb_reg_locked(cb_reg_t **head, uint64_t key) {
+    cb_reg_t **link = head;
+    while (*link != NULL) {
+        if ((*link)->key == key) {
+            cb_reg_t *found = *link;
+            *link = found->next;
+            found->next = NULL;
+            return found;
+        }
+        link = &(*link)->next;
+    }
+    return NULL;
+}
+
+static void add_owned_handle_locked(owned_handle_t **head, uint64_t handle, env_state_t *es) {
+    owned_handle_t *node = (owned_handle_t *)calloc(1, sizeof(owned_handle_t));
+    if (!node) return;
+    node->handle = handle;
+    node->env_state = es;
+    node->next = *head;
+    *head = node;
+}
+
+static void remove_owned_handle_locked(owned_handle_t **head, uint64_t handle) {
+    owned_handle_t **link = head;
+    while (*link != NULL) {
+        if ((*link)->handle == handle) {
+            owned_handle_t *found = *link;
+            *link = found->next;
+            free(found);
+            return;
+        }
+        link = &(*link)->next;
+    }
+}
+
+static void add_active_cb_locked(uint64_t cb_id, env_state_t *es) {
+    active_cb_t *node = (active_cb_t *)calloc(1, sizeof(active_cb_t));
+    if (!node) return;
+    node->cb_id = cb_id;
+    node->env_state = es;
+    node->next = g_active_cbs;
+    g_active_cbs = node;
+}
+
+static void remove_active_cb_locked(uint64_t cb_id) {
+    active_cb_t **link = &g_active_cbs;
+    while (*link != NULL) {
+        if ((*link)->cb_id == cb_id) {
+            active_cb_t *found = *link;
+            *link = found->next;
+            free(found);
+            return;
+        }
+        link = &(*link)->next;
+    }
+}
+
+static void release_tsfn_safe(env_state_t *es, napi_threadsafe_function tsfn) {
+    if (!tsfn) return;
+    (void)es;
+    napi_release_threadsafe_function(tsfn, napi_tsfn_release);
+}
+
+static inline void env_ref_done_tsfn(napi_env env, env_state_t *es) {
+    if (!es || !es->done_tsfn) return;
+    if (es->pending_count == 0) {
+        napi_ref_threadsafe_function(env, es->done_tsfn);
+    }
+    es->pending_count++;
+}
+
+static inline void env_unref_done_tsfn(napi_env env, env_state_t *es) {
+    if (!es || es->pending_count == 0) return;
+    es->pending_count--;
+    if (es->pending_count == 0 && es->done_tsfn != NULL && env != NULL) {
+        napi_unref_threadsafe_function(env, es->done_tsfn);
+    }
+}
+
+static void deliver_persistent_result(env_state_t *es, call_result_t *res) {
+    if (!es) {
+        free(res->heap_bytes);
+        free(res);
+        return;
+    }
+    pthread_mutex_lock(&es->mu);
+    if (es->alive && es->done_tsfn != NULL) {
+        napi_status ns = napi_call_threadsafe_function(es->done_tsfn, res, napi_tsfn_nonblocking);
+        pthread_mutex_unlock(&es->mu);
+        if (ns != napi_ok) {
+            free(res->heap_bytes);
+            free(res);
+        }
+        return;
+    }
+    pthread_mutex_unlock(&es->mu);
+    free(res->heap_bytes);
+    free(res);
+}
+
+static void call_js_done_persistent(napi_env env, napi_value js_cb, void *context, void *data) {
+    env_state_t *es = (env_state_t *)context;
+    call_result_t *res = (call_result_t *)data;
+    if (env != NULL && es != NULL && res->keep_alive) {
+        env_unref_done_tsfn(env, es);
+    }
+    if (env != NULL && js_cb != NULL) {
+        napi_value argv[5] = {NULL, NULL, NULL, NULL, NULL};
+        napi_create_double(env, (double)res->req_id, &argv[0]);
+        napi_create_uint32(env, res->status, &argv[1]);
+        if (res->expect_bytes) {
+            void *buf_data = NULL;
+            napi_value ab = NULL;
+            if (napi_create_arraybuffer(env, res->bytes_size, &buf_data, &ab) == napi_ok) {
+                if (res->bytes_size > 0) {
+                    const uint8_t *src = res->heap_bytes ? res->heap_bytes : res->small_bytes;
+                    memcpy(buf_data, src, res->bytes_size);
+                }
+                if (napi_create_typedarray(env, napi_uint8_array, res->bytes_size, ab, 0, &argv[2]) != napi_ok) {
+                    napi_get_null(env, &argv[2]);
+                }
+            } else {
+                napi_get_null(env, &argv[2]);
+            }
+        } else {
+            napi_get_null(env, &argv[2]);
+        }
+        napi_create_uint32(env, res->trap_code, &argv[3]);
+        if (res->handle_or_token != 0) {
+            napi_create_bigint_uint64(env, res->handle_or_token, &argv[4]);
+        } else {
+            napi_get_null(env, &argv[4]);
+        }
+        napi_value global = NULL;
+        napi_get_global(env, &global);
+        napi_value ignored = NULL;
+        napi_call_function(env, global, js_cb, 5, argv, &ignored);
+    }
+    free(res->heap_bytes);
+    free(res);
+}
+
+static void call_js_callback(napi_env env, napi_value js_cb, void *context, void *data) {
+    (void)context;
+    cb_dispatch_t *msg = (cb_dispatch_t *)data;
+    if (env != NULL && js_cb != NULL) {
+        napi_value argv[7] = {NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+        napi_get_boolean(env, msg->is_cancel, &argv[0]);
+        napi_create_bigint_uint64(env, msg->cb_id, &argv[1]);
+        napi_create_uint32(env, msg->op_dispatch, &argv[2]);
+        napi_create_bigint_uint64(env, msg->scope_id, &argv[3]);
+        napi_create_uint32(env, msg->is_per_call, &argv[4]);
+        if (!msg->is_cancel) {
+            void *buf_data = NULL;
+            napi_value ab = NULL;
+            if (napi_create_arraybuffer(env, msg->args_size, &buf_data, &ab) == napi_ok) {
+                if (msg->args_size > 0 && msg->args != NULL) {
+                    memcpy(buf_data, msg->args, msg->args_size);
+                }
+                if (napi_create_typedarray(env, napi_uint8_array, msg->args_size, ab, 0, &argv[5]) != napi_ok) {
+                    napi_get_null(env, &argv[5]);
+                }
+            } else {
+                napi_get_null(env, &argv[5]);
+            }
+        } else {
+            napi_get_null(env, &argv[5]);
+        }
+        napi_create_uint32(env, msg->cb_depth, &argv[6]);
+        napi_value global = NULL;
+        napi_get_global(env, &global);
+        napi_value ignored = NULL;
+        napi_call_function(env, global, js_cb, 7, argv, &ignored);
+    }
+    free(msg->args);
+    free(msg);
+}
+
+static uint32_t dispatch_bridge_callback(const bridge_request_v1 *q, bool use_stream_slot, uint32_t slot_idx) {
+    if (!q) return ST_PROTOCOL_ERROR;
+    uint64_t scope_id = (uint64_t)(uintptr_t)q->destination;
+    bool is_per_call = (q->capacity != 0);
+
+    if (q->selector == SEL_CALLBACK) {
+        uint8_t *copy = NULL;
+        if (q->input_size > 0) {
+            copy = (uint8_t *)malloc(q->input_size);
+            if (!copy) return ST_ALLOCATION_FAILED;
+            memcpy(copy, q->input, q->input_size);
+        }
+        cb_dispatch_t *msg = (cb_dispatch_t *)calloc(1, sizeof(cb_dispatch_t));
+        if (!msg) {
+            free(copy);
+            return ST_ALLOCATION_FAILED;
+        }
+        msg->is_cancel = false;
+        msg->cb_id = q->handle;
+        msg->op_dispatch = q->operation;
+        msg->scope_id = scope_id;
+        msg->is_per_call = q->capacity;
+        msg->cb_depth = tls_pool_depth + 1;
+        msg->args = copy;
+        msg->args_size = q->input_size;
+
+        pthread_mutex_lock(&g_lock);
+        env_state_t *es = NULL;
+        napi_threadsafe_function tsfn = NULL;
+        if (use_stream_slot) {
+            if (slot_idx < MAX_STREAM_CB_SLOTS && g_stream_cb_slots[slot_idx].in_use) {
+                es = g_stream_cb_slots[slot_idx].env_state;
+                tsfn = g_stream_cb_slots[slot_idx].tsfn;
+            }
+        } else {
+            cb_reg_t *reg = find_cb_reg_locked(is_per_call ? g_call_cbs : g_client_cbs, scope_id);
+            if (reg) {
+                es = reg->env_state;
+                tsfn = reg->tsfn;
+            }
+        }
+        if (!es || !tsfn) {
+            pthread_mutex_unlock(&g_lock);
+            free(copy);
+            free(msg);
+            return ST_CANCELLED;
+        }
+        pthread_mutex_lock(&es->mu);
+        bool alive = es->alive;
+        if (!alive) {
+            pthread_mutex_unlock(&es->mu);
+            pthread_mutex_unlock(&g_lock);
+            free(copy);
+            free(msg);
+            return ST_CANCELLED;
+        }
+        add_active_cb_locked(q->handle, es);
+        napi_status ns = napi_call_threadsafe_function(tsfn, msg, napi_tsfn_nonblocking);
+        pthread_mutex_unlock(&es->mu);
+        if (ns != napi_ok) {
+            remove_active_cb_locked(q->handle);
+            pthread_mutex_unlock(&g_lock);
+            free(copy);
+            free(msg);
+            return ST_CANCELLED;
+        }
+        pthread_mutex_unlock(&g_lock);
+        return ST_PENDING;
+    }
+
+    if (q->selector == SEL_CALLBACK_CANCEL) {
+        cb_dispatch_t *msg = (cb_dispatch_t *)calloc(1, sizeof(cb_dispatch_t));
+        if (!msg) return ST_SUCCESS;
+        msg->is_cancel = true;
+        msg->cb_id = q->handle;
+        msg->op_dispatch = q->operation;
+        msg->scope_id = scope_id;
+        msg->is_per_call = q->capacity;
+
+        pthread_mutex_lock(&g_lock);
+        env_state_t *es = NULL;
+        napi_threadsafe_function tsfn = NULL;
+        if (use_stream_slot) {
+            if (slot_idx < MAX_STREAM_CB_SLOTS && g_stream_cb_slots[slot_idx].in_use) {
+                es = g_stream_cb_slots[slot_idx].env_state;
+                tsfn = g_stream_cb_slots[slot_idx].tsfn;
+            }
+        } else {
+            cb_reg_t *reg = find_cb_reg_locked(is_per_call ? g_call_cbs : g_client_cbs, scope_id);
+            if (reg) {
+                es = reg->env_state;
+                tsfn = reg->tsfn;
+            }
+        }
+        if (es && tsfn) {
+            pthread_mutex_lock(&es->mu);
+            if (es->alive) {
+                if (napi_call_threadsafe_function(tsfn, msg, napi_tsfn_nonblocking) == napi_ok) {
+                    msg = NULL;
+                }
+            }
+            pthread_mutex_unlock(&es->mu);
+        }
+        pthread_mutex_unlock(&g_lock);
+        free(msg);
+        return ST_SUCCESS;
+    }
+
+    return ST_UNSUPPORTED;
+}
+
+static uint32_t addon_bridge_callback(const bridge_request_v1 *q, bridge_reply_v1 *r) {
+    (void)r;
+    return dispatch_bridge_callback(q, false, 0);
+}
+
+static uint32_t addon_stream_callback_slot(uint32_t slot_idx, const bridge_request_v1 *q, bridge_reply_v1 *r) {
+    (void)r;
+    return dispatch_bridge_callback(q, true, slot_idx);
+}
+
+"#
+
+priv const NODE_ADDON_CORE_ENTRYPOINTS: str = r#"static bool get_u64_arg(napi_env env, napi_value val, uint64_t *out) {
+    bool lossless = false;
+    if (napi_get_value_bigint_uint64(env, val, out, &lossless) == napi_ok) {
+        return true;
+    }
+    double d = 0;
+    if (napi_get_value_double(env, val, &d) == napi_ok && d >= 0) {
+        *out = (uint64_t)d;
+        return true;
+    }
+    return false;
+}
+
+static napi_value js_dispatch_async(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value argv[3];
+    env_state_t *es = NULL;
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, (void **)&es) != napi_ok || argc < 3 || !es) {
+        napi_throw_type_error(env, NULL, "dispatchAsync requires (operation, input, reqId)");
+        return NULL;
+    }
+    uint32_t operation = 0;
+    double req_d = 0.0;
+    if (napi_get_value_uint32(env, argv[0], &operation) != napi_ok ||
+        napi_get_value_double(env, argv[2], &req_d) != napi_ok || req_d <= 0.0) {
+        napi_throw_type_error(env, NULL, "invalid dispatchAsync arguments");
+        return NULL;
+    }
+    napi_typedarray_type ta_type;
+    size_t byte_len = 0;
+    void *data = NULL;
+    if (napi_get_typedarray_info(env, argv[1], &ta_type, &byte_len, &data, NULL, NULL) != napi_ok
+        || ta_type != napi_uint8_array) {
+        napi_throw_type_error(env, NULL, "input must be Uint8Array");
+        return NULL;
+    }
+    napi_value v_st = NULL;
+    if (!es->done_tsfn) {
+        napi_create_uint32(env, ST_PROTOCOL_ERROR, &v_st);
+        return v_st;
+    }
+    if (byte_len > LIMIT_FRAME_BYTES) {
+        napi_create_uint32(env, ST_TOO_LARGE, &v_st);
+        return v_st;
+    }
+    addon_call_t *job = (addon_call_t *)calloc(1, sizeof(addon_call_t));
+    if (!job) {
+        napi_create_uint32(env, ST_ALLOCATION_FAILED, &v_st);
+        return v_st;
+    }
+    if (byte_len > 0) {
+        if (byte_len <= SMALL_INLINE_CAP) {
+            memcpy(job->small_input, data, byte_len);
+        } else {
+            job->heap_input = (uint8_t *)malloc(byte_len);
+            if (!job->heap_input) {
+                free(job);
+                napi_create_uint32(env, ST_ALLOCATION_FAILED, &v_st);
+                return v_st;
+            }
+            memcpy(job->heap_input, data, byte_len);
+        }
+    }
+    job->req_id = (uint64_t)req_d;
+    job->operation = operation;
+    job->input_size = (uint32_t)byte_len;
+    job->pool = 0;
+    job->is_direct_dispatch = true;
+    job->queued = true;
+    job->env_state = es;
+    env_ref_done_tsfn(env, es);
+
+    pthread_mutex_lock(&g_lock);
+    worker_pool_t *pool = &g_pools[0];
+    job->prev = pool->tail;
+    job->next = NULL;
+    if (pool->tail) pool->tail->next = job;
+    else pool->head = job;
+    pool->tail = job;
+    pool->queued_count++;
+
+    uint32_t needed = pool->busy_threads + pool->queued_count;
+    if (needed > pool->max_threads) needed = pool->max_threads;
+    while (pool->started_threads < needed) {
+        if (spawn_detached(pool_worker_main, (void *)(uintptr_t)0) == 0) {
+            pool->started_threads++;
+        } else {
+            break;
+        }
+    }
+    pthread_cond_signal(&pool->cv);
+    pthread_mutex_unlock(&g_lock);
+
+    napi_create_uint32(env, ST_SUCCESS, &v_st);
+    return v_st;
+}
+
+static napi_value make_admit_reply(napi_env env, uint32_t status, uint64_t call_id) {
+    napi_value obj = NULL;
+    napi_create_object(env, &obj);
+    napi_value v_st, v_id;
+    napi_create_uint32(env, status, &v_st);
+    napi_create_bigint_uint64(env, call_id, &v_id);
+    napi_set_named_property(env, obj, "status", v_st);
+    napi_set_named_property(env, obj, "callId", v_id);
+    return obj;
+}
+
+static napi_value js_admit_call(napi_env env, napi_callback_info info) {
+    size_t argc = 7;
+    napi_value argv[7];
+    env_state_t *es = NULL;
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, (void **)&es) != napi_ok || argc < 7 || !es) {
+        napi_throw_type_error(env, NULL, "admitCall requires 7 arguments");
+        return NULL;
+    }
+    uint32_t operation = 0;
+    if (napi_get_value_uint32(env, argv[0], &operation) != napi_ok) {
+        napi_throw_type_error(env, NULL, "operation must be uint32");
+        return NULL;
+    }
+    napi_typedarray_type ta_type;
+    size_t byte_len = 0;
+    void *data = NULL;
+    if (napi_get_typedarray_info(env, argv[1], &ta_type, &byte_len, &data, NULL, NULL) != napi_ok
+        || ta_type != napi_uint8_array) {
+        napi_throw_type_error(env, NULL, "input must be Uint8Array");
+        return NULL;
+    }
+    uint64_t client_handle = 0;
+    if (!get_u64_arg(env, argv[2], &client_handle)) {
+        napi_throw_type_error(env, NULL, "clientHandle must be bigint");
+        return NULL;
+    }
+    uint32_t depth = 0;
+    if (napi_get_value_uint32(env, argv[3], &depth) != napi_ok) {
+        napi_throw_type_error(env, NULL, "depth must be uint32");
+        return NULL;
+    }
+    bool is_open = false;
+    if (napi_get_value_bool(env, argv[4], &is_open) != napi_ok) {
+        napi_throw_type_error(env, NULL, "isOpen must be bool");
+        return NULL;
+    }
+    napi_valuetype cb_type = napi_undefined;
+    napi_typeof(env, argv[5], &cb_type);
+    bool has_cb_fn = (cb_type == napi_function);
+    double req_d = 0.0;
+    if (napi_get_value_double(env, argv[6], &req_d) != napi_ok || req_d <= 0.0) {
+        napi_throw_type_error(env, NULL, "reqId must be positive number");
+        return NULL;
+    }
+    if (!es->done_tsfn) {
+        return make_admit_reply(env, ST_PROTOCOL_ERROR, 0);
+    }
+    if (byte_len > LIMIT_FRAME_BYTES) {
+        return make_admit_reply(env, ST_TOO_LARGE, 0);
+    }
+
+    napi_threadsafe_function cb_tsfn = NULL;
+    if (has_cb_fn) {
+        napi_value cb_name = NULL;
+        napi_create_string_utf8(env, "bridge_node_cb", NAPI_AUTO_LENGTH, &cb_name);
+        if (napi_create_threadsafe_function(env, argv[5], NULL, cb_name, 0, 1, NULL, NULL, NULL, call_js_callback, &cb_tsfn) != napi_ok) {
+            return make_admit_reply(env, ST_ALLOCATION_FAILED, 0);
+        }
+        napi_unref_threadsafe_function(env, cb_tsfn);
+    }
+
+    bridge_request_v1 q = make_request(SEL_ADMIT);
+    q.operation = operation;
+    q.input = (const uint8_t *)data;
+    q.input_size = (uint32_t)byte_len;
+    q.capacity = depth;
+    if (client_handle != 0) {
+        q.kind = HANDLE_CLIENT;
+        q.owner = load_owner();
+        q.handle = client_handle;
+    }
+    if (has_cb_fn) {
+        q.callback = addon_bridge_callback;
+    }
+    bridge_reply_v1 r;
+    memset(&r, 0, sizeof(r));
+    uint32_t st = BRIDGE_INVOKE_FN(&q, &r);
+    if ((st != ST_ADMITTED && st != ST_QUEUED) || !identity_matches(&r) || r.kind != HANDLE_CALL || r.handle == 0) {
+        if (cb_tsfn) napi_release_threadsafe_function(cb_tsfn, napi_tsfn_abort);
+        return make_admit_reply(env, (st == ST_ADMITTED || st == ST_QUEUED) ? ST_PROTOCOL_ERROR : st, 0);
+    }
+
+    record_owner(r.owner);
+    uint64_t call_id = r.handle;
+
+    addon_call_t *job = (addon_call_t *)calloc(1, sizeof(addon_call_t));
+    if (!job) {
+        bridge_request_v1 cq = make_request(SEL_CANCEL);
+        cq.kind = HANDLE_CALL;
+        cq.owner = r.owner;
+        cq.handle = call_id;
+        bridge_reply_v1 cr;
+        memset(&cr, 0, sizeof(cr));
+        (void)BRIDGE_INVOKE_FN(&cq, &cr);
+        if (cb_tsfn) napi_release_threadsafe_function(cb_tsfn, napi_tsfn_abort);
+        return make_admit_reply(env, ST_ALLOCATION_FAILED, 0);
+    }
+
+    int pool_idx = (depth == 1) ? 1 : 0;
+    job->call_id = call_id;
+    job->owner = r.owner;
+    job->client_handle = client_handle;
+    job->req_id = (uint64_t)req_d;
+    job->pool = pool_idx;
+    job->is_open = is_open;
+    job->has_call_cb = (!is_open && has_cb_fn);
+    job->queued = true;
+    job->env_state = es;
+    if (is_open && has_cb_fn) {
+        job->pending_client_cb_tsfn = cb_tsfn;
+    }
+    env_ref_done_tsfn(env, es);
+
+    pthread_mutex_lock(&g_lock);
+    if (job->has_call_cb) {
+        cb_reg_t *reg = (cb_reg_t *)calloc(1, sizeof(cb_reg_t));
+        if (reg) {
+            reg->key = call_id;
+            reg->env_state = es;
+            reg->tsfn = cb_tsfn;
+            reg->next = g_call_cbs;
+            g_call_cbs = reg;
+        }
+    }
+    worker_pool_t *pool = &g_pools[pool_idx];
+    job->prev = pool->tail;
+    job->next = NULL;
+    if (pool->tail) pool->tail->next = job;
+    else pool->head = job;
+    pool->tail = job;
+    pool->queued_count++;
+
+    uint32_t needed = pool->busy_threads + pool->queued_count;
+    if (needed > pool->max_threads) needed = pool->max_threads;
+    while (pool->started_threads < needed) {
+        if (spawn_detached(pool_worker_main, (void *)(uintptr_t)pool_idx) == 0) {
+            pool->started_threads++;
+        } else {
+            break;
+        }
+    }
+    pthread_cond_signal(&pool->cv);
+    pthread_mutex_unlock(&g_lock);
+
+    return make_admit_reply(env, ST_SUCCESS, call_id);
+}
+
+static napi_value js_cancel_call(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1];
+    env_state_t *es = NULL;
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, (void **)&es) != napi_ok || argc < 1) {
+        return NULL;
+    }
+    uint64_t call_id = 0;
+    if (!get_u64_arg(env, argv[0], &call_id) || call_id == 0) {
+        napi_value undef = NULL;
+        napi_get_undefined(env, &undef);
+        return undef;
+    }
+
+    addon_call_t *removed = NULL;
+    cb_reg_t *call_cb_reg = NULL;
+    bool unref_active = false;
+    pthread_mutex_lock(&g_lock);
+    for (int p = 0; p < 2 && !removed; p++) {
+        for (addon_call_t *cur = g_pools[p].head; cur != NULL; cur = cur->next) {
+            if (!cur->is_direct_dispatch && cur->call_id == call_id) {
+                cur->cancelled = true;
+                if (cur->prev) cur->prev->next = cur->next;
+                else g_pools[p].head = cur->next;
+                if (cur->next) cur->next->prev = cur->prev;
+                else g_pools[p].tail = cur->prev;
+                cur->prev = NULL;
+                cur->next = NULL;
+                cur->queued = false;
+                if (g_pools[p].queued_count > 0) g_pools[p].queued_count--;
+                removed = cur;
+                if (cur->has_call_cb) {
+                    call_cb_reg = remove_cb_reg_locked(&g_call_cbs, call_id);
+                }
+                break;
+            }
+        }
+    }
+    if (!removed) {
+        for (int p = 0; p < 2; p++) {
+            for (addon_call_t *act = g_pools[p].active_head; act != NULL; act = act->active_next) {
+                if (!act->is_direct_dispatch && act->call_id == call_id) {
+                    act->cancelled = true;
+                    if (!act->unrefed_on_cancel && act->env_state == es) {
+                        act->unrefed_on_cancel = true;
+                        unref_active = true;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+
+    if (unref_active && es) {
+        env_unref_done_tsfn(env, es);
+    }
+
+    bridge_request_v1 q = make_request(SEL_CANCEL);
+    q.kind = HANDLE_CALL;
+    q.owner = load_owner();
+    q.handle = call_id;
+    bridge_reply_v1 r;
+    memset(&r, 0, sizeof(r));
+    (void)BRIDGE_INVOKE_FN(&q, &r);
+
+    if (call_cb_reg) {
+        release_tsfn_safe(call_cb_reg->env_state, call_cb_reg->tsfn);
+        free(call_cb_reg);
+    }
+    if (removed) {
+        if (removed->pending_client_cb_tsfn) {
+            release_tsfn_safe(removed->env_state, removed->pending_client_cb_tsfn);
+        }
+        call_result_t *res = (call_result_t *)calloc(1, sizeof(call_result_t));
+        if (res) {
+            res->req_id = removed->req_id;
+            res->status = ST_CANCELLED;
+            res->keep_alive = !removed->unrefed_on_cancel;
+            deliver_persistent_result(removed->env_state, res);
+        } else if (es && !removed->unrefed_on_cancel) {
+            env_unref_done_tsfn(env, es);
+        }
+        free(removed->heap_input);
+        free(removed);
+    }
+
+    napi_value undef = NULL;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
+"#

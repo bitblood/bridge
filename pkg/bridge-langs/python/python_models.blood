@@ -1,0 +1,1149 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Python SDK public models, enums, errors, Pydantic v2 constraints,
+// wire codecs & top-level functions (`<module>/__init__.py`)
+// ---------------------------------------------------------------------------
+
+/// Safely escape a string for a Python triple-quoted docstring (`"""..."""`).
+pub fn escape_py_docstring(raw: str) -> str {
+    let s = raw.replace("\\", "\\\\")
+    s = s.replace("\"\"\"", "\\\"\\\"\\\"")
+    if s.ends_with("\"") {
+        s = "${s[..s.len() - 1]}\\\""
+    }
+    s
+}
+
+priv fn py_push_doc(mut out: str, indent: str, doc: str) {
+    if doc.is_empty() { return }
+    out.push("${indent}\"\"\"${escape_py_docstring(doc)}\"\"\"\n")
+}
+
+priv fn py_is_ambig_option_inner(d: bridge_core.Description, inner_ty: str) -> bool {
+    if inner_ty == "()" { return true }
+    let .Some(v) = bridge_core.find_value(d, inner_ty) else { return false }
+    v.kind is .Option || v.kind is .Patch
+}
+
+priv fn py_is_opt_opt_default_none(d: bridge_core.Description, f: bridge_core.Field) -> bool {
+    if f.fallback is .Required { return false }
+    let .Some(outer) = bridge_core.find_value(d, f.ty) else { return false }
+    if !(outer.kind is .Option) || outer.args.is_empty() { return false }
+    let .Some(inner) = bridge_core.find_value(d, outer.args[0]) else { return false }
+    inner.kind is .Option
+}
+
+/// Map a Blood type key to a PEP 484 Python type expression.
+pub fn py_type_expr(d: bridge_core.Description, plan: PyNaming,
+        settings: PySettings, ty: str) -> str {
+    match ty {
+        "()" => "None"
+        "bool" => "bool"
+        "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" => "int"
+        "f32" | "f64" => "float"
+        "str" => "str"
+        _ => {
+            let .Some(v) = bridge_core.find_value(d, ty) else { return "Any" }
+            match v.kind {
+                .Bytes => "bytes"
+                .Timestamp => if settings.types == "exact" { "int" } else { "datetime.datetime" }
+                .Duration => if settings.types == "exact" { "int" } else { "datetime.timedelta" }
+                .ArrowBatch => "ArrowBatch"
+                .List => "list[${py_type_expr(d, plan, settings, v.args[0])}]"
+                .Map => "dict[str, ${py_type_expr(d, plan, settings, v.args[1])}]"
+                .Option => {
+                    let inner = py_type_expr(d, plan, settings, v.args[0])
+                    if py_is_ambig_option_inner(d, v.args[0]) { "Some[$inner] | None" } else { "$inner | None" }
+                }
+                .Patch => "${py_type_expr(d, plan, settings, v.args[0])} | None | UnsetType"
+                .Result => "Ok[${py_type_expr(d, plan, settings, v.args[0])}] | Err[${py_type_expr(d, plan, settings, v.args[1])}]"
+                .Record | .Enum => py_host_type(plan, v.origin)
+            }
+        }
+    }
+}
+
+pub fn py_field_input_type(d: bridge_core.Description, plan: PyNaming,
+        settings: PySettings, f: bridge_core.Field) -> str {
+    if py_is_opt_opt_default_none(d, f) {
+        let .Some(outer) = bridge_core.find_value(d, f.ty) else { return "Any" }
+        let .Some(inner) = bridge_core.find_value(d, outer.args[0]) else { return "Any" }
+        let leaf = py_type_expr(d, plan, settings, inner.args[0])
+        return "$leaf | None | UnsetType"
+    }
+    let base = py_type_expr(d, plan, settings, f.ty)
+    if !(f.fallback is .Required) && !base.contains("UnsetType") {
+        "$base | UnsetType"
+    } else {
+        base
+    }
+}
+
+priv fn py_value_index(d: bridge_core.Description, origin: str) -> u64 {
+    for i in 0..d.values.len() {
+        if d.values[i].origin == origin { return i }
+    }
+    0
+}
+
+priv fn py_plain_variant_kind(d: bridge_core.Description, ty: str) -> str {
+    match ty {
+        "str" => "str"
+        "bool" => "bool"
+        "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" => "int"
+        "f32" | "f64" => "float"
+        _ => if bridge_core.find_value(d, ty) is .Some(v) && v.kind is .Bytes { "bytes" } else { "other" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wire encode / decode expression emitters
+// ---------------------------------------------------------------------------
+
+pub fn py_local_suffix_style() -> bridge_core.LocalSuffixStyle {
+    bridge_core.LocalSuffixStyle { leading_underscore: false, sep: "_", start: 0 }
+}
+
+/// Create a per-function local-name allocator for Python generated functions,
+/// reserving Python keywords, runtime/module imports, and parameter spellings.
+pub fn py_new_local_alloc(params: Vec<str>, extra_imports: Vec<str>) -> bridge_core.LocalNameAlloc {
+    let alloc = bridge_core.LocalNameAlloc.with_reserved(py_hard_keywords())
+    bridge_core.LocalNameAlloc.reserve_all(mut alloc, [
+        "Any", "Awaitable", "BaseException", "Callable", "Protocol", "UNSET",
+        "ArgumentError", "ClosedError", "ProtocolError", "ReentrancyError",
+        "asyncio", "os", "warnings", "bytes", "bytearray", "callable", "getattr",
+        "_WireWriter", "_WireReader", "_runtime", "_cb_ctx",
+        "_call_quick", "_call_sync_direct", "_call_ordinary_sync", "_call_ordinary_async",
+        "_run_call_sync", "_run_call_async", "_close_sync", "_close_async",
+        "_close_and_unregister_raw", "_run_daemon", "_check_fork_pid",
+        "_combine_exit_errors", "_cb_lock", "_client_callbacks",
+        "_CallbackHandler", "_CbOpSpec",
+        "_PageIterator", "_AsyncPageIterator", "_StreamReader", "_AsyncStreamReader",
+    ])
+    bridge_core.LocalNameAlloc.reserve_all(mut alloc, extra_imports)
+    bridge_core.LocalNameAlloc.reserve_all(mut alloc, params)
+    alloc
+}
+
+pub fn py_claim_local(mut alloc: bridge_core.LocalNameAlloc, base: str) -> str {
+    bridge_core.LocalNameAlloc.claim_styled(mut alloc, base, py_local_suffix_style())
+}
+
+/// Allocate a local variable name starting with `base` that is not present in
+/// `used`, and record it in `used` so subsequent locals cannot collide either.
+pub fn py_fresh_local(mut used: Vec<str>, base: str) -> str {
+    let alloc = bridge_core.LocalNameAlloc { used: used.clone() }
+    let chosen = py_claim_local(mut alloc, base)
+    used = alloc.used
+    chosen
+}
+
+/// Named code-generation target for Python wire encoding expressions.
+pub struct PyEncSite {
+    pub expr: str
+    pub depth: str
+    pub run_val: str
+    pub writer: str = "w"
+}
+
+pub fn py_encode_expr(d: bridge_core.Description, ty: str, site: PyEncSite) -> str {
+    let w = site.writer
+    let v = site.expr
+    let depth = site.depth
+    let rv = site.run_val
+    match ty {
+        "()" => "$w.write_unit($v, $depth)"
+        "bool" => "$w.write_bool($v, $depth)"
+        "i8" => "$w.write_i8($v, $depth)"
+        "u8" => "$w.write_u8($v, $depth)"
+        "i16" => "$w.write_i16($v, $depth)"
+        "u16" => "$w.write_u16($v, $depth)"
+        "i32" => "$w.write_i32($v, $depth)"
+        "u32" => "$w.write_u32($v, $depth)"
+        "i64" => "$w.write_i64($v, $depth)"
+        "u64" => "$w.write_u64($v, $depth)"
+        "f32" => "$w.write_f32($v, $depth)"
+        "f64" => "$w.write_f64($v, $depth)"
+        "str" => "$w.write_str($v, $depth)"
+        _ => {
+            let .Some(val) = bridge_core.find_value(d, ty) else { return "$w.write_unit($v, $depth)" }
+            match val.kind {
+                .Bytes => "$w.write_bytes($v, $depth)"
+                .Timestamp => "$w.write_timestamp($v, $depth)"
+                .Duration => "$w.write_duration($v, $depth)"
+                .ArrowBatch => "$w.write_arrow_batch($v, $depth)"
+                _ => "_enc_${py_value_index(d, ty)}($w, $v, $depth, $rv)"
+            }
+        }
+    }
+}
+
+pub fn py_decode_expr(d: bridge_core.Description, ty: str, depth_expr: str) -> str {
+    match ty {
+        "()" => "r.read_unit($depth_expr)"
+        "bool" => "r.read_bool($depth_expr)"
+        "i8" => "r.read_i8($depth_expr)"
+        "u8" => "r.read_u8($depth_expr)"
+        "i16" => "r.read_i16($depth_expr)"
+        "u16" => "r.read_u16($depth_expr)"
+        "i32" => "r.read_i32($depth_expr)"
+        "u32" => "r.read_u32($depth_expr)"
+        "i64" => "r.read_i64($depth_expr)"
+        "u64" => "r.read_u64($depth_expr)"
+        "f32" => "r.read_f32($depth_expr)"
+        "f64" => "r.read_f64($depth_expr)"
+        "str" => "r.read_str($depth_expr)"
+        _ => {
+            let .Some(v) = bridge_core.find_value(d, ty) else { return "r.read_unit($depth_expr)" }
+            match v.kind {
+                .Bytes => "r.read_bytes($depth_expr)"
+                .Timestamp => "r.read_timestamp($depth_expr)"
+                .Duration => "r.read_duration($depth_expr)"
+                .ArrowBatch => "r.read_arrow_batch($depth_expr)"
+                _ => "_dec_${py_value_index(d, ty)}(r, $depth_expr)"
+            }
+        }
+    }
+}
+
+pub fn py_emit_field_encode(mut out: str, d: bridge_core.Description, f: bridge_core.Field,
+        site: PyEncSite, indent: str) {
+    let w = site.writer
+    let val_expr = site.expr
+    let depth_expr = site.depth
+    let run_val_expr = site.run_val
+    if py_is_opt_opt_default_none(d, f) {
+        let .Some(outer) = bridge_core.find_value(d, f.ty) else { return }
+        let .Some(inner) = bridge_core.find_value(d, outer.args[0]) else { return }
+        let leaf_ty = inner.args[0]
+        out.push("${indent}if $val_expr is UNSET:\n")
+        out.push("$indent    $w.raw_u8(0)\n")
+        out.push("${indent}elif $val_expr is None:\n")
+        out.push("$indent    $w.raw_u8(1)\n")
+        out.push("$indent    $w.node($depth_expr)\n")
+        out.push("$indent    $w.raw_u8(1)\n")
+        out.push("$indent    $w.node($depth_expr + 1)\n")
+        out.push("$indent    $w.raw_u8(0)\n")
+        out.push("${indent}else:\n")
+        out.push("$indent    $w.raw_u8(1)\n")
+        out.push("$indent    $w.node($depth_expr)\n")
+        out.push("$indent    $w.raw_u8(1)\n")
+        out.push("$indent    $w.node($depth_expr + 1)\n")
+        out.push("$indent    $w.raw_u8(1)\n")
+        let leaf_site = PyEncSite { expr: val_expr.clone(), depth: "$depth_expr + 2", run_val: run_val_expr.clone(), writer: w.clone() }
+        out.push("$indent    ${py_encode_expr(d, leaf_ty, leaf_site)}\n")
+        return
+    }
+    if !(f.fallback is .Required) {
+        out.push("${indent}if $val_expr is UNSET:\n")
+        out.push("$indent    $w.raw_u8(0)\n")
+        out.push("${indent}else:\n")
+        out.push("$indent    $w.raw_u8(1)\n")
+        out.push("$indent    ${py_encode_expr(d, f.ty, site)}\n")
+    } else {
+        out.push("${indent}${py_encode_expr(d, f.ty, site)}\n")
+    }
+}
+
+priv fn py_emit_enum_encoder(mut out: str, d: bridge_core.Description, plan: PyNaming,
+        v: bridge_core.Value, is_fail: bool, is_shape: bool) {
+    let cls_name = py_host_type(plan, v.origin)
+    let child_run = if is_shape { "False" } else { "run_val" }
+    if is_shape {
+        out.push("    if run_val:\n")
+        out.push("        w.raw_u8(0)\n")
+    }
+    out.push("    w.node(depth)\n")
+    if bridge_core.is_plain_enum(v) && !is_fail {
+        out.push("    if not isinstance(val, $cls_name):\n")
+        out.push("        raise ArgumentError(\"Expected $cls_name.\")\n")
+        for vi in 0..v.variants.len() {
+            let vr = v.variants[vi]
+            let vr_name = py_host_name(plan, "${v.origin}.${vr.name}")
+            let kw = if vi == 0 { "if" } else { "elif" }
+            out.push("    $kw val is $cls_name.$vr_name:\n")
+            out.push("        w.raw_u32($vi)\n")
+        }
+        out.push("    else:\n")
+        out.push("        raise ArgumentError(\"Unknown variant for $cls_name.\")\n\n")
+        return
+    }
+    if bridge_core.is_plain_value_enum(v) && !is_fail {
+        let order: Vec<u64> = []
+        for vi in 0..v.variants.len() {
+            if py_plain_variant_kind(d, v.variants[vi].fields[0].ty) == "bool" { order.push(vi) }
+        }
+        for vi in 0..v.variants.len() {
+            if py_plain_variant_kind(d, v.variants[vi].fields[0].ty) != "bool" { order.push(vi) }
+        }
+        for oi in 0..order.len() {
+            let vi = order[oi]
+            let f_ty = v.variants[vi].fields[0].ty
+            let kw = if oi == 0 { "if" } else { "elif" }
+            let cond = match py_plain_variant_kind(d, f_ty) {
+                "bool" => "isinstance(val, bool)"
+                "str" => "isinstance(val, str)"
+                "int" => "isinstance(val, int) and not isinstance(val, bool)"
+                "float" => "isinstance(val, (int, float)) and not isinstance(val, bool)"
+                "bytes" => "isinstance(val, (bytes, bytearray))"
+                _ => "False"
+            }
+            out.push("    $kw $cond:\n")
+            out.push("        w.raw_u32($vi)\n")
+            out.push("        ${py_encode_expr(d, f_ty, PyEncSite { expr: "val", depth: "depth + 1", run_val: child_run.clone() })}\n")
+        }
+        out.push("    else:\n")
+        out.push("        raise ArgumentError(\"Invalid value for plain enum $cls_name.\")\n\n")
+        return
+    }
+    out.push("    oid = w.enter_obj(val)\n")
+    out.push("    try:\n")
+    for vi in 0..v.variants.len() {
+        let vr = v.variants[vi]
+        let (vr_origin, vr_cls, kw) = py_variant_branch(plan, v.origin, vr.name, vi, is_fail)
+        out.push("        $kw isinstance(val, $vr_cls):\n")
+        out.push("            w.raw_u32($vi)\n")
+        for f in vr.fields {
+            let f_name = py_host_name(plan, "$vr_origin.${f.name}")
+            py_emit_field_encode(mut out, d, f, PyEncSite { expr: "val.$f_name", depth: "depth + 1", run_val: child_run.clone() }, "            ")
+        }
+    }
+    out.push("        else:\n")
+    out.push("            raise ArgumentError(\"Expected $cls_name variant.\")\n")
+    out.push("    finally:\n")
+    out.push("        w.leave_obj(oid)\n\n")
+}
+
+priv fn py_emit_encoder_body(mut out: str, d: bridge_core.Description, plan: PyNaming,
+        v: bridge_core.Value, is_fail: bool, is_shape: bool) {
+    match v.kind {
+        .List => {
+            out.push("    w.node(depth)\n")
+            out.push("    if not isinstance(val, list):\n")
+            out.push("        raise ArgumentError(\"Expected list.\")\n")
+            out.push("    oid = w.enter_obj(val)\n")
+            out.push("    try:\n")
+            out.push("        w.raw_u32(len(val))\n")
+            out.push("        for item in val:\n")
+            out.push("            ${py_encode_expr(d, v.args[0], PyEncSite { expr: "item", depth: "depth + 1", run_val: "run_val" })}\n")
+            out.push("    finally:\n")
+            out.push("        w.leave_obj(oid)\n\n")
+        }
+        .Map => {
+            out.push("    w.node(depth)\n")
+            out.push("    if not isinstance(val, dict):\n")
+            out.push("        raise ArgumentError(\"Expected dict.\")\n")
+            out.push("    oid = w.enter_obj(val)\n")
+            out.push("    try:\n")
+            out.push("        encoded_keys: list[tuple[bytes, str, Any]] = []\n")
+            out.push("        for k, item in val.items():\n")
+            out.push("            if not isinstance(k, str):\n")
+            out.push("                raise ArgumentError(\"Map keys must be str.\")\n")
+            out.push("            try:\n")
+            out.push("                kb = k.encode(\"utf-8\", \"strict\")\n")
+            out.push("            except UnicodeEncodeError as exc:\n")
+            out.push("                raise ArgumentError(\"Map key contains invalid Unicode.\") from exc\n")
+            out.push("            encoded_keys.append((kb, k, item))\n")
+            out.push("        encoded_keys.sort(key=lambda pair: pair[0])\n")
+            out.push("        w.raw_u32(len(encoded_keys))\n")
+            out.push("        for _kb, k, item in encoded_keys:\n")
+            out.push("            w.write_str(k, depth + 1)\n")
+            out.push("            ${py_encode_expr(d, v.args[1], PyEncSite { expr: "item", depth: "depth + 1", run_val: "run_val" })}\n")
+            out.push("    finally:\n")
+            out.push("        w.leave_obj(oid)\n\n")
+        }
+        .Option => {
+            let ambig = py_is_ambig_option_inner(d, v.args[0])
+            out.push("    w.node(depth)\n")
+            out.push("    if val is None:\n")
+            out.push("        w.raw_u8(0)\n")
+            out.push("        return\n")
+            out.push("    w.raw_u8(1)\n")
+            if ambig {
+                out.push("    if not isinstance(val, Some):\n")
+                out.push("        raise ArgumentError(\"Expected Some(...) or None.\")\n")
+                out.push("    ${py_encode_expr(d, v.args[0], PyEncSite { expr: "val.value", depth: "depth + 1", run_val: "run_val" })}\n\n")
+            } else {
+                out.push("    ${py_encode_expr(d, v.args[0], PyEncSite { expr: "val", depth: "depth + 1", run_val: "run_val" })}\n\n")
+            }
+        }
+        .Patch => {
+            out.push("    w.node(depth)\n")
+            out.push("    if val is UNSET:\n")
+            out.push("        w.raw_u8(0)\n")
+            out.push("        return\n")
+            out.push("    w.raw_u8(1)\n")
+            out.push("    if val is None:\n")
+            out.push("        w.raw_u8(0)\n")
+            out.push("        return\n")
+            out.push("    w.raw_u8(1)\n")
+            out.push("    ${py_encode_expr(d, v.args[0], PyEncSite { expr: "val", depth: "depth + 1", run_val: "run_val" })}\n\n")
+        }
+        .Result => {
+            out.push("    w.node(depth)\n")
+            out.push("    if isinstance(val, Ok):\n")
+            out.push("        w.raw_u8(0)\n")
+            out.push("        ${py_encode_expr(d, v.args[0], PyEncSite { expr: "val.value", depth: "depth + 1", run_val: "run_val" })}\n")
+            out.push("    elif isinstance(val, Err):\n")
+            out.push("        w.raw_u8(1)\n")
+            out.push("        ${py_encode_expr(d, v.args[1], PyEncSite { expr: "val.error", depth: "depth + 1", run_val: "run_val" })}\n")
+            out.push("    else:\n")
+            out.push("        raise ArgumentError(\"Expected Ok(...) or Err(...).\")\n\n")
+        }
+        .Record => {
+            let cls_name = py_host_type(plan, v.origin)
+            let child_run = if is_shape { "False" } else { "run_val" }
+            if is_shape {
+                out.push("    if run_val:\n")
+                out.push("        w.raw_u8(0)\n")
+            }
+            out.push("    w.node(depth)\n")
+            out.push("    if not isinstance(val, $cls_name):\n")
+            out.push("        raise ArgumentError(\"Expected $cls_name.\")\n")
+            out.push("    oid = w.enter_obj(val)\n")
+            out.push("    try:\n")
+            if v.fields.is_empty() {
+                out.push("        pass\n")
+            } else {
+                for f in v.fields {
+                    let f_name = py_host_name(plan, "${v.origin}.${f.name}")
+                    py_emit_field_encode(mut out, d, f, PyEncSite { expr: "val.$f_name", depth: "depth + 1", run_val: child_run.clone() }, "        ")
+                }
+            }
+            out.push("    finally:\n")
+            out.push("        w.leave_obj(oid)\n\n")
+        }
+        .Enum => py_emit_enum_encoder(mut out, d, plan, v, is_fail, is_shape)
+        .Bytes | .Timestamp | .Duration | .ArrowBatch => ()
+    }
+}
+
+priv fn py_emit_enum_decoder(mut out: str, d: bridge_core.Description, plan: PyNaming,
+        v: bridge_core.Value, is_fail: bool) {
+    let cls_name = py_host_type(plan, v.origin)
+    out.push("    r.node(depth)\n")
+    out.push("    _vi = r.read_variant(${v.variants.len()})\n")
+    if bridge_core.is_plain_enum(v) && !is_fail {
+        for vi in 0..v.variants.len() {
+            let vr = v.variants[vi]
+            let vr_name = py_host_name(plan, "${v.origin}.${vr.name}")
+            let kw = if vi == 0 { "if" } else { "elif" }
+            out.push("    $kw _vi == $vi:\n")
+            out.push("        return $cls_name.$vr_name\n")
+        }
+        out.push("    raise ProtocolError(\"Invalid enum variant index.\")\n\n")
+        return
+    }
+    if bridge_core.is_plain_value_enum(v) && !is_fail {
+        for vi in 0..v.variants.len() {
+            let f_ty = v.variants[vi].fields[0].ty
+            let kw = if vi == 0 { "if" } else { "elif" }
+            out.push("    $kw _vi == $vi:\n")
+            out.push("        return ${py_decode_expr(d, f_ty, "depth + 1")}\n")
+        }
+        out.push("    raise ProtocolError(\"Invalid plain enum variant index.\")\n\n")
+        return
+    }
+    for vi in 0..v.variants.len() {
+        let vr = v.variants[vi]
+        let (vr_origin, vr_cls, kw) = py_variant_branch(plan, v.origin, vr.name, vi, is_fail)
+        out.push("    $kw _vi == $vi:\n")
+        let kwargs: Vec<str> = []
+        for fi in 0..vr.fields.len() {
+            let f = vr.fields[fi]
+            let f_name = py_host_name(plan, "$vr_origin.${f.name}")
+            out.push("        _f$fi = ${py_decode_expr(d, f.ty, "depth + 1")}\n")
+            kwargs.push("$f_name=_f$fi")
+        }
+        out.push("        return $vr_cls(${std.text.join(kwargs, ", ")})\n")
+    }
+    out.push("    raise ProtocolError(\"Invalid enum variant index.\")\n\n")
+}
+
+priv fn py_emit_decoder_body(mut out: str, d: bridge_core.Description, plan: PyNaming,
+        v: bridge_core.Value, is_fail: bool) {
+    match v.kind {
+        .List => {
+            out.push("    r.node(depth)\n")
+            out.push("    n = r.read_len()\n")
+            out.push("    if n > MAX_NODES - r.nodes:\n")
+            out.push("        raise TooLargeError(f\"List length exceeds {MAX_NODES}.\")\n")
+            out.push("    return [${py_decode_expr(d, v.args[0], "depth + 1")} for _ in range(n)]\n\n")
+        }
+        .Map => {
+            out.push("    r.node(depth)\n")
+            out.push("    n = r.read_len()\n")
+            out.push("    if n > MAX_NODES - r.nodes:\n")
+            out.push("        raise TooLargeError(f\"Map length exceeds {MAX_NODES}.\")\n")
+            out.push("    out: dict[str, Any] = {}\n")
+            out.push("    for _ in range(n):\n")
+            out.push("        k = r.read_str(depth + 1)\n")
+            out.push("        if k in out:\n")
+            out.push("            raise ProtocolError(\"Duplicate map key in native reply.\")\n")
+            out.push("        out[k] = ${py_decode_expr(d, v.args[1], "depth + 1")}\n")
+            out.push("    return out\n\n")
+        }
+        .Option => {
+            let ambig = py_is_ambig_option_inner(d, v.args[0])
+            out.push("    r.node(depth)\n")
+            out.push("    if r.read_tag() == 0:\n")
+            out.push("        return None\n")
+            if ambig {
+                out.push("    return Some(${py_decode_expr(d, v.args[0], "depth + 1")})\n\n")
+            } else {
+                out.push("    return ${py_decode_expr(d, v.args[0], "depth + 1")}\n\n")
+            }
+        }
+        .Patch => {
+            out.push("    r.node(depth)\n")
+            out.push("    if r.read_tag() == 0:\n")
+            out.push("        return UNSET\n")
+            out.push("    if r.read_tag() == 0:\n")
+            out.push("        return None\n")
+            out.push("    return ${py_decode_expr(d, v.args[0], "depth + 1")}\n\n")
+        }
+        .Result => {
+            out.push("    r.node(depth)\n")
+            out.push("    if r.read_tag() == 0:\n")
+            out.push("        return Ok(${py_decode_expr(d, v.args[0], "depth + 1")})\n")
+            out.push("    return Err(${py_decode_expr(d, v.args[1], "depth + 1")})\n\n")
+        }
+        .Record => {
+            let cls_name = py_host_type(plan, v.origin)
+            out.push("    r.node(depth)\n")
+            let kwargs: Vec<str> = []
+            for fi in 0..v.fields.len() {
+                let f = v.fields[fi]
+                let f_name = py_host_name(plan, "${v.origin}.${f.name}")
+                if py_is_opt_opt_default_none(d, f) {
+                    let .Some(outer) = bridge_core.find_value(d, f.ty) else { continue }
+                    let .Some(inner) = bridge_core.find_value(d, outer.args[0]) else { continue }
+                    out.push("    r.node(depth + 1)\n")
+                    out.push("    if r.read_tag() == 0:\n")
+                    out.push("        _f$fi: Any = UNSET\n")
+                    out.push("    else:\n")
+                    out.push("        r.node(depth + 2)\n")
+                    out.push("        if r.read_tag() == 0:\n")
+                    out.push("            _f$fi = None\n")
+                    out.push("        else:\n")
+                    out.push("            _f$fi = ${py_decode_expr(d, inner.args[0], "depth + 3")}\n")
+                } else {
+                    out.push("    _f$fi = ${py_decode_expr(d, f.ty, "depth + 1")}\n")
+                }
+                kwargs.push("$f_name=_f$fi")
+            }
+            out.push("    return $cls_name(${std.text.join(kwargs, ", ")})\n\n")
+        }
+        .Enum => py_emit_enum_decoder(mut out, d, plan, v, is_fail)
+        .Bytes | .Timestamp | .Duration | .ArrowBatch => ()
+    }
+}
+
+priv fn py_variant_branch(plan: PyNaming, enum_origin: str, vr_name: str, vi: u64,
+        is_fail: bool) -> (str, str, str) {
+    let vr_origin = "$enum_origin.$vr_name"
+    let vr_cls = if is_fail {
+        plan.error_variants.lookup(vr_origin) ?? vr_name.clone()
+    } else {
+        plan.data_variants.lookup(vr_origin) ?? vr_name.clone()
+    }
+    let kw = if vi == 0 { "if" } else { "elif" }
+    (vr_origin, vr_cls, kw)
+}
+
+priv fn py_emit_codecs(mut out: str, d: bridge_core.Description, plan: PyNaming) {
+    for entry in collect_codec_entries(d, plan.shape_models, plan.failure_types) {
+        out.push("def _enc_${entry.idx}(w: _WireWriter, val: Any, depth: int, run_val: bool) -> None:\n")
+        py_emit_encoder_body(mut out, d, plan, entry.value, entry.is_fail, entry.is_shape)
+        out.push("def _dec_${entry.idx}(r: _WireReader, depth: int) -> Any:\n")
+        py_emit_decoder_body(mut out, d, plan, entry.value, entry.is_fail)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Error classes, Dataclasses & Pydantic v2 strict models + validators
+// ---------------------------------------------------------------------------
+
+priv fn py_emit_error_class(mut out: str, cls_name: str, base_cls: str, doc: str,
+        fields: Vec<bridge_core.Field>, field_names: Vec<str>, field_types: Vec<str>) {
+    out.push("class $cls_name($base_cls):\n")
+    py_push_doc(mut out, "    ", doc)
+    if fields.is_empty() {
+        out.push("    def __init__(self) -> None:\n")
+        out.push("        super().__init__(\"$cls_name\")\n\n")
+        out.push("    def __str__(self) -> str:\n")
+        out.push("        return \"$cls_name\"\n\n")
+        out.push("    def __repr__(self) -> str:\n")
+        out.push("        return \"$cls_name()\"\n\n")
+        out.push("    def __reduce__(self) -> tuple[Any, ...]:\n")
+        out.push("        return (_unpickle_error, (type(self), {}))\n\n")
+        return
+    }
+    let init_params: Vec<str> = ["self", "*"]
+    for i in 0..fields.len() {
+        init_params.push("${field_names[i]}: ${field_types[i]}")
+    }
+    out.push("    def __init__(${std.text.join(init_params, ", ")}) -> None:\n")
+    for i in 0..fields.len() {
+        out.push("        self.${field_names[i]}: ${field_types[i]} = ${field_names[i]}\n")
+    }
+    out.push("        super().__init__(\"$cls_name\")\n\n")
+    out.push("    def __str__(self) -> str:\n")
+    out.push("        return \"$cls_name\"\n\n")
+    out.push("    def __repr__(self) -> str:\n")
+    out.push("        return \"$cls_name(<redacted>)\"\n\n")
+    out.push("    def __reduce__(self) -> tuple[Any, ...]:\n")
+    let dict_items: Vec<str> = [
+        "${std.json.encode(field_names[i])}: self.${field_names[i]}" for i in 0..fields.len()
+    ]
+    out.push("        return (_unpickle_error, (type(self), {${std.text.join(dict_items, ", ")}}))\n\n")
+}
+
+priv fn py_unwrap_constraint_leaf(d: bridge_core.Description, ty: str) -> str {
+    let .Some(v) = bridge_core.find_value(d, ty) else { return ty.clone() }
+    if (v.kind is .Option || v.kind is .Patch) && !v.args.is_empty() {
+        return py_unwrap_constraint_leaf(d, v.args[0])
+    }
+    ty.clone()
+}
+
+priv fn py_pydantic_rule_arg(v: bridge_core.Validation, is_int: bool, is_float: bool) -> Option<str> {
+    if v.deferred { return .None }
+    let .Some(arg) = v.arguments.get_view(0) else { return .None }
+    match v.rule {
+        "min" => if is_float { .Some("ge=$arg") } else { .None }
+        "max" => if is_float { .Some("le=$arg") } else { .None }
+        "gt" => if is_float { .Some("gt=$arg") } else { .None }
+        "lt" => if is_float { .Some("lt=$arg") } else { .None }
+        "multiple_of" => if is_int || is_float { .Some("multiple_of=$arg") } else { .None }
+        "min_len" | "min_items" => .Some("min_length=$arg")
+        "max_len" | "max_items" => .Some("max_length=$arg")
+        "pattern" => .Some("pattern=${std.json.encode(arg)}")
+        _ => .None
+    }
+}
+
+priv fn py_pydantic_field_args(d: bridge_core.Description, ty: str,
+        validations: Vec<bridge_core.Validation>) -> Vec<str> {
+    let leaf = py_unwrap_constraint_leaf(d, ty)
+    let args: Vec<str> = []
+    let is_int = bridge_core.primitive_int_bounds(leaf).is_some()
+    let is_float = leaf == "f32" || leaf == "f64"
+
+    if bridge_core.effective_int_bounds_all(leaf, validations) is .Some(bounds) {
+        args.push("ge=${bounds.min}")
+        args.push("le=${bounds.max}")
+    }
+    for v in validations {
+        if py_pydantic_rule_arg(v, is_int, is_float) is .Some(part) {
+            args.push(part)
+        }
+    }
+    args
+}
+
+priv fn py_emit_pydantic_validators(mut out: str, field_name: str,
+        validations: Vec<bridge_core.Validation>) {
+    let checks: Vec<str> = []
+    for v in validations {
+        if v.deferred { continue }
+        match v.rule {
+            "starts_with" => if v.arguments.get_view(0) is .Some(prefix) {
+                let enc = std.json.encode(prefix)
+                checks.push("        if isinstance(v, str) and not v.startswith($enc):\n            raise ValueError(\"Must start with \" + $enc)")
+            }
+            "ends_with" => if v.arguments.get_view(0) is .Some(suffix) {
+                let enc = std.json.encode(suffix)
+                checks.push("        if isinstance(v, str) and not v.endswith($enc):\n            raise ValueError(\"Must end with \" + $enc)")
+            }
+            "unique_items" => {
+                checks.push("        if isinstance(v, list):\n            _seen: list[Any] = []\n            for _item in v:\n                if _item in _seen:\n                    raise ValueError(\"Items must be unique\")\n                _seen.append(_item)")
+            }
+            "format" => if v.arguments.get_view(0) is .Some(fmt) {
+                let expr = match fmt {
+                    "email" => "isinstance(v, str) and not _RE_EMAIL.match(v)"
+                    "uuid" => "isinstance(v, str) and not _RE_UUID.match(v)"
+                    "uri" | "url" => "isinstance(v, str) and not _RE_URI.match(v)"
+                    "date" => "isinstance(v, str) and not _is_iso_date(v)"
+                    "datetime" | "date-time" => "isinstance(v, str) and not _is_iso_datetime(v)"
+                    _ => ""
+                }
+                if !expr.is_empty() {
+                    let enc = std.json.encode(fmt)
+                    checks.push("        if $expr:\n            raise ValueError(\"Invalid format: \" + $enc)")
+                }
+            }
+            _ => ()
+        }
+    }
+    if checks.is_empty() { return }
+    out.push("\n    @field_validator(${std.json.encode(field_name)})\n")
+    out.push("    @classmethod\n")
+    out.push("    def _validate_$field_name(cls, v: Any) -> Any:\n")
+    for ch in checks {
+        out.push("$ch\n")
+    }
+    out.push("        return v\n")
+}
+
+priv fn py_emit_pydantic_field(mut out: str, d: bridge_core.Description, plan: PyNaming,
+        settings: PySettings, f: bridge_core.Field, field_name: str, field_type: str,
+        has_default: bool, validations: Vec<bridge_core.Validation>) {
+    let fargs = py_pydantic_field_args(d, f.ty, validations)
+    if fargs.is_empty() {
+        if has_default {
+            out.push("    $field_name: $field_type = UNSET\n")
+        } else {
+            out.push("    $field_name: $field_type\n")
+        }
+        return
+    }
+    let spec = "Field(strict=True, ${std.text.join(fargs, ", ")})"
+    let is_union = field_type.contains(" | ")
+    if !is_union && !has_default {
+        out.push("    $field_name: $field_type = $spec\n")
+        return
+    }
+    let leaf_ty = py_unwrap_constraint_leaf(d, f.ty)
+    let leaf_py = py_type_expr(d, plan, settings, leaf_ty)
+    let annotated = "Annotated[$leaf_py, $spec]"
+    let is_opt = if bridge_core.find_value(d, f.ty) is .Some(v) {
+        v.kind is .Option || v.kind is .Patch
+    } else { false }
+    let full_ty = if is_opt && has_default {
+        "$annotated | None | UnsetType"
+    } else if is_opt {
+        "$annotated | None"
+    } else if has_default {
+        "$annotated | UnsetType"
+    } else {
+        annotated
+    }
+    if has_default {
+        out.push("    $field_name: $full_ty = UNSET\n")
+    } else {
+        out.push("    $field_name: $full_ty\n")
+    }
+}
+
+priv fn py_emit_model_class(mut out: str, d: bridge_core.Description, plan: PyNaming,
+        settings: PySettings, owner_origin: str, cls_name: str, doc: str,
+        fields: Vec<bridge_core.Field>, field_names: Vec<str>, field_types: Vec<str>,
+        field_has_default: Vec<bool>) {
+    let use_pydantic = settings.models == "pydantic"
+    if !use_pydantic {
+        out.push("@dataclass(kw_only=True)\n")
+        out.push("class $cls_name:\n")
+        py_push_doc(mut out, "    ", doc)
+        if fields.is_empty() {
+            out.push("    pass\n\n")
+            return
+        }
+        for i in 0..fields.len() {
+            if field_has_default[i] {
+                out.push("    ${field_names[i]}: ${field_types[i]} = UNSET\n")
+            } else {
+                out.push("    ${field_names[i]}: ${field_types[i]}\n")
+            }
+        }
+        out.push("\n")
+        return
+    }
+
+    out.push("class $cls_name(BaseModel):\n")
+    py_push_doc(mut out, "    ", doc)
+    out.push("    model_config = ConfigDict(strict=True, extra=\"forbid\", arbitrary_types_allowed=True)\n")
+    if fields.is_empty() {
+        out.push("\n")
+        return
+    }
+    let all_vals: Vec<Vec<bridge_core.Validation>> = []
+    for i in 0..fields.len() {
+        let vals = validations_for(d, owner_origin, fields[i].name)
+        py_emit_pydantic_field(mut out, d, plan, settings, fields[i],
+            field_names[i], field_types[i], field_has_default[i], vals)
+        all_vals.push(vals)
+    }
+    for i in 0..fields.len() {
+        py_emit_pydantic_validators(mut out, field_names[i], all_vals[i])
+    }
+    out.push("\n")
+}
+
+// ---------------------------------------------------------------------------
+// Operation signatures & top-level function emission
+// ---------------------------------------------------------------------------
+
+pub fn py_op_signature_text(d: bridge_core.Description, plan: PyNaming,
+        settings: PySettings, op: bridge_core.Operation, is_async: bool) -> str {
+    let fn_name = py_host_name(plan, op.origin)
+    let name = if is_async { "${fn_name}_async" } else { fn_name }
+    let trailing = bridge_core.trailing_defaulted_record(d, op)
+    let param_count = if trailing.is_some() { op.params.len() - 1 } else { op.params.len() }
+    let parts: Vec<str> = []
+    for i in 0..param_count {
+        let p = op.params[i]
+        let p_name = py_host_name(plan, "${op.origin}.${p.name}")
+        let p_ty = py_field_input_type(d, plan, settings, p)
+        if !(p.fallback is .Required) {
+            parts.push("$p_name: $p_ty = UNSET")
+        } else {
+            parts.push("$p_name: $p_ty")
+        }
+    }
+    if trailing is .Some(rec) {
+        parts.push("*")
+        for f in rec.fields {
+            let f_name = py_host_name(plan, "${rec.origin}.${f.name}")
+            let f_ty = py_field_input_type(d, plan, settings, f)
+            parts.push("$f_name: $f_ty = UNSET")
+        }
+    }
+    let ret = py_type_expr(d, plan, settings, op.result)
+    let prefix = if is_async { "async def" } else { "def" }
+    "$prefix $name(${std.text.join(parts, ", ")}) -> $ret"
+}
+
+priv fn py_emit_init_header(mut out: str, d: bridge_core.Description, settings: PySettings) {
+    let use_pydantic = settings.models == "pydantic"
+    out.push("# Generated by bridge (python) for Blood package ${d.package} (${settings.version}).\n")
+    out.push("from __future__ import annotations\n\n")
+    out.push("import datetime\n")
+    if use_pydantic {
+        out.push("import re\n")
+    }
+    out.push("from dataclasses import dataclass\n")
+    out.push("from enum import Enum\n")
+    if use_pydantic {
+        out.push("from typing import Annotated, Any, TypeAlias\n")
+        out.push("from pydantic import BaseModel, ConfigDict, Field, field_validator\n")
+    } else {
+        out.push("from typing import Any, TypeAlias\n")
+    }
+    out.push("\nfrom . import _runtime\n")
+    out.push("from ._runtime import (\n")
+    out.push("    MAX_NODES,\n    UNSET,\n    ArgumentError,\n")
+    if settings.arrow {
+        out.push("    ArrowBatch,\n")
+    }
+    out.push("    BridgeError,\n    BusyError,\n    ClosedError,\n    CrashedError,\n")
+    out.push("    Err,\n    Ok,\n    ProtocolError,\n    ReentrancyError,\n")
+    out.push("    Some,\n    TooLargeError,\n    UnsetType,\n")
+    out.push("    ValidationError,\n    ValidationIssue,\n    WrongLibraryError,\n")
+    out.push("    _WireReader,\n    _WireWriter,\n")
+    out.push("    _call_ordinary_async,\n    _call_ordinary_sync,\n    _call_quick,\n")
+    out.push("    _call_sync_direct,\n")
+    if !d.callbacks.is_empty() {
+        out.push("    _cb_ctx,\n")
+    }
+    out.push("    _register_fail_decoder,\n")
+    out.push("    _unpickle_error,\n)\n\n")
+
+    if use_pydantic {
+        out.push("_RE_EMAIL = re.compile(r\"^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$\")\n")
+        out.push("_RE_UUID = re.compile(r\"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$\")\n")
+        out.push("_RE_URI = re.compile(r\"^[A-Za-z][A-Za-z0-9+.-]*://\\S+$\")\n\n")
+        out.push("def _is_iso_date(v: str) -> bool:\n")
+        out.push("    try:\n        datetime.date.fromisoformat(v)\n        return True\n    except ValueError:\n        return False\n\n")
+        out.push("def _is_iso_datetime(v: str) -> bool:\n")
+        out.push("    try:\n        datetime.datetime.fromisoformat(v)\n        return True\n    except ValueError:\n        return False\n\n")
+    }
+}
+
+priv fn py_emit_all_types(mut out: str, d: bridge_core.Description, plan: PyNaming,
+        settings: PySettings, mut exported: Vec<str>) {
+    let use_pydantic = settings.models == "pydantic"
+    let pydantic_models: Vec<str> = []
+    for v in d.values {
+        if !(v.kind is .Record || v.kind is .Enum) { continue }
+        let is_fail = plan.failure_types.contains(v.origin)
+        let cls_name = py_host_type(plan, v.origin)
+        let doc = doc_of(d, v.origin, v.doc)
+        exported.push(cls_name.clone())
+
+        if v.kind is .Record {
+            let f_names: Vec<str> = []
+            let f_types: Vec<str> = []
+            let f_def: Vec<bool> = []
+            for f in v.fields {
+                f_names.push(py_host_name(plan, "${v.origin}.${f.name}"))
+                let is_patch = if bridge_core.find_value(d, f.ty) is .Some(fv) { fv.kind is .Patch } else { false }
+                if is_fail {
+                    f_types.push(py_type_expr(d, plan, settings, f.ty))
+                    f_def.push(false)
+                } else {
+                    f_types.push(py_field_input_type(d, plan, settings, f))
+                    f_def.push(!(f.fallback is .Required) || is_patch)
+                }
+            }
+            if is_fail {
+                py_emit_error_class(mut out, cls_name, "Exception", doc, v.fields, f_names, f_types)
+            } else {
+                py_emit_model_class(mut out, d, plan, settings, v.origin, cls_name, doc,
+                    v.fields, f_names, f_types, f_def)
+                if use_pydantic { pydantic_models.push(cls_name.clone()) }
+            }
+        } else {
+            py_emit_enum_type(mut out, d, plan, settings, v, cls_name, doc, is_fail,
+                mut exported, mut pydantic_models)
+        }
+    }
+    if use_pydantic && !pydantic_models.is_empty() {
+        for pm in pydantic_models { out.push("$pm.model_rebuild()\n") }
+        out.push("\n")
+    }
+}
+
+priv fn py_emit_enum_type(mut out: str, d: bridge_core.Description, plan: PyNaming,
+        settings: PySettings, v: bridge_core.Value, cls_name: str, doc: str,
+        is_fail: bool, mut exported: Vec<str>, mut pydantic_models: Vec<str>) {
+    let use_pydantic = settings.models == "pydantic"
+    if is_fail {
+        out.push("class $cls_name(Exception):\n")
+        py_push_doc(mut out, "    ", doc)
+        out.push("    pass\n\n")
+        let vr_classes: Vec<str> = []
+        for vr in v.variants {
+            let vr_origin = "${v.origin}.${vr.name}"
+            let vr_cls = plan.error_variants.lookup(vr_origin) ?? vr.name.clone()
+            vr_classes.push(vr_cls.clone())
+            exported.push(vr_cls.clone())
+            let f_names: Vec<str> = [py_host_name(plan, "$vr_origin.${f.name}") for f in vr.fields]
+            let f_types: Vec<str> = [py_type_expr(d, plan, settings, f.ty) for f in vr.fields]
+            py_emit_error_class(mut out, vr_cls, cls_name, vr.doc, vr.fields, f_names, f_types)
+        }
+        let union_name = plan.error_unions.lookup(v.origin) ?? "Any$cls_name"
+        exported.push(union_name.clone())
+        let rhs = if vr_classes.is_empty() { cls_name } else { std.text.join(vr_classes, " | ") }
+        out.push("$union_name: TypeAlias = $rhs\n\n")
+        return
+    }
+    if bridge_core.is_plain_enum(v) {
+        out.push("class $cls_name(Enum):\n")
+        py_push_doc(mut out, "    ", doc)
+        for vr in v.variants {
+            let vr_name = py_host_name(plan, "${v.origin}.${vr.name}")
+            out.push("    $vr_name = ${std.json.encode(vr.name)}\n")
+        }
+        out.push("\n")
+        return
+    }
+    if bridge_core.is_plain_value_enum(v) {
+        let members: Vec<str> = []
+        for vr in v.variants {
+            let t = py_type_expr(d, plan, settings, vr.fields[0].ty)
+            if !members.contains(t) { members.push(t) }
+        }
+        out.push("$cls_name: TypeAlias = ${std.text.join(members, " | ")}\n\n")
+        return
+    }
+    let vr_classes: Vec<str> = []
+    for vr in v.variants {
+        let vr_origin = "${v.origin}.${vr.name}"
+        let vr_cls = plan.data_variants.lookup(vr_origin) ?? vr.name.clone()
+        vr_classes.push(vr_cls.clone())
+        exported.push(vr_cls.clone())
+        let f_names: Vec<str> = [py_host_name(plan, "$vr_origin.${f.name}") for f in vr.fields]
+        let f_types: Vec<str> = [py_field_input_type(d, plan, settings, f) for f in vr.fields]
+        let f_def: Vec<bool> = []
+        for f in vr.fields {
+            let is_patch = if bridge_core.find_value(d, f.ty) is .Some(fv) { fv.kind is .Patch } else { false }
+            f_def.push(!(f.fallback is .Required) || is_patch)
+        }
+        py_emit_model_class(mut out, d, plan, settings, vr_origin, vr_cls, vr.doc,
+            vr.fields, f_names, f_types, f_def)
+        if use_pydantic { pydantic_models.push(vr_cls.clone()) }
+    }
+    out.push("$cls_name: TypeAlias = ${std.text.join(vr_classes, " | ")}\n\n")
+}
+
+pub fn py_collect_op_enc_params(d: bridge_core.Description, plan: PyNaming,
+        op: bridge_core.Operation) -> Vec<str> {
+    let vis = bridge_core.visible_params(op)
+    let trailing = bridge_core.trailing_defaulted_record(d, op)
+    let vis_count = if trailing.is_some() { vis.len() - 1 } else { vis.len() }
+    let enc_params: Vec<str> = []
+    for i in 0..vis_count {
+        enc_params.push(py_host_name(plan, "${op.origin}.${vis[i].name}"))
+    }
+    if trailing is .Some(rec) {
+        for f in rec.fields { enc_params.push(py_host_name(plan, "${rec.origin}.${f.name}")) }
+    }
+    enc_params
+}
+
+pub fn py_emit_trailing_record_encode(mut out: str, d: bridge_core.Description, plan: PyNaming,
+        rec: bridge_core.Value, arg_names: Vec<str>, writer: str) {
+    let is_shape = plan.shape_models.contains(rec.origin)
+    let child_run = if is_shape { "False" } else { "True" }
+    if is_shape { out.push("    $writer.raw_u8(0)\n") }
+    out.push("    $writer.node(1)\n")
+    for fi in 0..rec.fields.len() {
+        let f = rec.fields[fi]
+        py_emit_field_encode(mut out, d, f, PyEncSite {
+            expr: arg_names[fi].clone(),
+            depth: "2",
+            run_val: child_run.clone(),
+            writer: writer.clone(),
+        }, "    ")
+    }
+}
+
+pub fn py_emit_op_encoder(mut out: str, d: bridge_core.Description, plan: PyNaming,
+        op: bridge_core.Operation, fn_name: str) -> Vec<str> {
+    let vis = bridge_core.visible_params(op)
+    let trailing = bridge_core.trailing_defaulted_record(d, op)
+    let vis_count = if trailing.is_some() { vis.len() - 1 } else { vis.len() }
+    let enc_params = py_collect_op_enc_params(d, plan, op)
+    let internal_params: Vec<str> = ["_a$i" for i in 0..enc_params.len()]
+    let alloc = py_new_local_alloc(internal_params, [])
+    let writer = py_claim_local(mut alloc, "_w")
+    out.push("def $fn_name(${std.text.join(internal_params, ", ")}) -> bytes:\n")
+    out.push("    $writer = _WireWriter()\n")
+    for i in 0..vis_count {
+        let p = vis[i]
+        py_emit_field_encode(mut out, d, p, PyEncSite {
+            expr: internal_params[i].clone(),
+            depth: "1",
+            run_val: "True",
+            writer: writer.clone(),
+        }, "    ")
+    }
+    if trailing is .Some(rec) {
+        let trailing_args: Vec<str> = [internal_params[vis_count + fi].clone() for fi in 0..rec.fields.len()]
+        py_emit_trailing_record_encode(mut out, d, plan, rec, trailing_args, writer)
+    }
+    out.push("    return $writer.finish()\n\n")
+    enc_params
+}
+
+priv fn py_emit_top_level_op(mut out: str, d: bridge_core.Description, plan: PyNaming,
+        settings: PySettings, op: bridge_core.Operation, is_quick: bool, mut exported: Vec<str>) {
+    let fn_name = py_host_name(plan, op.origin)
+    exported.push(fn_name.clone())
+    let enc_fn = "_encode_op_${op.dispatch}"
+    let enc_params = py_emit_op_encoder(mut out, d, plan, op, enc_fn)
+
+    let dec_ok_fn = "_decode_ok_${op.dispatch}"
+    out.push("def $dec_ok_fn(data: bytes) -> Any:\n")
+    out.push("    r = _WireReader(data)\n")
+    out.push("    val = ${py_decode_expr(d, op.result, "1")}\n")
+    out.push("    r.finish()\n")
+    out.push("    return val\n\n")
+
+    let dec_fail_ref = py_emit_failure_decoder(mut out, d, "_decode_fail_${op.dispatch}", op.failures)
+    if !op.failures.is_empty() {
+        out.push("_register_fail_decoder(${op.dispatch}, $dec_fail_ref)\n\n")
+    }
+    let full_doc = doc_of(d, op.origin, op.doc)
+    if !op.failures.is_empty() {
+        let fail_names = [py_host_type(plan, f) for f in op.failures]
+        if !full_doc.is_empty() { full_doc.push("\n\n") }
+        full_doc.push("Raises: ${std.text.join(fail_names, ", ")}")
+    }
+    let ut = if op.uses_tasks { "True" } else { "False" }
+    let kind: bridge_core.Kind = if is_quick { .Quick } else { .Function }
+    let is_direct = py_is_direct_sync_op(kind, op)
+    let is_accel_prim = py_is_accel_primitive_op(d, kind, op)
+    let is_accel_rec = py_is_accel_record_op_for_model(d, plan, settings, kind, op, enc_params)
+    let cb_guard = if d.callbacks.is_empty() { "" } else { " and _cb_ctx.get() is None" }
+
+    let op_refs: Vec<str> = [enc_fn.clone(), dec_ok_fn.clone(), dec_fail_ref.clone()]
+    if is_accel_rec {
+        op_refs.push(py_host_type(plan, op.result))
+    }
+    let sync_alloc = py_new_local_alloc(enc_params, op_refs)
+    let acc_var = py_claim_local(mut sync_alloc, "_bridge_acc")
+    let sync_payload_var = py_claim_local(mut sync_alloc, "_payload")
+    let async_alloc = py_new_local_alloc(enc_params, op_refs)
+    let async_payload_var = py_claim_local(mut async_alloc, "_payload")
+
+    out.push("${py_op_signature_text(d, plan, settings, op, false)}:\n")
+    py_push_doc(mut out, "    ", full_doc)
+    if is_accel_prim {
+        out.push("    $acc_var = _runtime._accel\n")
+        out.push("    if $acc_var is not None$cb_guard:\n")
+        out.push("        return $acc_var.op_${op.dispatch}(${std.text.join(enc_params, ", ")})\n")
+    } else if is_accel_rec {
+        let rec_cls = py_host_type(plan, op.result)
+        let call_args: Vec<str> = [rec_cls]
+        for ep in enc_params { call_args.push(ep.clone()) }
+        out.push("    $acc_var = _runtime._accel\n")
+        out.push("    if $acc_var is not None$cb_guard:\n")
+        out.push("        return $acc_var.op_${op.dispatch}(${std.text.join(call_args, ", ")})\n")
+    }
+    out.push("    $sync_payload_var = $enc_fn(${std.text.join(enc_params, ", ")})\n")
+    if is_quick {
+        out.push("    return _call_quick(${op.dispatch}, $sync_payload_var, $dec_ok_fn)\n\n")
+    } else if is_direct {
+        out.push("    return _call_sync_direct(${op.dispatch}, $sync_payload_var, $dec_ok_fn, $dec_fail_ref)\n\n")
+        exported.push("${fn_name}_async")
+        out.push("${py_op_signature_text(d, plan, settings, op, true)}:\n")
+        py_push_doc(mut out, "    ", full_doc)
+        out.push("    $async_payload_var = $enc_fn(${std.text.join(enc_params, ", ")})\n")
+        out.push("    return await _call_ordinary_async(${op.dispatch}, $async_payload_var, $dec_ok_fn, $dec_fail_ref, uses_tasks=$ut)\n\n")
+    } else {
+        out.push("    return _call_ordinary_sync(${op.dispatch}, $sync_payload_var, $dec_ok_fn, $dec_fail_ref, uses_tasks=$ut)\n\n")
+        exported.push("${fn_name}_async")
+        out.push("${py_op_signature_text(d, plan, settings, op, true)}:\n")
+        py_push_doc(mut out, "    ", full_doc)
+        out.push("    $async_payload_var = $enc_fn(${std.text.join(enc_params, ", ")})\n")
+        out.push("    return await _call_ordinary_async(${op.dispatch}, $async_payload_var, $dec_ok_fn, $dec_fail_ref, uses_tasks=$ut)\n\n")
+    }
+}
+
+/// Render the public `<module>/__init__.py` module.
+pub fn py_render_init(d: bridge_core.Description, plan: PyNaming, settings: PySettings) -> str {
+    let out = ""
+    py_emit_init_header(mut out, d, settings)
+
+    let exported: Vec<str> = [
+        "UNSET", "UnsetType", "Some", "Ok", "Err",
+        "BridgeError", "ClosedError", "BusyError", "TooLargeError",
+        "WrongLibraryError", "CrashedError", "ProtocolError", "ReentrancyError",
+        "ArgumentError", "ValidationIssue", "ValidationError",
+    ]
+    if settings.arrow {
+        exported.push("ArrowBatch")
+    }
+
+    py_emit_all_types(mut out, d, plan, settings, mut exported)
+    py_emit_codecs(mut out, d, plan)
+
+    for entry in d.entries {
+        if entry.kind is .Client || entry.kind is .Callback { continue }
+        let is_quick = entry.kind is .Quick
+        for op in entry.operations {
+            py_emit_top_level_op(mut out, d, plan, settings, op, is_quick, mut exported)
+        }
+    }
+
+    if !d.clients.is_empty() {
+        let client_exports: Vec<str> = []
+        for entry in d.entries {
+            if !(entry.kind is .Client) { continue }
+            let sync_cls = py_host_type(plan, entry.origin)
+            let async_cls = py_async_client_name(plan, entry.origin)
+            client_exports.push(sync_cls.clone())
+            client_exports.push(async_cls.clone())
+            exported.push(sync_cls)
+            exported.push(async_cls)
+        }
+        if !client_exports.is_empty() {
+            out.push("from ._clients import (\n")
+            for ce in client_exports {
+                out.push("    $ce,\n")
+            }
+            out.push(")\n\n")
+        }
+    }
+
+    exported.sort()
+    out.push("__all__ = [\n")
+    for name in exported {
+        out.push("    ${std.json.encode(name)},\n")
+    }
+    out.push("]\n")
+    out
+}
