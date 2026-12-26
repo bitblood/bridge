@@ -1,0 +1,317 @@
+namespace bridge_core
+
+// ---------------------------------------------------------------------------
+// Unit tests for the pure cross-target validation-placement planner
+// ---------------------------------------------------------------------------
+
+priv fn vp_test_description() -> Description {
+    Description {
+        versions: versions(),
+        package: "signup",
+        version: "0.1.0",
+        entries: [Declaration {
+            origin: "signup.register",
+            kind: .Function,
+            operations: [Operation {
+                origin: "signup.register",
+                params: [Field { name: "member", ty: "signup.Member" }],
+                result: "bool",
+                failures: ["signup.RegError"],
+                dispatch: 1,
+            }],
+        }],
+        values: [
+            Value {
+                origin: "signup.Member",
+                kind: .Record,
+                fields: [
+                    Field { name: "name", ty: "str" },
+                    Field { name: "age", ty: "u8" },
+                    Field { name: "score", ty: "f64" },
+                    Field { name: "tags", ty: "list<signup.Tag>" },
+                    Field { name: "ip", ty: "str" },
+                ],
+            },
+            Value {
+                origin: "signup.Tag",
+                kind: .Record,
+                fields: [Field { name: "key", ty: "str" }],
+            },
+            Value {
+                origin: "list<signup.Tag>",
+                kind: .List,
+                args: ["signup.Tag"],
+            },
+            Value {
+                origin: "signup.RegError",
+                kind: .Record,
+                fields: [Field { name: "code", ty: "str" }],
+            },
+        ],
+        sources: [
+            Source {
+                origin: "signup.Member",
+                shape: true,
+                validation: [
+                    Validation { field: "", rule: "model_check", deferred: true },
+                ],
+            },
+            Source {
+                origin: "signup.Member.name",
+                validation: [
+                    Validation { field: "name", rule: "min_len", arguments: ["2"] },
+                    Validation { field: "name", rule: "pattern", arguments: ["^[a-z]+$"] },
+                ],
+            },
+            Source {
+                origin: "signup.Member.age",
+                validation: [
+                    Validation { field: "age", rule: "min", arguments: ["18"] },
+                    Validation { field: "age", rule: "custom_age_policy", deferred: true },
+                ],
+            },
+            Source {
+                origin: "signup.Member.score",
+                validation: [
+                    Validation { field: "score", rule: "min", arguments: ["0.5"] },
+                    Validation { field: "score", rule: "multiple_of", arguments: ["0.5"] },
+                ],
+            },
+            Source {
+                origin: "signup.Member.tags",
+                validation: [
+                    Validation { field: "tags", rule: "min_items", arguments: ["1"] },
+                    Validation { field: "tags", rule: "unique_items" },
+                ],
+            },
+            Source {
+                origin: "signup.Member.ip",
+                validation: [
+                    Validation { field: "ip", rule: "format", arguments: ["ipv4"] },
+                ],
+            },
+            Source {
+                origin: "signup.RegError.code",
+                validation: [
+                    Validation { field: "code", rule: "min_len", arguments: ["1"] },
+                ],
+            },
+        ],
+    }
+}
+
+priv fn find_field_plan(plan: ValidationPlan, field_origin: str) -> Option<FieldValidationPlan> {
+    for f in plan.fields {
+        if f.field_origin == field_origin { return .Some(f.clone()) }
+    }
+    .None
+}
+
+priv fn has_deferred_rule(deferred: Vec<DeferredRule>, origin: str, rule: str) -> bool {
+    for d in deferred {
+        if d.origin == origin && d.rule == rule { return true }
+    }
+    false
+}
+
+priv fn has_planned_label(rules: Vec<PlannedRule>, label: str) -> bool {
+    for r in rules {
+        if r.label == label { return true }
+    }
+    false
+}
+
+test "validation_plan in native mode defers all Shape rules to Blood across every target" {
+    let d = vp_test_description()
+    let names: Map<str, str> = Map.new()
+    names.insert("signup.Member", "Member")
+    names.insert("signup.Member.name", "display_name")
+    names.insert("signup.Member.age", "member_age")
+
+    for target in TargetId.all() {
+        let plan = plan_validation(d, target, .Native, names)
+        for f in plan.fields {
+            assert f.host_rules.is_empty()
+            assert f.narrowed_int_bounds is .None
+            assert !f.blood_rules.is_empty()
+        }
+        assert has_deferred_rule(plan.deferred, "signup.Member", "model_check")
+        assert has_deferred_rule(plan.deferred, "signup.Member.name", "min_len(2)")
+        assert has_deferred_rule(plan.deferred, "signup.Member.name", "pattern(^[a-z]+$)")
+        assert has_deferred_rule(plan.deferred, "signup.Member.age", "min(18)")
+        assert has_deferred_rule(plan.deferred, "signup.Member.age", "custom_age_policy")
+
+        let .Some(age_fp) = find_field_plan(plan, "signup.Member.age") else { assert false; return }
+        assert age_fp.host_field == "member_age"
+
+        let md = format_validation_markdown(plan)
+        assert md.contains("Model mode is `native`")
+        assert md.contains("`Member.display_name` — Blood: min_len(2), pattern(^[a-z]+$)")
+        assert md.contains("`Member.member_age` — Blood: min(18), custom_age_policy")
+        assert !md.contains("host:")
+    }
+}
+
+test "validation_plan in validated mode splits host vs Blood rules accurately per target" {
+    let d = vp_test_description()
+
+    let py_names: Map<str, str> = Map.new()
+    py_names.insert("signup.Member", "Member")
+    py_names.insert("signup.Member.name", "display_name")
+    py_names.insert("signup.Member.age", "member_age")
+
+    let py = plan_validation(d, .Python, .Validated, py_names)
+    let .Some(py_name) = find_field_plan(py, "signup.Member.name") else { assert false; return }
+    assert py_name.host_field == "display_name"
+    assert has_planned_label(py_name.host_rules, "min_len(2)")
+    assert has_planned_label(py_name.host_rules, "pattern(^[a-z]+$)")
+    assert py_name.blood_rules.is_empty()
+
+    let .Some(py_age) = find_field_plan(py, "signup.Member.age") else { assert false; return }
+    assert py_age.host_field == "member_age"
+    assert has_planned_label(py_age.host_rules, "min(18)")
+    assert has_planned_label(py_age.blood_rules, "custom_age_policy")
+    assert py_age.narrowed_int_bounds == .Some(IntBounds { min: "18", max: "255" })
+
+    // Unsupported format("ipv4") and failure-type rules must NEVER be advertised as host-enforced.
+    let .Some(py_ip) = find_field_plan(py, "signup.Member.ip") else { assert false; return }
+    assert py_ip.host_rules.is_empty()
+    assert has_planned_label(py_ip.blood_rules, "format(ipv4)")
+    assert has_deferred_rule(py.deferred, "signup.Member.ip", "format(ipv4)")
+
+    let .Some(py_err) = find_field_plan(py, "signup.RegError.code") else { assert false; return }
+    assert py_err.host_rules.is_empty()
+    assert has_deferred_rule(py.deferred, "signup.RegError.code", "min_len(1)")
+
+    // Go does NOT emit regex pattern, float multiple_of, or unique_items on non-comparable struct slices.
+    let go_names: Map<str, str> = Map.new()
+    go_names.insert("signup.Member", "Member")
+    go_names.insert("signup.Member.name", "DisplayName")
+    go_names.insert("signup.Member.age", "MemberAge")
+
+    let go = plan_validation(d, .Go, .Validated, go_names)
+    let .Some(go_name) = find_field_plan(go, "signup.Member.name") else { assert false; return }
+    assert go_name.host_field == "DisplayName"
+    assert has_planned_label(go_name.host_rules, "min_len(2)")
+    assert has_planned_label(go_name.blood_rules, "pattern(^[a-z]+$)")
+    assert has_deferred_rule(go.deferred, "signup.Member.name", "pattern(^[a-z]+$)")
+
+    let .Some(go_score) = find_field_plan(go, "signup.Member.score") else { assert false; return }
+    assert has_planned_label(go_score.host_rules, "min(0.5)")
+    assert has_planned_label(go_score.blood_rules, "multiple_of(0.5)")
+    assert has_deferred_rule(go.deferred, "signup.Member.score", "multiple_of(0.5)")
+
+    let .Some(go_tags) = find_field_plan(go, "signup.Member.tags") else { assert false; return }
+    assert has_planned_label(go_tags.host_rules, "min_items(1)")
+    assert has_planned_label(go_tags.blood_rules, "unique_items")
+    assert has_deferred_rule(go.deferred, "signup.Member.tags", "unique_items")
+
+    let .Some(go_age) = find_field_plan(go, "signup.Member.age") else { assert false; return }
+    assert go_age.narrowed_int_bounds == .Some(IntBounds { min: "18", max: "255" })
+    let go_md = format_validation_markdown(go)
+    assert go_md.contains("`Member.MemberAge` — host: min(18) (u8 narrowed to 18..=255); Blood: custom_age_policy")
+    assert go_md.contains("`Member.DisplayName` — host: min_len(2); Blood: pattern(^[a-z]+$)")
+    let go_prev = format_validation_preview(go)
+    assert go_prev.contains("Validation (validated):")
+    assert go_prev.contains("Member.DisplayName — host: min_len(2); Blood: pattern(^[a-z]+$)")
+}
+
+test "validation_plan handles plain value enums, zero multiple_of variants, cyclic wrappers, and grouped unconsumed rules" {
+    let d = Description {
+        versions: versions(),
+        package: "edge",
+        version: "0.1.0",
+        entries: [],
+        values: [
+            Value {
+                origin: "edge.Code",
+                kind: .Enum,
+                plain: true,
+                variants: [
+                    Variant {
+                        name: "Num",
+                        fields: [Field { name: "value", ty: "u16" }],
+                        positional: true,
+                        doc: "",
+                    },
+                ],
+            },
+            Value {
+                origin: "edge.Numbers",
+                kind: .Record,
+                fields: [
+                    Field { name: "step", ty: "i32" },
+                    Field { name: "cyc", ty: "edge.CyclicOpt" },
+                ],
+            },
+            Value { origin: "edge.CyclicOpt", kind: .Option, args: ["edge.CyclicPatch"] },
+            Value { origin: "edge.CyclicPatch", kind: .Patch, args: ["edge.CyclicOpt"] },
+        ],
+        sources: [
+            Source {
+                origin: "edge.Code.Num",
+                validation: [
+                    Validation { field: "value", rule: "min", arguments: ["1"] },
+                ],
+            },
+            Source {
+                origin: "edge.Numbers.step",
+                validation: [
+                    Validation { field: "step", rule: "multiple_of", arguments: ["-0"] },
+                    Validation { field: "step", rule: "multiple_of", arguments: ["+0"] },
+                    Validation { field: "step", rule: "multiple_of", arguments: ["00"] },
+                    Validation { field: "step", rule: "multiple_of", arguments: ["5"] },
+                ],
+            },
+            Source {
+                origin: "edge.Numbers.cyc",
+                validation: [
+                    Validation { field: "cyc", rule: "min", arguments: ["1"] },
+                ],
+            },
+            Source {
+                origin: "edge.Orphan",
+                validation: [
+                    Validation { field: "code", rule: "min_len", arguments: ["2"] },
+                    Validation { field: "code", rule: "max_len", arguments: ["8"] },
+                ],
+            },
+        ],
+    }
+
+    let names: Map<str, str> = Map.new()
+    for target in TargetId.all() {
+        let plan = plan_validation(d, target, .Validated, names)
+
+        // Plain value enum fields are never advertised as host-enforced.
+        let .Some(code_fp) = find_field_plan(plan, "edge.Code.Num.value") else { assert false; return }
+        assert code_fp.host_rules.is_empty()
+        assert code_fp.narrowed_int_bounds is .None
+        assert has_planned_label(code_fp.blood_rules, "min(1)")
+
+        // multiple_of(-0 / +0 / 00) are rejected as host-enforced; multiple_of(5) is host-enforced.
+        let .Some(step_fp) = find_field_plan(plan, "edge.Numbers.step") else { assert false; return }
+        assert step_fp.host_rules.len() == 1
+        assert has_planned_label(step_fp.host_rules, "multiple_of(5)")
+        assert has_planned_label(step_fp.blood_rules, "multiple_of(-0)")
+        assert has_planned_label(step_fp.blood_rules, "multiple_of(+0)")
+        assert has_planned_label(step_fp.blood_rules, "multiple_of(00)")
+
+        // Cyclic wrapper terminates without stack overflow and defers cleanly.
+        let .Some(cyc_fp) = find_field_plan(plan, "edge.Numbers.cyc") else { assert false; return }
+        assert cyc_fp.host_rules.is_empty()
+        assert has_planned_label(cyc_fp.blood_rules, "min(1)")
+
+        // Multiple unconsumed rules on the same (origin, field) are grouped into one FieldValidationPlan.
+        let orphan_count: u64 = 0
+        for f in plan.fields {
+            if f.field_origin == "edge.Orphan.code" {
+                orphan_count += 1
+                assert f.blood_rules.len() == 2
+                assert has_planned_label(f.blood_rules, "min_len(2)")
+                assert has_planned_label(f.blood_rules, "max_len(8)")
+            }
+        }
+        assert orphan_count == 1
+    }
+}

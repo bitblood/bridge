@@ -1,0 +1,474 @@
+namespace bridge_core
+
+pub fn derive_api(s: std.meta.Schema) -> std.meta.DerivePlan {
+    derive_entry(s, false)
+}
+
+pub fn derive_quick_api(s: std.meta.Schema) -> std.meta.DerivePlan {
+    derive_entry(s, true)
+}
+
+priv fn derive_entry(s: std.meta.Schema, quick: bool) -> std.meta.DerivePlan {
+    let target = std.meta.def_info(s, s.target)
+    let fragment = describe_target(s, target, quick) catch {
+        std.meta.Refused { field, reason } => return .Refuse { field, reason }
+    }
+    let b = std.meta.builder(s)
+    let body = std.meta.str_lit(mut b, std.json.encode<Fragment>(fragment))
+    let ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+    if quick { return std.meta.define(b, [], ty, body) }
+    std.meta.items(b, [std.meta.Item.Fn {
+        name: "${target.name}.bridge_metadata",
+        params: [],
+        return_type: ty,
+        needs: [],
+        overflow: .Default,
+        body,
+    }])
+}
+
+priv fn describe_target(s: std.meta.Schema, target: std.meta.DefInfo, quick: bool) -> Fragment fails { std.meta.Refused } {
+    let values: Vec<Value> = []
+    let entry = match target.shape {
+        .Fn { sig, doc } => {
+            if quick && !sig.needs.is_empty() {
+                fail refused(target.path, "QuickApi cannot use services. Use @derive(bridge_core.Api).")
+            }
+            let op = operation(s, target.path, sig, doc, [], .Function, mut values)?
+            Declaration {
+                origin: target.path.clone(),
+                kind: if quick { Kind.Quick } else { Kind.Function },
+                operations: [op],
+                doc: doc.clone(),
+            }
+        }
+        .Service { ops, mounts, attrs, doc } => {
+            if quick || !mounts.is_empty() {
+                fail refused(target.path, "Use @derive(bridge_core.Api) on a service with explicit operations.")
+            }
+            let binding = service_binding(s, target.path, attrs)?
+            let kind = if binding.is_some() { Kind.Client } else { Kind.Callback }
+            let calls: Vec<Operation> = []
+            for op in ops {
+                calls.push(operation(s, "${target.path}.${op.sig.name}", op.sig, op.doc, op.attrs, kind, mut values)?)
+            }
+            Declaration {
+                origin: target.path.clone(),
+                kind,
+                operations: calls,
+                doc: doc.clone(),
+                client: binding,
+            }
+        }
+        _ => fail refused(target.path, "Mark a public function or service. Refer to data from its signature.")
+    }
+    Fragment { versions: versions(), entry, values }
+}
+
+priv fn refused(origin: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: "", reason: "$origin: $reason" }
+}
+
+priv fn operation(s: std.meta.Schema, origin: str, sig: std.meta.FnSig, doc: str,
+        attrs: Vec<std.meta.Attr>, kind: Kind, mut values: Vec<Value>) -> Operation fails { std.meta.Refused } {
+    let params: Vec<Field> = []
+    for p in sig.params {
+        if p.convention is .Inout {
+            fail refused("$origin.${p.name}", "Replace mut with an owned public value or service.")
+        }
+        let input = match std.meta.ty_node(s, p.ty) {
+            .View { elem } => elem
+            _ => p.ty
+        }
+        let ty = type_key(s, input, "$origin.${p.name}", mut values)?
+        let rule = if p.refined is .Some(r) { r.rule.clone() } else { "" }
+        params.push(Field {
+            name: p.name.clone(),
+            ty,
+            refinement: rule,
+            mode: if p.convention is .Move { Mode.Move } else { Mode.Read },
+        })
+    }
+    let result = type_key(s, sig.return_type, origin, mut values)?
+    let op = Operation {
+        origin: origin.clone(),
+        params,
+        result,
+        services: [std.meta.def_info(s, n).path.clone() for n in sig.needs],
+        doc: doc.clone(),
+    }
+    let stopped = false
+    for e in sig.fails {
+        match std.meta.def_info(s, e).path {
+            "bridge_core.HostError" => op.host_error = true
+            "bridge_core.StreamStopped" => stopped = true
+            _ => op.failures.push(named_type(s, e, origin, mut values)?)
+        }
+    }
+    if kind is .Function && op.host_error {
+        fail refused(origin, "Reserve bridge_core.HostError for callbacks and their client operations.")
+    }
+    if kind is .Callback && !op.host_error {
+        fail refused(origin, "Add bridge_core.HostError to the callback failure row.")
+    }
+    operation_attrs(s, attrs, kind, stopped, values, mut op)?
+    op
+}
+
+priv fn keys(origin: str, args: Vec<std.meta.AttrArg>, allowed: Vec<str>) fails { std.meta.Refused } {
+    let seen: Vec<str> = []
+    for arg in args {
+        if !allowed.contains(arg.key) || seen.contains(arg.key) {
+            fail refused(origin, "Unknown or repeated ${arg.key}. Use each of ${std.text.join(allowed, ", ")} at most once.")
+        }
+        seen.push(arg.key.clone())
+    }
+}
+
+priv fn qualified(origin: str, name: str) fails { std.meta.Refused } {
+    if !name.contains(".") || name.split(".").contains("") || name.contains(" ") {
+        fail refused(origin, "Supply a qualified name such as jobs.Runner.")
+    }
+}
+
+priv fn services(origin: str, args: Vec<std.meta.AttrArg>) -> Vec<str> fails { std.meta.Refused } {
+    let names: Vec<str> = []
+    if std.meta.attr(args, "callbacks")?.is_none() { return names }
+    let listed = std.meta.attr_str(args, "callbacks", "")?
+    if listed.trim().is_empty() { fail refused(origin, "Name a callback service.") }
+    for raw in listed.split(",") {
+        let name = raw.trim()
+        qualified(origin, name)?
+        if names.contains(name) { fail refused(origin, "List $name only once.") }
+        names.push(move name)
+    }
+    names
+}
+
+priv fn service_binding(s: std.meta.Schema, origin: str, attrs: Vec<std.meta.Attr>) -> Option<Binding> fails { std.meta.Refused } {
+    let found = false
+    let binding: Option<Binding> = .None
+    for attr in attrs {
+        let path = std.meta.def_info(s, attr.by).path
+        if path == "bridge_core.Api" {
+            if found { fail refused(origin, "Keep one @bridge_core.Api annotation.") }
+            found = true
+            if std.meta.attr_bool(attr.args, "callback")? {
+                keys(origin, attr.args, ["callback"])?
+                continue
+            }
+            keys(origin, attr.args, ["open", "layer", "close", "callbacks"])?
+            let start = std.meta.attr_str(attr.args, "open", "")?
+            let layer_name = std.meta.attr_str(attr.args, "layer", "")?
+            let end = std.meta.attr_str(attr.args, "close", "")?
+            if start.is_empty() || layer_name.is_empty() {
+                fail refused(origin, "Supply qualified open and layer names on @bridge_core.Api.")
+            }
+            qualified(origin, start)?
+            qualified(origin, layer_name)?
+            if std.meta.attr(attr.args, "close")?.is_some() { qualified(origin, end)? }
+            binding = .Some(Binding {
+                open: start,
+                layer: layer_name,
+                close: end,
+                callbacks: services(origin, attr.args)?,
+            })
+        } else if path.starts_with("bridge_core.") {
+            fail refused(origin, "Move $path to the associated client operation.")
+        }
+    }
+    if !found { fail refused(origin, "Supply @bridge_core.Api with open and layer or callback: true.") }
+    binding
+}
+
+priv fn operation_attrs(s: std.meta.Schema, attrs: Vec<std.meta.Attr>, kind: Kind, stopped: bool,
+        values: Vec<Value>, mut op: Operation) fails { std.meta.Refused } {
+    for attr in attrs {
+        let path = std.meta.def_info(s, attr.by).path
+        if !path.starts_with("bridge_core.") { continue }
+        if !(kind is .Client) { fail refused(op.origin, "Use $path only on client operations.") }
+        apply_client_op_attr(path, attr.args, stopped, values, mut op)?
+    }
+    if stopped && !(op.delivery is .Stream { .. }) {
+        fail refused(op.origin, "Reserve bridge_core.StreamStopped for a live producer.")
+    }
+}
+
+priv fn apply_client_op_attr(path: str, args: Vec<std.meta.AttrArg>, stopped: bool,
+        values: Vec<Value>, mut op: Operation) fails { std.meta.Refused } {
+    if path == "bridge_core.Call" {
+        keys(op.origin, args, ["callbacks", "optional"])?
+        if !op.callbacks.is_empty() { fail refused(op.origin, "Keep one @bridge_core.Call annotation.") }
+        op.callbacks = services(op.origin, args)?
+        if op.callbacks.is_empty() { fail refused(op.origin, "Name a listener in callbacks.") }
+        op.optional = std.meta.attr_bool(args, "optional")?
+        return
+    }
+    if !(op.delivery is .Single) {
+        fail refused(op.origin, "Choose one @bridge_core.Stream or @bridge_core.Pages annotation.")
+    }
+    if path == "bridge_core.Stream" {
+        keys(op.origin, args, ["sink"])?
+        let sink = std.meta.attr_str(args, "sink", "")?
+        qualified(op.origin, sink)?
+        if op.result != "()" || !stopped {
+            fail refused(op.origin, "Return unit and declare bridge_core.StreamStopped on a live producer.")
+        }
+        op.delivery = .Stream { sink, item: "", stop: "bridge_core.StreamStopped", demand: 1 }
+    } else if path == "bridge_core.Pages" {
+        op.delivery = page_delivery(op, args, values)?
+    } else {
+        fail refused(op.origin, "Use @bridge_core.Call, @bridge_core.Stream or @bridge_core.Pages on a client operation.")
+    }
+}
+
+priv fn has_field(fields: Vec<Field>, name: str, ty: str) -> bool {
+    for f in fields {
+        if f.name == name && f.ty == ty { return true }
+    }
+    false
+}
+
+priv fn page_delivery(op: Operation, args: Vec<std.meta.AttrArg>, values: Vec<Value>) -> Delivery fails { std.meta.Refused } {
+    keys(op.origin, args, ["after", "limit", "size"])?
+    let after = std.meta.attr_str(args, "after", "")?
+    let limit = std.meta.attr_str(args, "limit", "")?
+    let n = std.meta.attr_int(args, "size", 500)?
+    if n < 1 || n > 4294967295 { fail refused(op.origin, "Use a positive u32 page size.") }
+    if !has_field(op.params, after, "std.Option<u64>") || !has_field(op.params, limit, "u32") {
+        fail refused(op.origin, "Name the Option<u64> after and u32 limit parameters.")
+    }
+    let item = page_item_type(op.result, values)
+    if item is .Some(it) {
+        return .Page { after, limit, size: n.to_u32(), item: it }
+    }
+    fail refused(op.origin, "Return a page with items: Vec<T> and next: Option<u64>.")
+}
+
+priv fn page_item_type(result: str, values: Vec<Value>) -> Option<str> {
+    for page in values {
+        if page.origin != result || page.fields.len() != 2 || !has_field(page.fields, "next", "std.Option<u64>") {
+            continue
+        }
+        for f in page.fields {
+            if f.name != "items" { continue }
+            for v in values {
+                if v.origin == f.ty && (v.kind is .List || v.kind is .Bytes) {
+                    return v.args.get_cloned(0)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn type_key(s: std.meta.Schema, ty: std.meta.Ty, origin: str, mut values: Vec<Value>) -> str fails { std.meta.Refused } {
+    match std.meta.ty_node(s, ty) {
+        .Unit => "()"
+        .Str => "str"
+        .Bool => "bool"
+        .Scalar { kind } => scalar_key(kind, origin)?
+        .Named { def, args } => {
+            let info = std.meta.def_info(s, def)
+            if !args.is_empty() || !info.type_args.is_empty() {
+                let base = if info.generic_path.is_empty() { info.path.clone() } else { info.generic_path.clone() }
+                let actual = if args.is_empty() { info.type_args.clone() } else { args.clone() }
+                return container(s, base, actual, origin, mut values)?
+            }
+            named_type(s, def, origin, mut values)?
+        }
+        _ => fail refused(origin, "Use a concrete owned public value.")
+    }
+}
+
+priv fn scalar_key(kind: std.meta.Scalar, origin: str) -> str fails { std.meta.Refused } {
+    match kind {
+        .U8 => "u8"
+        .U16 => "u16"
+        .U32 => "u32"
+        .U64 => "u64"
+        .I8 => "i8"
+        .I16 => "i16"
+        .I32 => "i32"
+        .I64 => "i64"
+        .F32 => "f32"
+        .F64 => "f64"
+        _ => fail refused(origin, "Use a public integer type, f32 or f64.")
+    }
+}
+
+priv fn named_type(s: std.meta.Schema, def: std.meta.Def, origin: str, mut values: Vec<Value>) -> str fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, def)
+    let name = info.path.clone()
+    if name == "bridge_core.HostError" || name == "bridge_core.StreamStopped" {
+        fail refused(origin, "Keep $name in the failure row of the corresponding operation.")
+    }
+    for v in values {
+        if v.origin == name { return name }
+    }
+    if builtin_named_kind(name) is .Some(kind) {
+        values.push(Value { origin: name.clone(), kind })
+        return name
+    }
+    if !info.generic_path.is_empty() || name.starts_with("std.ffi.") {
+        fail refused(origin, "Expose a supported concrete value instead of $name.")
+    }
+    // Register the key before descending into a recursive field.
+    let index = values.len()
+    values.push(Value { origin: name.clone(), kind: .Record, doc: info.doc.clone() })
+    populate_named_shape(s, def, info, origin, index, mut values)?
+    name
+}
+
+priv fn builtin_named_kind(name: str) -> Option<ValueKind> {
+    match name {
+        "std.time.Timestamp" => .Some(.Timestamp)
+        "std.time.Duration" => .Some(.Duration)
+        "bridge_core.ArrowBatch" => .Some(.ArrowBatch)
+        _ => .None
+    }
+}
+
+priv fn populate_named_shape(s: std.meta.Schema, def: std.meta.Def, info: std.meta.DefInfo,
+        origin: str, index: u64, mut values: Vec<Value>) fails { std.meta.Refused } {
+    let name = info.path
+    match info.shape {
+        .Struct { linear, fields } => {
+            if linear { fail refused(origin, "Keep linear $name in a client.") }
+            let attrs = std.meta.def_attrs(s, def)
+            if !attrs.is_empty() {
+                fail refused(name, "@bridge_core.Api attributes on data types are only supported on enums, not struct $name.")
+            }
+            let fs = fields_of(s, name, fields, mut values)?
+            values[index].fields = fs
+        }
+        .Enum { linear, variants } => {
+            if linear { fail refused(origin, "Keep linear $name in a client.") }
+            let attrs = std.meta.def_attrs(s, def)
+            let plain = false
+            if !attrs.is_empty() {
+                keys(name, attrs, ["plain"])?
+                plain = std.meta.attr_bool(attrs, "plain")?
+            }
+            let cases: Vec<Variant> = []
+            for v in variants {
+                if v.private { fail refused(origin, "Make $name.${v.name} public.") }
+                let fields = fields_of(s, "$name.${v.name}", v.fields, mut values)?
+                cases.push(Variant { name: v.name.clone(), fields, doc: v.doc.clone(), positional: v.positional })
+            }
+            if plain {
+                validate_plain_enum(name, cases, values)?
+            }
+            values[index].kind = .Enum
+            values[index].plain = plain
+            values[index].variants = cases
+        }
+        _ => fail refused(origin, "Expose a public record instead of $name.")
+    }
+}
+
+priv fn plain_host_kind(ty: str, values: Vec<Value>) -> Option<str> {
+    match ty {
+        "str" => .Some("text")
+        "bool" => .Some("bool")
+        "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" | "f32" | "f64" => .Some("number")
+        _ => {
+            for v in values {
+                if v.origin == ty && v.kind is .Bytes { return .Some("bytes") }
+            }
+            .None
+        }
+    }
+}
+
+priv fn validate_plain_enum(name: str, cases: Vec<Variant>, values: Vec<Value>) fails { std.meta.Refused } {
+    if cases.is_empty() {
+        fail refused(name, "@bridge_core.Api(plain: true) on $name requires at least one variant.")
+    }
+    let seen: Map<str, str> = Map.new()
+    for c in cases {
+        if c.fields.len() != 1 {
+            fail refused("$name.${c.name}", "@bridge_core.Api(plain: true) on $name requires every variant to have exactly one field, but ${c.name} has ${c.fields.len()}.")
+        }
+        let field_ty = c.fields[0].ty.clone()
+        let .Some(kind) = plain_host_kind(field_ty, values) else {
+            fail refused("$name.${c.name}", "@bridge_core.Api(plain: true) on $name does not support field type $field_ty on variant ${c.name}; use str, bool, a number, or Vec<u8>.")
+        }
+        if seen.lookup(kind) is .Some(prev) {
+            fail refused(name, "@bridge_core.Api(plain: true) on $name has clashing $kind variants $prev and ${c.name}; each variant must have a distinct host kind (text, bool, number, or bytes).")
+        }
+        seen.insert(kind, c.name.clone())
+    }
+}
+
+priv fn fields_of(s: std.meta.Schema, origin: str, fields: Vec<std.meta.Field>, mut values: Vec<Value>) -> Vec<Field> fails { std.meta.Refused } {
+    let out: Vec<Field> = []
+    for f in fields {
+        if f.private { fail refused(origin, "Make ${f.name} public or expose a public record.") }
+        let ty = type_key(s, f.ty, "$origin.${f.name}", mut values)?
+        let rule = if f.refined is .Some(r) { r.rule.clone() } else { "" }
+        out.push(Field {
+            name: f.name.clone(),
+            ty,
+            doc: f.doc.clone(),
+            fallback: field_default(f.default),
+            refinement: rule,
+        })
+    }
+    out
+}
+
+priv fn container(s: std.meta.Schema, base: str, actual: Vec<std.meta.Ty>, origin: str, mut values: Vec<Value>) -> str fails { std.meta.Refused } {
+    let args: Vec<str> = []
+    for arg in actual { args.push(type_key(s, arg, origin, mut values)?) }
+    let key = "$base<${std.text.join(args, ",")}>"
+    for v in values {
+        if v.origin == key { return key }
+    }
+    let kind = match base {
+        "std.Vec" => if args == ["u8"] { ValueKind.Bytes } else { ValueKind.List }
+        "std.Option" => ValueKind.Option
+        "std.FieldPatch" => ValueKind.Patch
+        "std.Result" => ValueKind.Result
+        "std.Map" => {
+            if args.get_cloned(0) != Option.Some("str") {
+                fail refused(origin, "Use Map<str, T> with text keys.")
+            }
+            ValueKind.Map
+        }
+        _ => fail refused(origin, "Replace $base with a concrete public record or a supported collection.")
+    }
+    values.push(Value { origin: key.clone(), kind, args })
+    key
+}
+
+// Keep wide integers and floating point bits lossless in the text transport.
+priv fn field_default(d: std.meta.Default) -> DefaultValue {
+    match d {
+        .Required => .Required
+        .Computed => .Computed
+        .Literal { value } => literal_default(value)
+    }
+}
+
+priv fn literal_default(value: std.meta.Literal) -> DefaultValue {
+    let pair = match value {
+        .Unit => ("unit", "")
+        .Bool { value: x } => ("bool", if x { "true" } else { "false" })
+        .U8 { value: x } => ("u8", "$x")
+        .U16 { value: x } => ("u16", "$x")
+        .U32 { value: x } => ("u32", "$x")
+        .U64 { value: x } => ("u64", "$x")
+        .I8 { value: x } => ("i8", "$x")
+        .I16 { value: x } => ("i16", "$x")
+        .I32 { value: x } => ("i32", "$x")
+        .I64 { value: x } => ("i64", "$x")
+        .F32 { bits } => ("f32", "$bits")
+        .F64 { bits } => ("f64", "$bits")
+        .Float { bits } => ("float", "$bits")
+        .Int { high, low } => ("int", "$high:$low")
+        .Char { code } => ("char", "$code")
+        .Str { value: x } => ("str", x.clone())
+    }
+    .Literal { kind: pair.0, value: pair.1 }
+}

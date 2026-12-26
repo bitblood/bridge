@@ -1,0 +1,657 @@
+namespace bridge_core
+
+/// Resolve all roots together. Metadata from generated helpers has the producer's
+/// version, which is checked before accepting anything from the project probe.
+pub fn resolve(parts: Vec<Fragment>, info: PackageInfo) -> Description fails { Problem } {
+    let d = Description {
+        versions: versions(),
+        package: info.name.clone(),
+        version: if info.version.is_empty() { "0.0.0" } else { info.version.clone() },
+        entries: [],
+        sources: info.sources.clone(),
+        providers: info.providers.clone(),
+        capabilities: info.capabilities.clone(),
+    }
+    collect_fragments(parts, info, mut d)?
+    merge_values(mut d.values, info.values)?
+    sort_description(mut d)
+    resolve_entries(info, mut d)?
+    let result = filter_description(move d, Selection {})?
+    for v in result.values {
+        if v.kind is .Record || v.kind is .Enum {
+            require_public(v.origin, info.public_origins)?
+        }
+    }
+    result
+}
+
+priv fn collect_fragments(parts: Vec<Fragment>, info: PackageInfo, mut d: Description) fails { Problem } {
+    let origins: Vec<str> = []
+    for part in parts {
+        compatible(part.versions, d.versions, part.entry.origin)?
+        check_companion(part.entry.origin, part.entry.kind is .Quick, info.sources)?
+        require_public(part.entry.origin, info.public_origins)?
+        if origins.contains(part.entry.origin) {
+            fail Problem.one(Diagnostic {
+                code: "duplicate_entry",
+                location: part.entry.origin.clone(),
+                message: "The entry is marked more than once.",
+                fix: "Keep one derive per entry.",
+            })
+        }
+        origins.push(part.entry.origin.clone())
+        if part.entry.kind is .Callback {
+            d.callbacks.push(part.entry.clone())
+        } else {
+            d.entries.push(part.entry.clone())
+        }
+        merge_values(mut d.values, part.values)?
+    }
+}
+
+priv fn sort_description(mut d: Description) {
+    d.entries.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
+    d.callbacks.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
+    d.values.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
+    d.sources.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
+    d.providers.sort_by { a, b => std.text.cmp(a.service, b.service) }
+    d.capabilities.sort()
+}
+
+priv fn resolve_entries(info: PackageInfo, mut d: Description) fails { Problem } {
+    for entry in mut d.entries {
+        if entry.kind is .Client {
+            d.clients.push(resolve_client(mut entry, d.callbacks, info)?)
+            continue
+        }
+        for op in mut entry.operations {
+            if entry.kind is .Quick && !op.services.is_empty() {
+                fail Problem.one(Diagnostic {
+                    code: "quick_service",
+                    location: op.origin.clone(),
+                    message: "A quick call cannot require services.",
+                    fix: "Use @derive(bridge_core.Api).",
+                })
+            }
+            op.uses_tasks = uses_tasks(op.services, info.providers, [], op.origin)?
+        }
+    }
+}
+
+priv fn require_public(origin: str, verified: Vec<str>) fails { Problem } {
+    if !verified.contains(origin) {
+        fail Problem.one(Diagnostic {
+            code: "unverified_public",
+            location: origin.clone(),
+            message: "No public declaration was verified for $origin.",
+            fix: "Expose a public declaration and include its qualified name from the compiler's public symbol map.",
+        })
+    }
+}
+
+priv fn merge_values(mut all: Vec<Value>, incoming: Vec<Value>) fails { Problem } {
+    for v in incoming {
+        let found = for prev in all {
+            if prev.origin == v.origin {
+                if prev != v {
+                    fail Problem.one(Diagnostic {
+                        code: "conflicting_type",
+                        location: v.origin.clone(),
+                        message: "Two definitions disagree.",
+                        fix: "Rebuild all references with one definition.",
+                    })
+                }
+                break true
+            }
+        } else { false }
+        if !found { all.push(v.clone()) }
+    }
+}
+
+priv fn resolve_client(mut entry: Declaration, callbacks: Vec<Declaration>, info: PackageInfo) -> ClientFacts fails { Problem } {
+    let .Some(binding) = entry.client.clone() else {
+        fail Problem.one(Diagnostic {
+            code: "missing_binding",
+            location: entry.origin.clone(),
+            message: "The service has no binding.",
+            fix: "Add @bridge_core.Api with open and layer.",
+        })
+    }
+    let facts = find_unique_client_facts(entry.origin, binding, info.clients)?
+    validate_client_state(entry.origin, binding, facts)?
+    validate_client_close(entry.origin, binding, facts)?
+    let supplied: Vec<str> = []
+    bind_callbacks(binding.callbacks, false, callbacks, entry.origin, mut supplied)?
+    resolve_client_ops(mut entry.operations, binding, callbacks, info.sinks, mut supplied)?
+    let tasks = uses_tasks(facts.services, info.providers, supplied, entry.origin)?
+    for op in mut entry.operations { op.uses_tasks = tasks }
+    facts.open.uses_tasks = uses_tasks(facts.open.services, info.providers, [], facts.open.origin)?
+    if facts.close is .Some(close) {
+        let cooperative = uses_tasks(close.services, info.providers, [], close.origin)?
+        facts.close = .Some(Operation { uses_tasks: cooperative, ..close.clone() })
+    }
+    facts
+}
+
+priv fn find_unique_client_facts(origin: str, binding: Binding, clients: Vec<ClientFacts>) -> ClientFacts fails { Problem } {
+    let matches = [c.clone() for c in clients if c.origin == origin]
+    if matches.len() != 1 {
+        fail Problem.one(Diagnostic {
+            code: "client_provider",
+            location: origin.clone(),
+            message: "Expected one client provider.",
+            fix: "Resolve ${binding.layer} for this service.",
+        })
+    }
+    matches[0].clone()
+}
+
+priv fn validate_client_state(origin: str, binding: Binding, facts: ClientFacts) fails { Problem } {
+    if facts.layer != binding.layer || facts.open.origin != binding.open || facts.state.is_empty()
+        || facts.open.result != facts.state || !facts.by_view || !facts.shareable {
+        fail Problem.one(Diagnostic {
+            code: "client_state",
+            location: origin.clone(),
+            message: "Open and layer require a shareable state. ${facts.unshareable_path}",
+            fix: "Return one owned state from ${binding.open} and bind ${binding.layer}(state: view State).",
+        })
+    }
+}
+
+priv fn validate_client_close(origin: str, binding: Binding, facts: ClientFacts) fails { Problem } {
+    if facts.close is .Some(close) {
+        if close.origin != binding.close || close.result != "()" || close.params.len() != 1
+            || close.params[0].ty != facts.state || !(close.params[0].mode is .Move) {
+            fail Problem.one(Diagnostic {
+                code: "client_close",
+                location: origin.clone(),
+                message: "Close must consume the state exactly once.",
+                fix: "Use fn close(move state: ${facts.state}) -> ().",
+            })
+        }
+    } else if facts.needs_cleanup || !binding.close.is_empty() {
+        fail Problem.one(Diagnostic {
+            code: "client_close",
+            location: origin.clone(),
+            message: "Missing state cleanup.",
+            fix: "Bind a close function consuming ${facts.state}.",
+        })
+    }
+}
+
+priv fn resolve_client_ops(mut operations: Vec<Operation>, binding: Binding, callbacks: Vec<Declaration>,
+        sinks: Vec<Sink>, mut supplied: Vec<str>) fails { Problem } {
+    for op in mut operations {
+        let local = op.callbacks.clone()
+        if op.host_error && binding.callbacks.is_empty() && op.callbacks.is_empty() {
+            fail Problem.one(Diagnostic {
+                code: "host_error",
+                location: op.origin.clone(),
+                message: "HostError requires a callback.",
+                fix: "Remove bridge_core.HostError from the failure row.",
+            })
+        }
+        for name in local {
+            if binding.callbacks.contains(name) {
+                fail Problem.one(Diagnostic {
+                    code: "callback_scope",
+                    location: op.origin.clone(),
+                    message: "Callback provided twice.",
+                    fix: "Choose one scope for $name.",
+                })
+            }
+        }
+        bind_callbacks(op.callbacks, op.optional, callbacks, op.origin, mut supplied)?
+        if op.delivery.clone() is .Stream { sink, stop, demand, .. } {
+            let item = sink_item(sink, sinks, op.origin)?
+            if !supplied.contains(sink) { supplied.push(sink.clone()) }
+            op.delivery = .Stream { sink: sink.clone(), item, stop: stop.clone(), demand }
+        }
+    }
+}
+
+priv fn bind_callbacks(names: Vec<str>, optional: bool, callbacks: Vec<Declaration>,
+        origin: str, mut supplied: Vec<str>) fails { Problem } {
+    for name in names {
+        let found = false
+        for c in callbacks {
+            if c.origin != name { continue }
+            found = true
+            for op in c.operations {
+                if !op.host_error || (optional && op.result != "()") {
+                    fail Problem.one(Diagnostic {
+                        code: "callback_signature",
+                        location: op.origin.clone(),
+                        message: "Invalid callback signature.",
+                        fix: "Declare bridge_core.HostError and return unit for optional callbacks.",
+                    })
+                }
+            }
+        }
+        if !found {
+            fail Problem.one(Diagnostic {
+                code: "missing_callback",
+                location: origin.clone(),
+                message: "No callback service $name.",
+                fix: "Mark $name with @derive(bridge_core.Api) and @bridge_core.Api(callback: true).",
+            })
+        }
+        if !supplied.contains(name) { supplied.push(name.clone()) }
+    }
+}
+
+priv fn sink_item(sink: str, sinks: Vec<Sink>, origin: str) -> str fails { Problem } {
+    let found = [s.clone() for s in sinks if s.origin == sink]
+    if found.len() == 1 && found[0].operations.len() == 1 {
+        let op = found[0].operations[0]
+        if op.origin == "$sink.emit" && op.params.len() == 1 && op.params[0].mode is .Read
+            && op.result == "()" && op.failures == ["bridge_core.StreamStopped"] && !op.host_error {
+            return op.params[0].ty.clone()
+        }
+    }
+    fail Problem.one(Diagnostic {
+        code: "stream_sink",
+        location: origin.clone(),
+        message: "Missing or incompatible sink $sink.",
+        fix: "Provide only fn emit(item: T) -> () fails { bridge_core.StreamStopped }.",
+    })
+}
+
+priv fn uses_tasks(roots: Vec<str>, providers: Vec<Provider>, supplied: Vec<str>, origin: str) -> bool fails { Problem } {
+    let done: Vec<str> = []
+    let path: Vec<str> = []
+    for name in roots { visit_service(name, providers, supplied, origin, mut path, mut done)? }
+    for name in supplied {
+        if !done.contains(name) {
+            fail Problem.one(Diagnostic {
+                code: "unused_provider",
+                location: origin.clone(),
+                message: "Neither the layer nor its providers require $name.",
+                fix: "Add $name to the layer's needs row or correct the annotation.",
+            })
+        }
+    }
+    done.contains("std.tasks.Tasks")
+}
+
+priv fn visit_service(name: str, providers: Vec<Provider>, supplied: Vec<str>, origin: str,
+        mut path: Vec<str>, mut done: Vec<str>) fails { Problem } {
+    if done.contains(name) { return }
+    if path.contains(name) {
+        fail Problem.one(Diagnostic {
+            code: "provider_cycle",
+            location: origin.clone(),
+            message: "Provider cycle: ${std.text.join(path, " -> ")} -> $name.",
+            fix: "Remove the cyclic dependency.",
+        })
+    }
+    let found = [p.clone() for p in providers if p.service == name]
+    let bound = supplied.contains(name)
+    if found.len() > 1 || (bound && !found.is_empty()) {
+        fail Problem.one(Diagnostic {
+            code: "duplicate_provider",
+            location: origin.clone(),
+            message: "Multiple providers for $name.",
+            fix: "Bind exactly one provider.",
+        })
+    }
+    if !bound {
+        if found.is_empty() {
+            fail Problem.one(Diagnostic {
+                code: "missing_provider",
+                location: origin.clone(),
+                message: "No provider for $name.",
+                fix: "Provide a matching layer for $name.",
+            })
+        }
+        path.push(name.clone())
+        for child in found[0].services { visit_service(child, providers, supplied, origin, mut path, mut done)? }
+        let _ = path.pop() ?? ""
+    }
+    done.push(name.clone())
+}
+
+/// Remove selected roots or methods, then rebuild the closure from the remaining
+/// public operations. A callback service is a dependency, never a public root.
+pub fn select(d: Description, selection: Selection) -> Description fails { Problem } {
+    filter_description(d.clone(), selection)?
+}
+
+priv struct Reachable {
+    values: Vec<str> = []
+    clients: Vec<str> = []
+    callbacks: Vec<str> = []
+    services: Vec<str> = []
+    origins: Vec<str> = []
+    features: Vec<str> = []
+    next_id: u32 = 1
+}
+
+priv fn include(mut names: Vec<str>, name: str) {
+    if !names.contains(name) { names.push(name.clone()) }
+}
+
+priv fn add_type(mut r: Reachable, key: str) {
+    match key {
+        "()" | "bool" | "str" | "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64" => ()
+        _ => include(mut r.values, key)
+    }
+}
+
+priv fn dispatch(mut r: Reachable, mut op: Operation) {
+    op.dispatch = r.next_id
+    r.next_id += 1
+    include(mut r.origins, op.origin)
+    for field in op.params { include(mut r.origins, "${op.origin}.${field.name}") }
+    for service in op.services { include(mut r.services, service) }
+    for error in op.failures { add_type(mut r, error) }
+    if !op.failures.is_empty() { include(mut r.features, "failures") }
+}
+
+priv fn visit_op(mut r: Reachable, mut op: Operation) {
+    dispatch(mut r, mut op)
+    for field in op.params { add_type(mut r, field.ty) }
+    add_type(mut r, op.result)
+    for name in op.callbacks { include(mut r.callbacks, name) }
+    match op.delivery {
+        .Single => ()
+        .Page { item, .. } => {
+            include(mut r.features, "pages")
+            add_type(mut r, item)
+        }
+        .Stream { item, sink, .. } => {
+            include(mut r.features, "streams")
+            include(mut r.origins, sink)
+            include(mut r.origins, "$sink.emit")
+            include(mut r.origins, "$sink.emit.item")
+            add_type(mut r, item)
+        }
+    }
+}
+
+priv fn visit_values(mut r: Reachable, values: Vec<Value>) fails { Problem } {
+    let at: u64 = 0
+    while at < r.values.len() {
+        let key = r.values[at].clone()
+        let found = false
+        for v in values {
+            if v.origin != key { continue }
+            found = true
+            record_value_edges(v, mut r)
+            break
+        }
+        if !found {
+            fail Problem.one(Diagnostic {
+                code: "missing_type",
+                location: key.clone(),
+                message: "No definition for $key.",
+                fix: "Include the public type and its dependencies.",
+            })
+        }
+        at += 1
+    }
+}
+
+priv fn record_value_edges(v: Value, mut r: Reachable) {
+    if v.kind is .Enum && v.plain { include(mut r.features, "plain_enums") }
+    if v.kind is .ArrowBatch { include(mut r.features, "arrow") }
+    for arg in v.args { add_type(mut r, arg) }
+    for field in v.fields { add_type(mut r, field.ty) }
+    for variant in v.variants {
+        for field in variant.fields { add_type(mut r, field.ty) }
+    }
+}
+
+priv fn relevant(origin: str, r: Reachable) -> bool {
+    if r.origins.contains(origin) { return true }
+    for key in r.values {
+        if key == origin || origin.starts_with("$key.") { return true }
+    }
+    false
+}
+
+priv fn validate_exclusions(d: Description, selection: Selection) fails { Problem } {
+    let seen: Vec<str> = []
+    for name in selection.exclude {
+        let known = exclusion_exists(d, name)
+        if !known || seen.contains(name) {
+            fail Problem.one(Diagnostic {
+                code: "invalid_exclusion",
+                location: name.clone(),
+                message: "Unknown or repeated exclusion.",
+                fix: "Use a public qualified entry point once.",
+            })
+        }
+        seen.push(name.clone())
+    }
+}
+
+priv fn exclusion_exists(d: Description, name: str) -> bool {
+    for entry in d.entries {
+        if name == entry.origin { return true }
+        for op in entry.operations {
+            if name == op.origin { return true }
+        }
+    }
+    false
+}
+
+priv fn visit_entry(mut entry: Declaration, selection: Selection, mut r: Reachable) fails { Problem } {
+    entry.operations.retain { op => !selection.exclude.contains(op.origin) }
+    if entry.operations.is_empty() {
+        fail Problem.one(Diagnostic {
+            code: "empty_service",
+            location: entry.origin.clone(),
+            message: "No operations remain.",
+            fix: "Exclude the service or retain an operation.",
+        })
+    }
+    include(mut r.origins, entry.origin)
+    if entry.kind is .Quick { include(mut r.features, "quick") }
+    if entry.client is .Some(binding) {
+        include(mut r.clients, entry.origin)
+        include(mut r.features, "clients")
+        for name in binding.callbacks { include(mut r.callbacks, name) }
+    }
+    for op in mut entry.operations { visit_op(mut r, mut op) }
+}
+
+priv fn visit_client(mut client: ClientFacts, mut r: Reachable) {
+    include(mut r.origins, client.layer)
+    for name in client.services { include(mut r.services, name) }
+    dispatch(mut r, mut client.open)
+    for field in client.open.params { add_type(mut r, field.ty) }
+    if client.close is .Some(close) {
+        let cleanup = close.clone()
+        dispatch(mut r, mut cleanup)
+        client.close = .Some(cleanup)
+    }
+}
+
+priv fn visit_callback(mut cb: Declaration, mut r: Reachable) {
+    include(mut r.features, "callbacks")
+    include(mut r.origins, cb.origin)
+    for op in mut cb.operations { visit_op(mut r, mut op) }
+}
+
+priv fn filter_description(move d: Description, selection: Selection) -> Description fails { Problem } {
+    validate_exclusions(d, selection)?
+    let r = Reachable {}
+    d.entries.retain { entry => !selection.exclude.contains(entry.origin) }
+    for entry in mut d.entries { visit_entry(mut entry, selection, mut r)? }
+    if d.entries.is_empty() {
+        fail Problem.one(Diagnostic {
+            code: "no_entries",
+            location: d.package.clone(),
+            message: "No API remains.",
+            fix: "Mark a public function or service with @derive(bridge_core.Api).",
+        })
+    }
+    d.clients.retain { c => r.clients.contains(c.origin) }
+    for client in mut d.clients { visit_client(mut client, mut r) }
+    d.callbacks.retain { c => r.callbacks.contains(c.origin) }
+    for cb in mut d.callbacks { visit_callback(mut cb, mut r) }
+    visit_values(mut r, d.values)?
+    d.values.retain { v => r.values.contains(v.origin) }
+    expand_providers(d.providers, mut r)
+    d.providers.retain { p => r.services.contains(p.service) }
+    d.sources.retain { s => relevant(s.origin, r) }
+    for source in d.sources {
+        if source.shape || !source.validation.is_empty() { include(mut r.features, "shape") }
+    }
+    r.features.sort()
+    d.versions.features = r.features
+    d
+}
+
+priv fn expand_providers(providers: Vec<Provider>, mut r: Reachable) {
+    let at: u64 = 0
+    while at < r.services.len() {
+        for p in providers {
+            if p.service == r.services[at] {
+                include(mut r.origins, p.service)
+                include(mut r.origins, p.layer)
+                for child in p.services { include(mut r.services, child) }
+            }
+        }
+        at += 1
+    }
+}
+
+/// A final spelling after renames. Use reserved names for implicit members,
+/// keywords and imports, and mark output file names as paths.
+@derive(std.Json, std.Eq)
+pub struct Name {
+    pub origin: str
+    pub scope: str
+    pub spelling: str
+    pub reserved: bool = false
+    pub path: bool = false
+}
+
+priv fn invalid_path(path: str) -> bool {
+    if path.contains("\\") || path.contains(":") { return true }
+    for ch in path.chars() {
+        if ch < 32 || ch == 127 { return true }
+    }
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return true }
+    }
+    false
+}
+
+priv fn collision(a: Name, b: Name, names: Vec<Name>) -> Problem {
+    let candidate = if a.reserved { b.origin.clone() } else { a.origin.clone() }
+    let parts = candidate.split(".")
+    let base = parts.get_cloned(parts.len() - 1) ?? "entry"
+    let suffix: u64 = 1
+    let choice = "${base}Value"
+    loop {
+        let used = for other in names {
+            if std.text.eq_fold(other.spelling, choice) { break true }
+        } else { false }
+        if !used { break }
+        suffix += 1
+        choice = "${base}Value$suffix"
+    }
+    Problem.one(Diagnostic {
+        code: "name_collision",
+        location: candidate.clone(),
+        message: "${a.origin} (${a.spelling}) conflicts with ${b.origin} (${b.spelling}).",
+        fix: "Choose a unique spelling in renames, for example renames = { \"$candidate\" = \"$choice\" }.",
+    })
+}
+
+priv struct OutputPath {
+    key: str
+    index: u64
+}
+
+// Terminate every component, including the last. A file then sorts immediately
+// before its first descendant, even when there are similar neighboring names.
+priv fn path_key(path: str) -> str {
+    let key = ""
+    for ch in path.chars() { std.text.push_char(mut key, std.text.fold_char(ch)) }
+    key.push("/")
+    key
+}
+
+/// Scope names by final host namespace. File collisions are global across modules.
+pub fn validate_names(names: Vec<Name>) fails { Problem } {
+    let paths: Vec<OutputPath> = []
+    let symbols: Vec<u64> = []
+    for i in 0..names.len() {
+        let n = names[i]
+        if n.spelling.is_empty() {
+            fail Problem.one(Diagnostic {
+                code: "empty_name",
+                location: n.origin.clone(),
+                message: "The generated name is empty.",
+                fix: "Supply a nonempty rename.",
+            })
+        }
+        if n.path {
+            if invalid_path(n.spelling) {
+                fail Problem.one(Diagnostic {
+                    code: "invalid_path",
+                    location: n.origin.clone(),
+                    message: "Invalid generated path.",
+                    fix: "Use a relative path inside the SDK.",
+                })
+            }
+            paths.push(OutputPath { key: path_key(n.spelling), index: i })
+        } else {
+            symbols.push(i)
+        }
+    }
+    check_symbol_collisions(names, mut symbols)?
+    check_path_collisions(names, mut paths)?
+}
+
+priv fn check_symbol_collisions(names: Vec<Name>, mut symbols: Vec<u64>) fails { Problem } {
+    symbols.sort_by { i, j =>
+        let order = std.text.cmp(names[i].scope, names[j].scope)
+        if names[i].scope == names[j].scope { std.text.cmp(names[i].spelling, names[j].spelling) } else { order }
+    }
+    for i in 1..symbols.len() {
+        let a = names[symbols[i]]
+        let b = names[symbols[i - 1]]
+        if a.scope == b.scope && a.spelling == b.spelling {
+            fail collision(a, b, names)
+        }
+    }
+}
+
+priv fn check_path_collisions(names: Vec<Name>, mut paths: Vec<OutputPath>) fails { Problem } {
+    paths.sort_by { a, b => std.text.cmp(a.key, b.key) }
+    for i in 1..paths.len() {
+        let a = paths[i]
+        let b = paths[i - 1]
+        if a.key.starts_with(b.key) {
+            fail collision(names[a.index], names[b.index], names)
+        }
+    }
+}
+
+/// Compare a proposed compiler companion with *written* names before running a
+/// metadata probe. Blood's expanded symbol map can hide a same-named function.
+pub fn check_companion(origin: str, quick: bool, sources: Vec<Source>) fails { Problem } {
+    let parts = origin.split(".")
+    let helper = if quick {
+        let name = parts.pop() ?? ""
+        parts.push("QuickApi_for_$name")
+        std.text.join(parts, ".")
+    } else {
+        "$origin.bridge_metadata"
+    }
+    for source in sources {
+        if source.origin == helper {
+            fail Problem.one(Diagnostic {
+                code: "companion_collision",
+                location: source.origin.clone(),
+                message: "$origin generates $helper, which is already declared in the author package.",
+                fix: "Rename the written declaration $helper or the marked entry $origin.",
+            })
+        }
+    }
+}

@@ -1,0 +1,293 @@
+namespace bridge_core
+
+pub const BLOOD_VERSION: str = "0.0.23"
+pub const VERSION: str = "0.2.0"
+
+/// Versions travel with every fragment, including those from an external package.
+@derive(std.Json, std.Eq)
+pub struct Versions {
+    pub blood: str
+    pub producer: str
+    pub schema: u32
+    pub abi: u32
+    pub features: Vec<str>
+}
+
+pub fn versions() -> Versions {
+    Versions {
+        blood: BLOOD_VERSION,
+        producer: VERSION,
+        schema: 1,
+        abi: 1,
+        features: [
+            "arrow",
+            "callbacks",
+            "clients",
+            "failures",
+            "pages",
+            "plain_enums",
+            "quick",
+            "shape",
+            "streams",
+        ],
+    }
+}
+
+/// Source path relative to the owning package. The builder supplies physical spans.
+@derive(std.Json, std.Eq)
+pub struct Span {
+    pub path: str
+    pub line: u64
+    pub column: u64
+    pub end_line: u64
+    pub end_column: u64
+}
+
+@derive(Copy, std.Json, std.Eq)
+pub enum Mode {
+    Read
+    Move
+}
+
+@derive(std.Json, std.Eq)
+pub enum DefaultValue {
+    Required
+    Computed
+    Literal { kind: str, value: str }
+}
+
+/// A parameter or field. Type keys refer to builtins or qualified value definitions.
+@derive(std.Json, std.Eq)
+pub struct Field {
+    pub name: str
+    pub ty: str
+    pub mode: Mode = .Read
+    pub fallback: DefaultValue = .Required
+    pub doc: str = ""
+    pub refinement: str = ""
+}
+
+@derive(std.Json, std.Eq)
+pub struct Variant {
+    pub name: str
+    pub fields: Vec<Field>
+    pub positional: bool
+    pub doc: str
+}
+
+@derive(Copy, std.Json, std.Eq)
+pub enum ValueKind {
+    Record
+    Enum
+    List
+    Bytes
+    Map
+    Option
+    Result
+    Patch
+    Timestamp
+    Duration
+    ArrowBatch
+}
+
+/// One named value per definition or concrete container. Recursive edges are keys.
+@derive(std.Json, std.Eq)
+pub struct Value {
+    pub origin: str
+    pub kind: ValueKind
+    pub args: Vec<str> = []
+    pub fields: Vec<Field> = []
+    pub variants: Vec<Variant> = []
+    pub plain: bool = false
+    pub doc: str = ""
+}
+
+/// A live sink's item is resolved once its unmarked service is available.
+@derive(std.Json, std.Eq)
+pub enum Delivery {
+    Single
+    Page { after: str, limit: str, size: u32, item: str }
+    Stream { sink: str, item: str, stop: str, demand: u32 }
+}
+
+@derive(std.Json, std.Eq)
+pub struct Operation {
+    pub origin: str
+    pub params: Vec<Field>
+    pub result: str
+    pub failures: Vec<str> = []
+    pub services: Vec<str> = []
+    pub doc: str = ""
+    pub callbacks: Vec<str> = []
+    pub optional: bool = false
+    pub host_error: bool = false
+    pub delivery: Delivery = .Single
+    pub uses_tasks: bool = false
+    pub dispatch: u32 = 0
+}
+
+@derive(std.Json, std.Eq)
+pub struct Binding {
+    pub open: str
+    pub layer: str
+    pub close: str
+    pub callbacks: Vec<str> = []
+}
+
+@derive(Copy, std.Json, std.Eq)
+pub enum Kind {
+    Function
+    Quick
+    Client
+    Callback
+}
+
+@derive(std.Json, std.Eq)
+pub struct Declaration {
+    pub origin: str
+    pub kind: Kind
+    pub operations: Vec<Operation>
+    pub doc: str = ""
+    pub client: Option<Binding> = .None
+}
+
+/// What one invocation of a generated metadata function describes.
+@derive(std.Json, std.Eq)
+pub struct Fragment {
+    pub versions: Versions
+    pub entry: Declaration
+    pub values: Vec<Value>
+}
+
+/// One checked adapter from a required service to its provider.
+@derive(std.Json, std.Eq)
+pub struct Provider {
+    pub service: str
+    pub layer: str
+    pub services: Vec<str> = []
+}
+
+/// The project probe reads the unmarked sink service. Its stop failure is still
+/// present here. The resolved stream exposes that failure only as control data.
+@derive(std.Json, std.Eq)
+pub struct Sink {
+    pub origin: str
+    pub operations: Vec<Operation>
+}
+
+/// State remains opaque. The project probe verifies its shareability and reports
+/// only the first offending path on failure.
+@derive(std.Json, std.Eq)
+pub struct ClientFacts {
+    pub origin: str
+    pub layer: str
+    pub state: str
+    pub by_view: bool
+    pub shareable: bool
+    pub unshareable_path: str = ""
+    pub needs_cleanup: bool
+    pub open: Operation
+    pub close: Option<Operation> = .None
+    pub services: Vec<str> = []
+}
+
+@derive(std.Json, std.Eq)
+pub struct Validation {
+    pub field: str
+    pub rule: str
+    pub arguments: Vec<str> = []
+    pub aliases: Vec<str> = []
+    pub deferred: bool = false
+}
+
+/// Additional source and Shape facts, keyed by fully qualified origin.
+@derive(std.Json, std.Eq)
+pub struct Source {
+    pub origin: str
+    pub span: Option<Span> = .None
+    pub doc: str = ""
+    pub validation: Vec<Validation> = []
+    pub shape: bool = false
+    pub computed_default: Option<str> = .None
+}
+
+/// Information beyond the schema visible to an individual derive.
+@derive(std.Json, std.Eq)
+pub struct PackageInfo {
+    pub name: str
+    pub version: str
+    /// Roots and named data verified as public in the compiler's symbol map.
+    pub public_origins: Vec<str> = []
+    pub clients: Vec<ClientFacts> = []
+    pub sinks: Vec<Sink> = []
+    pub providers: Vec<Provider> = []
+    pub values: Vec<Value> = []
+    pub sources: Vec<Source> = []
+    pub capabilities: Vec<str> = []
+}
+
+/// A closed, serializable description. Entries contain only marked public roots.
+/// Callback services and lifecycle helpers are separate from that surface.
+@derive(std.Json, std.Eq)
+pub struct Description {
+    pub versions: Versions
+    pub package: str
+    pub version: str
+    pub entries: Vec<Declaration>
+    pub callbacks: Vec<Declaration> = []
+    pub clients: Vec<ClientFacts> = []
+    pub values: Vec<Value> = []
+    pub sources: Vec<Source> = []
+    pub providers: Vec<Provider> = []
+    pub capabilities: Vec<str> = []
+}
+
+@derive(std.Json, std.Eq)
+pub struct Selection {
+    pub exclude: Vec<str> = []
+}
+
+@derive(std.Json, std.Eq)
+pub struct Diagnostic {
+    pub code: str
+    pub location: str
+    pub message: str
+    pub fix: str
+}
+
+@derive(std.Json, std.Eq)
+pub struct Problem {
+    pub diagnostics: Vec<Diagnostic>
+}
+
+pub fn Problem.one(move diagnostic: Diagnostic) -> Problem {
+    Problem { diagnostics: [diagnostic] }
+}
+
+priv fn compatible(actual: Versions, supported: Versions, origin: str) fails { Problem } {
+    if actual.blood != supported.blood || actual.producer != supported.producer
+        || actual.schema != supported.schema || actual.abi != supported.abi {
+        let expected = "Blood ${supported.blood}, Bridge ${supported.producer}, schema ${supported.schema}, ABI ${supported.abi}"
+        let got = "Blood ${actual.blood}, Bridge ${actual.producer}, schema ${actual.schema}, ABI ${actual.abi}"
+        fail Problem.one(Diagnostic {
+            code: "version_mismatch",
+            location: origin.clone(),
+            message: "Expected $expected. Found $got.",
+            fix: "Install the matching compiler, package and generator, then regenerate the SDK.",
+        })
+    }
+    for feature in actual.features {
+        if !supported.features.contains(feature) {
+            fail Problem.one(Diagnostic {
+                code: "unsupported_feature",
+                location: origin.clone(),
+                message: "The generator does not support $feature.",
+                fix: "Use a generator that implements $feature or exclude the affected entry.",
+            })
+        }
+    }
+}
+
+pub fn check(d: Description, supported: Versions) fails { Problem } {
+    compatible(d.versions, supported, d.package)?
+}

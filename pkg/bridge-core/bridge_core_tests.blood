@@ -1,0 +1,644 @@
+namespace bridge_core
+
+// ---------------------------------------------------------------------------
+// Test fixtures for live @derive(bridge_core.Api) and @derive(bridge_core.QuickApi)
+// ---------------------------------------------------------------------------
+
+pub struct SampleOptions {
+    pub limit: u32 = 25
+    pub label: str = "default"
+}
+
+@bridge_core.Api(plain: true)
+pub enum SamplePlainValue {
+    Text { value: str }
+    Count { value: i64 }
+    Flag { value: bool }
+    Raw { value: Vec<u8> }
+}
+
+pub enum SampleError {
+    NotFound { id: u64 }
+    Invalid { reason: str }
+}
+
+pub struct SamplePage {
+    pub items: Vec<str>
+    pub next: Option<u64>
+}
+
+@derive(bridge_core.Api)
+pub fn sample_transform(batch: ArrowBatch, opt: SampleOptions, val: SamplePlainValue) -> ArrowBatch fails { SampleError } {
+    if opt.limit == 0 {
+        fail SampleError.Invalid { reason: "limit must be positive" }
+    }
+    let _ = val
+    batch
+}
+
+@derive(bridge_core.QuickApi)
+pub fn sample_quick_add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+@derive(bridge_core.Api)
+@bridge_core.Api(callback: true)
+pub service SampleProgress {
+    fn tick(step: u32) -> () fails { HostError }
+}
+
+@derive(bridge_core.Api)
+@bridge_core.Api(open: "bridge_core.sample_open", layer: "bridge_core.SampleLayer", close: "bridge_core.sample_close")
+pub service SampleClient {
+    @bridge_core.Pages(after: "cursor", limit: "limit", size: 100)
+    fn list_items(cursor: Option<u64>, limit: u32) -> SamplePage
+
+    @bridge_core.Call(callbacks: "bridge_core.SampleProgress", optional: true)
+    fn run_job(name: str) -> bool fails { HostError }
+
+    @bridge_core.Stream(sink: "bridge_core.SampleSink")
+    fn watch() -> () fails { StreamStopped }
+}
+
+// ---------------------------------------------------------------------------
+// 1. IR & Versions tests
+// ---------------------------------------------------------------------------
+
+test "versions advertises Blood 0.0.23, producer 0.2.0, schema 1, abi 1, and arrow" {
+    let v = versions()
+    assert v.blood == "0.0.23"
+    assert v.producer == "0.2.0"
+    assert v.schema == 1
+    assert v.abi == 1
+    assert v.features == [
+        "arrow",
+        "callbacks",
+        "clients",
+        "failures",
+        "pages",
+        "plain_enums",
+        "quick",
+        "shape",
+        "streams",
+    ]
+    let encoded = std.json.encode(v)
+    let decoded = std.json.decode<Versions>(encoded)?
+    assert decoded == v
+}
+
+test "check rejects version mismatch and unsupported feature" {
+    let base = Description {
+        versions: versions(),
+        package: "demo",
+        version: "1.0.0",
+        entries: [],
+    }
+    check(base, versions())?
+
+    let wrong_blood = base.clone()
+    wrong_blood.versions.blood = "0.0.19"
+    let .Err(p1) = try check(wrong_blood, versions()) else { assert false; return }
+    assert p1.diagnostics.len() == 1
+    assert p1.diagnostics[0].code == "version_mismatch"
+
+    let no_arrow = versions()
+    no_arrow.features.retain { f => f != "arrow" }
+    let .Err(p2) = try check(base, no_arrow) else { assert false; return }
+    assert p2.diagnostics.len() == 1
+    assert p2.diagnostics[0].code == "unsupported_feature"
+    assert p2.diagnostics[0].message.contains("arrow")
+}
+
+// ---------------------------------------------------------------------------
+// 2. Protocol, Interface, and Rendered tests
+// ---------------------------------------------------------------------------
+
+test "protocol v1 wire, limits, selectors, statuses and handles include Arrow C Data" {
+    let p = protocol()
+    assert p.version == 1
+    let w = p.wire
+    assert w.little_endian && w.twos_complement && w.float_bits
+    assert w.utf8_text && w.utf8_key_order && w.declaration_order
+    assert w.unit_bytes == 0 && w.tag_bytes == 1
+    assert w.length_bytes == 4 && w.count_bytes == 4 && w.variant_bytes == 4
+    assert w.first_variant == 0 && w.presence_first
+    assert w.false_tag == 0 && w.true_tag == 1
+    assert w.absent == 0 && w.present == 1
+    assert w.omitted == 0 && w.supplied == 1
+    assert w.ok == 0 && w.err == 1
+
+    let limits = p.limits
+    assert limits.frame_bytes == 16777216
+    assert limits.value_depth == 128 && limits.nodes == 1048576
+    assert limits.validation_issues == 64
+    assert limits.ordinary_calls == 32 && limits.nested_calls == 8
+    assert limits.callback_depth == 1
+    assert limits.waiting_calls == 10000 && limits.waiting_bytes == 268435456
+    assert limits.live_producers == 8 && limits.pending_reads == 1
+    assert limits.undelivered_frames == 1 && limits.sdk_files == 4096
+
+    let expected_cmds: Vec<Command> = [
+        .Identity, .Dispatch, .Quick, .Size, .Take, .Discard,
+        .Open, .Admit, .Complete, .Cancel, .Close,
+        .Callback, .CallbackComplete, .CallbackCancel, .Page,
+        .StreamStart, .StreamDemand, .StreamItem, .StreamCommit,
+        .StreamTerminal, .StreamStop, .StreamRelease,
+        .ArrowTake, .ArrowRelease,
+    ]
+    assert p.selectors.len() == expected_cmds.len()
+    for i in 0..expected_cmds.len() {
+        assert p.selectors[i].code.to_u64() == i + 1
+        assert p.selectors[i].name == expected_cmds[i]
+    }
+    assert p.selectors[22].code == 23 && p.selectors[22].name == .ArrowTake
+    assert p.selectors[23].code == 24 && p.selectors[23].name == .ArrowRelease
+
+    let expected_outcomes: Vec<Outcome> = [
+        .Trap, .Success, .DeclaredFailure, .ValidationFailure, .ArgumentError,
+        .Cancelled, .Closed, .Busy, .TooLarge, .WrongLibrary, .Crashed,
+        .ProtocolError, .Reentrant, .HostError, .Unsupported, .InvalidHandle,
+        .ShortBuffer, .AllocationFailed, .Queued, .Admitted, .Pending,
+        .StreamItem, .StreamEnd, .StreamStopped,
+    ]
+    assert p.statuses.len() == expected_outcomes.len()
+    for i in 0..expected_outcomes.len() {
+        assert p.statuses[i].code.to_u64() == i
+        assert p.statuses[i].name == expected_outcomes[i]
+    }
+
+    let expected_handles: Vec<HandleKind> = [
+        .Client, .Call, .Stream, .Callback, .Frame, .HostError, .ArrowBatch,
+    ]
+    assert p.handles.len() == expected_handles.len()
+    for i in 0..expected_handles.len() {
+        assert p.handles[i].code.to_u64() == i + 1
+        assert p.handles[i].name == expected_handles[i]
+    }
+    assert p.handles[6].code == 7 && p.handles[6].name == .ArrowBatch
+}
+
+test "interface and rendered JSON round-trip preserves Arrow handles and opaque files" {
+    let abi = Interface {
+        protocol: protocol(),
+        identity: LibraryIdentity {
+            target: "aarch64-apple-darwin",
+            api: "api-1",
+            implementation: "impl-1",
+            build: "build-1",
+        },
+        prefix: "br_",
+        invoke: "br_invoke",
+        declarations: "typedef struct br_req_v1 br_req_v1;",
+        request: Layout {
+            name: "br_req_v1",
+            size: 16,
+            alignment: 8,
+            fields: [
+                LayoutField { name: "selector", offset: 0, width: 4, kind: .Unsigned },
+                LayoutField { name: "destination", offset: 8, width: 8, kind: .Pointer },
+            ],
+        },
+        reply: Layout {
+            name: "br_rep_v1",
+            size: 8,
+            alignment: 8,
+            fields: [LayoutField { name: "handle", offset: 0, width: 8, kind: .Unsigned }],
+        },
+        callback: .None,
+        threads: ThreadRules { enter: .None, exit: .None, instructions: "automatic" },
+        commands: [
+            NativeCommand {
+                command: .ArrowTake,
+                inputs: [.ArrowBatch],
+                rule: "Transfer ArrowSchema and ArrowArray pointers once.",
+                replies: [
+                    ReplyRule { outcome: .Success, ownership: [.Release { kind: .ArrowBatch }] },
+                ],
+            },
+        ],
+    }
+    let abi_json = std.json.encode(abi)
+    assert std.json.decode<Interface>(abi_json)? == abi
+
+    let out = Rendered {
+        files: [File { path: "pkg/mod.py", bytes: std.bytes.of_str("def f(): pass\n") }],
+        signatures: [Signature { origin: "demo.f", name: "f", signature: "f()", docs: "Run f." }],
+        examples: [Example { origin: "demo.f", code: "f()" }],
+        deferred: [DeferredRule { origin: "demo.User.email", rule: "custom_check" }],
+        formatting: [Formatting { formatter: "auto", paths: ["pkg/mod.py"] }],
+        preview: "f()",
+    }
+    let out_json = std.json.encode(out)
+    assert std.json.decode<Rendered>(out_json)? == out
+}
+
+// ---------------------------------------------------------------------------
+// 3. Live @derive(bridge_core.Api) and @derive(bridge_core.QuickApi) tests
+// ---------------------------------------------------------------------------
+
+test "derive Api and QuickApi emit valid JSON fragments with ArrowBatch, plain enums, and clients" {
+    let fn_frag = std.json.decode<Fragment>(sample_transform.bridge_metadata())?
+    assert fn_frag.versions == versions()
+    assert fn_frag.entry.origin == "bridge_core.sample_transform"
+    assert fn_frag.entry.kind == .Function
+    assert fn_frag.entry.operations.len() == 1
+    let fn_op = fn_frag.entry.operations[0]
+    assert fn_op.params.len() == 3
+    assert fn_op.params[0].ty == "bridge_core.ArrowBatch"
+    assert fn_op.result == "bridge_core.ArrowBatch"
+    assert fn_op.failures == ["bridge_core.SampleError"]
+
+    let has_arrow = false
+    let has_plain = false
+    for v in fn_frag.values {
+        if v.origin == "bridge_core.ArrowBatch" && v.kind is .ArrowBatch { has_arrow = true }
+        if v.origin == "bridge_core.SamplePlainValue" && v.kind is .Enum && v.plain { has_plain = true }
+    }
+    assert has_arrow && has_plain
+
+    let quick_frag = std.json.decode<Fragment>(QuickApi_for_sample_quick_add())?
+    assert quick_frag.entry.origin == "bridge_core.sample_quick_add"
+    assert quick_frag.entry.kind == .Quick
+    assert quick_frag.entry.operations[0].params.len() == 2
+    assert quick_frag.entry.operations[0].result == "i64"
+
+    let cb_frag = std.json.decode<Fragment>(SampleProgress.bridge_metadata())?
+    assert cb_frag.entry.kind == .Callback
+    assert cb_frag.entry.operations[0].host_error
+
+    let client_frag = std.json.decode<Fragment>(SampleClient.bridge_metadata())?
+    assert client_frag.entry.kind == .Client
+    assert client_frag.entry.operations.len() == 3
+    assert client_frag.entry.operations[0].delivery is .Page { size: 100, item: "str", .. }
+    assert client_frag.entry.operations[1].callbacks == ["bridge_core.SampleProgress"]
+    assert client_frag.entry.operations[1].optional
+    assert client_frag.entry.operations[2].delivery is .Stream { sink: "bridge_core.SampleSink", .. }
+
+    // Resolve all four derived fragments together into a closed Description.
+    let info = PackageInfo {
+        name: "bridge_core",
+        version: "0.2.0",
+        public_origins: [
+            "bridge_core.sample_transform",
+            "bridge_core.sample_quick_add",
+            "bridge_core.SampleProgress",
+            "bridge_core.SampleClient",
+            "bridge_core.SampleOptions",
+            "bridge_core.SamplePlainValue",
+            "bridge_core.SampleError",
+            "bridge_core.SamplePage",
+        ],
+        clients: [
+            ClientFacts {
+                origin: "bridge_core.SampleClient",
+                layer: "bridge_core.SampleLayer",
+                state: "bridge_core.SampleState",
+                by_view: true,
+                shareable: true,
+                needs_cleanup: true,
+                open: Operation {
+                    origin: "bridge_core.sample_open",
+                    params: [],
+                    result: "bridge_core.SampleState",
+                },
+                close: .Some(Operation {
+                    origin: "bridge_core.sample_close",
+                    params: [Field { name: "state", ty: "bridge_core.SampleState", mode: .Move }],
+                    result: "()",
+                }),
+                services: ["bridge_core.SampleProgress", "bridge_core.SampleSink"],
+            },
+        ],
+        sinks: [
+            Sink {
+                origin: "bridge_core.SampleSink",
+                operations: [
+                    Operation {
+                        origin: "bridge_core.SampleSink.emit",
+                        params: [Field { name: "item", ty: "str" }],
+                        result: "()",
+                        failures: ["bridge_core.StreamStopped"],
+                    },
+                ],
+            },
+        ],
+        sources: [
+            Source {
+                origin: "bridge_core.SampleOptions",
+                shape: true,
+                validation: [
+                    Validation { field: "limit", rule: "min", arguments: ["1"] },
+                    Validation { field: "label", rule: "custom", deferred: true },
+                ],
+            },
+        ],
+    }
+
+    let resolved = resolve([fn_frag, quick_frag, cb_frag, client_frag], info)?
+    assert resolved.entries.len() == 3
+    assert resolved.callbacks.len() == 1
+    assert resolved.clients.len() == 1
+    assert uses_arrow(resolved)
+    assert resolved.versions.features == [
+        "arrow", "callbacks", "clients", "failures", "pages", "plain_enums", "quick", "shape", "streams",
+    ]
+
+    // Excluding sample_transform prunes ArrowBatch and drops "arrow" and "plain_enums" from features.
+    let pruned = select(resolved, Selection { exclude: ["bridge_core.sample_transform"] })?
+    assert !uses_arrow(pruned)
+    assert !pruned.versions.features.contains("arrow")
+    assert !pruned.versions.features.contains("plain_enums")
+    assert pruned.versions.features.contains("quick")
+    assert pruned.versions.features.contains("clients")
+    assert pruned.versions.features.contains("streams")
+}
+
+// ---------------------------------------------------------------------------
+// 4. Resolution, Selection, Name Validation, and Companion Guard tests
+// ---------------------------------------------------------------------------
+
+test "resolve rejects unverified public entry, duplicate entry, and bad exclusions" {
+    let quick_frag = std.json.decode<Fragment>(QuickApi_for_sample_quick_add())?
+    let missing_pub = PackageInfo { name: "bridge_core", version: "0.2.0" }
+    let .Err(e1) = try resolve([quick_frag.clone()], missing_pub) else { assert false; return }
+    assert e1.diagnostics[0].code == "unverified_public"
+
+    let dup_info = PackageInfo {
+        name: "bridge_core",
+        version: "0.2.0",
+        public_origins: ["bridge_core.sample_quick_add"],
+    }
+    let .Err(e2) = try resolve([quick_frag.clone(), quick_frag.clone()], dup_info) else { assert false; return }
+    assert e2.diagnostics[0].code == "duplicate_entry"
+
+    let ok = resolve([quick_frag], dup_info)?
+    let .Err(e3) = try select(ok, Selection { exclude: ["bridge_core.unknown"] }) else { assert false; return }
+    assert e3.diagnostics[0].code == "invalid_exclusion"
+
+    let .Err(e4) = try select(ok, Selection { exclude: ["bridge_core.sample_quick_add"] }) else { assert false; return }
+    assert e4.diagnostics[0].code == "no_entries"
+}
+
+test "validate_names detects scoped collisions, case-folded Unicode paths, and file-dir overlap" {
+    let builtin = Name { scope: "users.Client", origin: "generated close", spelling: "close", reserved: true }
+    let method = Name { scope: "users.Client", origin: "users.Client.finish", spelling: "close" }
+    let other = Name { scope: "workers.Client", ..method.clone() }
+    validate_names([builtin.clone(), other])?
+
+    let .Err(p1) = try validate_names([method, builtin]) else { assert false; return }
+    assert p1.diagnostics[0].code == "name_collision"
+    assert p1.diagnostics[0].location == "users.Client.finish"
+
+    let a = Name { scope: "", origin: "a.End", spelling: "ς.ts", path: true }
+    let b = Name { origin: "b.Begin", spelling: "Σ.ts", ..a.clone() }
+    let .Err(p2) = try validate_names([a, b]) else { assert false; return }
+    assert p2.diagnostics[0].code == "name_collision"
+
+    let dir_file = Name { scope: "", origin: "a.File", spelling: "API", path: true }
+    let nested = Name { scope: "", origin: "b.File", spelling: "api/jobs/name.ts", path: true }
+    let .Err(p3) = try validate_names([nested, dir_file]) else { assert false; return }
+    assert p3.diagnostics[0].code == "name_collision"
+
+    let bad_path = Name { scope: "", origin: "a.Bad", spelling: "../escape", path: true }
+    let .Err(p4) = try validate_names([bad_path]) else { assert false; return }
+    assert p4.diagnostics[0].code == "invalid_path"
+
+    let empty = Name { scope: "mod", origin: "a.Empty", spelling: "" }
+    let .Err(p5) = try validate_names([empty]) else { assert false; return }
+    assert p5.diagnostics[0].code == "empty_name"
+}
+
+test "check_companion catches metadata and QuickApi helper collisions" {
+    let sources: Vec<Source> = [
+        Source { origin: "demo.run.bridge_metadata" },
+        Source { origin: "demo.QuickApi_for_fast" },
+    ]
+    check_companion("demo.clean", false, sources)?
+    check_companion("demo.clean", true, sources)?
+
+    let .Err(e1) = try check_companion("demo.run", false, sources) else { assert false; return }
+    assert e1.diagnostics[0].code == "companion_collision"
+
+    let .Err(e2) = try check_companion("demo.fast", true, sources) else { assert false; return }
+    assert e2.diagnostics[0].code == "companion_collision"
+}
+
+// ---------------------------------------------------------------------------
+// 5. Target SDK tests (TargetId, Settings, IR queries, Casing, IntBounds)
+// ---------------------------------------------------------------------------
+
+test "TargetId, settings enums, and CommonSettings round-trip" {
+    assert TargetId.all() == [.Python, .Node, .Go]
+    for tid in TargetId.all() {
+        let s = TargetId.as_str(tid)
+        assert TargetId.from_str(s) == .Some(tid)
+        assert TargetId.default_subdir(tid) == s
+    }
+    assert TargetId.from_str("rust").is_none()
+
+    let cfg = CommonSettings {
+        package_name: "my-sdk",
+        models: .Validated,
+        types: .Exact,
+        formatter: .Explicit { tool: "ruff" },
+        renames: [Rename { origin: "demo.run", name: "execute", location: "bridge.toml:5" }],
+        exclude: ["demo.internal"],
+        arrow: true,
+    }
+    let err_style = ErrorStyle.Result
+    assert err_style == .Result
+    assert lookup_rename(cfg.renames, "demo.run") == .Some("execute")
+    assert lookup_rename(cfg.renames, "demo.missing").is_none()
+    let encoded = std.json.encode(cfg)
+    assert std.json.decode<CommonSettings>(encoded)? == cfg
+}
+
+test "Target SDK casing and identifier helpers handle snake, camel, Pascal, and initialisms" {
+    assert last_segment("a.b.User") == "User"
+    assert last_segment("User") == "User"
+    assert namespace_of("a.b.User") == "a.b"
+    assert namespace_of("User") == ""
+
+    assert associated_type_segment("shape.Limits.default") == .Some("Limits")
+    assert associated_type_segment("shape.Error.single") == .Some("Error")
+    assert associated_type_segment("a.b.HTTPClient.get") == .Some("HTTPClient")
+    assert associated_type_segment("sqlscope.dialect.parse") == .None
+    assert associated_type_segment("shape.is_valid_email") == .None
+    assert associated_type_segment("Limits.default") == .None
+    assert associated_type_segment("shape..default") == .None
+
+    assert default_fn_stem("shape.Limits.default") == "Limits_default"
+    assert default_fn_stem("shape.Limits.validate") == "Limits_validate"
+    assert default_fn_stem("shape.Error.single") == "Error_single"
+    assert default_fn_stem("sqlscope.dialect.parse") == "parse"
+    assert default_fn_stem("shape.is_valid_email") == "is_valid_email"
+
+    assert fn_namespace_of("shape.Limits.default") == "shape"
+    assert fn_namespace_of("a.b.Limits.validate") == "a.b"
+    assert fn_namespace_of("sqlscope.dialect.parse") == "sqlscope.dialect"
+    assert fn_namespace_of("shape.is_valid_email") == "shape"
+    assert fn_namespace_of("standalone") == ""
+
+    assert is_ascii_upper(65) && !is_ascii_upper(97)
+    assert is_ascii_lower(122) && !is_ascii_lower(90)
+    assert is_ascii_digit(53) && !is_ascii_digit(65)
+    assert to_ascii_upper(97) == 65 && to_ascii_lower(90) == 122
+
+    assert split_ident_words("get_user_by_id") == ["get", "user", "by", "id"]
+    assert split_ident_words("getUserByID") == ["get", "User", "By", "ID"]
+    assert split_ident_words("HTTPServer") == ["HTTP", "Server"]
+    assert split_ident_words("kebab-case-v2") == ["kebab", "case", "v2"]
+
+    assert to_snake_case("getUserByID") == "get_user_by_id"
+    assert to_snake_case("HTTPServer") == "http_server"
+    assert to_snake_case("kebab-case") == "kebab_case"
+
+    assert to_camel_case("get_user_by_id") == "getUserById"
+    assert to_camel_case("HTTPServer") == "httpServer"
+
+    assert to_pascal_case("get_user_by_id") == "GetUserById"
+    assert to_pascal_case("http-server") == "HttpServer"
+
+    assert to_pascal_case_initialisms("get_user_by_id", []) == "GetUserByID"
+    assert to_pascal_case_initialisms("parse_sql_url", []) == "ParseSQLURL"
+    assert to_pascal_case_initialisms("custom_xyz_token", ["XYZ"]) == "CustomXYZToken"
+
+    assert default_failure_type_name("users.Error") == "UsersError"
+    assert default_failure_type_name("users.AuthError") == "AuthError"
+    assert default_failure_type_name("Error") == "Error"
+}
+
+test "Target SDK IR query helpers inspect pages, callbacks, records, enums, and deferred rules" {
+    let op = Operation {
+        origin: "demo.Client.list",
+        params: [
+            Field { name: "cursor", ty: "std.Option<u64>" },
+            Field { name: "limit", ty: "u32" },
+            Field { name: "opts", ty: "demo.ListOpts" },
+        ],
+        result: "demo.Page",
+        delivery: .Page { after: "cursor", limit: "limit", size: 50, item: "str" },
+        callbacks: ["demo.OnItem"],
+        failures: ["demo.Error"],
+    }
+    assert is_hidden_page_param(op, "cursor")
+    assert is_hidden_page_param(op, "limit")
+    assert !is_hidden_page_param(op, "opts")
+    assert visible_params(op).len() == 1
+    assert visible_params(op)[0].name == "opts"
+
+    let opts_val = Value {
+        origin: "demo.ListOpts",
+        kind: .Record,
+        fields: [Field { name: "tag", ty: "str", fallback: .Literal { kind: "str", value: "all" } }],
+    }
+    let unit_enum = Value {
+        origin: "demo.Color",
+        kind: .Enum,
+        variants: [
+            Variant { name: "Red", fields: [], positional: false, doc: "" },
+            Variant { name: "Blue", fields: [], positional: false, doc: "" },
+        ],
+    }
+    let plain_val_enum = Value {
+        origin: "demo.Scalar",
+        kind: .Enum,
+        plain: true,
+        variants: [
+            Variant { name: "Text", fields: [Field { name: "v", ty: "str" }], positional: false, doc: "" },
+        ],
+    }
+    assert is_plain_enum(unit_enum)
+    assert !is_plain_enum(plain_val_enum)
+    assert is_plain_value_enum(plain_val_enum)
+
+    let d = Description {
+        versions: versions(),
+        package: "demo",
+        version: "1.0.0",
+        entries: [Declaration { origin: "demo.Client", kind: .Client, operations: [op.clone()] }],
+        callbacks: [
+            Declaration {
+                origin: "demo.OnItem",
+                kind: .Callback,
+                operations: [Operation { origin: "demo.OnItem.seen", params: [], result: "()", host_error: true }],
+            },
+        ],
+        clients: [
+            ClientFacts {
+                origin: "demo.Client",
+                layer: "demo.Live",
+                state: "demo.State",
+                by_view: true,
+                shareable: true,
+                needs_cleanup: false,
+                open: Operation { origin: "demo.open", params: [], result: "demo.State" },
+            },
+        ],
+        values: [opts_val, unit_enum, plain_val_enum],
+        sources: [
+            Source {
+                origin: "demo.ListOpts",
+                shape: true,
+                validation: [
+                    Validation { field: "tag", rule: "field_check", deferred: true },
+                    Validation { field: "tag", rule: "min_len", arguments: ["1"], deferred: false },
+                ],
+            },
+        ],
+    }
+
+    assert find_value(d, "demo.ListOpts").is_some()
+    assert find_client_facts(d, "demo.Client").is_some()
+    assert find_callback_decl(d, "demo.OnItem").is_some()
+    assert collect_callback_ops(d, ["demo.OnItem"]).len() == 1
+    assert trailing_defaulted_record(d, op).is_some()
+    assert origin_exists_in_selected(d, "demo.Client.list.opts")
+    assert origin_exists_in_selected(d, "demo.ListOpts.tag")
+    assert origin_exists_in_selected(d, "demo.Color.Red")
+    assert !origin_exists_in_selected(d, "demo.NonExistent")
+    assert collect_failure_types(d) == ["demo.Error"]
+    assert collect_shape_models(d) == ["demo.ListOpts"]
+
+    let deferred = collect_deferred_rules(d)
+    assert deferred.len() == 1
+    assert deferred[0].origin == "demo.ListOpts.tag"
+    assert deferred[0].rule == "field_check"
+}
+
+test "Target SDK integer constraint normalization handles full i64/u64 and Shape bounds" {
+    assert primitive_int_bounds("str").is_none()
+    assert primitive_int_bounds("i8") == .Some(IntBounds { min: "-128", max: "127" })
+    assert primitive_int_bounds("u8") == .Some(IntBounds { min: "0", max: "255" })
+    assert primitive_int_bounds("i64") == .Some(IntBounds { min: "-9223372036854775808", max: "9223372036854775807" })
+    assert primitive_int_bounds("u64") == .Some(IntBounds { min: "0", max: "18446744073709551615" })
+
+    // Primitive bounds win when Shape bound is looser than primitive type.
+    let loose_min = Validation { field: "x", rule: "min", arguments: ["-10"] }
+    assert effective_int_bounds("u8", loose_min) == .Some(IntBounds { min: "0", max: "255" })
+
+    let loose_max = Validation { field: "x", rule: "max", arguments: ["999"] }
+    assert effective_int_bounds("u8", loose_max) == .Some(IntBounds { min: "0", max: "255" })
+
+    // Tighter inclusive and exclusive bounds narrow cleanly.
+    let gt_zero = Validation { field: "x", rule: "gt", arguments: ["0"] }
+    assert effective_int_bounds("u64", gt_zero) == .Some(IntBounds { min: "1", max: "18446744073709551615" })
+
+    let lt_zero = Validation { field: "x", rule: "lt", arguments: ["0"] }
+    assert effective_int_bounds("i8", lt_zero) == .Some(IntBounds { min: "-128", max: "-1" })
+
+    let lt_max_u64 = Validation { field: "x", rule: "lt", arguments: ["18446744073709551615"] }
+    assert effective_int_bounds("u64", lt_max_u64) == .Some(IntBounds { min: "0", max: "18446744073709551614" })
+
+    let gt_min_i64 = Validation { field: "x", rule: "gt", arguments: ["-9223372036854775808"] }
+    assert effective_int_bounds("i64", gt_min_i64) == .Some(IntBounds { min: "-9223372036854775807", max: "9223372036854775807" })
+
+    let range_rule = Validation { field: "x", rule: "range", arguments: ["10", "500"] }
+    assert effective_int_bounds("u8", range_rule) == .Some(IntBounds { min: "10", max: "255" })
+
+    let combined = effective_int_bounds_all("i32", [
+        Validation { field: "port", rule: "gt", arguments: ["0"] },
+        Validation { field: "port", rule: "max", arguments: ["65535"] },
+    ])
+    assert combined == .Some(IntBounds { min: "1", max: "65535" })
+}

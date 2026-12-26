@@ -1,0 +1,508 @@
+namespace bridge_core
+
+// ---------------------------------------------------------------------------
+// Pure cross-target validation-placement planner
+//
+// Determines, per record/variant, per field (with resolved host names), and
+// per target + model mode (`Native` vs `Validated`), which Shape validation
+// rules are actually generated in host code vs deferred to native Blood.
+//
+// Invariant: no unsupported constraint is ever advertised as host-enforced.
+// Both `Rendered.deferred` (used by `bridge preview` and `bridge explain`)
+// and generated `README.md` / `Rendered.preview` derive from this plan.
+// ---------------------------------------------------------------------------
+
+/// Where a validation rule executes for a specific target and model mode.
+@derive(Copy, std.Json, std.Eq)
+pub enum ValidationSite {
+    Host
+    Blood
+}
+
+/// One resolved validation rule with its formatted label and enforcement site.
+@derive(std.Json, std.Eq)
+pub struct PlannedRule {
+    pub origin: str
+    pub rule: str
+    pub arguments: Vec<str> = []
+    pub label: str
+    pub site: ValidationSite
+}
+
+/// Validation placement for one field (or model-level scope when
+/// `blood_field` is empty) with resolved host type and field names.
+@derive(std.Json, std.Eq)
+pub struct FieldValidationPlan {
+    pub owner_origin: str
+    pub host_type: str
+    pub field_origin: str
+    pub blood_field: str
+    pub host_field: str
+    pub leaf_ty: str
+    pub narrowed_int_bounds: Option<IntBounds> = .None
+    pub host_rules: Vec<PlannedRule> = []
+    pub blood_rules: Vec<PlannedRule> = []
+}
+
+/// Complete, canonically sorted validation-placement plan for one target and mode.
+@derive(std.Json, std.Eq)
+pub struct ValidationPlan {
+    pub target: TargetId
+    pub models: ModelStyle
+    pub fields: Vec<FieldValidationPlan> = []
+    pub deferred: Vec<DeferredRule> = []
+}
+
+/// Format a validation rule and its arguments into a canonical human label.
+/// Rules without arguments preserve their bare name (e.g. `model_check`).
+pub fn format_validation_rule(rule: str, arguments: Vec<str>) -> str {
+    if arguments.is_empty() {
+        return rule.clone()
+    }
+    "$rule(${std.text.join(arguments, ", ")})"
+}
+
+priv fn unwrap_constraint_leaf(d: Description, ty: str) -> str {
+    let cur = ty.clone()
+    let visited: Vec<str> = []
+    let depth: u64 = 0
+    while depth < 64 {
+        if visited.contains(cur) { return cur }
+        let .Some(v) = find_value(d, cur) else { return cur }
+        if !((v.kind is .Option || v.kind is .Patch) && !v.args.is_empty()) {
+            return cur
+        }
+        visited.push(cur.clone())
+        cur = v.args[0].clone()
+        depth += 1
+    }
+    cur
+}
+
+priv fn is_go_comparable_elem(d: Description, ty: str) -> bool {
+    match ty {
+        "bool" | "str" | "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" | "f32" | "f64" => true
+        _ => find_value(d, ty) is .Some(v) && is_plain_enum(v)
+    }
+}
+
+priv fn is_supported_format(fmt: str) -> bool {
+    match fmt {
+        "email" | "uuid" | "uri" | "url" | "date" | "datetime" | "date-time" => true
+        _ => false
+    }
+}
+
+priv fn is_int_rule_host_enforced(v: Validation) -> bool {
+    match v.rule {
+        "min" | "max" | "gt" | "lt" =>
+            v.arguments.get_view(0) is .Some(a) && normalize_dec(a).is_some()
+        "range" =>
+            v.arguments.get_view(0) is .Some(lo)
+                && v.arguments.get_view(1) is .Some(hi)
+                && normalize_dec(lo).is_some()
+                && normalize_dec(hi).is_some()
+        "multiple_of" =>
+            v.arguments.get_view(0) is .Some(a)
+                && normalize_dec(a) is .Some(norm)
+                && norm != "0"
+        _ => false
+    }
+}
+
+priv fn is_float_rule_host_enforced(target: TargetId, v: Validation) -> bool {
+    let .Some(arg) = v.arguments.get_view(0) else { return false }
+    if arg.is_empty() { return false }
+    match v.rule {
+        "min" | "max" | "gt" | "lt" => true
+        "multiple_of" => !(target is .Go)
+        _ => false
+    }
+}
+
+priv fn is_str_rule_host_enforced(target: TargetId, v: Validation) -> bool {
+    let .Some(arg) = v.arguments.get_view(0) else { return false }
+    if arg.is_empty() { return false }
+    match v.rule {
+        "min_len" | "max_len" | "starts_with" | "ends_with" => true
+        "pattern" => !(target is .Go)
+        "format" => is_supported_format(arg)
+        _ => false
+    }
+}
+
+priv fn is_list_rule_host_enforced(d: Description, target: TargetId, elem_ty: str, v: Validation) -> bool {
+    match v.rule {
+        "min_items" | "max_items" =>
+            v.arguments.get_view(0) is .Some(a) && !a.is_empty()
+        "min_len" | "max_len" =>
+            !(target is .Go) && v.arguments.get_view(0) is .Some(a) && !a.is_empty()
+        "unique_items" => match target {
+            .Go => is_go_comparable_elem(d, elem_ty)
+            .Python | .Node => true
+        }
+        _ => false
+    }
+}
+
+/// True iff `target` in `models` mode emits a local host check for `v` on a
+/// field with unwrapped leaf type `leaf_ty`.
+priv fn is_rule_host_enforced(
+    d: Description,
+    target: TargetId,
+    models: ModelStyle,
+    is_record: bool,
+    is_failure: bool,
+    leaf_ty: str,
+    v: Validation,
+) -> bool {
+    if !(models is .Validated) || is_failure || v.deferred { return false }
+    if (target is .Go) && !is_record { return false }
+    if primitive_int_bounds(leaf_ty).is_some() {
+        return is_int_rule_host_enforced(v)
+    }
+    if leaf_ty == "f32" || leaf_ty == "f64" {
+        return is_float_rule_host_enforced(target, v)
+    }
+    if leaf_ty == "str" {
+        return is_str_rule_host_enforced(target, v)
+    }
+    if find_value(d, leaf_ty) is .Some(lv) && lv.kind is .List && !lv.args.is_empty() {
+        return is_list_rule_host_enforced(d, target, lv.args[0], v)
+    }
+    false
+}
+
+priv fn resolve_host_type_name(target: TargetId, host_names: Map<str, str>, origin: str) -> str {
+    if host_names.lookup(origin) is .Some(name) { return name }
+    let _ = target
+    to_pascal_case(last_segment(origin))
+}
+
+priv fn resolve_host_field_name(target: TargetId, host_names: Map<str, str>,
+        field_origin: str, blood_field: str) -> str {
+    if host_names.lookup(field_origin) is .Some(name) { return name }
+    match target {
+        .Python => to_snake_case(blood_field)
+        .Node => to_camel_case(blood_field)
+        .Go => to_pascal_case(blood_field)
+    }
+}
+
+priv fn collect_matching_validations(
+    d: Description,
+    owner_origin: str,
+    field_name: str,
+    mut consumed: Vec<str>,
+) -> Vec<Validation> {
+    let out: Vec<Validation> = []
+    let field_origin = if field_name.is_empty() { "" } else { "$owner_origin.$field_name" }
+    for si in 0..d.sources.len() {
+        let s = d.sources[si]
+        if s.origin == owner_origin {
+            for vi in 0..s.validation.len() {
+                let v = s.validation[vi]
+                if v.field == field_name {
+                    out.push(v.clone())
+                    consumed.push("$si:$vi")
+                }
+            }
+        } else if !field_origin.is_empty() && s.origin == field_origin {
+            for vi in 0..s.validation.len() {
+                let v = s.validation[vi]
+                if v.field == field_name || v.field.is_empty() {
+                    out.push(v.clone())
+                    consumed.push("$si:$vi")
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn compute_narrowed_bounds(
+    models: ModelStyle,
+    is_record: bool,
+    is_failure: bool,
+    target: TargetId,
+    leaf_ty: str,
+    vals: Vec<Validation>,
+) -> Option<IntBounds> {
+    if !(models is .Validated) || is_failure { return .None }
+    if (target is .Go) && !is_record { return .None }
+    let .Some(base) = primitive_int_bounds(leaf_ty) else { return .None }
+    let active: Vec<Validation> = []
+    for v in vals {
+        if !v.deferred && is_int_rule_host_enforced(v) {
+            active.push(v.clone())
+        }
+    }
+    let .Some(eff) = effective_int_bounds_all(leaf_ty, active) else { return .None }
+    if eff == base { .None } else { .Some(eff) }
+}
+
+priv fn push_deferred_unique(mut deferred: Vec<DeferredRule>, origin: str, rule: str) {
+    for existing in deferred {
+        if existing.origin == origin && existing.rule == rule { return }
+    }
+    deferred.push(DeferredRule { origin: origin.clone(), rule: rule.clone() })
+}
+
+priv fn plan_field_entry(
+    d: Description,
+    target: TargetId,
+    models: ModelStyle,
+    host_names: Map<str, str>,
+    owner_origin: str,
+    is_record: bool,
+    is_failure: bool,
+    f: Field,
+    vals: Vec<Validation>,
+    mut fields_out: Vec<FieldValidationPlan>,
+    mut deferred_out: Vec<DeferredRule>,
+) {
+    if vals.is_empty() { return }
+    let field_origin = "$owner_origin.${f.name}"
+    let leaf_ty = unwrap_constraint_leaf(d, f.ty)
+    let host_type = resolve_host_type_name(target, host_names, owner_origin)
+    let host_field = resolve_host_field_name(target, host_names, field_origin, f.name)
+    let host_rules: Vec<PlannedRule> = []
+    let blood_rules: Vec<PlannedRule> = []
+    for v in vals {
+        let label = format_validation_rule(v.rule, v.arguments)
+        let local = is_rule_host_enforced(d, target, models, is_record, is_failure, leaf_ty, v)
+        let site: ValidationSite = if local { .Host } else { .Blood }
+        let pr = PlannedRule {
+            origin: field_origin.clone(),
+            rule: v.rule.clone(),
+            arguments: v.arguments.clone(),
+            label: label.clone(),
+            site,
+        }
+        if local {
+            host_rules.push(pr)
+        } else {
+            blood_rules.push(pr)
+            push_deferred_unique(mut deferred_out, field_origin, label)
+        }
+    }
+    let narrowed = compute_narrowed_bounds(models, is_record, is_failure, target, leaf_ty, vals)
+    fields_out.push(FieldValidationPlan {
+        owner_origin: owner_origin.clone(),
+        host_type,
+        field_origin,
+        blood_field: f.name.clone(),
+        host_field,
+        leaf_ty,
+        narrowed_int_bounds: narrowed,
+        host_rules,
+        blood_rules,
+    })
+}
+
+priv fn plan_model_level_entry(
+    target: TargetId,
+    host_names: Map<str, str>,
+    owner_origin: str,
+    vals: Vec<Validation>,
+    mut fields_out: Vec<FieldValidationPlan>,
+    mut deferred_out: Vec<DeferredRule>,
+) {
+    if vals.is_empty() { return }
+    let host_type = resolve_host_type_name(target, host_names, owner_origin)
+    let blood_rules: Vec<PlannedRule> = []
+    for v in vals {
+        let label = format_validation_rule(v.rule, v.arguments)
+        blood_rules.push(PlannedRule {
+            origin: owner_origin.clone(),
+            rule: v.rule.clone(),
+            arguments: v.arguments.clone(),
+            label: label.clone(),
+            site: .Blood,
+        })
+        push_deferred_unique(mut deferred_out, owner_origin, label)
+    }
+    fields_out.push(FieldValidationPlan {
+        owner_origin: owner_origin.clone(),
+        host_type,
+        field_origin: owner_origin.clone(),
+        blood_field: "",
+        host_field: "",
+        leaf_ty: "",
+        narrowed_int_bounds: .None,
+        host_rules: [],
+        blood_rules,
+    })
+}
+
+priv fn collect_unconsumed_source_rules(
+    d: Description,
+    target: TargetId,
+    host_names: Map<str, str>,
+    consumed: Vec<str>,
+    mut fields_out: Vec<FieldValidationPlan>,
+    mut deferred_out: Vec<DeferredRule>,
+) {
+    let grouped: Vec<FieldValidationPlan> = []
+    for si in 0..d.sources.len() {
+        let s = d.sources[si]
+        for vi in 0..s.validation.len() {
+            if consumed.contains("$si:$vi") { continue }
+            let v = s.validation[vi]
+            let field_origin = if v.field.is_empty() { s.origin.clone() } else { "${s.origin}.${v.field}" }
+            let label = format_validation_rule(v.rule, v.arguments)
+            push_deferred_unique(mut deferred_out, field_origin, label)
+            let rule = PlannedRule {
+                origin: field_origin.clone(),
+                rule: v.rule.clone(),
+                arguments: v.arguments.clone(),
+                label,
+                site: .Blood,
+            }
+            let merged = for g in mut grouped {
+                if g.owner_origin == s.origin && g.blood_field == v.field {
+                    g.blood_rules.push(rule.clone())
+                    break true
+                }
+            } else { false }
+            if !merged {
+                let host_type = resolve_host_type_name(target, host_names, s.origin)
+                let host_field = if v.field.is_empty() {
+                    ""
+                } else {
+                    resolve_host_field_name(target, host_names, field_origin, v.field)
+                }
+                grouped.push(FieldValidationPlan {
+                    owner_origin: s.origin.clone(),
+                    host_type,
+                    field_origin,
+                    blood_field: v.field.clone(),
+                    host_field,
+                    leaf_ty: "",
+                    narrowed_int_bounds: .None,
+                    host_rules: [],
+                    blood_rules: [rule],
+                })
+            }
+        }
+    }
+    for g in grouped {
+        fields_out.push(g.clone())
+    }
+}
+
+/// Compute the deterministic validation-placement plan for `d` under `(target, models)`
+/// using the target's resolved `host_names` map (including any configured renames).
+pub fn plan_validation(
+    d: Description,
+    target: TargetId,
+    models: ModelStyle,
+    host_names: Map<str, str>,
+) -> ValidationPlan {
+    let failures = collect_failure_types(d)
+    let consumed: Vec<str> = []
+    let fields_out: Vec<FieldValidationPlan> = []
+    let deferred_out: Vec<DeferredRule> = []
+
+    for v in d.values {
+        if !(v.kind is .Record || v.kind is .Enum) { continue }
+        let is_fail = failures.contains(v.origin)
+        let model_vals = collect_matching_validations(d, v.origin, "", mut consumed)
+        plan_model_level_entry(target, host_names, v.origin, model_vals, mut fields_out, mut deferred_out)
+
+        if v.kind is .Record {
+            for f in v.fields {
+                let vals = collect_matching_validations(d, v.origin, f.name, mut consumed)
+                plan_field_entry(d, target, models, host_names, v.origin, true, is_fail,
+                    f, vals, mut fields_out, mut deferred_out)
+            }
+        } else {
+            let skip_host = is_fail || is_plain_value_enum(v)
+            for vr in v.variants {
+                let vr_origin = "${v.origin}.${vr.name}"
+                let vr_model_vals = collect_matching_validations(d, vr_origin, "", mut consumed)
+                plan_model_level_entry(target, host_names, vr_origin, vr_model_vals, mut fields_out, mut deferred_out)
+                for f in vr.fields {
+                    let vals = collect_matching_validations(d, vr_origin, f.name, mut consumed)
+                    plan_field_entry(d, target, models, host_names, vr_origin, false, skip_host,
+                        f, vals, mut fields_out, mut deferred_out)
+                }
+            }
+        }
+    }
+
+    collect_unconsumed_source_rules(d, target, host_names, consumed, mut fields_out, mut deferred_out)
+
+    fields_out.sort_by { a, b =>
+        let c = std.text.cmp(a.field_origin, b.field_origin)
+        if !(c is .Equal) { c } else { std.text.cmp(a.host_field, b.host_field) }
+    }
+    deferred_out.sort_by { a, b =>
+        let c = std.text.cmp(a.origin, b.origin)
+        if !(c is .Equal) { c } else { std.text.cmp(a.rule, b.rule) }
+    }
+
+    ValidationPlan { target, models, fields: fields_out, deferred: deferred_out }
+}
+
+priv fn format_field_subject(f: FieldValidationPlan) -> str {
+    if f.blood_field.is_empty() {
+        "${f.host_type} (model-level)"
+    } else {
+        "${f.host_type}.${f.host_field}"
+    }
+}
+
+priv fn format_rule_labels(rules: Vec<PlannedRule>) -> str {
+    let parts: Vec<str> = [r.label.clone() for r in rules]
+    std.text.join(parts, ", ")
+}
+
+priv fn format_field_placement_clauses(f: FieldValidationPlan) -> str {
+    let clauses: Vec<str> = []
+    if !f.host_rules.is_empty() {
+        let host_txt = "host: ${format_rule_labels(f.host_rules)}"
+        if f.narrowed_int_bounds is .Some(b) {
+            host_txt.push(" (${f.leaf_ty} narrowed to ${b.min}..=${b.max})")
+        }
+        clauses.push(host_txt)
+    }
+    if !f.blood_rules.is_empty() {
+        clauses.push("Blood: ${format_rule_labels(f.blood_rules)}")
+    }
+    std.text.join(clauses, "; ")
+}
+
+/// Format a concise Markdown body for the README `## Validation` section.
+/// Returns `""` when no Shape validation rules exist.
+pub fn format_validation_markdown(plan: ValidationPlan) -> str {
+    if plan.fields.is_empty() { return "" }
+    let intro = match plan.models {
+        .Native => "Model mode is `native`: no Shape validation runs locally in the host SDK; all rules below are enforced in Blood at the FFI boundary."
+        .Validated => "Model mode is `validated`: host checks run locally before crossing the FFI boundary; remaining rules run in Blood (which remains authoritative)."
+    }
+    let lines: Vec<str> = [intro, ""]
+    for f in plan.fields {
+        let subject = format_field_subject(f)
+        let clauses = format_field_placement_clauses(f)
+        lines.push("- `$subject` — $clauses")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Format a concise plain-text validation summary for `Rendered.preview`.
+/// Returns `""` when no Shape validation rules exist.
+pub fn format_validation_preview(plan: ValidationPlan) -> str {
+    if plan.fields.is_empty() { return "" }
+    let mode_str = match plan.models {
+        .Native => "native"
+        .Validated => "validated"
+    }
+    let lines: Vec<str> = ["Validation ($mode_str):"]
+    for f in plan.fields {
+        let subject = format_field_subject(f)
+        let clauses = format_field_placement_clauses(f)
+        lines.push("  $subject — $clauses")
+    }
+    std.text.join(lines, "\n")
+}

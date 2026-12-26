@@ -1,0 +1,1479 @@
+namespace bridge_core
+
+/// First-class host language target identifier.
+@derive(Copy, std.Json, std.Eq)
+pub enum TargetId {
+    Python
+    Node
+    Go
+}
+
+pub fn TargetId.from_str(raw: str) -> Option<TargetId> {
+    match raw {
+        "python" => .Some(.Python)
+        "node" => .Some(.Node)
+        "go" => .Some(.Go)
+        _ => .None
+    }
+}
+
+pub fn TargetId.as_str(t: TargetId) -> str {
+    match t {
+        .Python => "python"
+        .Node => "node"
+        .Go => "go"
+    }
+}
+
+pub fn TargetId.default_subdir(t: TargetId) -> str {
+    TargetId.as_str(t)
+}
+
+pub fn TargetId.all() -> Vec<TargetId> {
+    [.Python, .Node, .Go]
+}
+
+/// Generated data model representation style (e.g., dataclass vs pydantic, plain TS vs zod).
+@derive(Copy, std.Json, std.Eq)
+pub enum ModelStyle {
+    Native
+    Validated
+}
+
+/// Scalar/time type mapping style (idiomatic host types vs exact numeric/nanosecond types).
+@derive(Copy, std.Json, std.Eq)
+pub enum TypeStyle {
+    Native
+    Exact
+}
+
+/// Host error surfacing style (exceptions/throws vs explicit Result unions).
+@derive(Copy, std.Json, std.Eq)
+pub enum ErrorStyle {
+    Throw
+    Result
+}
+
+/// Output formatting policy applied during packaging.
+@derive(std.Json, std.Eq)
+pub enum FormatterMode {
+    Auto
+    None
+    Explicit { tool: str }
+}
+
+/// One validated host rename from a qualified Blood origin to a host identifier.
+@derive(std.Json, std.Eq)
+pub struct Rename {
+    pub origin: str
+    pub name: str
+    pub location: str = ""
+}
+
+/// Shared configuration knobs common across all language backends.
+@derive(std.Json, std.Eq)
+pub struct CommonSettings {
+    pub package_name: str = ""
+    pub models: ModelStyle = .Native
+    pub types: TypeStyle = .Native
+    pub formatter: FormatterMode = .Auto
+    pub renames: Vec<Rename> = []
+    pub exclude: Vec<str> = []
+    pub arrow: bool = false
+}
+
+pub fn lookup_rename(renames: Vec<Rename>, origin: str) -> Option<str> {
+    for r in renames {
+        if r.origin == origin { return .Some(r.name.clone()) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Unified pure API-selection plan (shared by preview, generate, and check)
+// ---------------------------------------------------------------------------
+
+/// One selected operation and its deterministic native dispatch ID.
+@derive(std.Json, std.Eq)
+pub struct DispatchEntry {
+    pub origin: str
+    pub dispatch: u32
+}
+
+/// Explicit runtime feature requirements derived transitively from a selected `Description`.
+@derive(Copy, std.Json, std.Eq)
+pub struct RuntimeNeeds {
+    pub has_clients: bool = false
+    pub has_callbacks: bool = false
+    pub has_streams: bool = false
+    pub has_pages: bool = false
+    pub has_arrow: bool = false
+    pub has_async_or_tasks: bool = false
+    pub has_failures: bool = false
+    pub has_bytes: bool = false
+    pub has_datetime: bool = false
+    pub has_duration: bool = false
+    pub has_patch: bool = false
+    pub has_result: bool = false
+    pub has_shape: bool = false
+}
+
+priv struct NeedsWalk {
+    needs: RuntimeNeeds = RuntimeNeeds {}
+    visited_types: Vec<str> = []
+    visited_callbacks: Vec<str> = []
+    reachable_origins: Vec<str> = []
+}
+
+priv fn is_primitive_scalar_key(key: str) -> bool {
+    match key {
+        "()" | "bool" | "str" | "i8" | "i16" | "i32" | "i64"
+        | "u8" | "u16" | "u32" | "u64" | "f32" | "f64" => true
+        _ => false
+    }
+}
+
+priv fn walk_type_key(d: Description, key: str, mut w: NeedsWalk) {
+    if is_primitive_scalar_key(key) || w.visited_types.contains(key) { return }
+    w.visited_types.push(key.clone())
+    include(mut w.reachable_origins, key)
+    let .Some(v) = find_value(d, key) else { return }
+    match v.kind {
+        .Bytes => { w.needs.has_bytes = true }
+        .Timestamp => { w.needs.has_datetime = true }
+        .Duration => {
+            w.needs.has_datetime = true
+            w.needs.has_duration = true
+        }
+        .ArrowBatch => { w.needs.has_arrow = true }
+        .Patch => { w.needs.has_patch = true }
+        .Result => { w.needs.has_result = true }
+        .Record | .Enum | .List | .Map | .Option => ()
+    }
+    for arg in v.args { walk_type_key(d, arg, mut w) }
+    for f in v.fields { walk_type_key(d, f.ty, mut w) }
+    for vr in v.variants {
+        for f in vr.fields { walk_type_key(d, f.ty, mut w) }
+    }
+}
+
+priv fn walk_callback_origin(d: Description, cb_origin: str, mut w: NeedsWalk) {
+    w.needs.has_callbacks = true
+    w.needs.has_async_or_tasks = true
+    if w.visited_callbacks.contains(cb_origin) { return }
+    w.visited_callbacks.push(cb_origin.clone())
+    include(mut w.reachable_origins, cb_origin)
+    if find_callback_decl(d, cb_origin) is .Some(cb_decl) {
+        for op in cb_decl.operations { walk_operation_needs(d, op, mut w) }
+    }
+}
+
+priv fn walk_operation_needs(d: Description, op: Operation, mut w: NeedsWalk) {
+    include(mut w.reachable_origins, op.origin)
+    if op.uses_tasks { w.needs.has_async_or_tasks = true }
+    if !op.failures.is_empty() { w.needs.has_failures = true }
+    for f in op.params {
+        include(mut w.reachable_origins, "${op.origin}.${f.name}")
+        walk_type_key(d, f.ty, mut w)
+    }
+    walk_type_key(d, op.result, mut w)
+    for err_ty in op.failures { walk_type_key(d, err_ty, mut w) }
+    for cb in op.callbacks { walk_callback_origin(d, cb, mut w) }
+    match op.delivery {
+        .Single => ()
+        .Page { item, .. } => {
+            w.needs.has_pages = true
+            w.needs.has_async_or_tasks = true
+            walk_type_key(d, item, mut w)
+        }
+        .Stream { item, .. } => {
+            w.needs.has_streams = true
+            w.needs.has_async_or_tasks = true
+            walk_type_key(d, item, mut w)
+        }
+    }
+}
+
+priv fn walk_client_facts_needs(d: Description, client_origin: str, mut w: NeedsWalk) {
+    let .Some(cf) = find_client_facts(d, client_origin) else { return }
+    include(mut w.reachable_origins, cf.open.origin)
+    if cf.open.uses_tasks { w.needs.has_async_or_tasks = true }
+    if !cf.open.failures.is_empty() { w.needs.has_failures = true }
+    for f in cf.open.params {
+        include(mut w.reachable_origins, "${cf.open.origin}.${f.name}")
+        walk_type_key(d, f.ty, mut w)
+    }
+    for err_ty in cf.open.failures { walk_type_key(d, err_ty, mut w) }
+    for cb in cf.open.callbacks { walk_callback_origin(d, cb, mut w) }
+    if cf.close is .Some(cl) {
+        include(mut w.reachable_origins, cl.origin)
+        if cl.uses_tasks { w.needs.has_async_or_tasks = true }
+        if !cl.failures.is_empty() { w.needs.has_failures = true }
+        for err_ty in cl.failures { walk_type_key(d, err_ty, mut w) }
+    }
+}
+
+priv fn source_origin_reachable(origin: str, w: NeedsWalk) -> bool {
+    if w.reachable_origins.contains(origin) { return true }
+    for ty in w.visited_types {
+        if origin.starts_with("$ty.") { return true }
+    }
+    false
+}
+
+/// Derive explicit runtime feature requirements by transitively walking
+/// every reachable entry, operation, client lifecycle, callback, and nested type.
+pub fn derive_runtime_needs(d: Description, arrow_flag: bool) -> RuntimeNeeds {
+    let w = NeedsWalk {}
+    if arrow_flag { w.needs.has_arrow = true }
+    for entry in d.entries {
+        include(mut w.reachable_origins, entry.origin)
+        if entry.kind is .Client || entry.client.is_some() {
+            w.needs.has_clients = true
+            w.needs.has_async_or_tasks = true
+            if entry.client is .Some(binding) {
+                for cb in binding.callbacks { walk_callback_origin(d, cb, mut w) }
+            }
+            walk_client_facts_needs(d, entry.origin, mut w)
+        }
+        if entry.kind is .Callback {
+            w.needs.has_callbacks = true
+            w.needs.has_async_or_tasks = true
+        }
+        for op in entry.operations { walk_operation_needs(d, op, mut w) }
+    }
+    for s in d.sources {
+        if (s.shape || !s.validation.is_empty()) && source_origin_reachable(s.origin, w) {
+            w.needs.has_shape = true
+            break
+        }
+    }
+    w.needs
+}
+
+/// Pure, canonical API-selection result computed once from a full `Description`
+/// and target exclusion list. Shared across `preview`, `generate`, and `check`.
+@derive(std.Json, std.Eq)
+pub struct SelectionPlan {
+    pub selection: Selection
+    pub selected: Description
+    pub selected_origins: Vec<str>
+    pub dispatch_ids: Vec<DispatchEntry>
+    pub arrow: bool
+    pub needs: RuntimeNeeds
+}
+
+/// Collect the sorted, deduplicated public entry and operation origins in `d`.
+pub fn collect_selected_origins(d: Description) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in d.entries {
+        include(mut out, entry.origin)
+        for op in entry.operations {
+            include(mut out, op.origin)
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Collect every operation's `(origin, dispatch)` pair in `d`, sorted
+/// deterministically by `(dispatch, origin)`.
+pub fn collect_dispatch_entries(d: Description) -> Vec<DispatchEntry> {
+    let out: Vec<DispatchEntry> = []
+    for entry in d.entries {
+        for op in entry.operations {
+            out.push(DispatchEntry { origin: op.origin.clone(), dispatch: op.dispatch })
+        }
+    }
+    for c in d.clients {
+        out.push(DispatchEntry { origin: c.open.origin.clone(), dispatch: c.open.dispatch })
+        if c.close is .Some(cl) {
+            out.push(DispatchEntry { origin: cl.origin.clone(), dispatch: cl.dispatch })
+        }
+    }
+    for cb in d.callbacks {
+        for op in cb.operations {
+            out.push(DispatchEntry { origin: op.origin.clone(), dispatch: op.dispatch })
+        }
+    }
+    out.sort_by { a, b =>
+        if a.dispatch < b.dispatch {
+            .Less
+        } else if a.dispatch > b.dispatch {
+            .Greater
+        } else {
+            std.text.cmp(a.origin, b.origin)
+        }
+    }
+    out
+}
+
+/// Validate `d`, normalize and check `exclude` for duplicates, run `select`,
+/// canonicalize ordering, and collect selected origins and dispatch IDs.
+pub fn prepare_selection(
+    d: Description,
+    exclude: Vec<str>,
+    arrow_flag: bool,
+    location: str,
+) -> SelectionPlan fails { Problem } {
+    check(d, versions())?
+    let loc = if location.is_empty() { "bridge.toml" } else { location.clone() }
+    let norm_exclude: Vec<str> = []
+    for ex in exclude {
+        if norm_exclude.contains(ex) {
+            fail Problem.one(Diagnostic {
+                code: "invalid_exclusion",
+                location: loc.clone(),
+                message: "Duplicate exclusion '$ex'.",
+                fix: "List each excluded entry once.",
+            })
+        }
+        norm_exclude.push(ex.clone())
+    }
+    norm_exclude.sort()
+    let selection = Selection { exclude: norm_exclude }
+    let selected = select(d, selection)?
+    selected.entries.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
+    selected.values.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
+    selected.sources.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
+    let selected_origins = collect_selected_origins(selected)
+    let dispatch_ids = collect_dispatch_entries(selected)
+    let needs = derive_runtime_needs(selected, arrow_flag)
+    let arrow = needs.has_arrow
+    SelectionPlan {
+        selection,
+        selected,
+        selected_origins,
+        dispatch_ids,
+        arrow,
+        needs,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared IR lookup & inspection helpers
+// ---------------------------------------------------------------------------
+
+pub fn find_value(d: Description, origin: str) -> Option<Value> {
+    for v in d.values {
+        if v.origin == origin { return .Some(v.clone()) }
+    }
+    .None
+}
+
+pub fn find_source(d: Description, origin: str) -> Option<Source> {
+    for s in d.sources {
+        if s.origin == origin { return .Some(s.clone()) }
+    }
+    .None
+}
+
+pub fn find_client_facts(d: Description, origin: str) -> Option<ClientFacts> {
+    for c in d.clients {
+        if c.origin == origin { return .Some(c.clone()) }
+    }
+    .None
+}
+
+pub fn find_callback_decl(d: Description, origin: str) -> Option<Declaration> {
+    for cb in d.callbacks {
+        if cb.origin == origin { return .Some(cb.clone()) }
+    }
+    .None
+}
+
+pub fn is_hidden_page_param(op: Operation, name: str) -> bool {
+    match op.delivery {
+        .Page { after, limit, .. } => name == after || name == limit
+        _ => false
+    }
+}
+
+pub fn visible_params(op: Operation) -> Vec<Field> {
+    let out: Vec<Field> = []
+    for p in op.params {
+        if !is_hidden_page_param(op, p.name) {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+pub fn collect_callback_ops(d: Description, svc_origins: Vec<str>) -> Vec<Operation> {
+    let out: Vec<Operation> = []
+    for svc in svc_origins {
+        if find_callback_decl(d, svc) is .Some(decl) {
+            for op in decl.operations {
+                out.push(op.clone())
+            }
+        }
+    }
+    out
+}
+
+/// True for a unit-only enum (no variant carries fields).
+pub fn is_plain_enum(v: Value) -> bool {
+    if !(v.kind is .Enum) { return false }
+    for vr in v.variants {
+        if !vr.fields.is_empty() { return false }
+    }
+    true
+}
+
+/// True for an enum marked `@bridge_core.Api(plain: true)`.
+pub fn is_plain_value_enum(v: Value) -> bool {
+    v.kind is .Enum && v.plain
+}
+
+/// Returns the trailing record parameter when all of its fields have defaults,
+/// enabling keyword/options expansion in host SDKs.
+pub fn trailing_defaulted_record(d: Description, op: Operation) -> Option<Value> {
+    let vp = visible_params(op)
+    if vp.is_empty() { return .None }
+    let last = vp[vp.len() - 1]
+    if !(last.fallback is .Required) { return .None }
+    let .Some(v) = find_value(d, last.ty) else { return .None }
+    if !(v.kind is .Record) || v.fields.is_empty() { return .None }
+    for f in v.fields {
+        if f.fallback is .Required { return .None }
+    }
+    .Some(v)
+}
+
+pub fn origin_exists_in_selected(d: Description, origin: str) -> bool {
+    if decl_list_has_origin(d.entries, origin) { return true }
+    if client_list_has_origin(d.clients, origin) { return true }
+    if decl_list_has_origin(d.callbacks, origin) { return true }
+    value_list_has_origin(d.values, origin)
+}
+
+priv fn decl_list_has_origin(decls: Vec<Declaration>, origin: str) -> bool {
+    for decl in decls {
+        if decl.origin == origin { return true }
+        for op in decl.operations {
+            if op_has_origin(op, origin) { return true }
+        }
+    }
+    false
+}
+
+priv fn client_list_has_origin(clients: Vec<ClientFacts>, origin: str) -> bool {
+    for c in clients {
+        if c.origin == origin || op_has_origin(c.open, origin) { return true }
+        if c.close is .Some(cl) && cl.origin == origin { return true }
+    }
+    false
+}
+
+priv fn op_has_origin(op: Operation, origin: str) -> bool {
+    if op.origin == origin { return true }
+    for param in op.params {
+        if "${op.origin}.${param.name}" == origin { return true }
+    }
+    false
+}
+
+priv fn value_list_has_origin(values: Vec<Value>, origin: str) -> bool {
+    for v in values {
+        if v.origin == origin { return true }
+        for f in v.fields {
+            if "${v.origin}.${f.name}" == origin { return true }
+        }
+        for vr in v.variants {
+            if "${v.origin}.${vr.name}" == origin { return true }
+            for f in vr.fields {
+                if "${v.origin}.${vr.name}.${f.name}" == origin { return true }
+            }
+        }
+    }
+    false
+}
+
+pub fn collect_deferred_rules(d: Description) -> Vec<DeferredRule> {
+    let out: Vec<DeferredRule> = []
+    for s in d.sources {
+        for v in s.validation {
+            if v.deferred {
+                let origin = if v.field.is_empty() { s.origin.clone() } else { "${s.origin}.${v.field}" }
+                out.push(DeferredRule { origin, rule: v.rule.clone() })
+            }
+        }
+    }
+    out.sort_by { a, b =>
+        let c = std.text.cmp(a.origin, b.origin)
+        if !(c is .Equal) { c } else { std.text.cmp(a.rule, b.rule) }
+    }
+    out
+}
+
+pub fn collect_failure_types(d: Description) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in d.entries {
+        for op in entry.operations {
+            for f in op.failures { include(mut out, f) }
+        }
+    }
+    for c in d.clients {
+        for f in c.open.failures { include(mut out, f) }
+        if c.close is .Some(cl) {
+            for f in cl.failures { include(mut out, f) }
+        }
+    }
+    for cb in d.callbacks {
+        for op in cb.operations {
+            for f in op.failures { include(mut out, f) }
+        }
+    }
+    out.sort()
+    out
+}
+
+pub fn collect_shape_models(d: Description) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in d.sources {
+        if s.shape { include(mut out, s.origin) }
+    }
+    out.sort()
+    out
+}
+
+/// Default host failure type name. Qualifies bare `ns.Error` as `<Ns>Error`.
+pub fn default_failure_type_name(origin: str) -> str {
+    let parts = origin.split(".")
+    let last = parts.get_cloned(parts.len() - 1) ?? origin.clone()
+    if last == "Error" && parts.len() >= 2 {
+        let ns = parts.get_cloned(parts.len() - 2) ?? ""
+        if !ns.is_empty() {
+            return "${to_pascal_case(ns)}Error"
+        }
+    }
+    to_pascal_case(last)
+}
+
+/// True when the description uses zero-copy Apache Arrow C Data Interface batches.
+pub fn uses_arrow(d: Description) -> bool {
+    if d.versions.features.contains("arrow") { return true }
+    for v in d.values {
+        if v.kind is .ArrowBatch { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Shared identifier & casing helpers
+// ---------------------------------------------------------------------------
+
+pub fn last_segment(origin: str) -> str {
+    let parts = origin.split(".")
+    parts.get_cloned(parts.len() - 1) ?? origin.clone()
+}
+
+pub fn namespace_of(origin: str) -> str {
+    let parts = origin.split(".")
+    if parts.len() <= 1 { return "" }
+    std.text.join(parts.slice(0, parts.len() - 1), ".")
+}
+
+/// Return the owning Blood type segment when `origin` names a type-associated
+/// function (`pkg.Type.method` or `pkg.sub.Type.method`, where the
+/// second-to-last segment begins with an ASCII uppercase letter).
+pub fn associated_type_segment(origin: str) -> Option<str> {
+    let parts = origin.split(".")
+    if parts.len() < 3 { return .None }
+    let seg = parts[parts.len() - 2]
+    if seg.is_empty() { return .None }
+    if is_ascii_upper(seg.byte(0).to_u32()) {
+        return .Some(seg.clone())
+    }
+    .None
+}
+
+/// Default host function stem for a free/top-level Blood function.
+/// Type-associated functions (`shape.Limits.default`) prefix their owning
+/// type (`Limits_default`), while ordinary functions and nested lowercase
+/// submodule functions (`sqlscope.dialect.parse`) keep only their last segment.
+pub fn default_fn_stem(origin: str) -> str {
+    if associated_type_segment(origin) is .Some(ty) {
+        return "${ty}_${last_segment(origin)}"
+    }
+    last_segment(origin)
+}
+
+/// Owning Blood namespace for a free/top-level function. Strips both the
+/// method and owning type segment for type-associated functions
+/// (`shape.Limits.default` -> `shape`), while preserving lowercase submodules
+/// (`sqlscope.dialect.parse` -> `sqlscope.dialect`).
+pub fn fn_namespace_of(origin: str) -> str {
+    if associated_type_segment(origin).is_some() {
+        let parts = origin.split(".")
+        return std.text.join(parts.slice(0, parts.len() - 2), ".")
+    }
+    namespace_of(origin)
+}
+
+pub fn is_ascii_upper(ch: u32) -> bool { ch >= 65 && ch <= 90 }
+pub fn is_ascii_lower(ch: u32) -> bool { ch >= 97 && ch <= 122 }
+pub fn is_ascii_digit(ch: u32) -> bool { ch >= 48 && ch <= 57 }
+pub fn to_ascii_upper(ch: u32) -> u32 { if is_ascii_lower(ch) { ch - 32 } else { ch } }
+pub fn to_ascii_lower(ch: u32) -> u32 { if is_ascii_upper(ch) { ch + 32 } else { ch } }
+
+priv fn push_codepoint(mut out: str, code: u32) {
+    if std.text.Char.check(code) is .Some(c) {
+        std.text.push_char(mut out, c)
+    }
+}
+
+/// Split snake_case, kebab-case, camelCase, PascalCase, or acronyms into words.
+pub fn split_ident_words(raw: str) -> Vec<str> {
+    let codes: Vec<u32> = []
+    for ch in raw.chars() {
+        let code: u32 = ch
+        codes.push(code)
+    }
+    let words: Vec<str> = []
+    let cur = ""
+    let i: u64 = 0
+    while i < codes.len() {
+        let code = codes[i]
+        if code == 95 || code == 45 || code == 46 {
+            if !cur.is_empty() {
+                words.push(cur.clone())
+                cur = ""
+            }
+            i += 1
+            continue
+        }
+        if is_ascii_upper(code) && !cur.is_empty() {
+            let prev = codes[i - 1]
+            let next_lower = i + 1 < codes.len() && is_ascii_lower(codes[i + 1])
+            let split_here = is_ascii_lower(prev) || is_ascii_digit(prev) || (is_ascii_upper(prev) && next_lower)
+            if split_here {
+                words.push(cur.clone())
+                cur = ""
+            }
+        }
+        push_codepoint(mut cur, code)
+        i += 1
+    }
+    if !cur.is_empty() { words.push(cur) }
+    words
+}
+
+priv fn lower_ascii_word(word: str) -> str {
+    let out = ""
+    for ch in word.chars() { push_codepoint(mut out, to_ascii_lower(ch)) }
+    out
+}
+
+priv fn upper_ascii_word(word: str) -> str {
+    let out = ""
+    for ch in word.chars() { push_codepoint(mut out, to_ascii_upper(ch)) }
+    out
+}
+
+priv fn title_ascii_word(word: str) -> str {
+    let out = ""
+    let first = true
+    for ch in word.chars() {
+        if first {
+            push_codepoint(mut out, to_ascii_upper(ch))
+            first = false
+        } else {
+            push_codepoint(mut out, to_ascii_lower(ch))
+        }
+    }
+    out
+}
+
+pub fn standard_initialisms() -> Vec<str> {
+    [
+        "ACL", "API", "ASCII", "CPU", "CSS", "DNS", "EOF", "GUID", "HTML", "HTTP",
+        "HTTPS", "ID", "IP", "JSON", "LHS", "QPS", "RAM", "RHS", "RPC", "SLA",
+        "SMTP", "SQL", "SSH", "TCP", "TLS", "TTL", "UDP", "UI", "UID", "UUID",
+        "URI", "URL", "UTF8", "VM", "XML", "XMPP", "XSRF", "XSS",
+    ]
+}
+
+pub fn to_snake_case(raw: str) -> str {
+    let words = split_ident_words(raw)
+    let lowered: Vec<str> = [lower_ascii_word(w) for w in words]
+    std.text.join(lowered, "_")
+}
+
+pub fn to_camel_case(raw: str) -> str {
+    let words = split_ident_words(raw)
+    let out = ""
+    for i in 0..words.len() {
+        if i == 0 {
+            out.push(lower_ascii_word(words[i]))
+        } else {
+            out.push(title_ascii_word(words[i]))
+        }
+    }
+    out
+}
+
+pub fn to_pascal_case(raw: str) -> str {
+    let words = split_ident_words(raw)
+    let out = ""
+    for w in words { out.push(title_ascii_word(w)) }
+    out
+}
+
+pub fn to_pascal_case_initialisms(raw: str, extra: Vec<str>) -> str {
+    let words = split_ident_words(raw)
+    let defaults = standard_initialisms()
+    let out = ""
+    for w in words {
+        let up = upper_ascii_word(w)
+        if defaults.contains(up) || extra.contains(up) {
+            out.push(up)
+        } else {
+            out.push(title_ascii_word(w))
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Shared integer & Shape constraint normalization
+// ---------------------------------------------------------------------------
+
+/// Inclusive decimal integer bounds, represented as canonical decimal strings
+/// so full `i64` (`-9223372036854775808`) and `u64` (`18446744073709551615`)
+/// ranges normalize without overflow.
+@derive(std.Json, std.Eq)
+pub struct IntBounds {
+    pub min: str
+    pub max: str
+}
+
+pub fn primitive_int_bounds(key: str) -> Option<IntBounds> {
+    match key {
+        "i8" => .Some(IntBounds { min: "-128", max: "127" })
+        "i16" => .Some(IntBounds { min: "-32768", max: "32767" })
+        "i32" => .Some(IntBounds { min: "-2147483648", max: "2147483647" })
+        "i64" => .Some(IntBounds { min: "-9223372036854775808", max: "9223372036854775807" })
+        "u8" => .Some(IntBounds { min: "0", max: "255" })
+        "u16" => .Some(IntBounds { min: "0", max: "65535" })
+        "u32" => .Some(IntBounds { min: "0", max: "4294967295" })
+        "u64" => .Some(IntBounds { min: "0", max: "18446744073709551615" })
+        _ => .None
+    }
+}
+
+/// Narrow a primitive integer type's bounds by one Shape `Validation` rule
+/// (`min`, `gt`, `max`, `lt`, or `range`). Non-integer keys return `None`.
+pub fn effective_int_bounds(key: str, v: Validation) -> Option<IntBounds> {
+    let .Some(base) = primitive_int_bounds(key) else { return .None }
+    .Some(narrow_int_bounds(base, v))
+}
+
+/// Narrow a primitive integer type's bounds across all Shape `Validation` rules.
+pub fn effective_int_bounds_all(key: str, validations: Vec<Validation>) -> Option<IntBounds> {
+    let .Some(bounds) = primitive_int_bounds(key) else { return .None }
+    let cur = bounds
+    for v in validations {
+        cur = narrow_int_bounds(cur, v)
+    }
+    .Some(cur)
+}
+
+priv fn narrow_int_bounds(base: IntBounds, v: Validation) -> IntBounds {
+    if v.deferred { return base.clone() }
+    let min_val = base.min.clone()
+    let max_val = base.max.clone()
+    match v.rule {
+        "min" => {
+            if v.arguments.get_cloned(0) is .Some(raw) {
+                if normalize_dec(raw) is .Some(n) { min_val = max_dec(min_val, n) }
+            }
+        }
+        "gt" => {
+            if v.arguments.get_cloned(0) is .Some(raw) {
+                if normalize_dec(raw) is .Some(n) { min_val = max_dec(min_val, add_one_dec(n)) }
+            }
+        }
+        "max" => {
+            if v.arguments.get_cloned(0) is .Some(raw) {
+                if normalize_dec(raw) is .Some(n) { max_val = min_dec(max_val, n) }
+            }
+        }
+        "lt" => {
+            if v.arguments.get_cloned(0) is .Some(raw) {
+                if normalize_dec(raw) is .Some(n) { max_val = min_dec(max_val, sub_one_dec(n)) }
+            }
+        }
+        "range" => {
+            if v.arguments.get_cloned(0) is .Some(raw_lo) {
+                if normalize_dec(raw_lo) is .Some(lo) { min_val = max_dec(min_val, lo) }
+            }
+            if v.arguments.get_cloned(1) is .Some(raw_hi) {
+                if normalize_dec(raw_hi) is .Some(hi) { max_val = min_dec(max_val, hi) }
+            }
+        }
+        _ => ()
+    }
+    IntBounds { min: min_val, max: max_val }
+}
+
+priv fn normalize_dec(raw: str) -> Option<str> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let neg = s.starts_with("-")
+    let body = if neg || s.starts_with("+") { s[1..].clone() } else { s }
+    if body.is_empty() { return .None }
+    for ch in body.chars() {
+        if !is_ascii_digit(ch) { return .None }
+    }
+    let start: u64 = 0
+    while start + 1 < body.len() && body.byte(start) == 48 {
+        start += 1
+    }
+    let digits = body[start..].clone()
+    if digits == "0" { return .Some("0") }
+    if neg { .Some("-$digits") } else { .Some(digits) }
+}
+
+priv fn cmp_unsigned_dec(a: str, b: str) -> Ordering {
+    if a.len() < b.len() { return .Less }
+    if a.len() > b.len() { return .Greater }
+    std.text.cmp(a, b)
+}
+
+priv fn cmp_dec(a: str, b: str) -> Ordering {
+    let a_neg = a.starts_with("-")
+    let b_neg = b.starts_with("-")
+    if a_neg && !b_neg { return .Less }
+    if !a_neg && b_neg { return .Greater }
+    if !a_neg { return cmp_unsigned_dec(a, b) }
+    cmp_unsigned_dec(b[1..].clone(), a[1..].clone())
+}
+
+priv fn max_dec(a: str, b: str) -> str {
+    if cmp_dec(a, b) is .Less { b.clone() } else { a.clone() }
+}
+
+priv fn min_dec(a: str, b: str) -> str {
+    if cmp_dec(a, b) is .Greater { b.clone() } else { a.clone() }
+}
+
+priv fn inc_unsigned_dec(digits: str) -> str {
+    let out: Vec<u8> = std.bytes.of_str(digits)
+    let carry: u8 = 1
+    let i = out.len()
+    while i > 0 && carry > 0 {
+        i -= 1
+        let sum = (out[i] - 48) + carry
+        if sum >= 10 {
+            out[i] = 48
+            carry = 1
+        } else {
+            out[i] = 48 + sum
+            carry = 0
+        }
+    }
+    let s = std.text.from_utf8_lossy(out)
+    if carry > 0 { "1$s" } else { s }
+}
+
+priv fn dec_unsigned_dec(digits: str) -> str {
+    let out: Vec<u8> = std.bytes.of_str(digits)
+    let borrow: u8 = 1
+    let i = out.len()
+    while i > 0 && borrow > 0 {
+        i -= 1
+        if out[i] == 48 {
+            out[i] = 57
+            borrow = 1
+        } else {
+            out[i] = out[i] - 1
+            borrow = 0
+        }
+    }
+    let s = std.text.from_utf8_lossy(out)
+    let start: u64 = 0
+    while start + 1 < s.len() && s.byte(start) == 48 {
+        start += 1
+    }
+    s[start..].clone()
+}
+
+priv fn add_one_dec(norm: str) -> str {
+    if norm == "0" { return "1" }
+    if norm.starts_with("-") {
+        let dec = dec_unsigned_dec(norm[1..].clone())
+        return if dec == "0" { "0" } else { "-$dec" }
+    }
+    inc_unsigned_dec(norm)
+}
+
+priv fn sub_one_dec(norm: str) -> str {
+    if norm == "0" { return "-1" }
+    if norm.starts_with("-") {
+        return "-${inc_unsigned_dec(norm[1..].clone())}"
+    }
+    dec_unsigned_dec(norm)
+}
+
+// ---------------------------------------------------------------------------
+// Shared primitive wire classification & direct-call eligibility
+// ---------------------------------------------------------------------------
+
+/// Primitive wire type eligible for direct typed host-ABI fast paths.
+@derive(Copy, std.Json, std.Eq)
+pub enum PrimitiveWireType {
+    Unit
+    Bool
+    I8
+    U8
+    I16
+    U16
+    I32
+    U32
+    I64
+    U64
+    F32
+    F64
+    Str
+    Bytes
+}
+
+/// Classify a Blood wire type key as a primitive wire type, or `None` if complex.
+pub fn classify_primitive_wire_type(d: Description, ty: str) -> Option<PrimitiveWireType> {
+    match ty {
+        "()" => .Some(.Unit)
+        "bool" => .Some(.Bool)
+        "i8" => .Some(.I8)
+        "u8" => .Some(.U8)
+        "i16" => .Some(.I16)
+        "u16" => .Some(.U16)
+        "i32" => .Some(.I32)
+        "u32" => .Some(.U32)
+        "i64" => .Some(.I64)
+        "u64" => .Some(.U64)
+        "f32" => .Some(.F32)
+        "f64" => .Some(.F64)
+        "str" => .Some(.Str)
+        _ => {
+            if find_value(d, ty) is .Some(v) && v.kind is .Bytes {
+                .Some(.Bytes)
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+/// Canonical short wire tag for a primitive wire type (e.g. `"unit"`, `"i64"`, `"bytes"`).
+pub fn PrimitiveWireType.tag(p: PrimitiveWireType) -> str {
+    match p {
+        .Unit => "unit"
+        .Bool => "bool"
+        .I8 => "i8"
+        .U8 => "u8"
+        .I16 => "i16"
+        .U16 => "u16"
+        .I32 => "i32"
+        .U32 => "u32"
+        .I64 => "i64"
+        .U64 => "u64"
+        .F32 => "f32"
+        .F64 => "f64"
+        .Str => "str"
+        .Bytes => "bytes"
+    }
+}
+
+/// Fixed wire width in bytes for fixed-size primitives, or `None` for length-prefixed `str`/`bytes`.
+pub fn PrimitiveWireType.fixed_wire_width(p: PrimitiveWireType) -> Option<u32> {
+    match p {
+        .Unit => .Some(0)
+        .Bool | .I8 | .U8 => .Some(1)
+        .I16 | .U16 => .Some(2)
+        .I32 | .U32 | .F32 => .Some(4)
+        .I64 | .U64 | .F64 => .Some(8)
+        .Str | .Bytes => .None
+    }
+}
+
+/// Shared reason an operation cannot use a direct inline synchronous call path.
+@derive(Copy, std.Json, std.Eq)
+pub enum DirectSyncIneligibleReason {
+    NotTopLevelFunction
+    UsesTasks
+    RequiresServices
+    RequiresCallbacks
+    NonSingleDelivery
+}
+
+/// Shared reason an operation cannot use a direct typed primitive fast path.
+@derive(std.Json, std.Eq)
+pub enum DirectPrimitiveIneligibleReason {
+    NonPrimitiveResult { ty: str }
+    OptionalParam { name: str }
+    NonPrimitiveParam { name: str, ty: str }
+}
+
+/// Typed signature of an operation eligible for a direct typed primitive fast path.
+@derive(std.Json, std.Eq)
+pub struct DirectPrimitiveSignature {
+    pub params: Vec<PrimitiveWireType>
+    pub result: PrimitiveWireType
+}
+
+/// Shared direct-call eligibility classification for an operation.
+/// Backends may still decline a specialization for backend-specific reasons.
+@derive(std.Json, std.Eq)
+pub enum DirectCallEligibility {
+    /// Eligible for both direct inline sync and direct typed primitive fast paths.
+    DirectPrimitive { signature: DirectPrimitiveSignature }
+    /// Eligible for direct inline sync (wire-encoded), but not typed primitive fast path.
+    DirectSyncOnly { reason: DirectPrimitiveIneligibleReason }
+    /// Not eligible for direct inline sync execution.
+    Indirect { reason: DirectSyncIneligibleReason }
+}
+
+/// Return the first shared reason an operation cannot execute on the direct inline sync path,
+/// or `None` if it is eligible.
+pub fn direct_sync_ineligible_reason(kind: Kind, op: Operation) -> Option<DirectSyncIneligibleReason> {
+    if !(kind is .Function || kind is .Quick) {
+        return .Some(.NotTopLevelFunction)
+    }
+    if op.uses_tasks {
+        return .Some(.UsesTasks)
+    }
+    if !op.services.is_empty() {
+        return .Some(.RequiresServices)
+    }
+    if !op.callbacks.is_empty() {
+        return .Some(.RequiresCallbacks)
+    }
+    if !(op.delivery is .Single) {
+        return .Some(.NonSingleDelivery)
+    }
+    .None
+}
+
+/// True when `op` satisfies the shared rules for direct inline synchronous execution.
+pub fn is_direct_sync_op(kind: Kind, op: Operation) -> bool {
+    direct_sync_ineligible_reason(kind, op).is_none()
+}
+
+/// Classify whether `op` is eligible for direct typed primitive execution,
+/// direct wire-encoded sync execution, or requires indirect execution.
+pub fn classify_direct_call(d: Description, kind: Kind, op: Operation) -> DirectCallEligibility {
+    if direct_sync_ineligible_reason(kind, op) is .Some(reason) {
+        return .Indirect { reason }
+    }
+    let .Some(result) = classify_primitive_wire_type(d, op.result) else {
+        return .DirectSyncOnly { reason: .NonPrimitiveResult { ty: op.result.clone() } }
+    }
+    let params: Vec<PrimitiveWireType> = []
+    for p in op.params {
+        if !(p.fallback is .Required) {
+            return .DirectSyncOnly { reason: .OptionalParam { name: p.name.clone() } }
+        }
+        let .Some(pt) = classify_primitive_wire_type(d, p.ty) else {
+            return .DirectSyncOnly { reason: .NonPrimitiveParam { name: p.name.clone(), ty: p.ty.clone() } }
+        }
+        params.push(pt)
+    }
+    .DirectPrimitive { signature: DirectPrimitiveSignature { params, result } }
+}
+
+// ---------------------------------------------------------------------------
+// Per-function local-name allocator & public-rename conflict detection
+// ---------------------------------------------------------------------------
+
+/// Configuration for how `LocalNameAlloc` derives fallback names on collision.
+@derive(std.Json, std.Eq)
+pub struct LocalSuffixStyle {
+    /// When true and `preferred` does not start with `_`, try `_<preferred>` before numbering.
+    pub leading_underscore: bool = true
+    /// Separator inserted before the numeric suffix (e.g. `"_"` -> `_w_1`, `""` -> `_w1`).
+    pub sep: str = "_"
+    /// First integer suffix to try (e.g. `1` -> `_w_1`, `0` -> `_w_0`).
+    pub start: u64 = 1
+}
+
+/// One public parameter or field binding with its qualified Blood origin
+/// and its resolved host spelling.
+@derive(std.Json, std.Eq)
+pub struct PublicBinding {
+    pub origin: str
+    pub spelling: str
+}
+
+/// Pure, per-function local variable name allocator.
+/// Reserves public parameter spellings, host keywords, and imported/runtime symbols
+/// before claiming fresh temporary local names without shadowing.
+@derive(std.Json, std.Eq)
+pub struct LocalNameAlloc {
+    pub used: Vec<str> = []
+}
+
+/// Create an empty per-function local-name allocator.
+pub fn LocalNameAlloc.new() -> LocalNameAlloc {
+    LocalNameAlloc { used: [] }
+}
+
+/// Create a per-function local-name allocator pre-populated with reserved names
+/// (such as host keywords, imports, or parameter spellings).
+pub fn LocalNameAlloc.with_reserved(reserved: Vec<str>) -> LocalNameAlloc {
+    let alloc = LocalNameAlloc.new()
+    LocalNameAlloc.reserve_all(mut alloc, reserved)
+    alloc
+}
+
+/// Reserve one identifier in this function's scope so no claimed local can use it.
+pub fn LocalNameAlloc.reserve(mut alloc: LocalNameAlloc, name: str) {
+    if !name.is_empty() && !alloc.used.contains(name) {
+        alloc.used.push(name.clone())
+    }
+}
+
+/// Reserve a list of identifiers in this function's scope.
+pub fn LocalNameAlloc.reserve_all(mut alloc: LocalNameAlloc, names: Vec<str>) {
+    for name in names {
+        LocalNameAlloc.reserve(mut alloc, name)
+    }
+}
+
+/// True when `name` is already reserved or claimed in this function's scope.
+pub fn LocalNameAlloc.is_taken(alloc: LocalNameAlloc, name: str) -> bool {
+    alloc.used.contains(name)
+}
+
+/// Validate that public parameter/field bindings have nonempty, non-keyword,
+/// pairwise-distinct host spellings, reporting any conflict with its Blood origin.
+pub fn check_public_rename_conflicts(
+    bindings: Vec<PublicBinding>,
+    keywords: Vec<str>,
+) fails { Problem } {
+    let seen_origins: Vec<str> = []
+    let seen_names: Vec<str> = []
+    for b in bindings {
+        if b.spelling.is_empty() {
+            fail Problem.one(Diagnostic {
+                code: "empty_name",
+                location: b.origin.clone(),
+                message: "The public binding ${b.origin} has an empty host name.",
+                fix: "Supply a nonempty rename for ${b.origin}.",
+            })
+        }
+        if keywords.contains(b.spelling) {
+            fail Problem.one(Diagnostic {
+                code: "name_collision",
+                location: b.origin.clone(),
+                message: "${b.origin} (${b.spelling}) conflicts with host keyword ${b.spelling}.",
+                fix: "Choose a non-keyword spelling in renames for ${b.origin}.",
+            })
+        }
+        for i in 0..seen_names.len() {
+            if seen_names[i] == b.spelling {
+                let first = seen_origins[i]
+                fail Problem.one(Diagnostic {
+                    code: "name_collision",
+                    location: b.origin.clone(),
+                    message: "${b.origin} (${b.spelling}) conflicts with $first (${b.spelling}).",
+                    fix: "Choose a unique spelling in renames for ${b.origin} or $first.",
+                })
+            }
+        }
+        seen_origins.push(b.origin.clone())
+        seen_names.push(b.spelling.clone())
+    }
+}
+
+/// Validate and reserve public parameter/field spellings in this function's scope,
+/// preserving their exact public spelling and reporting any conflict with its origin.
+pub fn LocalNameAlloc.reserve_public_bindings(
+    mut alloc: LocalNameAlloc,
+    bindings: Vec<PublicBinding>,
+    keywords: Vec<str>,
+) fails { Problem } {
+    check_public_rename_conflicts(bindings, keywords)?
+    for b in bindings {
+        LocalNameAlloc.reserve(mut alloc, b.spelling)
+    }
+}
+
+/// Claim a fresh local variable name using the canonical fallback sequence:
+/// `preferred`, then `_<preferred>` (if not already underscore-prefixed),
+/// then `<base>_1`, `<base>_2`, ...
+pub fn LocalNameAlloc.claim(mut alloc: LocalNameAlloc, preferred: str) -> str {
+    LocalNameAlloc.claim_styled(mut alloc, preferred, LocalSuffixStyle {})
+}
+
+/// Claim a fresh local variable name using an explicit suffix style.
+pub fn LocalNameAlloc.claim_styled(
+    mut alloc: LocalNameAlloc,
+    preferred: str,
+    style: LocalSuffixStyle,
+) -> str {
+    let pref = if preferred.is_empty() { "_v" } else { preferred }
+    if !alloc.used.contains(pref) {
+        alloc.used.push(pref.clone())
+        return pref.clone()
+    }
+    let base = if style.leading_underscore && !pref.starts_with("_") {
+        "_$pref"
+    } else {
+        pref.clone()
+    }
+    if base != pref && !alloc.used.contains(base) {
+        alloc.used.push(base.clone())
+        return base
+    }
+    let idx = style.start
+    loop {
+        let cand = "${base}${style.sep}$idx"
+        if !alloc.used.contains(cand) {
+            alloc.used.push(cand.clone())
+            return cand
+        }
+        idx += 1
+    }
+}
+
+/// Choose a scratch-variable prefix (starting with `"_"`, falling back to
+/// `"_b_"`, `"_b1_"`, ...) that cannot collide with any reserved or claimed name.
+pub fn LocalNameAlloc.scratch_prefix(alloc: LocalNameAlloc) -> str {
+    let has_under = for name in alloc.used {
+        if name.starts_with("_") { break true }
+    } else { false }
+    if !has_under { return "_" }
+    let cand = "_b_"
+    let idx: u64 = 1
+    loop {
+        let collides = for name in alloc.used {
+            if name.starts_with(cand) { break true }
+        } else { false }
+        if !collides { return cand }
+        cand = "_b${idx}_"
+        idx += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared bounded typed example builder & metadata canonicalization (P05)
+// ---------------------------------------------------------------------------
+
+/// Maximum nesting depth when synthesizing a typed sample value.
+pub const MAX_SAMPLE_DEPTH: u64 = 8
+
+/// Named field-value pair inside a synthesized sample record or enum variant.
+@derive(std.Json, std.Eq)
+pub struct SampleField {
+    pub origin: str
+    pub name: str
+    pub value: SampleValue
+}
+
+/// Pure, target-independent typed sample value synthesized from IR metadata.
+@derive(std.Json, std.Eq)
+pub enum SampleValue {
+    Unit
+    Bool { value: bool }
+    Int { ty: str, value: i64 }
+    Float { ty: str, value: f64 }
+    Str { value: str }
+    Bytes { values: Vec<u8> }
+    Timestamp { epoch_nanos: i64 }
+    Duration { nanos: i64 }
+    EmptyList { item_ty: str }
+    EmptyMap { key_ty: str, val_ty: str }
+    OptionNone { inner_ty: str }
+    PatchUnset { inner_ty: str }
+    ResultOk { ok_ty: str, err_ty: str, value: SampleValue }
+    Record { origin: str, fields: Vec<SampleField> }
+    PlainEnum { origin: str, variant: str }
+    PlainValueEnum { origin: str, variant: str, value: SampleValue }
+    TaggedEnum { origin: str, variant: str, fields: Vec<SampleField> }
+}
+
+/// Outcome of synthesizing a single typed `SampleValue`.
+@derive(std.Json, std.Eq)
+pub enum SampleValueResult {
+    Value { value: SampleValue }
+    Omit { reason: str }
+}
+
+/// One positional argument in a synthesized sample operation call.
+@derive(std.Json, std.Eq)
+pub struct SampleArg {
+    pub origin: str
+    pub name: str
+    pub ty: str
+    pub required: bool
+    pub value: Option<SampleValue>
+}
+
+/// One synthesized logical call for an operation.
+@derive(std.Json, std.Eq)
+pub struct SampleCall {
+    pub origin: str
+    pub args: Vec<SampleArg>
+    pub uses_tasks: bool
+    pub result_ty: str
+    pub delivery: Delivery
+}
+
+/// Outcome of synthesizing a logical `SampleCall` for an operation.
+@derive(std.Json, std.Eq)
+pub enum SampleCallResult {
+    Call { call: SampleCall }
+    Omit { reason: str }
+}
+
+priv fn is_client_handle_type(d: Description, ty: str) -> bool {
+    for c in d.clients {
+        if c.origin == ty || c.state == ty { return true }
+    }
+    for e in d.entries {
+        if e.kind is .Client && e.origin == ty { return true }
+    }
+    false
+}
+
+priv fn build_sample_fields(d: Description, owner_origin: str, fields: Vec<Field>,
+        visiting: Vec<str>, depth: u64) -> Result<Vec<SampleField>, str> {
+    let out: Vec<SampleField> = []
+    for f in fields {
+        if !(f.fallback is .Required) { continue }
+        match build_sample_value_inner(d, f.ty, visiting, depth) {
+            .Value { value } => out.push(SampleField { origin: "$owner_origin.${f.name}", name: f.name.clone(), value })
+            .Omit { reason } => return .Err(reason)
+        }
+    }
+    .Ok(out)
+}
+
+priv fn build_sample_record(d: Description, v: Value, visiting: Vec<str>, depth: u64) -> SampleValueResult {
+    let short = last_segment(v.origin)
+    if visiting.contains(v.origin) { return .Omit { reason: "cannot synthesize recursive type `$short`" } }
+    if depth >= MAX_SAMPLE_DEPTH { return .Omit { reason: "exceeded maximum sample nesting depth for `$short`" } }
+    let next_visiting = visiting.clone()
+    next_visiting.push(v.origin.clone())
+    match build_sample_fields(d, v.origin, v.fields, next_visiting, depth + 1) {
+        .Ok(fields) => .Value { value: .Record { origin: v.origin.clone(), fields } }
+        .Err(reason) => .Omit { reason }
+    }
+}
+
+priv fn build_sample_enum(d: Description, v: Value, visiting: Vec<str>, depth: u64) -> SampleValueResult {
+    let short = last_segment(v.origin)
+    if v.variants.is_empty() { return .Omit { reason: "cannot synthesize empty enum `$short`" } }
+    if visiting.contains(v.origin) { return .Omit { reason: "cannot synthesize recursive type `$short`" } }
+    if is_plain_enum(v) {
+        return .Value { value: .PlainEnum { origin: v.origin.clone(), variant: v.variants[0].name.clone() } }
+    }
+    if depth >= MAX_SAMPLE_DEPTH { return .Omit { reason: "exceeded maximum sample nesting depth for `$short`" } }
+    let next_visiting = visiting.clone()
+    next_visiting.push(v.origin.clone())
+    if is_plain_value_enum(v) {
+        let last_reason = "cannot synthesize plain enum `$short`"
+        for vr in v.variants {
+            if vr.fields.is_empty() { continue }
+            match build_sample_value_inner(d, vr.fields[0].ty, next_visiting, depth + 1) {
+                .Value { value } => return .Value { value: .PlainValueEnum { origin: v.origin.clone(), variant: vr.name.clone(), value } }
+                .Omit { reason } => { last_reason = reason }
+            }
+        }
+        return .Omit { reason: last_reason }
+    }
+    let last_reason = "cannot synthesize enum `$short`"
+    for vr in v.variants {
+        match build_sample_fields(d, "${v.origin}.${vr.name}", vr.fields, next_visiting, depth + 1) {
+            .Ok(fields) => return .Value { value: .TaggedEnum { origin: v.origin.clone(), variant: vr.name.clone(), fields } }
+            .Err(reason) => { last_reason = reason }
+        }
+    }
+    .Omit { reason: last_reason }
+}
+
+priv fn build_sample_value_inner(d: Description, ty: str, visiting: Vec<str>, depth: u64) -> SampleValueResult {
+    match ty {
+        "()" => .Value { value: .Unit }
+        "bool" => .Value { value: .Bool { value: true } }
+        "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" => .Value { value: .Int { ty: ty.clone(), value: 1 } }
+        "f32" | "f64" => .Value { value: .Float { ty: ty.clone(), value: 1.5 } }
+        "str" => .Value { value: .Str { value: "Ada" } }
+        _ => {
+            if is_client_handle_type(d, ty) {
+                return .Omit { reason: "cannot synthesize a standalone handle for `${last_segment(ty)}`" }
+            }
+            let .Some(v) = find_value(d, ty) else {
+                return .Omit { reason: "cannot synthesize a standalone value for unknown type `$ty`" }
+            }
+            match v.kind {
+                .Bytes => .Value { value: .Bytes { values: [1, 2, 3] } }
+                .Timestamp => .Value { value: .Timestamp { epoch_nanos: 0 } }
+                .Duration => .Value { value: .Duration { nanos: 0 } }
+                .ArrowBatch => .Omit { reason: "cannot synthesize a standalone `ArrowBatch` value" }
+                .List => .Value { value: .EmptyList { item_ty: v.args.get_cloned(0) ?? "" } }
+                .Map => .Value { value: .EmptyMap { key_ty: v.args.get_cloned(0) ?? "str", val_ty: v.args.get_cloned(1) ?? "" } }
+                .Option => if v.args.is_empty() {
+                    .Omit { reason: "cannot synthesize a standalone value for `${v.origin}`" }
+                } else {
+                    .Value { value: .OptionNone { inner_ty: v.args[0].clone() } }
+                }
+                .Patch => if v.args.is_empty() {
+                    .Omit { reason: "cannot synthesize a standalone value for `${v.origin}`" }
+                } else {
+                    .Value { value: .PatchUnset { inner_ty: v.args[0].clone() } }
+                }
+                .Result => {
+                    if v.args.len() < 2 { return .Omit { reason: "cannot synthesize a standalone value for `${v.origin}`" } }
+                    if depth >= MAX_SAMPLE_DEPTH { return .Omit { reason: "exceeded maximum sample nesting depth for `${v.origin}`" } }
+                    match build_sample_value_inner(d, v.args[0], visiting, depth + 1) {
+                        .Value { value } => .Value { value: .ResultOk { ok_ty: v.args[0].clone(), err_ty: v.args[1].clone(), value } }
+                        .Omit { reason } => .Omit { reason }
+                    }
+                }
+                .Record => build_sample_record(d, v, visiting, depth)
+                .Enum => build_sample_enum(d, v, visiting, depth)
+            }
+        }
+    }
+}
+
+/// Synthesize one pure, bounded typed sample value for `ty` in `d`.
+pub fn build_sample_value(d: Description, ty: str) -> SampleValueResult {
+    build_sample_value_inner(d, ty, [], 0)
+}
+
+/// Synthesize one logical sample call for `op`, covering all visible parameters.
+pub fn build_sample_call(d: Description, op: Operation) -> SampleCallResult {
+    let vp = visible_params(op)
+    let trailing = trailing_defaulted_record(d, op)
+    let last_idx = if vp.is_empty() { 0 } else { vp.len() - 1 }
+    let args: Vec<SampleArg> = []
+    for i in 0..vp.len() {
+        let p = vp[i]
+        let p_origin = "${op.origin}.${p.name}"
+        if trailing is .Some(tr) && i == last_idx {
+            args.push(SampleArg { origin: p_origin, name: p.name.clone(), ty: p.ty.clone(), required: false, value: .Some(.Record { origin: tr.origin.clone(), fields: [] }) })
+            continue
+        }
+        if !(p.fallback is .Required) {
+            args.push(SampleArg { origin: p_origin, name: p.name.clone(), ty: p.ty.clone(), required: false, value: .None })
+            continue
+        }
+        match build_sample_value(d, p.ty) {
+            .Value { value } => args.push(SampleArg { origin: p_origin, name: p.name.clone(), ty: p.ty.clone(), required: true, value: .Some(value) })
+            .Omit { reason } => return .Omit { reason }
+        }
+    }
+    .Call { call: SampleCall { origin: op.origin.clone(), args, uses_tasks: op.uses_tasks, result_ty: op.result.clone(), delivery: op.delivery.clone() } }
+}
+
+/// Canonicalize rendered signatures, examples, omitted reasons, and imports in-place.
+pub fn canonicalize_rendered_metadata(mut signatures: Vec<Signature>, mut examples: Vec<Example>,
+        mut omitted_reasons: Vec<str>, mut imports: Vec<str>) {
+    signatures.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
+    examples.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
+    omitted_reasons.sort()
+    imports.sort()
+}

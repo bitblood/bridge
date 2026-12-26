@@ -1,0 +1,968 @@
+namespace bridge_core
+
+priv fn sample_classification_description() -> Description {
+    Description {
+        versions: versions(),
+        package: "demo",
+        version: "1.0.0",
+        entries: [],
+        values: [
+            Value { origin: "std.Bytes", kind: .Bytes },
+            Value {
+                origin: "demo.User",
+                kind: .Record,
+                fields: [Field { name: "id", ty: "u64" }],
+            },
+            Value {
+                origin: "demo.Status",
+                kind: .Enum,
+                variants: [Variant { name: "Ok", fields: [], positional: false, doc: "" }],
+            },
+            Value { origin: "demo.Items", kind: .List, args: ["str"] },
+            Value { origin: "demo.MaybeId", kind: .Option, args: ["u64"] },
+            Value { origin: "demo.Batch", kind: .ArrowBatch },
+        ],
+    }
+}
+
+test "target_sdk classifies primitive wire types, tags, and fixed wire widths" {
+    let d = sample_classification_description()
+
+    let expected: Vec<(str, PrimitiveWireType, str, Option<u32>)> = [
+        ("()", .Unit, "unit", .Some(0)),
+        ("bool", .Bool, "bool", .Some(1)),
+        ("i8", .I8, "i8", .Some(1)),
+        ("u8", .U8, "u8", .Some(1)),
+        ("i16", .I16, "i16", .Some(2)),
+        ("u16", .U16, "u16", .Some(2)),
+        ("i32", .I32, "i32", .Some(4)),
+        ("u32", .U32, "u32", .Some(4)),
+        ("i64", .I64, "i64", .Some(8)),
+        ("u64", .U64, "u64", .Some(8)),
+        ("f32", .F32, "f32", .Some(4)),
+        ("f64", .F64, "f64", .Some(8)),
+        ("str", .Str, "str", .None),
+        ("std.Bytes", .Bytes, "bytes", .None),
+    ]
+
+    for row in expected {
+        let (ty, prim, tag, width) = row
+        assert classify_primitive_wire_type(d, ty) == .Some(prim)
+        assert PrimitiveWireType.tag(prim) == tag
+        assert PrimitiveWireType.fixed_wire_width(prim) == width
+    }
+
+    let non_primitives: Vec<str> = [
+        "demo.User",
+        "demo.Status",
+        "demo.Items",
+        "demo.MaybeId",
+        "demo.Batch",
+        "demo.Unknown",
+    ]
+    for ty in non_primitives {
+        assert classify_primitive_wire_type(d, ty).is_none()
+    }
+}
+
+test "target_sdk direct-call eligibility table covers scalars, bytes, optionals, records, tasks, services, callbacks, and streams" {
+    let d = sample_classification_description()
+
+    // 1. Required scalars on Function and Quick
+    let op_scalars = Operation {
+        origin: "demo.add",
+        params: [
+            Field { name: "a", ty: "i64" },
+            Field { name: "b", ty: "f64" },
+            Field { name: "flag", ty: "bool" },
+        ],
+        result: "str",
+    }
+    let expected_scalars = DirectCallEligibility.DirectPrimitive {
+        signature: DirectPrimitiveSignature {
+            params: [.I64, .F64, .Bool],
+            result: .Str,
+        },
+    }
+    assert is_direct_sync_op(.Function, op_scalars)
+    assert is_direct_sync_op(.Quick, op_scalars)
+    assert classify_direct_call(d, .Function, op_scalars) == expected_scalars
+    assert classify_direct_call(d, .Quick, op_scalars) == expected_scalars
+
+    // 2. Required bytes parameter and bytes result
+    let op_bytes = Operation {
+        origin: "demo.echo_bytes",
+        params: [Field { name: "payload", ty: "std.Bytes" }],
+        result: "std.Bytes",
+    }
+    assert is_direct_sync_op(.Function, op_bytes)
+    assert classify_direct_call(d, .Function, op_bytes) == .DirectPrimitive {
+        signature: DirectPrimitiveSignature { params: [.Bytes], result: .Bytes },
+    }
+
+    // 3. Zero-arg unit operation
+    let op_unit = Operation { origin: "demo.noop", params: [], result: "()" }
+    assert classify_direct_call(d, .Quick, op_unit) == .DirectPrimitive {
+        signature: DirectPrimitiveSignature { params: [], result: .Unit },
+    }
+
+    // 4. Optional arguments (literal default and computed default) -> DirectSyncOnly
+    let op_opt_lit = Operation {
+        origin: "demo.greet",
+        params: [
+            Field { name: "name", ty: "str" },
+            Field { name: "loud", ty: "bool", fallback: .Literal { kind: "bool", value: "false" } },
+        ],
+        result: "str",
+    }
+    assert is_direct_sync_op(.Function, op_opt_lit)
+    assert classify_direct_call(d, .Function, op_opt_lit) == .DirectSyncOnly {
+        reason: .OptionalParam { name: "loud" },
+    }
+
+    let op_opt_comp = Operation {
+        origin: "demo.stamp",
+        params: [Field { name: "seed", ty: "u64", fallback: .Computed }],
+        result: "u64",
+    }
+    assert is_direct_sync_op(.Function, op_opt_comp)
+    assert classify_direct_call(d, .Function, op_opt_comp) == .DirectSyncOnly {
+        reason: .OptionalParam { name: "seed" },
+    }
+
+    // 5. Record parameter and record result -> DirectSyncOnly
+    let op_record_param = Operation {
+        origin: "demo.save_user",
+        params: [Field { name: "user", ty: "demo.User" }],
+        result: "bool",
+    }
+    assert is_direct_sync_op(.Function, op_record_param)
+    assert classify_direct_call(d, .Function, op_record_param) == .DirectSyncOnly {
+        reason: .NonPrimitiveParam { name: "user", ty: "demo.User" },
+    }
+
+    let op_record_result = Operation {
+        origin: "demo.load_user",
+        params: [Field { name: "id", ty: "u64" }],
+        result: "demo.User",
+    }
+    assert is_direct_sync_op(.Function, op_record_result)
+    assert classify_direct_call(d, .Function, op_record_result) == .DirectSyncOnly {
+        reason: .NonPrimitiveResult { ty: "demo.User" },
+    }
+
+    // 6. Task use -> Indirect
+    let op_tasks = Operation {
+        origin: "demo.fetch",
+        params: [Field { name: "url", ty: "str" }],
+        result: "str",
+        uses_tasks: true,
+    }
+    assert !is_direct_sync_op(.Function, op_tasks)
+    assert direct_sync_ineligible_reason(.Function, op_tasks) == .Some(.UsesTasks)
+    assert classify_direct_call(d, .Function, op_tasks) == .Indirect { reason: .UsesTasks }
+
+    // 7. Services -> Indirect
+    let op_services = Operation {
+        origin: "demo.query",
+        params: [Field { name: "sql", ty: "str" }],
+        result: "i64",
+        services: ["demo.Db"],
+    }
+    assert !is_direct_sync_op(.Function, op_services)
+    assert direct_sync_ineligible_reason(.Function, op_services) == .Some(.RequiresServices)
+    assert classify_direct_call(d, .Function, op_services) == .Indirect { reason: .RequiresServices }
+
+    // 8. Callbacks -> Indirect
+    let op_callbacks = Operation {
+        origin: "demo.run_job",
+        params: [Field { name: "name", ty: "str" }],
+        result: "bool",
+        callbacks: ["demo.Progress"],
+    }
+    assert !is_direct_sync_op(.Function, op_callbacks)
+    assert direct_sync_ineligible_reason(.Function, op_callbacks) == .Some(.RequiresCallbacks)
+    assert classify_direct_call(d, .Function, op_callbacks) == .Indirect { reason: .RequiresCallbacks }
+
+    // 9. Streams and Pages -> Indirect
+    let op_stream = Operation {
+        origin: "demo.watch",
+        params: [],
+        result: "()",
+        delivery: .Stream { sink: "demo.Sink", item: "str", stop: "demo.Stop", demand: 16 },
+    }
+    assert !is_direct_sync_op(.Function, op_stream)
+    assert direct_sync_ineligible_reason(.Function, op_stream) == .Some(.NonSingleDelivery)
+    assert classify_direct_call(d, .Function, op_stream) == .Indirect { reason: .NonSingleDelivery }
+
+    let op_page = Operation {
+        origin: "demo.list",
+        params: [],
+        result: "str",
+        delivery: .Page { after: "cursor", limit: "limit", size: 50, item: "str" },
+    }
+    assert !is_direct_sync_op(.Function, op_page)
+    assert classify_direct_call(d, .Function, op_page) == .Indirect { reason: .NonSingleDelivery }
+
+    // 10. Non-top-level declaration kinds (Client, Callback) -> Indirect
+    assert !is_direct_sync_op(.Client, op_scalars)
+    assert !is_direct_sync_op(.Callback, op_scalars)
+    assert classify_direct_call(d, .Client, op_scalars) == .Indirect { reason: .NotTopLevelFunction }
+    assert classify_direct_call(d, .Callback, op_scalars) == .Indirect { reason: .NotTopLevelFunction }
+}
+
+// ---------------------------------------------------------------------------
+// Per-function local-name allocator & public-rename conflict detection tests
+// ---------------------------------------------------------------------------
+
+test "target_sdk LocalNameAlloc avoids params, renamed bindings, host keywords, and uses consecutive suffixes" {
+    // 1. Consecutive suffixes on default claim: w -> _w -> _w_1 -> _w_2
+    let alloc = LocalNameAlloc.new()
+    assert LocalNameAlloc.claim(mut alloc, "w") == "w"
+    assert LocalNameAlloc.claim(mut alloc, "w") == "_w"
+    assert LocalNameAlloc.claim(mut alloc, "w") == "_w_1"
+    assert LocalNameAlloc.claim(mut alloc, "w") == "_w_2"
+
+    // 2. Collisions with parameters, renamed parameter/field, and host keywords
+    let keywords: Vec<str> = ["return", "class", "func", "import"]
+    let imports: Vec<str> = ["_WireOut", "context", "bridgeabi"]
+    let scoped = LocalNameAlloc.with_reserved(keywords)
+    LocalNameAlloc.reserve_all(mut scoped, imports)
+    let bindings: Vec<PublicBinding> = [
+        PublicBinding { origin: "geom.area.w", spelling: "w" },
+        PublicBinding { origin: "geom.area.renamed_w", spelling: "_w" },
+        PublicBinding { origin: "geom.Box.payload", spelling: "_payload" },
+    ]
+    LocalNameAlloc.reserve_public_bindings(mut scoped, bindings, keywords) catch { _ => { assert false; return } }
+
+    // Public spellings are reserved and never overwritten by claimed temporaries.
+    assert LocalNameAlloc.is_taken(scoped, "w")
+    assert LocalNameAlloc.is_taken(scoped, "_w")
+    assert LocalNameAlloc.is_taken(scoped, "_payload")
+    assert LocalNameAlloc.claim(mut scoped, "w") == "_w_1"
+    assert LocalNameAlloc.claim(mut scoped, "w") == "_w_2"
+    assert LocalNameAlloc.claim(mut scoped, "_payload") == "_payload_1"
+
+    // Host keywords and reserved imports are never claimed as locals.
+    assert LocalNameAlloc.claim(mut scoped, "return") == "_return"
+    assert LocalNameAlloc.claim(mut scoped, "return") == "_return_1"
+    assert LocalNameAlloc.claim(mut scoped, "context") == "_context"
+    assert LocalNameAlloc.claim(mut scoped, "_WireOut") == "_WireOut_1"
+}
+
+test "target_sdk LocalNameAlloc gives each function its own fresh scope" {
+    let keywords: Vec<str> = ["return", "def"]
+    let fn_a = LocalNameAlloc.with_reserved(keywords)
+    LocalNameAlloc.reserve_all(mut fn_a, ["w", "_w", "err"])
+    let a_w = LocalNameAlloc.claim(mut fn_a, "w")
+    let a_err = LocalNameAlloc.claim(mut fn_a, "err")
+
+    // Second function with the exact same parameter names gets a fresh scope.
+    let fn_b = LocalNameAlloc.with_reserved(keywords)
+    LocalNameAlloc.reserve_all(mut fn_b, ["w", "_w", "err"])
+    let b_w = LocalNameAlloc.claim(mut fn_b, "w")
+    let b_err = LocalNameAlloc.claim(mut fn_b, "err")
+
+    assert a_w == "_w_1"
+    assert a_err == "_err"
+    assert b_w == "_w_1"
+    assert b_err == "_err"
+}
+
+test "target_sdk LocalNameAlloc supports Go and Python suffix styles and scratch prefixes" {
+    // Go style: leading underscore, no separator, 1-based (w, _w, _w1, _w2)
+    let go_style = LocalSuffixStyle { leading_underscore: true, sep: "", start: 1 }
+    let go_alloc = LocalNameAlloc.with_reserved(["w", "_w", "outBuf", "_outBuf", "_zero"])
+    assert LocalNameAlloc.claim_styled(mut go_alloc, "w", go_style) == "_w1"
+    assert LocalNameAlloc.claim_styled(mut go_alloc, "w", go_style) == "_w2"
+    assert LocalNameAlloc.claim_styled(mut go_alloc, "outBuf", go_style) == "_outBuf1"
+    assert LocalNameAlloc.claim_styled(mut go_alloc, "_zero", go_style) == "_zero1"
+
+    // Python style: no leading underscore fallback, "_" separator, 0-based
+    let py_style = LocalSuffixStyle { leading_underscore: false, sep: "_", start: 0 }
+    let py_alloc = LocalNameAlloc.with_reserved(["w", "_payload"])
+    assert LocalNameAlloc.claim_styled(mut py_alloc, "_bridge_acc", py_style) == "_bridge_acc"
+    assert LocalNameAlloc.claim_styled(mut py_alloc, "_bridge_acc", py_style) == "_bridge_acc_0"
+    assert LocalNameAlloc.claim_styled(mut py_alloc, "_payload", py_style) == "_payload_0"
+    assert LocalNameAlloc.claim_styled(mut py_alloc, "_payload", py_style) == "_payload_1"
+    assert LocalNameAlloc.claim_styled(mut py_alloc, "w", py_style) == "w_0"
+
+    // Scratch prefix helper avoids colliding with any underscore-prefixed used name.
+    let clean = LocalNameAlloc.with_reserved(["w", "h"])
+    assert LocalNameAlloc.scratch_prefix(clean) == "_"
+    let with_under = LocalNameAlloc.with_reserved(["w", "_w"])
+    assert LocalNameAlloc.scratch_prefix(with_under) == "_b_"
+    let with_b = LocalNameAlloc.with_reserved(["w", "_b_item"])
+    assert LocalNameAlloc.scratch_prefix(with_b) == "_b1_"
+}
+
+test "target_sdk reports conflicting public renames and keyword collisions with origin" {
+    let keywords: Vec<str> = ["return", "class"]
+
+    // Two parameters in the same operation renamed to the same host name.
+    let dup_params: Vec<PublicBinding> = [
+        PublicBinding { origin: "geom.scale.width", spelling: "size" },
+        PublicBinding { origin: "geom.scale.height", spelling: "size" },
+    ]
+    let dup_err = check_public_rename_conflicts(dup_params, keywords) catch { e => {
+        assert e.diagnostics.len() == 1
+        let diag = e.diagnostics[0]
+        assert diag.code == "name_collision"
+        assert diag.location == "geom.scale.height"
+        assert diag.message.contains("geom.scale.height")
+        assert diag.message.contains("geom.scale.width")
+        assert diag.message.contains("size")
+        return
+    } }
+    let _ = dup_err
+    assert false
+}
+
+test "target_sdk reports conflicting renamed record fields and host keyword bindings with origin" {
+    let keywords: Vec<str> = ["return", "class"]
+
+    // Two fields in the same record renamed to the same host identifier.
+    let dup_fields: Vec<PublicBinding> = [
+        PublicBinding { origin: "geom.Box.w", spelling: "dim" },
+        PublicBinding { origin: "geom.Box.h", spelling: "dim" },
+    ]
+    let hit_dup = false
+    let _ = check_public_rename_conflicts(dup_fields, keywords) catch { e => {
+        assert e.diagnostics[0].code == "name_collision"
+        assert e.diagnostics[0].location == "geom.Box.h"
+        assert e.diagnostics[0].message.contains("geom.Box.w")
+        assert e.diagnostics[0].message.contains("geom.Box.h")
+        hit_dup = true
+    } }
+    assert hit_dup
+
+    // Parameter renamed to a host keyword.
+    let kw_params: Vec<PublicBinding> = [
+        PublicBinding { origin: "geom.scale.ret", spelling: "return" },
+    ]
+    let hit_kw = false
+    let _ = check_public_rename_conflicts(kw_params, keywords) catch { e => {
+        assert e.diagnostics[0].code == "name_collision"
+        assert e.diagnostics[0].location == "geom.scale.ret"
+        assert e.diagnostics[0].message.contains("geom.scale.ret")
+        assert e.diagnostics[0].message.contains("return")
+        hit_kw = true
+    } }
+    assert hit_kw
+
+    // Empty public binding name.
+    let empty_params: Vec<PublicBinding> = [
+        PublicBinding { origin: "geom.scale.bad", spelling: "" },
+    ]
+    let hit_empty = false
+    let _ = check_public_rename_conflicts(empty_params, keywords) catch { e => {
+        assert e.diagnostics[0].code == "empty_name"
+        assert e.diagnostics[0].location == "geom.scale.bad"
+        hit_empty = true
+    } }
+    assert hit_empty
+}
+
+// ---------------------------------------------------------------------------
+// Unified pure API-selection plan tests
+// ---------------------------------------------------------------------------
+
+priv fn sample_selection_description() -> Description {
+    Description {
+        versions: versions(),
+        package: "calc",
+        version: "1.0.0",
+        entries: [
+            Declaration {
+                origin: "calc.sub",
+                kind: .Function,
+                operations: [
+                    Operation {
+                        origin: "calc.sub",
+                        params: [Field { name: "a", ty: "i64" }, Field { name: "b", ty: "i64" }],
+                        result: "i64",
+                    },
+                ],
+            },
+            Declaration {
+                origin: "calc.add",
+                kind: .Function,
+                operations: [
+                    Operation {
+                        origin: "calc.add",
+                        params: [Field { name: "a", ty: "i64" }, Field { name: "b", ty: "i64" }],
+                        result: "i64",
+                    },
+                ],
+            },
+            Declaration {
+                origin: "calc.secret",
+                kind: .Function,
+                operations: [
+                    Operation {
+                        origin: "calc.secret",
+                        params: [],
+                        result: "str",
+                    },
+                ],
+            },
+        ],
+    }
+}
+
+test "target_sdk prepare_selection excludes operations and produces deterministic origins and dispatch IDs" {
+    let d = sample_selection_description()
+
+    let plan_a = prepare_selection(d, ["calc.secret"], false, "bridge.toml") catch {
+        _ => { assert false; return }
+    }
+    let plan_b = prepare_selection(d, ["calc.secret"], false, "bridge.toml") catch {
+        _ => { assert false; return }
+    }
+    assert plan_a == plan_b
+    assert plan_a.selection.exclude == ["calc.secret"]
+    assert plan_a.selected_origins == ["calc.add", "calc.sub"]
+    assert !plan_a.selected_origins.contains("calc.secret")
+    assert plan_a.dispatch_ids.len() == 2
+    assert plan_a.dispatch_ids[0].dispatch == 1
+    assert plan_a.dispatch_ids[1].dispatch == 2
+    assert !plan_a.arrow
+
+    // Arrow flag propagates cleanly into the plan.
+    let plan_arrow = prepare_selection(d, ["calc.secret"], true, "bridge.toml") catch {
+        _ => { assert false; return }
+    }
+    assert plan_arrow.arrow
+}
+
+test "target_sdk prepare_selection rejects duplicate and unknown exclusions" {
+    let d = sample_selection_description()
+
+    let hit_dup = match (try prepare_selection(d, ["calc.secret", "calc.secret"], false, "bridge.toml")) {
+        .Err(e) => {
+            assert e.diagnostics[0].code == "invalid_exclusion"
+            true
+        }
+        .Ok(_) => false
+    }
+    assert hit_dup
+
+    let hit_unknown = match (try prepare_selection(d, ["calc.does_not_exist"], false, "bridge.toml")) {
+        .Err(e) => {
+            assert e.diagnostics[0].code == "invalid_exclusion"
+            true
+        }
+        .Ok(_) => false
+    }
+    assert hit_unknown
+}
+
+// ---------------------------------------------------------------------------
+// Transitive runtime needs derivation tests (P04)
+// ---------------------------------------------------------------------------
+
+priv fn sample_mixed_needs_description() -> Description {
+    Description {
+        versions: versions(),
+        package: "mix",
+        version: "1.0.0",
+        entries: [
+            Declaration {
+                origin: "mix.ping",
+                kind: .Function,
+                operations: [
+                    Operation {
+                        origin: "mix.ping",
+                        params: [Field { name: "msg", ty: "str" }],
+                        result: "str",
+                    },
+                ],
+            },
+            Declaration {
+                origin: "mix.watch",
+                kind: .Function,
+                operations: [
+                    Operation {
+                        origin: "mix.watch",
+                        params: [],
+                        result: "()",
+                        delivery: .Stream {
+                            sink: "mix.EventSink",
+                            item: "mix.Event",
+                            stop: "bridge_core.StreamStopped",
+                            demand: 16,
+                        },
+                    },
+                ],
+            },
+            Declaration {
+                origin: "mix.export_batch",
+                kind: .Function,
+                operations: [
+                    Operation {
+                        origin: "mix.export_batch",
+                        params: [],
+                        result: "mix.Report",
+                    },
+                ],
+            },
+            Declaration {
+                origin: "mix.list_pages",
+                kind: .Function,
+                operations: [
+                    Operation {
+                        origin: "mix.list_pages",
+                        params: [
+                            Field { name: "cursor", ty: "str" },
+                            Field { name: "limit", ty: "u32" },
+                        ],
+                        result: "str",
+                        delivery: .Page { after: "cursor", limit: "limit", size: 25, item: "str" },
+                    },
+                ],
+            },
+            Declaration {
+                origin: "mix.Client",
+                kind: .Client,
+                client: .Some(Binding {
+                    open: "mix.Client.open",
+                    layer: "mix.Client.layer",
+                    close: "mix.Client.close",
+                    callbacks: ["mix.Hooks"],
+                }),
+                operations: [
+                    Operation {
+                        origin: "mix.Client.status",
+                        params: [],
+                        result: "str",
+                    },
+                ],
+            },
+        ],
+        clients: [
+            ClientFacts {
+                origin: "mix.Client",
+                layer: "mix.Client.layer",
+                state: "mix.ClientState",
+                by_view: true,
+                shareable: true,
+                needs_cleanup: true,
+                open: Operation {
+                    origin: "mix.Client.open",
+                    params: [Field { name: "endpoint", ty: "str" }],
+                    result: "mix.ClientState",
+                },
+                close: .Some(Operation {
+                    origin: "mix.Client.close",
+                    params: [Field { name: "state", ty: "mix.ClientState", mode: .Move }],
+                    result: "()",
+                }),
+            },
+        ],
+        callbacks: [
+            Declaration {
+                origin: "mix.Hooks",
+                kind: .Callback,
+                operations: [
+                    Operation {
+                        origin: "mix.Hooks.on_chunk",
+                        params: [
+                            Field { name: "raw", ty: "std.Bytes" },
+                            Field { name: "elapsed", ty: "std.Duration" },
+                            Field { name: "patch", ty: "mix.PatchStr" },
+                        ],
+                        result: "mix.ResStr",
+                        failures: ["mix.HookError"],
+                        host_error: true,
+                    },
+                ],
+            },
+        ],
+        values: [
+            Value { origin: "std.Bytes", kind: .Bytes },
+            Value { origin: "std.Timestamp", kind: .Timestamp },
+            Value { origin: "std.Duration", kind: .Duration },
+            Value { origin: "bridge_core.ArrowBatch", kind: .ArrowBatch },
+            Value { origin: "mix.PatchStr", kind: .Patch, args: ["str"] },
+            Value { origin: "mix.ResStr", kind: .Result, args: ["str", "str"] },
+            Value {
+                origin: "mix.HookError",
+                kind: .Enum,
+                variants: [Variant { name: "Denied", fields: [], positional: false, doc: "" }],
+            },
+            Value {
+                origin: "mix.Event",
+                kind: .Record,
+                fields: [Field { name: "at", ty: "std.Timestamp" }],
+            },
+            Value { origin: "mix.MaybeBatch", kind: .Option, args: ["bridge_core.ArrowBatch"] },
+            Value { origin: "mix.SectionList", kind: .List, args: ["mix.MaybeBatch"] },
+            Value {
+                origin: "mix.Report",
+                kind: .Record,
+                fields: [Field { name: "sections", ty: "mix.SectionList" }],
+            },
+        ],
+        sources: [
+            Source { origin: "mix.Report", shape: true },
+        ],
+    }
+}
+
+test "target_sdk derive_runtime_needs tracks mixed library before and after excluding stream, arrow, and client" {
+    let d = sample_mixed_needs_description()
+
+    // Full mixed library: every feature is transitively reachable.
+    let full = prepare_selection(d, [], false, "bridge.toml") catch {
+        _ => { assert false; return }
+    }
+    assert full.needs.has_clients
+    assert full.needs.has_callbacks
+    assert full.needs.has_streams
+    assert full.needs.has_pages
+    assert full.needs.has_arrow
+    assert full.arrow
+    assert full.needs.has_async_or_tasks
+    assert full.needs.has_failures
+    assert full.needs.has_bytes
+    assert full.needs.has_datetime
+    assert full.needs.has_duration
+    assert full.needs.has_patch
+    assert full.needs.has_result
+    assert full.needs.has_shape
+
+    // Exclude the only stream operation -> has_streams flips false, Arrow stays true.
+    let no_stream = prepare_selection(d, ["mix.watch"], false, "bridge.toml") catch {
+        _ => { assert false; return }
+    }
+    assert !no_stream.needs.has_streams
+    assert no_stream.needs.has_arrow
+    assert no_stream.needs.has_clients
+    assert no_stream.needs.has_callbacks
+    assert no_stream.needs.has_pages
+
+    // Exclude the only Arrow operation -> has_arrow & shape flip false, stream stays true.
+    let no_arrow = prepare_selection(d, ["mix.export_batch"], false, "bridge.toml") catch {
+        _ => { assert false; return }
+    }
+    assert !no_arrow.needs.has_arrow
+    assert !no_arrow.arrow
+    assert !no_arrow.needs.has_shape
+    assert no_arrow.needs.has_streams
+
+    // Exclude client -> client + its reachable callback + callback-only types all flip false.
+    let no_client = prepare_selection(d, ["mix.Client"], false, "bridge.toml") catch {
+        _ => { assert false; return }
+    }
+    assert !no_client.needs.has_clients
+    assert !no_client.needs.has_callbacks
+    assert !no_client.needs.has_failures
+    assert !no_client.needs.has_bytes
+    assert !no_client.needs.has_duration
+    assert !no_client.needs.has_patch
+    assert !no_client.needs.has_result
+    // Stream still brings in Timestamp -> has_datetime stays true.
+    assert no_client.needs.has_datetime
+    assert no_client.needs.has_streams
+    assert no_client.needs.has_arrow
+
+    // Keep only plain sync `mix.ping` -> all runtime needs flip false.
+    let plain = prepare_selection(
+        d,
+        ["mix.watch", "mix.export_batch", "mix.list_pages", "mix.Client"],
+        false,
+        "bridge.toml",
+    ) catch {
+        _ => { assert false; return }
+    }
+    assert plain.needs == RuntimeNeeds {}
+    assert !plain.arrow
+
+    // Explicit arrow_flag overrides has_arrow even when no ArrowBatch is reachable.
+    let forced_arrow = prepare_selection(
+        d,
+        ["mix.watch", "mix.export_batch", "mix.list_pages", "mix.Client"],
+        true,
+        "bridge.toml",
+    ) catch {
+        _ => { assert false; return }
+    }
+    assert forced_arrow.needs.has_arrow
+    assert forced_arrow.arrow
+    assert !forced_arrow.needs.has_clients
+    assert !forced_arrow.needs.has_streams
+}
+
+test "target_sdk derive_runtime_needs walks callbacks through client and recursive nested types" {
+    let d = Description {
+        versions: versions(),
+        package: "rec",
+        version: "1.0.0",
+        entries: [
+            Declaration {
+                origin: "rec.ping",
+                kind: .Function,
+                operations: [
+                    Operation { origin: "rec.ping", params: [], result: "bool" },
+                ],
+            },
+            Declaration {
+                origin: "rec.Session",
+                kind: .Client,
+                client: .Some(Binding {
+                    open: "rec.Session.open",
+                    layer: "rec.Session.layer",
+                    close: "",
+                    callbacks: ["rec.BatchSink"],
+                }),
+                operations: [
+                    Operation { origin: "rec.Session.tick", params: [], result: "()" },
+                ],
+            },
+        ],
+        clients: [
+            ClientFacts {
+                origin: "rec.Session",
+                layer: "rec.Session.layer",
+                state: "rec.State",
+                by_view: true,
+                shareable: true,
+                needs_cleanup: false,
+                open: Operation {
+                    origin: "rec.Session.open",
+                    params: [],
+                    result: "rec.State",
+                },
+            },
+        ],
+        callbacks: [
+            Declaration {
+                origin: "rec.BatchSink",
+                kind: .Callback,
+                operations: [
+                    Operation {
+                        origin: "rec.BatchSink.deliver",
+                        params: [Field { name: "node", ty: "rec.Node" }],
+                        result: "()",
+                        host_error: true,
+                    },
+                ],
+            },
+        ],
+        values: [
+            Value { origin: "rec.MaybeNode", kind: .Option, args: ["rec.Node"] },
+            Value { origin: "std.Bytes", kind: .Bytes },
+            Value { origin: "bridge_core.ArrowBatch", kind: .ArrowBatch },
+            Value {
+                origin: "rec.Payload",
+                kind: .Enum,
+                variants: [
+                    Variant { name: "Empty", fields: [], positional: false, doc: "" },
+                    Variant {
+                        name: "Chunk",
+                        fields: [
+                            Field { name: "batch", ty: "bridge_core.ArrowBatch" },
+                            Field { name: "raw", ty: "std.Bytes" },
+                        ],
+                        positional: false,
+                        doc: "",
+                    },
+                ],
+            },
+            Value {
+                origin: "rec.Node",
+                kind: .Record,
+                fields: [
+                    Field { name: "next", ty: "rec.MaybeNode" },
+                    Field { name: "payload", ty: "rec.Payload" },
+                ],
+            },
+            // Unreachable value should never leak into needs when not referenced.
+            Value { origin: "std.Timestamp", kind: .Timestamp },
+        ],
+    }
+
+    // Direct call on unpruned Description: follows client -> callback -> recursive Node -> Enum -> ArrowBatch & Bytes,
+    // and ignores the unreachable std.Timestamp.
+    let direct = derive_runtime_needs(d, false)
+    assert direct.has_clients
+    assert direct.has_callbacks
+    assert direct.has_arrow
+    assert direct.has_bytes
+    assert direct.has_async_or_tasks
+    assert !direct.has_datetime
+    assert !direct.has_streams
+
+    // Excluding the client drops client, callback, ArrowBatch, and Bytes transitively.
+    let pruned = prepare_selection(d, ["rec.Session"], false, "bridge.toml") catch {
+        _ => { assert false; return }
+    }
+    assert pruned.needs == RuntimeNeeds {}
+}
+
+// ---------------------------------------------------------------------------
+// Shared bounded typed example builder tests (P05)
+// ---------------------------------------------------------------------------
+
+test "target_sdk build_sample_call synthesizes nested records, field origins, and optional parameters" {
+    let d = Description {
+        versions: versions(),
+        package: "demo",
+        version: "1.0.0",
+        entries: [],
+        values: [
+            Value {
+                origin: "demo.Inner",
+                kind: .Record,
+                fields: [
+                    Field { name: "raw_code", ty: "str" },
+                    Field { name: "count", ty: "u64" },
+                    Field { name: "note", ty: "opt<str>", fallback: .Literal { kind: "none", value: "none" } },
+                ],
+            },
+            Value {
+                origin: "demo.Outer",
+                kind: .Record,
+                fields: [
+                    Field { name: "inner", ty: "demo.Inner" },
+                    Field { name: "active", ty: "bool" },
+                ],
+            },
+            Value { origin: "opt<str>", kind: .Option, args: ["str"] },
+        ],
+    }
+    let op = Operation {
+        origin: "demo.submit",
+        params: [
+            Field { name: "req", ty: "demo.Outer" },
+            Field { name: "loud", ty: "bool", fallback: .Literal { kind: "bool", value: "false" } },
+        ],
+        result: "str",
+    }
+    let call = match build_sample_call(d, op) {
+        .Call { call } => call
+        .Omit { .. } => { assert false; return }
+    }
+    assert call.origin == "demo.submit"
+    assert call.args.len() == 2
+
+    // First arg is required nested record with qualified field origins preserved for host renames.
+    assert call.args[0].required
+    assert call.args[0].origin == "demo.submit.req"
+    let expected_val = SampleValue.Record {
+        origin: "demo.Outer",
+        fields: [
+            SampleField {
+                origin: "demo.Outer.inner",
+                name: "inner",
+                value: .Record {
+                    origin: "demo.Inner",
+                    fields: [
+                        SampleField { origin: "demo.Inner.raw_code", name: "raw_code", value: .Str { value: "Ada" } },
+                        SampleField { origin: "demo.Inner.count", name: "count", value: .Int { ty: "u64", value: 1 } },
+                    ],
+                },
+            },
+            SampleField { origin: "demo.Outer.active", name: "active", value: .Bool { value: true } },
+        ],
+    }
+    assert call.args[0].value == .Some(expected_val)
+
+    // Second arg is optional: marked not required with no synthesized value.
+    assert !call.args[1].required
+    assert call.args[1].origin == "demo.submit.loud"
+    assert call.args[1].value.is_none()
+}
+
+test "target_sdk build_sample_value omits recursive required inputs, ArrowBatch, client handles, and depth overflow" {
+    let d = Description {
+        versions: versions(),
+        package: "edge",
+        version: "1.0.0",
+        entries: [
+            Declaration { origin: "edge.Client", kind: .Client, operations: [] },
+        ],
+        clients: [
+            ClientFacts {
+                origin: "edge.Client",
+                layer: "edge.Client.layer",
+                state: "edge.ClientState",
+                by_view: true,
+                shareable: true,
+                needs_cleanup: false,
+                open: Operation { origin: "edge.Client.open", params: [], result: "edge.ClientState" },
+            },
+        ],
+        values: [
+            Value {
+                origin: "edge.Node",
+                kind: .Record,
+                fields: [Field { name: "next", ty: "edge.Node" }],
+            },
+            Value {
+                origin: "edge.Tree",
+                kind: .Record,
+                fields: [
+                    Field { name: "name", ty: "str" },
+                    Field { name: "next", ty: "opt<edge.Tree>" },
+                ],
+            },
+            Value { origin: "opt<edge.Tree>", kind: .Option, args: ["edge.Tree"] },
+            Value { origin: "bridge_core.ArrowBatch", kind: .ArrowBatch },
+        ],
+    }
+
+    // Required recursive record -> explicit omission reason.
+    let rec_op = Operation {
+        origin: "edge.walk",
+        params: [Field { name: "node", ty: "edge.Node" }],
+        result: "()",
+    }
+    match build_sample_call(d, rec_op) {
+        .Omit { reason } => assert reason.contains("recursive type `Node`")
+        .Call { .. } => assert false
+    }
+
+    // Optional-recursive record terminates cleanly with OptionNone.
+    match build_sample_value(d, "edge.Tree") {
+        .Value { value } => assert value == .Record {
+            origin: "edge.Tree",
+            fields: [
+                SampleField { origin: "edge.Tree.name", name: "name", value: .Str { value: "Ada" } },
+                SampleField { origin: "edge.Tree.next", name: "next", value: .OptionNone { inner_ty: "edge.Tree" } },
+            ],
+        }
+        .Omit { .. } => assert false
+    }
+
+    // ArrowBatch -> explicit omission reason.
+    match build_sample_value(d, "bridge_core.ArrowBatch") {
+        .Omit { reason } => assert reason.contains("ArrowBatch")
+        .Value { .. } => assert false
+    }
+
+    // Client/resource handle -> never invented.
+    match build_sample_value(d, "edge.Client") {
+        .Omit { reason } => assert reason.contains("handle")
+        .Value { .. } => assert false
+    }
+    match build_sample_value(d, "edge.ClientState") {
+        .Omit { reason } => assert reason.contains("handle")
+        .Value { .. } => assert false
+    }
+}
+
+test "target_sdk narrow_int_bounds skips deferred validations and LocalNameAlloc normalizes empty names" {
+    let deferred_min = Validation { field: "age", rule: "min", arguments: ["18"], deferred: true }
+    let active_max = Validation { field: "age", rule: "max", arguments: ["100"], deferred: false }
+    assert effective_int_bounds("u8", deferred_min) == .Some(IntBounds { min: "0", max: "255" })
+    assert effective_int_bounds_all("u8", [deferred_min, active_max]) == .Some(IntBounds { min: "0", max: "100" })
+
+    let alloc = LocalNameAlloc.new()
+    let first = LocalNameAlloc.claim(mut alloc, "")
+    let second = LocalNameAlloc.claim(mut alloc, "")
+    let third = LocalNameAlloc.claim_styled(mut alloc, "", LocalSuffixStyle { sep: "", start: 0 })
+    assert first == "_v"
+    assert second == "_v_1"
+    assert third == "_v0"
+}
