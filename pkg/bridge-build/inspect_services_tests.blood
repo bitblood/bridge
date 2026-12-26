@@ -1,0 +1,101 @@
+namespace bridge_build
+
+// ---------------------------------------------------------------------------
+// Custom FFI `extern service` provider discovery & native-compile tests
+// ---------------------------------------------------------------------------
+
+test "inspect default_provider_layer auto-provides pub extern service and excludes priv" {
+    let catalog: Vec<Symbol> = [
+        Symbol {
+            name: "demo_ffi.NativeMath",
+            file: "demo_ffi.blood",
+            kind: "service",
+            visibility: "pub",
+            sig: "pub extern service NativeMath { fn abs(x: i32) -> i32 = \"abs\" }",
+        },
+        Symbol {
+            name: "demo_ffi.SecretMath",
+            file: "demo_ffi.blood",
+            kind: "service",
+            visibility: "priv",
+            sig: "priv extern service SecretMath { fn abs(x: i32) -> i32 = \"abs\" }",
+        },
+        Symbol {
+            name: "std.os.Raw",
+            file: "std/os.blood",
+            kind: "service",
+            visibility: "pub",
+            sig: "pub extern service Raw { fn pid() -> i32 = \"getpid\" }",
+        },
+    ]
+    assert default_provider_layer("demo_ffi.NativeMath", catalog) == "demo_ffi.NativeMath"
+    assert default_provider_layer("demo_ffi.SecretMath", catalog) == ""
+    assert default_provider_layer("std.os.Raw", catalog) == "std.os.Raw"
+}
+
+test "inspect author pub extern service discovers provider and compiles native library" {
+    provide { std.sys.Host } {
+        run_custom_extern_service_inspect_and_compile()
+    }
+}
+
+priv fn run_custom_extern_service_inspect_and_compile()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-extern-svc") catch { _ => { assert false; return } }
+    defer { let _ = try tmp.close() }
+    let root = tmp.path()
+
+    let pkg_blood = "Package { name: \"demo_ffi\", ffi: Ffi { symbols: [\"abs\"] } }\n"
+    let src_blood = """
+namespace demo_ffi
+
+pub extern service NativeMath {
+    fn abs(x: i32) -> i32 = "abs"
+}
+
+pub fn abs_val(x: i32) -> i32 needs { NativeMath } {
+    NativeMath.abs(x)
+}
+"""
+    let toml = "exports = [\"demo_ffi.abs_val\"]\n"
+    std.sys.write_text(std.path.join(root, "package.blood"), pkg_blood) catch { _ => { assert false; return } }
+    std.sys.write_text(std.path.join(root, "demo_ffi.blood"), src_blood) catch { _ => { assert false; return } }
+    std.sys.write_text(std.path.join(root, "bridge.toml"), toml) catch { _ => { assert false; return } }
+
+    let req = CliRequest { action: .Generate, project_dir: root.clone() }
+    let project = open_project(req) catch {
+        e => {
+            dbg("open_project failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer project.close()
+
+    let desc = project.description()
+    assert desc.providers.len() == 1
+    assert desc.providers[0].service == "demo_ffi.NativeMath"
+    assert desc.providers[0].layer == "demo_ffi.NativeMath"
+    assert desc.entries.len() == 1
+    assert desc.entries[0].operations.len() == 1
+    assert desc.entries[0].operations[0].services == ["demo_ffi.NativeMath"]
+
+    let entry_code = native_exports(desc, "b0_", "binding") catch {
+        e => {
+            dbg("native_exports failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert entry_code.contains("provide { r#demo_ffi.r#NativeMath }")
+
+    let shared = build_library(project, desc, .Shared) catch {
+        e => {
+            dbg("build_library Shared failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert shared.kind == .Shared
+    assert !shared.bytes.is_empty()
+}
