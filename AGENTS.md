@@ -66,4 +66,11 @@ Read the file if your tool does not load skills by itself.
 
 ## Project notes
 
-Add this project's own terms, promises and rules here. Template updates keep them.
+- **Workspace packages (5):**
+  - `pkg/bridge-core` (`bridge_core`, zero capabilities): IR (`Description`, `Interface`, `Rendered`), `@derive(bridge_core.Api)` / `QuickApi` macros, `ArrowBatch`, wire protocol, and shared Target SDK helpers (`target_sdk.blood`).
+  - `pkg/bridge-build` (`bridge_build`): zero-external-dependency pure-Blood TOML parser (`toml.blood`), `bridge.toml` & CLI settings (`settings.blood`), workspace inspection & automatic `shape.Describe` probing (`shape_probe.blood`), native C ABI emitter/compiler, and atomic output publish/check.
+  - `pkg/bridge-langs` (`bridge_langs`): single-entry target registry (`registry.blood`), shared backend utilities (`common.blood`), and per-language backends under `python/`, `node/`, and `go/`.
+  - `pkg/bridge-testkit` (`bridge_testkit`): cross-language contract assertions (`contract.blood`), IR fixtures (`fixtures.blood`), and native compile + host-runtime E2E tests (`e2e_tests.blood`).
+  - `pkg/bridge` (`bridge`, entry `bridge.main`): unified CLI (`generate`, `preview`, `check`, `test`, `docs`, `package`, `dist`, `targets`, `init`, `doctor`).
+- **Adding a language target:** add the variant in `bridge_core.TargetId` and `bridge_build/settings.blood`, implement `pkg/bridge-langs/<lang>/`, and register it in one place (`pkg/bridge-langs/registry.blood`); see `docs/adding-a-language.md`.
+- **Cross-language verification:** `bridge_testkit` iterates `bridge_langs.available_targets()` to verify rendering, determinism, Shape validated models, strict Arrow isolation, and renames/exclusions across all targets, plus real Python 3, Node.js, and Go consumer execution with `blood` removed from `PATH`.
