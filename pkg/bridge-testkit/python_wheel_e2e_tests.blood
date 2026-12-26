@@ -1,0 +1,619 @@
+namespace bridge_testkit
+
+// ---------------------------------------------------------------------------
+// T02: Installed Python wheel E2E verification against T01 shared cases
+// - Clean isolated venv outside producer checkout with `blood` removed from PATH
+// - Verifies both `abi3` accelerator and `ctypes` fallback (sync & async)
+// - Executes generated Python README usage snippet from the installed wheel
+// - Verifies deliberate expected-value mutations report exact case ID & field
+// ---------------------------------------------------------------------------
+
+priv const PYWHEEL_CALC_SOURCE: str = r#"
+namespace calc
+
+pub struct User {
+    pub id: u64
+    pub name: str
+    pub email: Option<str>
+    pub age: u8
+    pub active: bool
+    pub roles: Vec<str>
+}
+
+pub enum CalcError {
+    DivideByZero
+    NegativeInput { value: i64 }
+}
+
+pub fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+pub fn safe_div(a: i64, b: i64) -> i64 fails { CalcError } {
+    if b == 0 {
+        fail .DivideByZero
+    }
+    if a < 0 {
+        fail .NegativeInput { value: a }
+    }
+    a / b
+}
+
+pub fn repeat_text(s: str, count: u32) -> str {
+    let out = ""
+    for _ in 0..count.to_u64() {
+        out.push(s)
+    }
+    out
+}
+
+pub fn make_user(id: u64, name: str, age: u8, roles: Vec<str>) -> User {
+    User {
+        id,
+        name: name.clone(),
+        email: .None,
+        age,
+        active: true,
+        roles: roles.clone(),
+    }
+}
+"#
+
+priv const PYWHEEL_BRIDGE_TOML: str = r#"
+exports = ["calc.*"]
+
+[targets.python]
+package = "calc"
+models = "native"
+formatter = "none"
+"#
+
+priv fn pywheel_resolve_tool(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path_env) = std.sys.Env.var_non_empty("PATH") else { return .None }
+    for dir in path_env.split(":") {
+        if dir.is_empty() { continue }
+        let candidate = std.path.join(dir, name)
+        if (try std.sys.Fs.resolve(candidate)) is .Ok(resolved) {
+            if (try std.sys.Fs.stat(resolved)) is .Ok(st) && st.kind is .File {
+                return .Some(resolved)
+            }
+        }
+    }
+    .None
+}
+
+priv fn pywheel_env_without_blood(extra: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let kept: Vec<str> = []
+    if std.sys.Env.var_non_empty("PATH") is .Some(path_env) {
+        for dir in path_env.split(":") {
+            if dir.is_empty() { continue }
+            let blood_bin = std.path.join(dir, "blood")
+            if (try std.sys.Fs.stat(blood_bin)) is .Ok(_) { continue }
+            kept.push(dir.clone())
+        }
+    }
+    let env: Vec<str> = [
+        "LC_ALL=C",
+        "PATH=${std.text.join(kept, ":")}",
+    ]
+    for key in ["HOME", "TMPDIR"] {
+        if std.sys.Env.var_non_empty(key) is .Some(v) {
+            env.push("$key=$v")
+        }
+    }
+    for item in extra {
+        env.push(item.clone())
+    }
+    env
+}
+
+priv fn pywheel_run(program: str, args: Vec<str>, cwd: str, env: Vec<str>)
+        -> std.sys.BytesOutput needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let cmd = std.sys.command(program)
+    cmd.cwd = cwd.clone()
+    cmd.args = args.clone()
+    cmd.env = .Some(env.clone())
+    bridge_build.run(cmd)?
+}
+
+priv fn pywheel_assert_ok(label: str, out: std.sys.BytesOutput) {
+    let ok = out.status is .Code { code } && code == 0
+    if !ok {
+        dbg(out.status)
+        let stderr = std.text.from_utf8(out.stderr) ?? "<non-utf8 stderr>"
+        let stdout = std.text.from_utf8(out.stdout) ?? "<non-utf8 stdout>"
+        dbg("$label failed\nstdout: $stdout\nstderr: $stderr")
+    }
+    assert ok
+}
+
+priv fn pywheel_find_wheel(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return .None }
+    for entry in entries {
+        if entry.name.ends_with(".whl") {
+            return .Some(std.path.join(dir, entry.name))
+        }
+    }
+    .None
+}
+
+priv fn pywheel_build_and_publish(root: str)
+        -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let req = bridge_build.CliRequest { action: .Generate, project_dir: root.clone() }
+    let project = bridge_build.open_project(req)?
+    defer project.close()
+
+    let info = bridge_langs.target_info(.Python)
+    let config = project.config().target_config(.Python)
+    let full = project.description()
+    let sel = bridge_langs.validate_target(.Python, full, config)?
+    let selected = bridge_core.select(full, sel)?
+    let built = bridge_build.build_library(project, selected, info.library_kind)?
+    let gen = bridge_langs.pack_target(.Python, project, full, config, built)?
+    let out_dir = std.path.join(root, "out/python")
+    let published = bridge_build.publish_output(out_dir, move gen)?
+    published.root
+}
+
+/// Fallback PEP 427 offline wheel installer using only Python stdlib when
+/// neither `uv` nor a working `pip` is available. Verifies `WHEEL` and
+/// every `RECORD` SHA-256 digest before extracting into venv `platlib`.
+priv const PYWHEEL_STDLIB_INSTALLER: str = r#"
+import base64
+import csv
+import hashlib
+import io
+import os
+import sys
+import sysconfig
+import zipfile
+from pathlib import Path
+
+whl_path = Path(sys.argv[1])
+platlib = Path(sysconfig.get_path("platlib"))
+platlib.mkdir(parents=True, exist_ok=True)
+
+with zipfile.ZipFile(whl_path, "r") as zf:
+    names = zf.namelist()
+    record_names = [n for n in names if n.endswith(".dist-info/RECORD")]
+    wheel_names = [n for n in names if n.endswith(".dist-info/WHEEL")]
+    assert len(record_names) == 1, f"expected 1 RECORD in {whl_path}"
+    assert len(wheel_names) == 1, f"expected 1 WHEEL in {whl_path}"
+    record_name = record_names[0]
+    record_text = zf.read(record_name).decode("utf-8")
+    for row in csv.reader(io.StringIO(record_text)):
+        if not row:
+            continue
+        member, digest_spec, _size = row[0], row[1], row[2]
+        if member == record_name:
+            continue
+        raw = zf.read(member)
+        if digest_spec:
+            algo, b64 = digest_spec.split("=", 1)
+            assert algo == "sha256", f"unsupported hash {algo}"
+            got = base64.urlsafe_b64encode(hashlib.sha256(raw).digest()).rstrip(b"=").decode("ascii")
+            assert got == b64, f"RECORD hash mismatch for {member}"
+    zf.extractall(platlib)
+print(f"INSTALLED_VIA=stdlib_pep427 platlib={platlib}")
+"#
+
+/// Install `whl_path` into a clean isolated virtual environment at `venv_dir`
+/// and return `(venv_python_path, installer_label)`.
+priv fn pywheel_install_into_venv(
+    python_bin: str,
+    whl_path: str,
+    venv_dir: str,
+    consumer_dir: str,
+    env: Vec<str>,
+) -> (str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let mk_venv = pywheel_run(python_bin, ["-m", "venv", "--without-pip", venv_dir.clone()], consumer_dir, env)?
+    pywheel_assert_ok("python venv --without-pip", mk_venv)
+
+    let venv_python = std.path.join(std.path.join(venv_dir, "bin"), "python")
+
+    if pywheel_resolve_tool("uv") is .Some(uv_bin) {
+        let uv_out = pywheel_run(
+            uv_bin,
+            ["pip", "install", "--offline", "--no-deps", "--python", venv_python.clone(), whl_path.clone()],
+            consumer_dir,
+            env,
+        )?
+        if uv_out.status is .Code { code } && code == 0 {
+            return (venv_python, "uv")
+        }
+    }
+
+    let pip_out = pywheel_run(
+        python_bin,
+        ["-m", "pip", "install", "--no-index", "--no-deps", "--python", venv_python.clone(), whl_path.clone()],
+        consumer_dir,
+        env,
+    )?
+    if pip_out.status is .Code { code } && code == 0 {
+        return (venv_python, "pip")
+    }
+
+    let stdlib_out = pywheel_run(venv_python, ["-c", PYWHEEL_STDLIB_INSTALLER, whl_path.clone()], consumer_dir, env)?
+    pywheel_assert_ok("stdlib PEP 427 wheel install", stdlib_out)
+    (venv_python, "stdlib_pep427")
+}
+
+priv const PYWHEEL_SHARED_CASES_SCRIPT: str = r#"
+import asyncio
+import importlib.metadata
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+assert shutil.which("blood") is None, "blood must not be on consumer PATH"
+
+mode = os.environ["BRIDGE_PY_MODE"]
+assert mode in ("abi3", "ctypes"), f"unexpected mode: {mode!r}"
+if mode == "ctypes":
+    # Block the abi3 extension before importing the installed package so
+    # `_runtime` initializes genuinely via the ctypes fallback path.
+    sys.modules["calc._bridge_accel"] = None
+
+import calc
+from calc import _runtime
+
+venv_root = Path(os.environ["BRIDGE_VENV_DIR"]).resolve()
+pkg_file = Path(calc.__file__).resolve()
+assert pkg_file.is_relative_to(venv_root), f"calc not loaded from venv: {pkg_file} vs {venv_root}"
+dist = importlib.metadata.distribution("calc")
+assert dist.version, "missing installed wheel metadata version"
+
+if mode == "abi3":
+    assert _runtime._accel is not None, "expected _bridge_accel abi3 extension to load"
+    assert _runtime._accel_mod is not None, "expected _accel_mod in abi3 mode"
+    loaded_impl = "abi3"
+else:
+    assert _runtime._accel is None, "expected ctypes fallback with _accel=None"
+    assert _runtime._accel_mod is None, "expected _accel_mod=None in ctypes mode"
+    loaded_impl = "ctypes"
+
+with open(os.environ["BRIDGE_CASES_JSON"], "r", encoding="utf-8") as fh:
+    cases = json.load(fh)
+
+required_ids = {
+    "add_basic",
+    "add_i64_exact",
+    "safe_div_ok",
+    "safe_div_by_zero",
+    "safe_div_negative",
+    "repeat_text_unicode",
+    "make_user_record",
+}
+present_ids = {c["id"] for c in cases}
+assert required_ids.issubset(present_ids), f"missing shared cases: {required_ids - present_ids}"
+
+
+def fmt_mismatch(case_id: str, op: str, call_mode: str, field: str, expected: object, actual: object) -> str:
+    return f"case={case_id} op={op} mode={call_mode} field={field} expected={expected!r} actual={actual!r}"
+
+
+def invoke_sync(op: str, inp: dict[str, object]) -> tuple[str, object]:
+    try:
+        if op == "add":
+            return ("ok", calc.add(int(inp["a"]), int(inp["b"])))
+        if op == "safe_div":
+            return ("ok", calc.safe_div(int(inp["a"]), int(inp["b"])))
+        if op == "repeat_text":
+            return ("ok", calc.repeat_text(str(inp["text"]), int(inp["count"])))
+        if op == "make_user":
+            return (
+                "ok",
+                calc.make_user(int(inp["id"]), str(inp["name"]), int(inp["age"]), list(inp["roles"])),
+            )
+        raise AssertionError(f"unsupported operation: {op}")
+    except calc.CalcError as exc:
+        return ("err", exc)
+
+
+async def invoke_async(op: str, inp: dict[str, object]) -> tuple[str, object]:
+    try:
+        if op == "add":
+            return ("ok", await calc.add_async(int(inp["a"]), int(inp["b"])))
+        if op == "safe_div":
+            return ("ok", await calc.safe_div_async(int(inp["a"]), int(inp["b"])))
+        if op == "repeat_text":
+            return ("ok", await calc.repeat_text_async(str(inp["text"]), int(inp["count"])))
+        if op == "make_user":
+            return (
+                "ok",
+                await calc.make_user_async(
+                    int(inp["id"]), str(inp["name"]), int(inp["age"]), list(inp["roles"])
+                ),
+            )
+        raise AssertionError(f"unsupported operation: {op}")
+    except calc.CalcError as exc:
+        return ("err", exc)
+
+
+def compare_user(case_id: str, op: str, call_mode: str, exp: dict[str, object], act: object) -> list[str]:
+    errs: list[str] = []
+    if not isinstance(act, calc.User):
+        return [fmt_mismatch(case_id, op, call_mode, "value.kind", "User", type(act).__name__)]
+    exp_id = int(exp["id"])
+    if type(act.id) is not int or act.id != exp_id:
+        errs.append(fmt_mismatch(case_id, op, call_mode, "value.id", exp_id, act.id))
+    if act.name != exp["name"]:
+        errs.append(fmt_mismatch(case_id, op, call_mode, "value.name", exp["name"], act.name))
+    if act.email != exp["email"]:
+        errs.append(fmt_mismatch(case_id, op, call_mode, "value.email", exp["email"], act.email))
+    if type(act.age) is not int or act.age != int(exp["age"]):
+        errs.append(fmt_mismatch(case_id, op, call_mode, "value.age", int(exp["age"]), act.age))
+    if act.active is not bool(exp["active"]):
+        errs.append(fmt_mismatch(case_id, op, call_mode, "value.active", bool(exp["active"]), act.active))
+    exp_roles = list(exp["roles"])
+    if len(act.roles) != len(exp_roles):
+        errs.append(fmt_mismatch(case_id, op, call_mode, "value.roles.len", len(exp_roles), len(act.roles)))
+        return errs
+    for i, (er, ar) in enumerate(zip(exp_roles, act.roles)):
+        if ar != er:
+            errs.append(fmt_mismatch(case_id, op, call_mode, f"value.roles[{i}]", er, ar))
+    return errs
+
+
+def compare_outcome(case: dict[str, object], call_mode: str, status: str, payload: object) -> list[str]:
+    cid = str(case["id"])
+    op = str(case["operation"])
+    exp = case["expected"]
+    if exp["status"] != status:
+        return [fmt_mismatch(cid, op, call_mode, "outcome", exp["status"], status)]
+    if status == "ok":
+        kind = exp["kind"]
+        if kind == "i64":
+            exp_val = int(exp["value"])
+            if type(payload) is not int or payload != exp_val:
+                return [fmt_mismatch(cid, op, call_mode, "value", exp_val, payload)]
+            return []
+        if kind == "str":
+            if payload != exp["value"]:
+                return [fmt_mismatch(cid, op, call_mode, "value", exp["value"], payload)]
+            return []
+        if kind == "user":
+            return compare_user(cid, op, call_mode, exp["value"], payload)
+        return [fmt_mismatch(cid, op, call_mode, "value.kind", kind, type(payload).__name__)]
+
+    exp_err = exp["error"]
+    exp_variant = exp_err["variant"]
+    if isinstance(payload, calc.CalcDivideByZeroError):
+        act_variant = "DivideByZero"
+    elif isinstance(payload, calc.CalcNegativeInputError):
+        act_variant = "NegativeInput"
+    else:
+        act_variant = type(payload).__name__
+    if act_variant != exp_variant:
+        return [fmt_mismatch(cid, op, call_mode, "error.variant", exp_variant, act_variant)]
+    if exp_variant == "NegativeInput":
+        exp_val = int(exp_err["value"])
+        if type(payload.value) is not int or payload.value != exp_val:
+            return [fmt_mismatch(cid, op, call_mode, "error.value", exp_val, payload.value)]
+    return []
+
+
+async def run_all() -> list[str]:
+    mismatches: list[str] = []
+    for case in cases:
+        op = str(case["operation"])
+        inp = case["input"]
+        st_sync, val_sync = invoke_sync(op, inp)
+        mismatches.extend(compare_outcome(case, "sync", st_sync, val_sync))
+        st_async, val_async = await invoke_async(op, inp)
+        mismatches.extend(compare_outcome(case, "async", st_async, val_async))
+    return mismatches
+
+
+all_mismatches = asyncio.run(run_all())
+
+if mode == "ctypes":
+    assert _runtime._loaded_lib is not None, "ctypes fallback must have loaded CDLL"
+
+print(f"BRIDGE_PY_IMPL={loaded_impl} CASES={len(cases)} VERSION={dist.version}")
+if all_mismatches:
+    for line in all_mismatches:
+        print(line, file=sys.stderr)
+    sys.exit(1)
+"#
+
+priv const PYWHEEL_README_RUNNER: str = r#"
+import os
+import shutil
+from pathlib import Path
+
+assert shutil.which("blood") is None, "blood must not be on consumer PATH"
+
+snippet_path = os.environ["BRIDGE_README_SNIPPET"]
+with open(snippet_path, "r", encoding="utf-8") as fh:
+    snippet = fh.read()
+
+ns: dict[str, object] = {}
+exec(compile(snippet, "README.md", "exec"), ns, ns)
+assert "calc" in ns, f"README snippet did not import calc: {snippet!r}"
+assert "out" in ns, f"README snippet did not assign 'out': {snippet!r}"
+
+venv_root = Path(os.environ["BRIDGE_VENV_DIR"]).resolve()
+pkg_file = Path(ns["calc"].__file__).resolve()
+assert pkg_file.is_relative_to(venv_root), f"README snippet did not use installed wheel: {pkg_file}"
+print(f"README_USAGE_OK out={ns['out']!r}")
+"#
+
+priv fn build_mutated_shared_cases() -> Vec<SharedCase> {
+    let cases = shared_cases()
+    for i in 0..cases.len() {
+        if cases[i].id == "add_i64_exact" {
+            cases[i].expected = .Ok(.I64(9007199254740996))
+        }
+        if cases[i].id == "safe_div_negative" {
+            cases[i].expected = .Err(.NegativeInput { value: -9007199254740992 })
+        }
+        if cases[i].id == "make_user_record" {
+            if cases[i].expected is .Ok(.User(u)) {
+                cases[i].expected = .Ok(.User(SharedUser {
+                    id: u.id,
+                    name: u.name.clone(),
+                    email: u.email.clone(),
+                    age: u.age,
+                    active: u.active,
+                    roles: ["admin", "corrupted_role", "日本語"],
+                }))
+            }
+        }
+    }
+    cases
+}
+
+priv fn verify_installed_wheel_modes(
+    venv_python: str,
+    venv_dir: str,
+    consumer_dir: str,
+    cases_path: str,
+    mutated_path: str,
+    snippet_path: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    // 1. abi3 accelerator path (sync + async)
+    let abi3_env = pywheel_env_without_blood([
+        "PYTHONDONTWRITEBYTECODE=1",
+        "BRIDGE_VENV_DIR=$venv_dir",
+        "BRIDGE_CASES_JSON=$cases_path",
+        "BRIDGE_PY_MODE=abi3",
+    ])
+    let abi3_out = pywheel_run(venv_python, ["-c", PYWHEEL_SHARED_CASES_SCRIPT], consumer_dir, abi3_env) catch {
+        e => { dbg("abi3 run failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    pywheel_assert_ok("python wheel abi3 shared cases", abi3_out)
+    let abi3_stdout = std.text.from_utf8(abi3_out.stdout) ?? ""
+    assert abi3_stdout.contains("BRIDGE_PY_IMPL=abi3")
+
+    // 2. ctypes fallback path (sync + async)
+    let ctypes_env = pywheel_env_without_blood([
+        "PYTHONDONTWRITEBYTECODE=1",
+        "BRIDGE_VENV_DIR=$venv_dir",
+        "BRIDGE_CASES_JSON=$cases_path",
+        "BRIDGE_PY_MODE=ctypes",
+    ])
+    let ctypes_out = pywheel_run(venv_python, ["-c", PYWHEEL_SHARED_CASES_SCRIPT], consumer_dir, ctypes_env) catch {
+        e => { dbg("ctypes run failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    pywheel_assert_ok("python wheel ctypes fallback shared cases", ctypes_out)
+    let ctypes_stdout = std.text.from_utf8(ctypes_out.stdout) ?? ""
+    assert ctypes_stdout.contains("BRIDGE_PY_IMPL=ctypes")
+
+    // 3. Generated Python README usage snippet from installed wheel
+    let readme_env = pywheel_env_without_blood([
+        "PYTHONDONTWRITEBYTECODE=1",
+        "BRIDGE_VENV_DIR=$venv_dir",
+        "BRIDGE_README_SNIPPET=$snippet_path",
+    ])
+    let readme_out = pywheel_run(venv_python, ["-c", PYWHEEL_README_RUNNER], consumer_dir, readme_env) catch {
+        e => { dbg("readme run failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    pywheel_assert_ok("python wheel README usage example", readme_out)
+    let readme_stdout = std.text.from_utf8(readme_out.stdout) ?? ""
+    assert readme_stdout.contains("README_USAGE_OK")
+
+    // 4. Mutated expected values must fail and identify exact case ID and field
+    let bad_env = pywheel_env_without_blood([
+        "PYTHONDONTWRITEBYTECODE=1",
+        "BRIDGE_VENV_DIR=$venv_dir",
+        "BRIDGE_CASES_JSON=$mutated_path",
+        "BRIDGE_PY_MODE=abi3",
+    ])
+    let bad_out = pywheel_run(venv_python, ["-c", PYWHEEL_SHARED_CASES_SCRIPT], consumer_dir, bad_env) catch {
+        e => { dbg("mutated run failed to launch: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let failed_nonzero = bad_out.status is .Code { code } && code != 0
+    assert failed_nonzero
+    let bad_stderr = std.text.from_utf8(bad_out.stderr) ?? ""
+    assert bad_stderr.contains("case=add_i64_exact")
+    assert bad_stderr.contains("field=value")
+    assert bad_stderr.contains("case=safe_div_negative")
+    assert bad_stderr.contains("field=error.value")
+    assert bad_stderr.contains("case=make_user_record")
+    assert bad_stderr.contains("field=value.roles[1]")
+}
+
+priv fn run_python_wheel_shared_cases_e2e()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(python_bin) = pywheel_resolve_tool("python3") else {
+        dbg("python3 not found on PATH")
+        assert false
+        return
+    }
+    let producer_root = create_temp_workspace(
+        "bridge-t02-py-prod",
+        "calc",
+        [WorkspaceFile { path: "calc.blood", content: PYWHEEL_CALC_SOURCE }],
+        PYWHEEL_BRIDGE_TOML,
+    ) catch {
+        e => { dbg("create producer workspace failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    defer remove_temp_workspace(producer_root)
+
+    let out_dir = pywheel_build_and_publish(producer_root) catch {
+        e => { dbg("python build failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let .Some(whl_path) = pywheel_find_wheel(out_dir) else {
+        dbg("no wheel file found in $out_dir")
+        assert false
+        return
+    }
+
+    let readme = std.sys.Fs.read_text(std.path.join(out_dir, "README.md")) catch {
+        _ => { dbg("failed to read generated README.md"); assert false; return }
+    }
+    let .Some(snippet) = extract_readme_usage_block(readme, "python") else {
+        dbg("missing python Usage block in README.md:\n$readme")
+        assert false
+        return
+    }
+    assert !snippet.trim().is_empty()
+    assert snippet.contains("import calc")
+
+    // Create a completely separate consumer directory outside the producer checkout.
+    let consumer_root = create_temp_workspace("bridge-t02-py-cons", "unused_consumer", [], "") catch {
+        e => { dbg("create consumer dir failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    defer remove_temp_workspace(consumer_root)
+
+    let venv_dir = std.path.join(consumer_root, "venv")
+    let consumer_dir = std.path.join(consumer_root, "work")
+    std.sys.Fs.make_dir_all(consumer_dir) catch { _ => { assert false; return } }
+
+    let cases_path = std.path.join(consumer_dir, "shared_cases.json")
+    let mutated_path = std.path.join(consumer_dir, "mutated_cases.json")
+    let snippet_path = std.path.join(consumer_dir, "readme_usage.py")
+    std.sys.write_text(cases_path, shared_cases_json()) catch { _ => { assert false; return } }
+    std.sys.write_text(mutated_path, shared_cases_json_for(build_mutated_shared_cases())) catch { _ => { assert false; return } }
+    std.sys.write_text(snippet_path, snippet) catch { _ => { assert false; return } }
+
+    let install_env = pywheel_env_without_blood(["PYTHONDONTWRITEBYTECODE=1"])
+    let (venv_python, installer) = pywheel_install_into_venv(
+        python_bin,
+        whl_path,
+        venv_dir,
+        consumer_dir,
+        install_env,
+    ) catch {
+        e => { dbg("venv wheel install failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    assert !installer.is_empty()
+
+    verify_installed_wheel_modes(
+        venv_python,
+        venv_dir,
+        consumer_dir,
+        cases_path,
+        mutated_path,
+        snippet_path,
+    )
+}
+
+test "e2e installed Python wheel verifies T01 shared cases on abi3 and ctypes fallback" {
+    provide { std.sys.Host } {
+        run_python_wheel_shared_cases_e2e()
+    }
+}

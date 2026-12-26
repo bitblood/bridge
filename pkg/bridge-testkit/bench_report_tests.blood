@@ -1,0 +1,302 @@
+namespace bridge_testkit
+
+// ---------------------------------------------------------------------------
+// Tests for M01: Reproducible Call Benchmark Harness
+// ---------------------------------------------------------------------------
+
+priv fn synthetic_valid_entry(
+    runtime: str,
+    call_mode: str,
+    binding: str,
+    binding_detail: str,
+    case_id: str,
+    operation: str,
+    median_ns: u64,
+    p95_ns: u64,
+) -> BenchEntry {
+    let digest = bench_expected_digest(case_id) ?? ""
+    BenchEntry {
+        runtime: runtime.clone(),
+        call_mode: call_mode.clone(),
+        binding: binding.clone(),
+        binding_detail: binding_detail.clone(),
+        case_id: case_id.clone(),
+        operation: operation.clone(),
+        warmup: 20,
+        samples: 100,
+        median_ns,
+        p95_ns,
+        verified: true,
+        expected_digest: digest.clone(),
+        actual_digest: digest,
+    }
+}
+
+priv fn synthetic_report(include_go_available: bool) -> BenchReport {
+    let go_rt = if include_go_available {
+        RuntimeStatus { runtime: "go", available: true, version: "go1.26.0", reason: "" }
+    } else {
+        RuntimeStatus {
+            runtime: "go",
+            available: false,
+            version: "unavailable",
+            reason: "go binary not found on PATH",
+        }
+    }
+    let entries: Vec<BenchEntry> = [
+        synthetic_valid_entry("python", "sync", "accelerator", "abi3", "scalar", "add", 400, 700),
+        synthetic_valid_entry("python", "async", "fallback", "ctypes", "unicode", "repeat_text", 2400, 4100),
+        synthetic_valid_entry("node", "sync", "accelerator", "napi-fast", "record", "make_user", 900, 1500),
+        synthetic_valid_entry("node", "async", "accelerator", "napi-fast", "overflow", "repeat_text", 5200, 7800),
+    ]
+    if include_go_available {
+        entries.push(synthetic_valid_entry("go", "sync", "accelerator", "cgo", "scalar", "add", 300, 500))
+    }
+    BenchReport {
+        host: BenchHostInfo {
+            os: "Darwin",
+            arch: "arm64",
+            cpu: "Apple M-series",
+            build_mode: "release",
+            blood: "blood 0.0.23",
+            python: "Python 3.13.0",
+            node: "v22.0.0",
+            go: if include_go_available { "go1.26.0" } else { "unavailable" },
+        },
+        config: BenchConfig { warmup: 20, samples: 100, build_mode: "release" },
+        runtimes: [
+            RuntimeStatus { runtime: "python", available: true, version: "Python 3.13.0", reason: "" },
+            RuntimeStatus { runtime: "node", available: true, version: "v22.0.0", reason: "" },
+            go_rt,
+        ],
+        entries,
+    }
+}
+
+priv fn has_issue_code(issues: Vec<BenchValidationIssue>, code: str) -> bool {
+    for iss in issues {
+        if iss.code == code { return true }
+    }
+    false
+}
+
+priv fn has_entry_combo(
+    entries: Vec<BenchEntry>,
+    runtime: str,
+    call_mode: str,
+    binding: str,
+    binding_detail: str,
+    case_id: str,
+) -> bool {
+    for e in entries {
+        if e.runtime == runtime
+            && e.call_mode == call_mode
+            && e.binding == binding
+            && e.binding_detail == binding_detail
+            && e.case_id == case_id
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn verify_incorrect_answer_blocks_comparison()
+        needs { std.sys.Fs, std.sys.Clock } {
+    let root = create_temp_workspace("bridge-bench-bad-answer", "bench_tmp", [], "") catch {
+        e => {
+            dbg("temp workspace failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer remove_temp_workspace(root)
+
+    let good = synthetic_report(true)
+    let bad = synthetic_report(true)
+    bad.entries[0].actual_digest = "i64:999"
+
+    let bad_path = std.path.join(root, "bad-answer-results.json")
+    save_bench_report_file(bad_path, bad) catch {
+        e => {
+            dbg("save failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+
+    let val = validate_bench_report_file(bad_path, ["python", "node", "go"]) catch {
+        e => {
+            dbg("validate failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert !val.comparable
+    assert has_issue_code(val.issues, "incorrect_answer")
+
+    let loaded_bad = load_bench_report_file(bad_path) catch {
+        e => {
+            dbg("load failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    let cmp = compare_bench_reports(good, loaded_bad, ["python", "node", "go"])
+    assert !cmp.comparable
+    assert cmp.deltas.is_empty()
+    assert has_issue_code(cmp.issues, "incorrect_answer")
+}
+
+priv fn verify_missing_runtime_blocks_comparison()
+        needs { std.sys.Fs, std.sys.Clock } {
+    let root = create_temp_workspace("bridge-bench-missing-rt", "bench_tmp", [], "") catch {
+        e => {
+            dbg("temp workspace failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer remove_temp_workspace(root)
+
+    // 1. Report where Go is explicitly marked unavailable.
+    let missing_go = synthetic_report(false)
+    let missing_go_path = std.path.join(root, "missing-go.json")
+    save_bench_report_file(missing_go_path, missing_go) catch {
+        e => {
+            dbg("save failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    let val_go = validate_bench_report_file(missing_go_path, ["python", "node", "go"]) catch {
+        e => {
+            dbg("validate failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert !val_go.comparable
+    assert has_issue_code(val_go.issues, "missing_runtime")
+
+    // 2. Report where Node is omitted completely from runtimes.
+    let missing_node = synthetic_report(true)
+    missing_node.runtimes = [
+        RuntimeStatus { runtime: "python", available: true, version: "Python 3.13.0", reason: "" },
+        RuntimeStatus { runtime: "go", available: true, version: "go1.26.0", reason: "" },
+    ]
+    let cmp = compare_bench_reports(synthetic_report(true), missing_node, ["python", "node", "go"])
+    assert !cmp.comparable
+    assert cmp.deltas.is_empty()
+    assert has_issue_code(cmp.issues, "missing_runtime")
+
+    // 3. When comparing only the available subset ["python", "node"], validation succeeds.
+    let subset_val = validate_bench_report(missing_go, ["python", "node"])
+    assert subset_val.comparable
+    assert subset_val.issues.is_empty()
+}
+
+priv fn verify_live_call_benchmark()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let cfg = BenchConfig {
+        warmup: 20,
+        samples: 100,
+        build_mode: "release",
+    }
+    let report = run_call_benchmark(cfg) catch {
+        e => {
+            dbg("run_call_benchmark failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+
+    let formatted = format_bench_report(report)
+    dbg("\n$formatted")
+
+    assert !report.host.os.is_empty() && report.host.os != "unavailable"
+    assert !report.host.arch.is_empty() && report.host.arch != "unavailable"
+    assert !report.host.cpu.is_empty() && report.host.cpu != "unavailable"
+    assert report.host.build_mode == "release"
+    assert report.config.warmup == 20
+    assert report.config.samples == 100
+
+    let cases: Vec<str> = ["scalar", "unicode", "record", "overflow"]
+    for cid in cases {
+        assert has_entry_combo(report.entries, "python", "sync", "accelerator", "abi3", cid)
+        assert has_entry_combo(report.entries, "python", "async", "accelerator", "abi3", cid)
+        assert has_entry_combo(report.entries, "python", "sync", "fallback", "ctypes", cid)
+        assert has_entry_combo(report.entries, "python", "async", "fallback", "ctypes", cid)
+        assert has_entry_combo(report.entries, "node", "sync", "accelerator", "napi-fast", cid)
+        assert has_entry_combo(report.entries, "node", "async", "accelerator", "napi-fast", cid)
+    }
+
+    for e in report.entries {
+        assert e.verified
+        assert e.p95_ns >= e.median_ns
+        assert e.p95_ns > 0
+    }
+
+    // Python + Node subset must validate cleanly against T01.
+    let py_node_val = validate_bench_report(report, ["python", "node"])
+    assert py_node_val.comparable
+    assert py_node_val.issues.is_empty()
+
+    // Check Go runtime status explicitly: if unavailable, full comparison must be blocked.
+    if report.host.go == "unavailable" {
+        let full_val = validate_bench_report(report, ["python", "node", "go"])
+        assert !full_val.comparable
+        assert has_issue_code(full_val.issues, "missing_runtime")
+        assert formatted.contains("go: unavailable")
+    }
+
+    // Round-trip results JSON on disk and verify file-based validation.
+    let tmp = create_temp_workspace("bridge-bench-roundtrip", "bench_rt", [], "") catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    defer remove_temp_workspace(tmp)
+    let report_path = std.path.join(tmp, "bench-results.json")
+    save_bench_report_file(report_path, report) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    let file_val = validate_bench_report_file(report_path, ["python", "node"]) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    assert file_val.comparable
+}
+
+test "bench_report verifies T01 direct Blood cases and digests" {
+    let cases = bench_cases()
+    assert cases.len() == 4
+    assert_shared_cases_direct(cases)
+    assert bench_expected_digest("scalar") == .Some("i64:42")
+    assert bench_expected_digest("unicode") == .Some("str:café-🚀-世界café-🚀-世界café-🚀-世界")
+    assert (bench_expected_digest("overflow") ?? "").starts_with("str_overflow:len=8192:hash=")
+}
+
+test "bench_report rejects results file with incorrect expected answer" {
+    provide { std.sys.Host } {
+        verify_incorrect_answer_blocks_comparison()
+    }
+}
+
+test "bench_report rejects results file with missing runtime" {
+    provide { std.sys.Host } {
+        verify_missing_runtime_blocks_comparison()
+    }
+}
+
+test "bench_report runs reproducible local call benchmark across Python and Node" {
+    provide { std.sys.Host } {
+        verify_live_call_benchmark()
+    }
+}

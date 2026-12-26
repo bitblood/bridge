@@ -1,0 +1,773 @@
+namespace bridge_testkit
+
+// ---------------------------------------------------------------------------
+// Real End-to-End Native Compilation + Host Runtime Execution Tests
+// (Python 3 wheel & Node.js N-API addon executed with `blood` removed from PATH)
+// ---------------------------------------------------------------------------
+
+priv const E2E_CALC_SOURCE: str = r#"
+namespace calc
+
+pub struct User {
+    pub id: u64
+    pub name: str
+    pub email: Option<str>
+    pub age: u8
+    pub active: bool
+    pub roles: Vec<str>
+}
+
+pub enum CalcError {
+    DivideByZero
+    NegativeInput { value: i64 }
+}
+
+pub fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+pub fn area(w: i32, h: i32) -> i32 {
+    w * h
+}
+
+pub fn scale_box(w: i32, acc: i32, payload: i32) -> i32 {
+    w * acc + payload
+}
+
+pub fn sum_squares(n: i64) -> i64 {
+    let total: i64 = 0
+    let i: i64 = 0
+    while i < n {
+        total += (i * i) % 97
+        i += 1
+    }
+    total
+}
+
+pub fn make_user(id: u64, name: str, age: u8, roles: Vec<str>) -> User {
+    User {
+        id,
+        name: name.clone(),
+        email: .None,
+        age,
+        active: true,
+        roles: roles.clone(),
+    }
+}
+
+pub fn safe_div(a: i64, b: i64) -> i64 fails { CalcError } {
+    if b == 0 {
+        fail .DivideByZero
+    }
+    if a < 0 {
+        fail .NegativeInput { value: a }
+    }
+    a / b
+}
+
+pub fn is_valid_email(s: str) -> bool {
+    let at = s.find("@") catch { NotFound => return false }
+    if at == 0 { return false }
+    let rest = s[at + 1..]
+    if rest.contains("@") || rest.contains(" ") { return false }
+    let dot = rest.find(".") catch { NotFound => return false }
+    dot > 0 && dot + 1 < rest.len()
+}
+
+pub fn repeat_text(s: str, count: u32) -> str {
+    let out = ""
+    for _ in 0..count.to_u64() {
+        out.push(s)
+    }
+    out
+}
+"#
+
+priv const E2E_BRIDGE_TOML: str = r#"
+exports = ["calc.*"]
+
+[targets.python]
+package = "calc"
+models = "native"
+formatter = "none"
+
+[targets.python.renames]
+"calc.scale_box.acc" = "_bridge_acc"
+"calc.scale_box.payload" = "_payload"
+
+[targets.node]
+package = "calc-sdk"
+models = "native"
+errors = "throw"
+formatter = "none"
+"#
+
+priv fn e2e_resolve_tool(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path_env) = std.sys.Env.var_non_empty("PATH") else { return .None }
+    for dir in path_env.split(":") {
+        if dir.is_empty() { continue }
+        let candidate = std.path.join(dir, name)
+        if (try std.sys.Fs.resolve(candidate)) is .Ok(resolved) {
+            if (try std.sys.Fs.stat(resolved)) is .Ok(st) && st.kind is .File {
+                return .Some(resolved)
+            }
+        }
+    }
+    .None
+}
+
+/// Build a consumer environment with every directory containing `blood`
+/// removed from `PATH` so host runtimes prove zero runtime Blood dependency.
+priv fn consumer_env_without_blood(extra: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let kept: Vec<str> = []
+    if std.sys.Env.var_non_empty("PATH") is .Some(path_env) {
+        for dir in path_env.split(":") {
+            if dir.is_empty() { continue }
+            let blood_bin = std.path.join(dir, "blood")
+            if (try std.sys.Fs.stat(blood_bin)) is .Ok(_) { continue }
+            kept.push(dir.clone())
+        }
+    }
+    let env: Vec<str> = [
+        "LC_ALL=C",
+        "PATH=${std.text.join(kept, ":")}",
+    ]
+    for key in ["HOME", "TMPDIR"] {
+        if std.sys.Env.var_non_empty(key) is .Some(v) {
+            env.push("$key=$v")
+        }
+    }
+    for item in extra {
+        env.push(item.clone())
+    }
+    env
+}
+
+priv fn run_consumer(program: str, args: Vec<str>, cwd: str, env: Vec<str>)
+        -> std.sys.BytesOutput needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let cmd = std.sys.command(program)
+    cmd.cwd = cwd.clone()
+    cmd.args = args.clone()
+    cmd.env = .Some(env.clone())
+    bridge_build.run(cmd)?
+}
+
+priv fn find_wheel_file(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return .None }
+    for entry in entries {
+        if entry.name.ends_with(".whl") {
+            return .Some(std.path.join(dir, entry.name))
+        }
+    }
+    .None
+}
+
+priv fn assert_consumer_ok(label: str, out: std.sys.BytesOutput) {
+    let ok = out.status is .Code { code } && code == 0
+    if !ok {
+        dbg(out.status)
+        let stderr = std.text.from_utf8(out.stderr) ?? "<non-utf8 stderr>"
+        let stdout = std.text.from_utf8(out.stdout) ?? "<non-utf8 stdout>"
+        dbg("$label failed\nstdout: $stdout\nstderr: $stderr")
+    }
+    assert ok
+}
+
+priv fn create_e2e_calc_workspace(prefix: str) -> str
+        needs { std.sys.Fs, std.sys.Clock } fails { bridge_core.Problem } {
+    create_temp_workspace(
+        prefix,
+        "calc",
+        [WorkspaceFile { path: "calc.blood", content: E2E_CALC_SOURCE }],
+        E2E_BRIDGE_TOML,
+    )?
+}
+
+priv fn build_and_publish_target(
+    root: str,
+    tid: bridge_core.TargetId,
+    out_subdir: str,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let req = bridge_build.CliRequest { action: .Generate, project_dir: root.clone() }
+    let project = bridge_build.open_project(req)?
+    defer project.close()
+
+    let info = bridge_langs.target_info(tid)
+    let config = project.config().target_config(tid)
+    let full = project.description()
+    let sel = bridge_langs.validate_target(tid, full, config)?
+    let selected = bridge_core.select(full, sel)?
+    let built = bridge_build.build_library(project, selected, info.library_kind)?
+    let gen = bridge_langs.pack_target(tid, project, full, config, built)?
+    let out_dir = std.path.join(root, out_subdir)
+    let published = bridge_build.publish_output(out_dir, move gen)?
+    published.root
+}
+
+priv const PYTHON_E2E_SCRIPT: str = r#"
+import asyncio
+import shutil
+import time
+import calc
+from calc import _runtime
+
+assert shutil.which("blood") is None, "blood must not be on consumer PATH"
+assert _runtime._accel is not None, "_bridge_accel abi3 extension must be loaded"
+
+def verify_all(mode_label: str) -> None:
+    assert calc.add(19, 23) == 42, mode_label
+    assert asyncio.run(calc.add_async(100, -58)) == 42, mode_label
+    assert calc.area(w=6, h=7) == 42, mode_label
+    assert asyncio.run(calc.area_async(w=6, h=7)) == 42, mode_label
+    assert calc.scale_box(w=6, _bridge_acc=7, _payload=3) == 45, mode_label
+    assert asyncio.run(calc.scale_box_async(w=6, _bridge_acc=7, _payload=3)) == 45, mode_label
+    assert calc.is_valid_email("ada@example.com") is True, mode_label
+    assert calc.is_valid_email("not-an-email") is False, mode_label
+
+    # Strict type checking (bool is NOT int; lone surrogates rejected as ArgumentError)
+    for bad_call in (
+        lambda: calc.add(True, 1),
+        lambda: calc.add(1, "2"),
+        lambda: calc.is_valid_email("\ud800"),
+    ):
+        try:
+            bad_call()
+            raise AssertionError(f"expected ArgumentError in {mode_label}")
+        except calc.ArgumentError:
+            pass
+
+    # Complex record + list (Tier B call_inline / inline ctypes)
+    u = calc.make_user(7, "Ada", 32, ["admin", "dev"])
+    assert u.id == 7
+    assert u.name == "Ada"
+    assert u.email is None
+    assert u.age == 32
+    assert u.active is True
+    assert u.roles == ["admin", "dev"]
+
+    # Overflow (> 4 KiB inline buffer) on BOTH Tier A (str) and Tier B (record+list)
+    big_str = calc.repeat_text("abcd1234", 1024)
+    assert len(big_str) == 8192 and big_str.startswith("abcd1234") and big_str.endswith("abcd1234")
+    big_roles = [f"role_{i:04d}" for i in range(600)]
+    big_u = calc.make_user(99, big_str, 40, big_roles)
+    assert big_u.name == big_str
+    assert big_u.roles == big_roles
+
+    # Declared failures on Tier A primitive op
+    assert calc.safe_div(10, 2) == 5
+    try:
+        calc.safe_div(10, 0)
+        raise AssertionError("expected DivideByZero")
+    except calc.CalcDivideByZeroError as e:
+        assert isinstance(e, calc.CalcError)
+
+    try:
+        calc.safe_div(-5, 2)
+        raise AssertionError("expected NegativeInput")
+    except calc.CalcNegativeInputError as e:
+        assert isinstance(e, calc.CalcError)
+        assert e.value == -5
+
+    expected = sum((i * i) % 97 for i in range(10000))
+    assert calc.sum_squares(10000) == expected
+
+# 1. Verify full CPython abi3 fast path
+verify_all("abi3")
+
+# Quick latency sanity check on abi3 fast path
+N = 20000
+t0 = time.perf_counter_ns()
+for _ in range(N):
+    calc.add(19, 23)
+t1 = time.perf_counter_ns()
+add_us = (t1 - t0) / N / 1000.0
+assert add_us < 50.0, f"abi3 add() too slow: {add_us:.3f} us/call"
+
+t0 = time.perf_counter_ns()
+for _ in range(N):
+    calc.is_valid_email("ada@example.com")
+t1 = time.perf_counter_ns()
+email_us = (t1 - t0) / N / 1000.0
+assert email_us < 50.0, f"abi3 is_valid_email() too slow: {email_us:.3f} us/call"
+
+M = 10000
+for _ in range(500):
+    calc.make_user(7, "Ada", 32, ["admin", "dev"])
+t0 = time.perf_counter_ns()
+for _ in range(M):
+    calc.make_user(7, "Ada", 32, ["admin", "dev"])
+t1 = time.perf_counter_ns()
+make_user_us = (t1 - t0) / M / 1000.0
+print(f"PY_BENCH add={add_us:.3f}us email={email_us:.3f}us make_user={make_user_us:.3f}us")
+assert make_user_us < 20.0, f"make_user() too slow: {make_user_us:.3f} us/call"
+
+# 2. Verify ctypes direct inline fallback by disabling _runtime._accel
+saved_accel = _runtime._accel
+_runtime._accel = None
+try:
+    verify_all("ctypes")
+finally:
+    _runtime._accel = saved_accel
+"#
+
+priv const NODE_E2E_SCRIPT: str = r#"
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+
+for (const dir of (process.env.PATH || "").split(":").filter(Boolean)) {
+  assert.equal(fs.existsSync(path.join(dir, "blood")), false, "blood must not be on consumer PATH");
+}
+
+const sdkPath = process.env.BRIDGE_NODE_SDK;
+const {
+  add, addSync,
+  isValidEmail, isValidEmailSync,
+  makeUser, makeUserSync,
+  safeDiv, safeDivSync,
+  repeatText, repeatTextSync,
+  sumSquares, sumSquaresSync,
+  ArgumentError,
+  CalcError,
+} = await import(sdkPath);
+
+// 1. Direct typed N-API sync fast path (Tier A: fastOp_*)
+assert.equal(addSync(19n, 23n), 42n);
+assert.equal(addSync(19, 23), 42n);
+assert.equal(isValidEmailSync("ada@example.com"), true);
+assert.equal(isValidEmailSync("not-an-email"), false);
+
+// Strict type checking on Tier A (throws ArgumentError, rejects lone surrogates)
+for (const bad of [
+  () => addSync(true, 1n),
+  () => addSync(1n, "2"),
+  () => addSync(1.5, 1n),
+  () => isValidEmailSync("\ud800"),
+]) {
+  assert.throws(bad, (err) => err instanceof ArgumentError && err.code === "argument_error");
+}
+
+// 2. Generic inline sync path (Tier B: callSyncInline)
+const us = makeUserSync(7n, "Ada", 32, ["admin", "dev"]);
+assert.equal(us.id, 7n);
+assert.equal(us.name, "Ada");
+assert.equal(us.email, undefined);
+assert.equal(us.age, 32);
+assert.equal(us.active, true);
+assert.deepEqual(us.roles, ["admin", "dev"]);
+
+// 3. Declared failures on Tier A fastOp_*
+assert.equal(safeDivSync(10n, 2n), 5n);
+assert.throws(
+  () => safeDivSync(10n, 0n),
+  (err) => err instanceof CalcError && err.constructor.name === "CalcDivideByZeroError",
+);
+assert.throws(
+  () => safeDivSync(-5n, 2n),
+  (err) => err instanceof CalcError && err.value === -5n,
+);
+
+// 4. Overflow (> 4 KiB inline reply buffer) on BOTH Tier A and Tier B
+const bigStr = repeatTextSync("abcd1234", 1024);
+assert.equal(bigStr.length, 8192);
+assert.ok(bigStr.startsWith("abcd1234") && bigStr.endsWith("abcd1234"));
+const bigRoles = Array.from({ length: 600 }, (_, i) => `role_${String(i).padStart(4, "0")}`);
+const bigUser = makeUserSync(99n, bigStr, 40, bigRoles);
+assert.equal(bigUser.name, bigStr);
+assert.deepEqual(bigUser.roles, bigRoles);
+
+// 5. Async path (persistent TSFN + direct SEL_DISPATCH + AbortSignal)
+assert.equal(await add(19n, 23n), 42n);
+assert.equal(await add(19, 23), 42n);
+assert.equal(await isValidEmail("ada@example.com"), true);
+
+const u = await makeUser(7, "Ada", 32, ["admin", "dev"]);
+assert.equal(u.id, 7n);
+assert.equal(u.name, "Ada");
+assert.equal(u.email, undefined);
+assert.equal(u.age, 32);
+assert.equal(u.active, true);
+assert.deepEqual(u.roles, ["admin", "dev"]);
+
+assert.equal(await safeDiv(10, 2), 5n);
+await assert.rejects(
+  async () => safeDiv(10, 0),
+  (err) => err instanceof CalcError && err.constructor.name === "CalcDivideByZeroError",
+);
+await assert.rejects(
+  async () => safeDiv(-5, 2),
+  (err) => err instanceof CalcError && err.value === -5n,
+);
+
+const bigAsync = await repeatText("abcd1234", 1024);
+assert.equal(bigAsync, bigStr);
+
+// 5b. Unicode boundary (512-byte stack buffer), 2-/3-/4-byte UTF-8, embedded NULs, and lone surrogates
+for (let n = 507; n <= 513; n++) {
+  for (const ch of ["é", "€", "🤗"]) {
+    for (const suffix of ["tail", ""]) {
+      const input = "x".repeat(n) + ch + suffix;
+      const syncOut = repeatTextSync(input, 1);
+      const asyncOut = await repeatText(input, 1);
+      assert.equal(syncOut, input, `sync mismatch for n=${n}, ch=${ch}, suffix=${suffix}`);
+      assert.equal(syncOut, asyncOut, `sync/async mismatch for n=${n}, ch=${ch}, suffix=${suffix}`);
+    }
+  }
+  const ascii = "x".repeat(n);
+  assert.equal(repeatTextSync(ascii, 1), ascii);
+}
+
+for (const nulInput of [
+  "a\0b\0c",
+  "a\0" + "x".repeat(505) + "\0é\0tail",
+  "a\0" + "x".repeat(506) + "\0€\0tail",
+  "a\0" + "x".repeat(505) + "\0🤗\0tail",
+  "a\0" + "x".repeat(507) + "\0🤗\0tail",
+  "a\0" + "x".repeat(510) + "\0🤗\0tail",
+]) {
+  const syncOut = repeatTextSync(nulInput, 1);
+  const asyncOut = await repeatText(nulInput, 1);
+  assert.equal(syncOut, nulInput);
+  assert.equal(syncOut, asyncOut);
+}
+
+// Valid U+FFFD replacement character must be preserved (not treated as lone surrogate)
+const validReplacement = "x".repeat(509) + "\ufffdtail";
+assert.equal(repeatTextSync(validReplacement, 1), validReplacement);
+
+// Lone surrogates must still fail with ArgumentError (short and across 512-byte boundary)
+for (const badStr of [
+  "\ud800",
+  "\udfff",
+  "x".repeat(509) + "\ud800tail",
+  "x".repeat(512) + "\udc00",
+]) {
+  assert.throws(
+    () => repeatTextSync(badStr, 1),
+    (err) => err instanceof ArgumentError && err.code === "argument_error",
+  );
+}
+
+const ac = new AbortController();
+assert.equal(await add(19n, 23n, { signal: ac.signal }), 42n);
+ac.abort();
+await assert.rejects(
+  async () => add(19n, 23n, { signal: ac.signal }),
+  (err) => err.name === "AbortError",
+);
+
+let expected = 0n;
+for (let i = 0; i < 10000; i++) {
+  expected += BigInt((i * i) % 97);
+}
+assert.equal(sumSquaresSync(10000), expected);
+assert.equal(await sumSquares(10000), expected);
+
+// 6. Latency sanity check on Tier A sync fast path
+for (let i = 0; i < 1000; i++) addSync(19n, 23n);
+const N = 20000;
+const t0 = process.hrtime.bigint();
+for (let i = 0; i < N; i++) addSync(19n, 23n);
+const t1 = process.hrtime.bigint();
+const addSyncUs = Number(t1 - t0) / N / 1000.0;
+assert.ok(addSyncUs < 20.0, `addSync too slow: ${addSyncUs.toFixed(3)} us/call`);
+
+const t2 = process.hrtime.bigint();
+for (let i = 0; i < N; i++) isValidEmailSync("ada@example.com");
+const t3 = process.hrtime.bigint();
+const emailSyncUs = Number(t3 - t2) / N / 1000.0;
+assert.ok(emailSyncUs < 20.0, `isValidEmailSync too slow: ${emailSyncUs.toFixed(3)} us/call`);
+
+for (let i = 0; i < 1000; i++) makeUserSync(7n, "Ada", 32, ["admin", "dev"]);
+const M = 20000;
+const t4 = process.hrtime.bigint();
+for (let i = 0; i < M; i++) makeUserSync(7n, "Ada", 32, ["admin", "dev"]);
+const t5 = process.hrtime.bigint();
+const makeUserSyncUs = Number(t5 - t4) / M / 1000.0;
+console.log(`NODE_BENCH addSync=${addSyncUs.toFixed(3)}us emailSync=${emailSyncUs.toFixed(3)}us makeUserSync=${makeUserSyncUs.toFixed(3)}us`);
+assert.ok(makeUserSyncUs < 10.0, `makeUserSync too slow: ${makeUserSyncUs.toFixed(3)} us/call`);
+"#
+
+priv fn run_python_e2e() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(python_bin) = e2e_resolve_tool("python3") else {
+        dbg("python3 not found on PATH")
+        assert false
+        return
+    }
+    let root = create_e2e_calc_workspace("bridge-e2e-py") catch {
+        e => {
+            dbg("create_e2e_calc_workspace failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer remove_temp_workspace(root)
+
+    let out_dir = build_and_publish_target(root, .Python, "out/python") catch {
+        e => {
+            dbg("python build_and_publish_target failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    let .Some(whl_path) = find_wheel_file(out_dir) else {
+        dbg("no wheel file found in $out_dir")
+        assert false
+        return
+    }
+
+    let site_dir = std.path.join(root, "py-site")
+    std.sys.Fs.make_dir_all(site_dir) catch { _ => { assert false; return } }
+    let env = consumer_env_without_blood(["PYTHONPATH=$site_dir", "PYTHONDONTWRITEBYTECODE=1"])
+
+    let unpack = run_consumer(python_bin, ["-m", "zipfile", "-e", whl_path, site_dir], root, env) catch {
+        e => {
+            dbg("wheel unpack failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert_consumer_ok("python wheel unpack", unpack)
+
+    let exec = run_consumer(python_bin, ["-c", PYTHON_E2E_SCRIPT], root, env) catch {
+        e => {
+            dbg("python e2e run failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert_consumer_ok("python e2e execution", exec)
+}
+
+priv fn run_node_e2e() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(node_bin) = e2e_resolve_tool("node") else {
+        dbg("node not found on PATH")
+        assert false
+        return
+    }
+    let root = create_e2e_calc_workspace("bridge-e2e-node") catch {
+        e => {
+            dbg("create_e2e_calc_workspace failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer remove_temp_workspace(root)
+
+    let out_dir = build_and_publish_target(root, .Node, "out/node") catch {
+        e => {
+            dbg("node build_and_publish_target failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    let sdk_entry = std.path.join(std.path.join(out_dir, "dist"), "index.js")
+    let env = consumer_env_without_blood(["BRIDGE_NODE_SDK=$sdk_entry"])
+
+    let exec = run_consumer(node_bin, ["--input-type=module", "-e", NODE_E2E_SCRIPT], root, env) catch {
+        e => {
+            dbg("node e2e run failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert_consumer_ok("node e2e execution", exec)
+}
+
+priv const E2E_ARROW_SOURCE: str = r#"
+namespace arrow_demo
+
+pub fn empty_batch() -> bridge_core.ArrowBatch {
+    bridge_core.ArrowBatch.from_ptrs(0, 0)
+}
+"#
+
+priv const E2E_ARROW_BRIDGE_TOML: str = r#"
+exports = ["arrow_demo.*"]
+
+[targets.python]
+package = "arrow-demo"
+models = "native"
+formatter = "none"
+
+[targets.node]
+package = "arrow-demo-sdk"
+models = "native"
+errors = "throw"
+formatter = "none"
+
+[targets.go]
+module = "example.com/arrow-demo"
+package = "arrowdemo"
+models = "native"
+formatter = "none"
+"#
+
+priv const PYTHON_ARROW_E2E_SCRIPT: str = r#"
+import ctypes
+import gc
+import shutil
+import time
+import arrow_demo
+from arrow_demo import _runtime
+
+assert shutil.which("blood") is None, "blood must not be on consumer PATH"
+assert _runtime._accel is not None, "_bridge_accel abi3 extension must be loaded"
+assert hasattr(_runtime._accel, "arrow_take_capsules"), "missing arrow_take_capsules"
+assert hasattr(_runtime._accel, "arrow_release"), "missing arrow_release"
+
+_PyCapsule_IsValid = ctypes.pythonapi.PyCapsule_IsValid
+_PyCapsule_IsValid.argtypes = (ctypes.py_object, ctypes.c_char_p)
+_PyCapsule_IsValid.restype = ctypes.c_int
+
+def verify_arrow(label: str) -> None:
+    b = arrow_demo.empty_batch()
+    assert isinstance(b, arrow_demo.ArrowBatch), label
+    sc, ac = b.__arrow_c_array__()
+    assert _PyCapsule_IsValid(sc, b"arrow_schema") == 1, label
+    assert _PyCapsule_IsValid(ac, b"arrow_array") == 1, label
+    try:
+        b.__arrow_c_array__()
+        raise AssertionError(f"expected ClosedError on second consume in {label}")
+    except arrow_demo.ClosedError:
+        pass
+    b2 = arrow_demo.empty_batch()
+    b2.close()
+    b2.close()
+
+verify_arrow("abi3")
+
+N = 5000
+t0 = time.perf_counter_ns()
+for _ in range(N):
+    sc, ac = arrow_demo.empty_batch().__arrow_c_array__()
+t1 = time.perf_counter_ns()
+arrow_us = (t1 - t0) / N / 1000.0
+del sc, ac
+gc.collect()
+print(f"PY_ARROW_BENCH roundtrip_take_capsules={arrow_us:.3f}us")
+
+saved_accel = _runtime._accel
+_runtime._accel = None
+try:
+    verify_arrow("ctypes")
+finally:
+    _runtime._accel = saved_accel
+gc.collect()
+"#
+
+priv const E2E_ARROW_CORE_STUB: str = r#"
+namespace bridge_core
+
+@derive(Copy, std.Json, std.Eq)
+pub struct ArrowBatch {
+    pub schema_ptr: u64 = 0
+    pub array_ptr: u64 = 0
+}
+
+pub fn ArrowBatch.from_ptrs(schema_ptr: u64, array_ptr: u64) -> ArrowBatch {
+    ArrowBatch { schema_ptr, array_ptr }
+}
+"#
+
+priv fn create_e2e_arrow_workspace(prefix: str) -> (str, str)
+        needs { std.sys.Fs, std.sys.Clock } fails { bridge_core.Problem } {
+    let root = create_temp_workspace(
+        prefix,
+        "arrow_ws_unused",
+        [
+            WorkspaceFile { path: "workspace.blood", content: "Workspace {\n    members: [\"pkg/bridge-core\", \"pkg/arrow-demo\"]\n}\n" },
+            WorkspaceFile { path: "pkg/bridge-core/package.blood", content: "Package {\n    name: \"bridge_core\"\n}\n" },
+            WorkspaceFile { path: "pkg/bridge-core/bridge_core.blood", content: E2E_ARROW_CORE_STUB },
+            WorkspaceFile { path: "pkg/arrow-demo/package.blood", content: "Package {\n    name: \"arrow_demo\"\n    deps: [Dep { name: \"bridge_core\" }]\n}\n" },
+            WorkspaceFile { path: "pkg/arrow-demo/arrow_demo.blood", content: E2E_ARROW_SOURCE },
+            WorkspaceFile { path: "pkg/arrow-demo/bridge.toml", content: E2E_ARROW_BRIDGE_TOML },
+        ],
+        "",
+    )?
+    let _ = try std.sys.Fs.remove(std.path.join(root, "package.blood"))
+    (root.clone(), std.path.join(root, "pkg/arrow-demo"))
+}
+
+priv fn run_arrow_all_targets_e2e() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(python_bin) = e2e_resolve_tool("python3") else {
+        dbg("python3 not found on PATH")
+        assert false
+        return
+    }
+    let (root, pkg_dir) = create_e2e_arrow_workspace("bridge-e2e-arrow") catch {
+        e => {
+            dbg("create_e2e_arrow_workspace failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer remove_temp_workspace(root)
+
+    let py_out = build_and_publish_target(pkg_dir, .Python, "out/python") catch {
+        e => {
+            dbg("arrow python build failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    let _node_out = build_and_publish_target(pkg_dir, .Node, "out/node") catch {
+        e => {
+            dbg("arrow node build failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    let _go_out = build_and_publish_target(pkg_dir, .Go, "out/go") catch {
+        e => {
+            dbg("arrow go build failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+
+    let .Some(whl_path) = find_wheel_file(py_out) else {
+        dbg("no arrow wheel file found in $py_out")
+        assert false
+        return
+    }
+    let site_dir = std.path.join(root, "py-site")
+    std.sys.Fs.make_dir_all(site_dir) catch { _ => { assert false; return } }
+    let env = consumer_env_without_blood(["PYTHONPATH=$site_dir", "PYTHONDONTWRITEBYTECODE=1"])
+
+    let unpack = run_consumer(python_bin, ["-m", "zipfile", "-e", whl_path, site_dir], root, env) catch {
+        e => {
+            dbg("arrow wheel unpack failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert_consumer_ok("python arrow wheel unpack", unpack)
+
+    let exec = run_consumer(python_bin, ["-c", PYTHON_ARROW_E2E_SCRIPT], root, env) catch {
+        e => {
+            dbg("python arrow e2e run failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert_consumer_ok("python arrow e2e execution", exec)
+}
+
+test "e2e compiles native shared library, packs Python wheel, and executes in Python 3 without blood" {
+    provide { std.sys.Host } {
+        run_python_e2e()
+    }
+}
+
+test "e2e compiles native static library, packs Node N-API addon, and executes in Node without blood" {
+    provide { std.sys.Host } {
+        run_node_e2e()
+    }
+}
+
+test "e2e compiles Arrow project for all targets and executes abi3 PyCapsule handoff in Python 3 without blood" {
+    provide { std.sys.Host } {
+        run_arrow_all_targets_e2e()
+    }
+}

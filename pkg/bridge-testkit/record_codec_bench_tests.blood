@@ -1,0 +1,1270 @@
+namespace bridge_testkit
+
+// ---------------------------------------------------------------------------
+// M05: Specialized Record Codec Evaluation (`make_user` C/abi3 vs Generic)
+// - Compares a specialized C/abi3 `METH_FASTCALL` codec for `make_user`
+//   against the existing generic Python `_WireWriter` + `call_inline` +
+//   `_WireReader` path on the exact same compiled Blood native library.
+// - Tests nested lists (`roles: Vec<str>`), Unicode (`"Ada Lovelace"`,
+//   `"日本語"`, emoji), absent & present optionals (`email: Option<str>`),
+//   overflow replies (> 4 KiB), and invalid field types / arity errors
+//   (`ArgumentError` / `TypeError` parity).
+// - Verifies 100% value and error parity before recording throughput
+//   (calls/s, median/p95 us), generated code size delta (bytes), and Clang
+//   build cost (ms), while confirming the generic fallback is retained for
+//   unsupported shapes (`echo_tags: Map<str, Vec<str>>`).
+// ---------------------------------------------------------------------------
+
+priv const RECORD_CODEC_TIMEOUT_NS: u64 = 60_000_000_000
+
+/// Throughput and latency comparison for one `make_user` payload shape.
+@derive(std.Json, std.Eq)
+pub struct RecordCodecCaseMetric {
+    pub case_id: str
+    pub warmup: u64
+    pub samples: u64
+    pub generic_median_ns: u64
+    pub generic_p95_ns: u64
+    pub generic_calls_per_sec: u64
+    pub specialized_median_ns: u64
+    pub specialized_p95_ns: u64
+    pub specialized_calls_per_sec: u64
+    pub speedup_pct: u64
+    pub parity_ok: bool
+}
+
+/// Generated code size delta and C compilation build cost measurements.
+@derive(std.Json, std.Eq)
+pub struct RecordCodecCodeSize {
+    pub generic_make_user_py_bytes: u64
+    pub generic_init_py_bytes: u64
+    pub baseline_accel_c_bytes: u64
+    pub baseline_accel_so_bytes: u64
+    pub baseline_accel_build_ms: u64
+    pub specialized_op_c_bytes: u64
+    pub specialized_proto_c_bytes: u64
+    pub specialized_proto_so_bytes: u64
+    pub specialized_build_ms: u64
+}
+
+/// Summary of value, error-type, and fallback parity checks.
+@derive(Copy, std.Json, std.Eq)
+pub struct RecordCodecParitySummary {
+    pub valid_cases_checked: u64
+    pub invalid_cases_checked: u64
+    pub error_type_matches: u64
+    pub fallback_unsupported_ok: bool
+    pub all_match: bool
+}
+
+/// Full M05 evaluation report.
+@derive(std.Json, std.Eq)
+pub struct RecordCodecReport {
+    pub host: BenchHostInfo
+    pub parity: RecordCodecParitySummary
+    pub code_size: RecordCodecCodeSize
+    pub cases: Vec<RecordCodecCaseMetric>
+    pub generic_fallback_retained: bool
+    pub recommendation: str
+}
+
+/// Validation result for a `RecordCodecReport`.
+@derive(std.Json, std.Eq)
+pub struct RecordCodecValidation {
+    pub valid: bool
+    pub issues: Vec<str>
+}
+
+@derive(std.Json)
+priv struct RecordCodecRunnerPayload {
+    pub generic_make_user_py_bytes: u64
+    pub generic_init_py_bytes: u64
+    pub parity: RecordCodecParitySummary
+    pub cases: Vec<RecordCodecCaseMetric>
+}
+
+// ---------------------------------------------------------------------------
+// Self-contained Blood fixture (`make_user` + unsupported `echo_tags` fallback)
+// ---------------------------------------------------------------------------
+
+priv const RECORD_CODEC_CALC_SOURCE: str = r#"
+namespace calc
+
+pub struct User {
+    pub id: u64
+    pub name: str
+    pub email: Option<str>
+    pub age: u8
+    pub active: bool
+    pub roles: Vec<str>
+}
+
+pub fn make_user(
+    id: u64,
+    name: str,
+    email: Option<str>,
+    age: u8,
+    roles: Vec<str>,
+) -> User {
+    User {
+        id,
+        name: name.clone(),
+        email: email.clone(),
+        age,
+        active: true,
+        roles: roles.clone(),
+    }
+}
+
+pub fn echo_tags(tags: Map<str, Vec<str>>) -> Map<str, Vec<str>> {
+    tags.clone()
+}
+"#
+
+priv const RECORD_CODEC_BRIDGE_TOML: str = r#"
+exports = ["calc.*"]
+
+[targets.python]
+package = "calc"
+models = "native"
+formatter = "none"
+"#
+
+// ---------------------------------------------------------------------------
+// Specialized C/abi3 `make_user` Codec Prototype Renderer
+// ---------------------------------------------------------------------------
+
+priv fn rc_c_field_type(f: bridge_core.LayoutField) -> str {
+    match f.kind {
+        .Unsigned | .FloatBits => "uint${f.width * 8}_t "
+        .Signed => "int${f.width * 8}_t "
+        .Pointer => "uint8_t *"
+        .ConstPointer => if f.name == "input" { "const uint8_t *" } else { "const char *" }
+        .Callback => "void *"
+    }
+}
+
+priv fn rc_emit_layout(mut out: str, layout: bridge_core.Layout) {
+    let name = layout.name
+    out.push("typedef struct $name {\n")
+    for f in layout.fields {
+        out.push("    ${rc_c_field_type(f)}${f.name};\n")
+    }
+    out.push("} $name;\n")
+    out.push("_Static_assert(sizeof($name) == ${layout.size}, \"$name size\");\n")
+    out.push("_Static_assert(_Alignof($name) == ${layout.alignment}, \"$name align\");\n\n")
+}
+
+priv fn render_record_codec_proto_c(abi: bridge_core.Interface, make_user_dispatch: u32) -> str {
+    let out = "#define Py_LIMITED_API 0x030b0000\n"
+    out.push("#include <Python.h>\n")
+    out.push("#include <dlfcn.h>\n")
+    out.push("#include <stddef.h>\n")
+    out.push("#include <stdint.h>\n")
+    out.push("#include <stdlib.h>\n")
+    out.push("#include <string.h>\n\n")
+    out.push("#define BRIDGE_EXPECTED_VERSION ${abi.protocol.version}u\n")
+    out.push("#define BRIDGE_EXPECTED_TARGET ${std.json.encode(abi.identity.target)}\n")
+    out.push("#define BRIDGE_EXPECTED_API ${std.json.encode(abi.identity.api)}\n")
+    out.push("#define BRIDGE_EXPECTED_IMPL ${std.json.encode(abi.identity.implementation)}\n")
+    out.push("#define BRIDGE_EXPECTED_BUILD ${std.json.encode(abi.identity.build)}\n")
+    out.push("#define MAKE_USER_DISPATCH ${make_user_dispatch}u\n\n")
+    rc_emit_layout(mut out, abi.request)
+    rc_emit_layout(mut out, abi.reply)
+    out.push(RECORD_CODEC_PROTO_CORE_C)
+    out.push("/* BEGIN_MAKE_USER_CODEC */\n")
+    out.push(RECORD_CODEC_PROTO_OP_C)
+    out.push("/* END_MAKE_USER_CODEC */\n")
+    out.push(RECORD_CODEC_PROTO_MODULE_C)
+    out
+}
+
+priv fn measure_marked_section_bytes(src: str, start_marker: str, end_marker: str) -> u64 {
+    let s_idx = src.find(start_marker) catch { NotFound => return 0 }
+    let after = s_idx + start_marker.len()
+    let e_idx = src.find_from(end_marker, after) catch { NotFound => return 0 }
+    if e_idx <= after { 0 } else { e_idx - after }
+}
+
+priv const RECORD_CODEC_PROTO_CORE_C: str = r#"typedef uint32_t (*bridge_invoke_fn)(const bridge_request_v1 *, bridge_reply_v1 *);
+
+enum {
+    SEL_IDENTITY = 1,
+    SEL_DISPATCH = 2,
+    SEL_TAKE = 5,
+    SEL_DISCARD = 6
+};
+
+enum {
+    ST_SUCCESS = 1,
+    ST_TOO_LARGE = 8,
+    ST_PROTOCOL_ERROR = 11,
+    ST_ALLOCATION_FAILED = 17
+};
+
+enum {
+    HANDLE_FRAME = 5,
+    MAX_FRAME_BYTES = 16 * 1024 * 1024,
+    MAX_NODES = 1048576,
+    INLINE_IN_CAP = 4096,
+    INLINE_OUT_CAP = 4096,
+    INLINE_ROLES_CAP = 64
+};
+
+static const uint8_t k_empty_sentinel = 0;
+static void *g_dl_handle = NULL;
+static bridge_invoke_fn g_invoke = NULL;
+static const char *g_target = NULL;
+static const char *g_api = NULL;
+static const char *g_impl = NULL;
+static const char *g_build = NULL;
+static PyObject *g_user_cls = NULL;
+static PyObject *g_empty_tuple = NULL;
+static PyObject *g_k_id = NULL;
+static PyObject *g_k_name = NULL;
+static PyObject *g_k_email = NULL;
+static PyObject *g_k_age = NULL;
+static PyObject *g_k_active = NULL;
+static PyObject *g_k_roles = NULL;
+static PyObject *g_arg_err_cls = NULL;
+static PyObject *g_proto_err_cls = NULL;
+static PyObject *g_too_large_cls = NULL;
+static int g_initialized = 0;
+
+static inline void set_arg_err(const char *msg) {
+    PyErr_SetString(g_arg_err_cls ? g_arg_err_cls : PyExc_ValueError, msg);
+}
+
+static inline void set_proto_err(const char *msg) {
+    PyErr_SetString(g_proto_err_cls ? g_proto_err_cls : PyExc_RuntimeError, msg);
+}
+
+static inline void set_too_large_err(const char *msg) {
+    PyErr_SetString(g_too_large_cls ? g_too_large_cls : PyExc_OverflowError, msg);
+}
+
+static inline bridge_request_v1 make_req(uint32_t selector) {
+    bridge_request_v1 q;
+    memset(&q, 0, sizeof(q));
+    q.version = BRIDGE_EXPECTED_VERSION;
+    q.selector = selector;
+    q.target = g_target;
+    q.api = g_api;
+    q.implementation = g_impl;
+    q.build = g_build;
+    return q;
+}
+
+static void discard_frame_nogil(const bridge_reply_v1 *r) {
+    if (!r || r->kind != HANDLE_FRAME || r->owner == 0 || r->handle == 0) return;
+    bridge_request_v1 q = make_req(SEL_DISCARD);
+    q.kind = HANDLE_FRAME;
+    q.owner = r->owner;
+    q.handle = r->handle;
+    bridge_reply_v1 ignored;
+    memset(&ignored, 0, sizeof(ignored));
+    (void)g_invoke(&q, &ignored);
+}
+
+static uint32_t invoke_dispatch_nogil(
+    uint32_t op,
+    const uint8_t *in_data,
+    uint32_t in_len,
+    uint8_t *out_stack,
+    uint32_t out_cap,
+    const uint8_t **data_out,
+    uint32_t *len_out,
+    uint8_t **heap_out
+) {
+    *data_out = NULL;
+    *len_out = 0;
+    *heap_out = NULL;
+    bridge_request_v1 q = make_req(SEL_DISPATCH);
+    q.operation = op;
+    q.input = in_len > 0 ? in_data : &k_empty_sentinel;
+    q.input_size = in_len;
+    q.destination = out_stack;
+    q.capacity = out_cap;
+    bridge_reply_v1 rep;
+    memset(&rep, 0, sizeof(rep));
+    uint32_t st = g_invoke(&q, &rep);
+    if (st != ST_SUCCESS) {
+        if (rep.kind == HANDLE_FRAME) discard_frame_nogil(&rep);
+        return st;
+    }
+    if (rep.kind == 0 && rep.handle == 0) {
+        if (rep.size > out_cap) return ST_PROTOCOL_ERROR;
+        *data_out = out_stack;
+        *len_out = rep.size;
+        return ST_SUCCESS;
+    }
+    if (rep.kind != HANDLE_FRAME || rep.owner == 0 || rep.handle == 0) {
+        return ST_PROTOCOL_ERROR;
+    }
+    uint32_t sz = rep.size;
+    if (sz > MAX_FRAME_BYTES) {
+        discard_frame_nogil(&rep);
+        return ST_TOO_LARGE;
+    }
+    uint8_t *buf = sz > 0 ? (uint8_t *)malloc(sz) : NULL;
+    if (sz > 0 && !buf) {
+        discard_frame_nogil(&rep);
+        return ST_ALLOCATION_FAILED;
+    }
+    bridge_request_v1 tq = make_req(SEL_TAKE);
+    tq.kind = HANDLE_FRAME;
+    tq.owner = rep.owner;
+    tq.handle = rep.handle;
+    tq.destination = buf;
+    tq.capacity = sz;
+    bridge_reply_v1 trep;
+    memset(&trep, 0, sizeof(trep));
+    uint32_t tst = g_invoke(&tq, &trep);
+    if (tst != ST_SUCCESS || trep.size != sz) {
+        free(buf);
+        discard_frame_nogil(&rep);
+        return tst != ST_SUCCESS ? tst : ST_PROTOCOL_ERROR;
+    }
+    *data_out = buf;
+    *len_out = sz;
+    *heap_out = buf;
+    return ST_SUCCESS;
+}
+
+static inline int parse_u64_strict(PyObject *o, uint64_t hi, const char *label, uint64_t *out) {
+    if (PyBool_Check(o) || !PyLong_Check(o)) {
+        PyErr_Format(g_arg_err_cls ? g_arg_err_cls : PyExc_ValueError,
+                     "Expected %s int (booleans are not accepted as integers).", label);
+        return 0;
+    }
+    unsigned long long v = PyLong_AsUnsignedLongLong(o);
+    if (v == (unsigned long long)-1 && PyErr_Occurred()) {
+        PyErr_Clear();
+        PyErr_Format(g_arg_err_cls ? g_arg_err_cls : PyExc_ValueError,
+                     "Integer out of range for %s.", label);
+        return 0;
+    }
+    if ((uint64_t)v > hi) {
+        PyErr_Format(g_arg_err_cls ? g_arg_err_cls : PyExc_ValueError,
+                     "Integer out of range for %s.", label);
+        return 0;
+    }
+    *out = (uint64_t)v;
+    return 1;
+}
+
+static inline int parse_str_strict(PyObject *o, const char **ptr_out, uint32_t *len_out) {
+    if (!PyUnicode_Check(o)) {
+        set_arg_err("Expected str.");
+        return 0;
+    }
+    Py_ssize_t sz = 0;
+    const char *p = PyUnicode_AsUTF8AndSize(o, &sz);
+    if (!p) {
+        if (PyErr_ExceptionMatches(PyExc_UnicodeEncodeError)) {
+            PyErr_Clear();
+            set_arg_err("String contains invalid Unicode (e.g. lone surrogate).");
+        }
+        return 0;
+    }
+    if (sz < 0 || (uint64_t)sz > (uint64_t)(MAX_FRAME_BYTES - 4u)) {
+        set_too_large_err("String exceeds frame limit.");
+        return 0;
+    }
+    *ptr_out = p;
+    *len_out = (uint32_t)sz;
+    return 1;
+}
+
+static inline int read_u32_le(const uint8_t *buf, uint32_t len, uint32_t *pos, uint32_t *out) {
+    if (*pos + 4u > len) return 0;
+    memcpy(out, buf + *pos, 4u);
+    *pos += 4u;
+    return 1;
+}
+
+static inline PyObject *read_str_utf8(const uint8_t *buf, uint32_t len, uint32_t *pos) {
+    uint32_t slen = 0;
+    if (!read_u32_le(buf, len, pos, &slen) || *pos + slen > len) {
+        set_proto_err("Truncated string in native reply.");
+        return NULL;
+    }
+    PyObject *s = PyUnicode_DecodeUTF8((const char *)(buf + *pos), (Py_ssize_t)slen, "strict");
+    *pos += slen;
+    return s;
+}
+
+"#
+
+priv const RECORD_CODEC_PROTO_OP_C: str = r#"static PyObject *proto_make_user(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (!g_initialized) {
+        set_proto_err("Specialized record codec prototype not initialized.");
+        return NULL;
+    }
+    if (nargs != 5) {
+        PyErr_Format(PyExc_TypeError, "make_user expects 5 arguments, got %zd", nargs);
+        return NULL;
+    }
+
+    uint64_t id_val = 0;
+    if (!parse_u64_strict(args[0], UINT64_MAX, "u64", &id_val)) return NULL;
+
+    const char *name_ptr = NULL;
+    uint32_t name_len = 0;
+    if (!parse_str_strict(args[1], &name_ptr, &name_len)) return NULL;
+
+    uint8_t has_email = 0;
+    const char *email_ptr = NULL;
+    uint32_t email_len = 0;
+    if (args[2] != Py_None) {
+        has_email = 1;
+        if (!parse_str_strict(args[2], &email_ptr, &email_len)) return NULL;
+    }
+
+    uint64_t age_u64 = 0;
+    if (!parse_u64_strict(args[3], UINT8_MAX, "u8", &age_u64)) return NULL;
+    uint8_t age_val = (uint8_t)age_u64;
+
+    if (!PyList_Check(args[4])) {
+        set_arg_err("Expected list.");
+        return NULL;
+    }
+    Py_ssize_t n_roles_ss = PyList_Size(args[4]);
+    if (n_roles_ss < 0) return NULL;
+    uint64_t n_roles = (uint64_t)n_roles_ss;
+    if (5u + (uint64_t)has_email + n_roles > MAX_NODES) {
+        set_too_large_err("Value node count exceeds MAX_NODES.");
+        return NULL;
+    }
+
+    const char *role_ptrs_stack[INLINE_ROLES_CAP];
+    uint32_t role_lens_stack[INLINE_ROLES_CAP];
+    const char **role_ptrs = role_ptrs_stack;
+    uint32_t *role_lens = role_lens_stack;
+    const char **role_ptrs_heap = NULL;
+    uint32_t *role_lens_heap = NULL;
+    if (n_roles > INLINE_ROLES_CAP) {
+        role_ptrs_heap = (const char **)malloc((size_t)n_roles * sizeof(const char *));
+        role_lens_heap = (uint32_t *)malloc((size_t)n_roles * sizeof(uint32_t));
+        if (!role_ptrs_heap || !role_lens_heap) {
+            free(role_ptrs_heap);
+            free(role_lens_heap);
+            return PyErr_NoMemory();
+        }
+        role_ptrs = role_ptrs_heap;
+        role_lens = role_lens_heap;
+    }
+
+    uint64_t total_in = 8u + 4u + (uint64_t)name_len + 1u + (has_email ? (4u + (uint64_t)email_len) : 0u) + 1u + 4u;
+    for (Py_ssize_t i = 0; i < n_roles_ss; i++) {
+        PyObject *item = PyList_GetItem(args[4], i);
+        if (!item || !parse_str_strict(item, &role_ptrs[i], &role_lens[i])) {
+            free(role_ptrs_heap);
+            free(role_lens_heap);
+            return NULL;
+        }
+        total_in += 4u + (uint64_t)role_lens[i];
+        if (total_in > MAX_FRAME_BYTES) {
+            free(role_ptrs_heap);
+            free(role_lens_heap);
+            set_too_large_err("Encoded request exceeds MAX_FRAME_BYTES.");
+            return NULL;
+        }
+    }
+
+    uint8_t in_stack[INLINE_IN_CAP];
+    uint8_t *in_heap = NULL;
+    uint8_t *in_buf = in_stack;
+    if (total_in > INLINE_IN_CAP) {
+        in_heap = (uint8_t *)malloc((size_t)total_in);
+        if (!in_heap) {
+            free(role_ptrs_heap);
+            free(role_lens_heap);
+            return PyErr_NoMemory();
+        }
+        in_buf = in_heap;
+    }
+
+    uint32_t wpos = 0;
+    memcpy(in_buf + wpos, &id_val, 8u); wpos += 8u;
+    memcpy(in_buf + wpos, &name_len, 4u); wpos += 4u;
+    if (name_len > 0) { memcpy(in_buf + wpos, name_ptr, name_len); wpos += name_len; }
+    in_buf[wpos++] = has_email;
+    if (has_email) {
+        memcpy(in_buf + wpos, &email_len, 4u); wpos += 4u;
+        if (email_len > 0) { memcpy(in_buf + wpos, email_ptr, email_len); wpos += email_len; }
+    }
+    in_buf[wpos++] = age_val;
+    uint32_t n_roles_u32 = (uint32_t)n_roles;
+    memcpy(in_buf + wpos, &n_roles_u32, 4u); wpos += 4u;
+    for (Py_ssize_t i = 0; i < n_roles_ss; i++) {
+        uint32_t rl = role_lens[i];
+        memcpy(in_buf + wpos, &rl, 4u); wpos += 4u;
+        if (rl > 0) { memcpy(in_buf + wpos, role_ptrs[i], rl); wpos += rl; }
+    }
+    free(role_ptrs_heap);
+    free(role_lens_heap);
+
+    uint8_t out_stack[INLINE_OUT_CAP];
+    const uint8_t *out_data = NULL;
+    uint32_t out_len = 0;
+    uint8_t *out_heap = NULL;
+    uint32_t st = 0;
+    Py_BEGIN_ALLOW_THREADS
+    st = invoke_dispatch_nogil(
+        MAKE_USER_DISPATCH, in_buf, wpos, out_stack, INLINE_OUT_CAP, &out_data, &out_len, &out_heap
+    );
+    Py_END_ALLOW_THREADS
+    free(in_heap);
+
+    if (st != ST_SUCCESS) {
+        free(out_heap);
+        if (st == ST_TOO_LARGE) set_too_large_err("Reply exceeds MAX_FRAME_BYTES.");
+        else set_proto_err("Native dispatch failed in specialized codec.");
+        return NULL;
+    }
+
+    uint32_t rpos = 0;
+    if (rpos + 8u > out_len) { free(out_heap); set_proto_err("Truncated User.id."); return NULL; }
+    uint64_t out_id = 0;
+    memcpy(&out_id, out_data + rpos, 8u); rpos += 8u;
+    PyObject *py_id = PyLong_FromUnsignedLongLong((unsigned long long)out_id);
+    PyObject *py_name = py_id ? read_str_utf8(out_data, out_len, &rpos) : NULL;
+    PyObject *py_email = NULL;
+    if (py_name) {
+        if (rpos >= out_len) {
+            set_proto_err("Truncated User.email tag.");
+        } else {
+            uint8_t tag = out_data[rpos++];
+            if (tag == 0u) {
+                Py_INCREF(Py_None);
+                py_email = Py_None;
+            } else if (tag == 1u) {
+                py_email = read_str_utf8(out_data, out_len, &rpos);
+            } else {
+                set_proto_err("Invalid Option tag in User.email.");
+            }
+        }
+    }
+    PyObject *py_age = NULL;
+    PyObject *py_active = NULL;
+    PyObject *py_roles = NULL;
+    if (py_email) {
+        if (rpos + 2u > out_len) {
+            set_proto_err("Truncated User.age/active.");
+        } else {
+            uint8_t out_age = out_data[rpos++];
+            uint8_t out_active = out_data[rpos++];
+            if (out_active > 1u) {
+                set_proto_err("Invalid bool tag in User.active.");
+            } else {
+                py_age = PyLong_FromUnsignedLong((unsigned long)out_age);
+                py_active = py_age ? PyBool_FromLong((long)out_active) : NULL;
+            }
+        }
+    }
+    if (py_active) {
+        uint32_t out_n_roles = 0;
+        if (!read_u32_le(out_data, out_len, &rpos, &out_n_roles)) {
+            set_proto_err("Truncated User.roles length.");
+        } else {
+            py_roles = PyList_New((Py_ssize_t)out_n_roles);
+            for (uint32_t i = 0; py_roles && i < out_n_roles; i++) {
+                PyObject *r_item = read_str_utf8(out_data, out_len, &rpos);
+                if (!r_item) {
+                    Py_DECREF(py_roles);
+                    py_roles = NULL;
+                    break;
+                }
+                PyList_SetItem(py_roles, (Py_ssize_t)i, r_item);
+            }
+        }
+    }
+    free(out_heap);
+
+    if (py_roles && rpos != out_len) {
+        Py_DECREF(py_roles);
+        py_roles = NULL;
+        set_proto_err("Trailing bytes in User reply.");
+    }
+    PyObject *result = NULL;
+    if (py_roles) {
+        PyObject *kw = PyDict_New();
+        if (kw) {
+            if (PyDict_SetItem(kw, g_k_id, py_id) == 0 &&
+                PyDict_SetItem(kw, g_k_name, py_name) == 0 &&
+                PyDict_SetItem(kw, g_k_email, py_email) == 0 &&
+                PyDict_SetItem(kw, g_k_age, py_age) == 0 &&
+                PyDict_SetItem(kw, g_k_active, py_active) == 0 &&
+                PyDict_SetItem(kw, g_k_roles, py_roles) == 0) {
+                result = PyObject_Call(g_user_cls, g_empty_tuple, kw);
+            }
+            Py_DECREF(kw);
+        }
+    }
+    Py_XDECREF(py_id);
+    Py_XDECREF(py_name);
+    Py_XDECREF(py_email);
+    Py_XDECREF(py_age);
+    Py_XDECREF(py_active);
+    Py_XDECREF(py_roles);
+    return result;
+}
+"#
+
+priv const RECORD_CODEC_PROTO_MODULE_C: str = r#"
+static PyObject *proto_init(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 6) {
+        PyErr_Format(PyExc_TypeError, "init expects 6 arguments, got %zd", nargs);
+        return NULL;
+    }
+    Py_ssize_t lib_len = 0;
+    Py_ssize_t sym_len = 0;
+    const char *lib_path = PyUnicode_AsUTF8AndSize(args[0], &lib_len);
+    const char *sym_name = PyUnicode_AsUTF8AndSize(args[1], &sym_len);
+    (void)lib_len;
+    (void)sym_len;
+    if (!lib_path || !sym_name) return NULL;
+    if (!PyCallable_Check(args[2])) {
+        PyErr_SetString(PyExc_TypeError, "user_cls must be callable");
+        return NULL;
+    }
+    void *h = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
+    if (!h) {
+        PyErr_Format(PyExc_RuntimeError, "dlopen failed: %s", dlerror());
+        return NULL;
+    }
+    void *sym = dlsym(h, sym_name);
+    if (!sym) {
+        dlclose(h);
+        PyErr_Format(PyExc_RuntimeError, "dlsym failed for %s", sym_name);
+        return NULL;
+    }
+    bridge_invoke_fn inv = (bridge_invoke_fn)sym;
+    bridge_request_v1 q;
+    memset(&q, 0, sizeof(q));
+    q.version = BRIDGE_EXPECTED_VERSION;
+    q.selector = SEL_IDENTITY;
+    q.target = BRIDGE_EXPECTED_TARGET;
+    q.api = BRIDGE_EXPECTED_API;
+    q.implementation = BRIDGE_EXPECTED_IMPL;
+    q.build = BRIDGE_EXPECTED_BUILD;
+    bridge_reply_v1 rep;
+    memset(&rep, 0, sizeof(rep));
+    uint32_t st = inv(&q, &rep);
+    if (st != ST_SUCCESS || rep.version != BRIDGE_EXPECTED_VERSION ||
+        !rep.target || strcmp(rep.target, BRIDGE_EXPECTED_TARGET) != 0 ||
+        !rep.api || strcmp(rep.api, BRIDGE_EXPECTED_API) != 0 ||
+        !rep.implementation || strcmp(rep.implementation, BRIDGE_EXPECTED_IMPL) != 0 ||
+        !rep.build || strcmp(rep.build, BRIDGE_EXPECTED_BUILD) != 0) {
+        dlclose(h);
+        PyErr_SetString(PyExc_RuntimeError, "SEL_IDENTITY mismatch in specialized prototype.");
+        return NULL;
+    }
+    g_dl_handle = h;
+    g_invoke = inv;
+    g_target = rep.target;
+    g_api = rep.api;
+    g_impl = rep.implementation;
+    g_build = rep.build;
+    Py_XDECREF(g_user_cls); Py_INCREF(args[2]); g_user_cls = args[2];
+    Py_XDECREF(g_empty_tuple); g_empty_tuple = PyTuple_New(0);
+    Py_XDECREF(g_k_id); g_k_id = PyUnicode_InternFromString("id");
+    Py_XDECREF(g_k_name); g_k_name = PyUnicode_InternFromString("name");
+    Py_XDECREF(g_k_email); g_k_email = PyUnicode_InternFromString("email");
+    Py_XDECREF(g_k_age); g_k_age = PyUnicode_InternFromString("age");
+    Py_XDECREF(g_k_active); g_k_active = PyUnicode_InternFromString("active");
+    Py_XDECREF(g_k_roles); g_k_roles = PyUnicode_InternFromString("roles");
+    if (!g_empty_tuple || !g_k_id || !g_k_name || !g_k_email ||
+        !g_k_age || !g_k_active || !g_k_roles) {
+        return NULL;
+    }
+    Py_XDECREF(g_arg_err_cls); Py_INCREF(args[3]); g_arg_err_cls = args[3];
+    Py_XDECREF(g_proto_err_cls); Py_INCREF(args[4]); g_proto_err_cls = args[4];
+    Py_XDECREF(g_too_large_cls); Py_INCREF(args[5]); g_too_large_cls = args[5];
+    g_initialized = 1;
+    Py_RETURN_NONE;
+}
+
+static PyMethodDef g_proto_methods[] = {
+    {"init", (PyCFunction)(void (*)(void))proto_init, METH_FASTCALL, "Initialize specialized record codec."},
+    {"make_user", (PyCFunction)(void (*)(void))proto_make_user, METH_FASTCALL, "Specialized C/abi3 make_user codec."},
+    {NULL, NULL, 0, NULL}
+};
+
+static struct PyModuleDef g_proto_module = {
+    PyModuleDef_HEAD_INIT,
+    "_record_codec_proto",
+    "M05 specialized C/abi3 record codec prototype",
+    -1,
+    g_proto_methods
+};
+
+PyMODINIT_FUNC PyInit__record_codec_proto(void) {
+    return PyModule_Create(&g_proto_module);
+}
+"#
+
+// ---------------------------------------------------------------------------
+// Python Parity & Benchmark Runner Script
+// ---------------------------------------------------------------------------
+
+priv const PYTHON_RECORD_CODEC_SCRIPT: str = r#"
+import inspect
+import json
+import os
+import pathlib
+import shutil
+import time
+import calc
+from calc import _runtime
+import _record_codec_proto as proto
+
+assert shutil.which("blood") is None, "blood must not be on consumer PATH"
+assert _runtime._accel is not None, "_bridge_accel abi3 extension must be loaded"
+
+# Initialize specialized C/abi3 prototype against the exact same native library.
+native_dir = pathlib.Path(calc.__file__).resolve().parent / "_native"
+native_libs = sorted(native_dir.iterdir())
+assert len(native_libs) == 1, f"expected 1 native lib, found {native_libs}"
+proto.init(
+    str(native_libs[0]),
+    _runtime._INVOKE_SYMBOL,
+    calc.User,
+    calc.ArgumentError,
+    calc.ProtocolError,
+    calc.TooLargeError,
+)
+
+# Measure generic Python code size for `make_user` + `User` in calc/__init__.py
+init_path = pathlib.Path(calc.__file__).resolve()
+generic_init_py_bytes = init_path.stat().st_size
+make_user_src_parts = [inspect.getsource(calc.make_user)]
+for name in dir(calc):
+    if name.startswith(("_encode_op_", "_decode_ok_", "_enc_", "_dec_")):
+        obj = getattr(calc, name)
+        if callable(obj):
+            make_user_src_parts.append(inspect.getsource(obj))
+generic_make_user_py_bytes = len("".join(make_user_src_parts).encode("utf-8"))
+
+# 1. Parity checks: valid cases (nested lists, Unicode, absent/present Option, overflow)
+VALID_CASES = [
+    ("ascii_none", (7, "Ada Lovelace", None, 36, ["admin", "dev"])),
+    ("empty_roles_none", (0, "", None, 0, [])),
+    ("unicode_some", (42, "Ada Lovelace — 日本語 🚀✨", "日本語@example.jp", 255, ["admin", "開発者", "🔥"])),
+    ("accented_some", (9007199254740993, "Łódź / Zürich", "ada@example.com", 32, ["owner"])),
+    ("many_roles", (123456, "Team Lead", "lead@example.com", 41, [f"role_{i}_日本語" for i in range(20)])),
+    ("overflow_record", (999999, "Ada " + ("x" * 2048), "overflow@example.com", 99, ["r_" + ("y" * 600) for _ in range(6)])),
+]
+
+all_match = True
+for label, args in VALID_CASES:
+    g = calc.make_user(*args)
+    s = proto.make_user(*args)
+    assert type(g) is calc.User and type(s) is calc.User, f"type mismatch on {label}"
+    assert g == s, f"value mismatch on {label}: generic={g!r} vs specialized={s!r}"
+    assert g.id == s.id and g.name == s.name and g.email == s.email
+    assert g.age == s.age and g.active is s.active and g.roles == s.roles
+
+# 2. Parity checks: invalid field types and wrong arity (ArgumentError / TypeError)
+INVALID_CASES = [
+    ("id_bool", (True, "Ada", None, 32, []), calc.ArgumentError),
+    ("id_neg", (-1, "Ada", None, 32, []), calc.ArgumentError),
+    ("id_overflow", (1 << 64, "Ada", None, 32, []), calc.ArgumentError),
+    ("id_str", ("7", "Ada", None, 32, []), calc.ArgumentError),
+    ("name_int", (7, 123, None, 32, []), calc.ArgumentError),
+    ("name_surrogate", (7, "\ud800", None, 32, []), calc.ArgumentError),
+    ("email_int", (7, "Ada", 42, 32, []), calc.ArgumentError),
+    ("email_surrogate", (7, "Ada", "\ud800", 32, []), calc.ArgumentError),
+    ("age_bool", (7, "Ada", None, True, []), calc.ArgumentError),
+    ("age_overflow", (7, "Ada", None, 256, []), calc.ArgumentError),
+    ("age_neg", (7, "Ada", None, -1, []), calc.ArgumentError),
+    ("roles_str", (7, "Ada", None, 32, "admin"), calc.ArgumentError),
+    ("roles_tuple", (7, "Ada", None, 32, ("admin",)), calc.ArgumentError),
+    ("roles_item_int", (7, "Ada", None, 32, ["admin", 42]), calc.ArgumentError),
+    ("roles_item_surrogate", (7, "Ada", None, 32, ["\ud800"]), calc.ArgumentError),
+    ("arity_too_few", (7, "Ada"), TypeError),
+    ("arity_too_many", (7, "Ada", None, 32, [], "extra"), TypeError),
+]
+
+error_type_matches = 0
+for label, args, expected_exc in INVALID_CASES:
+    g_exc = None
+    s_exc = None
+    try:
+        calc.make_user(*args)
+    except Exception as e:
+        g_exc = type(e)
+    try:
+        proto.make_user(*args)
+    except Exception as e:
+        s_exc = type(e)
+    assert g_exc is expected_exc, f"{label}: generic raised {g_exc}, expected {expected_exc}"
+    assert s_exc is expected_exc, f"{label}: specialized raised {s_exc}, expected {expected_exc}"
+    if g_exc is s_exc:
+        error_type_matches += 1
+    else:
+        all_match = False
+
+# 3. Verify unsupported shape (`Map<str, Vec<str>>`) still works via generic fallback
+tags_in = {"team": ["Ada Lovelace", "日本語"], "emoji": ["🚀", "✨"]}
+tags_out = calc.echo_tags(tags_in)
+fallback_unsupported_ok = (tags_out == tags_in)
+assert fallback_unsupported_ok, f"generic fallback echo_tags mismatch: {tags_out!r}"
+
+# 4. Throughput & latency benchmark
+WARMUP = int(os.environ.get("RECORD_CODEC_WARMUP", "200"))
+SAMPLES = int(os.environ.get("RECORD_CODEC_SAMPLES", "1000"))
+
+def summarize(durs):
+    s = sorted(durs)
+    n = len(s)
+    med = s[n // 2]
+    p95 = s[min(n - 1, (n * 95) // 100)]
+    return med, p95
+
+BENCH_CASES = [
+    ("ascii_none", (7, "Ada Lovelace", None, 36, ["admin", "dev"])),
+    ("unicode_some", (42, "Ada Lovelace — 日本語 🚀✨", "日本語@example.jp", 255, ["admin", "開発者", "🔥"])),
+    ("many_roles", (123456, "Team Lead", "lead@example.com", 41, [f"role_{i}_日本語" for i in range(20)])),
+    ("overflow_record", (999999, "Ada " + ("x" * 2048), "overflow@example.com", 99, ["r_" + ("y" * 600) for _ in range(6)])),
+]
+
+case_metrics = []
+for case_id, args in BENCH_CASES:
+    for _ in range(WARMUP):
+        _ = calc.make_user(*args)
+        _ = proto.make_user(*args)
+
+    g_durs = []
+    for _ in range(SAMPLES):
+        t0 = time.perf_counter_ns()
+        u = calc.make_user(*args)
+        t1 = time.perf_counter_ns()
+        g_durs.append(t1 - t0)
+
+    s_durs = []
+    for _ in range(SAMPLES):
+        t0 = time.perf_counter_ns()
+        u2 = proto.make_user(*args)
+        t1 = time.perf_counter_ns()
+        s_durs.append(t1 - t0)
+
+    assert u == u2, f"post-bench parity mismatch on {case_id}"
+    g_med, g_p95 = summarize(g_durs)
+    s_med, s_p95 = summarize(s_durs)
+    g_cps = 1_000_000_000 // max(1, g_med)
+    s_cps = 1_000_000_000 // max(1, s_med)
+    speedup_pct = (g_med * 100) // max(1, s_med)
+    case_metrics.append({
+        "case_id": case_id,
+        "warmup": WARMUP,
+        "samples": SAMPLES,
+        "generic_median_ns": g_med,
+        "generic_p95_ns": g_p95,
+        "generic_calls_per_sec": g_cps,
+        "specialized_median_ns": s_med,
+        "specialized_p95_ns": s_p95,
+        "specialized_calls_per_sec": s_cps,
+        "speedup_pct": speedup_pct,
+        "parity_ok": True,
+    })
+
+payload = {
+    "generic_make_user_py_bytes": generic_make_user_py_bytes,
+    "generic_init_py_bytes": generic_init_py_bytes,
+    "parity": {
+        "valid_cases_checked": len(VALID_CASES),
+        "invalid_cases_checked": len(INVALID_CASES),
+        "error_type_matches": error_type_matches,
+        "fallback_unsupported_ok": fallback_unsupported_ok,
+        "all_match": all_match and fallback_unsupported_ok,
+    },
+    "cases": case_metrics,
+}
+print("RECORD_CODEC_JSON:" + json.dumps(payload))
+"#
+
+// ---------------------------------------------------------------------------
+// Validation & Markdown Formatting
+// ---------------------------------------------------------------------------
+
+/// Validate that values, error types, and fallback checks all pass.
+pub fn validate_record_codec_report(report: RecordCodecReport) -> RecordCodecValidation {
+    let issues: Vec<str> = []
+    if !report.parity.all_match {
+        issues.push("Value/error parity check failed between generic and specialized paths.")
+    }
+    if report.parity.valid_cases_checked == 0 {
+        issues.push("No valid parity cases were checked.")
+    }
+    if report.parity.invalid_cases_checked == 0 {
+        issues.push("No invalid field-type parity cases were checked.")
+    }
+    if report.parity.error_type_matches != report.parity.invalid_cases_checked {
+        issues.push("Error type parity mismatch: ${report.parity.error_type_matches}/${report.parity.invalid_cases_checked}.")
+    }
+    if !report.parity.fallback_unsupported_ok || !report.generic_fallback_retained {
+        issues.push("Generic fallback for unsupported shapes must be retained and verified.")
+    }
+    if report.cases.is_empty() {
+        issues.push("Benchmark report has no measured cases.")
+    }
+    for c in report.cases {
+        if !c.parity_ok {
+            issues.push("Case '${c.case_id}' failed post-benchmark parity check.")
+        }
+        if c.samples == 0 {
+            issues.push("Case '${c.case_id}' has zero samples.")
+        }
+    }
+    RecordCodecValidation { valid: issues.is_empty(), issues }
+}
+
+priv fn rc_fmt_us(ns: u64) -> str {
+    let whole = ns / 1000
+    let frac = (ns % 1000) / 10
+    let frac_s = if frac < 10 { "0$frac" } else { "$frac" }
+    "$whole.$frac_s us"
+}
+
+priv fn rc_fmt_speedup(pct: u64) -> str {
+    let whole = pct / 100
+    let frac = pct % 100
+    let frac_s = if frac < 10 { "0$frac" } else { "$frac" }
+    "${whole}.${frac_s}x"
+}
+
+/// Render a human-readable Markdown report for M05.
+pub fn format_record_codec_report(report: RecordCodecReport) -> str {
+    let lines: Vec<str> = [
+        "# Bridge M05 Specialized Record Codec Evaluation",
+        "",
+        "- Host: ${report.host.os}/${report.host.arch} (${report.host.cpu}), build=${report.host.build_mode}",
+        "- Toolchains: blood=${report.host.blood}, python=${report.host.python}",
+        "- Parity: valid=${report.parity.valid_cases_checked}, invalid=${report.parity.invalid_cases_checked}, error_matches=${report.parity.error_type_matches}/${report.parity.invalid_cases_checked}, fallback_ok=${report.parity.fallback_unsupported_ok}",
+        "- Code size: generic_py=${report.code_size.generic_make_user_py_bytes} B (init=${report.code_size.generic_init_py_bytes} B), specialized_op_c=${report.code_size.specialized_op_c_bytes} B (proto_c=${report.code_size.specialized_proto_c_bytes} B, proto_so=${report.code_size.specialized_proto_so_bytes} B vs baseline_accel_so=${report.code_size.baseline_accel_so_bytes} B)",
+        "- Build cost: specialized_clang=${report.code_size.specialized_build_ms} ms vs baseline_accel_clang=${report.code_size.baseline_accel_build_ms} ms",
+        "- Generic fallback retained: ${report.generic_fallback_retained}",
+        "- Recommendation: ${report.recommendation}",
+        "",
+        "| Case | Generic med / p95 | Generic calls/s | Specialized med / p95 | Specialized calls/s | Speedup |",
+        "| --- | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for c in report.cases {
+        let g_lat = "${rc_fmt_us(c.generic_median_ns)} / ${rc_fmt_us(c.generic_p95_ns)}"
+        let s_lat = "${rc_fmt_us(c.specialized_median_ns)} / ${rc_fmt_us(c.specialized_p95_ns)}"
+        lines.push(
+            "| ${c.case_id} | $g_lat | ${c.generic_calls_per_sec} | $s_lat | ${c.specialized_calls_per_sec} | ${rc_fmt_speedup(c.speedup_pct)} |",
+        )
+    }
+    std.text.join(lines, "\n")
+}
+
+// ---------------------------------------------------------------------------
+// Build, Compile, and Runner Helpers
+// ---------------------------------------------------------------------------
+
+priv fn rc_problem(location: str, message: str) -> bridge_core.Problem {
+    bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: "record_codec_bench",
+        location: location.clone(),
+        message: message.clone(),
+        fix: "Check python3, clang, and Python.h availability.",
+    })
+}
+
+priv fn rc_find_make_user_dispatch(desc: bridge_core.Description) -> u32 fails { bridge_core.Problem } {
+    for decl in desc.entries {
+        for op in decl.operations {
+            if op.origin.ends_with(".make_user") || op.origin == "make_user" {
+                return op.dispatch
+            }
+        }
+    }
+    fail rc_problem("calc", "Could not find make_user operation dispatch ID.")
+}
+
+priv fn rc_compile_proto_so(
+    c_src: str,
+    target: bridge_build.Target,
+    work_dir: str,
+    py_inc: str,
+    out_so: str,
+) -> (u64, u64) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let c_path = std.path.join(work_dir, "_record_codec_proto.c")
+    std.sys.write_text(c_path, c_src) catch {
+        std.sys.IoError { .. } => fail rc_problem(c_path, "Could not write _record_codec_proto.c.")
+    }
+    let args: Vec<str> = ["-std=c11", "-O2", "-fPIC", "-I$py_inc"]
+    if target.os == "darwin" {
+        args.push("-bundle")
+        args.push("-undefined")
+        args.push("dynamic_lookup")
+        args.push("-mmacosx-version-min=15.0")
+    } else {
+        args.push("-shared")
+    }
+    args.push(c_path)
+    if target.os != "darwin" {
+        args.push("-ldl")
+    }
+    args.push("-o")
+    args.push(out_so.clone())
+
+    let extra_env: Vec<str> = []
+    if std.sys.Env.var_non_empty("SDKROOT") is .Some(sdk) {
+        extra_env.push("SDKROOT=$sdk")
+    }
+    let t0 = std.sys.Clock.now()
+    let res = bridge_build.run_tool("clang", args, work_dir, extra_env)?
+    let t1 = std.sys.Clock.now()
+    if !(res.status is .Code { code } && code == 0) {
+        let stderr = std.text.from_utf8_lossy(res.stderr)
+        fail rc_problem(out_so, "Clang failed compiling _record_codec_proto.c: $stderr")
+    }
+    let bytes = std.sys.Fs.read(out_so) catch {
+        std.sys.IoError { .. } => fail rc_problem(out_so, "Could not read compiled _record_codec_proto.abi3.so.")
+    }
+    ((t1 - t0) / 1_000_000, bytes.len())
+}
+
+priv fn rc_parse_payload(out: std.sys.BytesOutput) -> RecordCodecRunnerPayload fails { bridge_core.Problem } {
+    let ok = out.status is .Code { code } && code == 0
+    let stdout = std.text.from_utf8(out.stdout) ?? ""
+    let stderr = std.text.from_utf8(out.stderr) ?? ""
+    if !ok {
+        fail rc_problem("python", "Record codec benchmark runner failed:\nstdout: $stdout\nstderr: $stderr")
+    }
+    for line in stdout.lines() {
+        if line.starts_with("RECORD_CODEC_JSON:") {
+            let raw = line[18..]
+            let parsed = std.json.decode<RecordCodecRunnerPayload>(raw) catch {
+                std.json.Bad { .. } => fail rc_problem("python", "Could not decode RECORD_CODEC_JSON.")
+            }
+            return parsed
+        }
+    }
+    fail rc_problem("python", "Missing RECORD_CODEC_JSON line in output.")
+}
+
+priv fn rc_choose_recommendation(cases: Vec<RecordCodecCaseMetric>, op_c_bytes: u64) -> str {
+    let min_sp: u64 = 100000
+    for c in cases {
+        if c.speedup_pct < min_sp {
+            min_sp = c.speedup_pct
+        }
+    }
+    if min_sp >= 200 {
+        "Adopt opt-in C/abi3 record specialization for hot flat/list/option records (+$op_c_bytes B C per op; >=2.0x speedup) while retaining generic WireWriter/WireReader fallback for unsupported shapes."
+    } else {
+        "Defer specialization; speedup (${rc_fmt_speedup(min_sp)} min) does not justify +$op_c_bytes B C per op. Retain generic WireWriter/WireReader path."
+    }
+}
+
+priv fn run_record_codec_benchmark(warmup: u64, samples: u64) -> RecordCodecReport
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let .Some(python_bin) = e2e_resolve_tool("python3") else {
+        fail rc_problem("python3", "python3 not found on PATH.")
+    }
+    let host = detect_bench_host("release")
+    let root = create_temp_workspace(
+        "bridge-record-codec",
+        "calc",
+        [WorkspaceFile { path: "calc.blood", content: RECORD_CODEC_CALC_SOURCE }],
+        RECORD_CODEC_BRIDGE_TOML,
+    )?
+    defer remove_temp_workspace(root)
+
+    let req = bridge_build.CliRequest { action: .Generate, project_dir: root.clone() }
+    let project = bridge_build.open_project(req)?
+    defer project.close()
+
+    let info = bridge_langs.target_info(.Python)
+    let config = project.config().target_config(.Python)
+    let full = project.description()
+    let sel = bridge_langs.validate_target(.Python, full, config)?
+    let selected = bridge_core.select(full, sel)?
+    let built = bridge_build.build_library(project, selected, info.library_kind)?
+    let make_user_disp = rc_find_make_user_dispatch(selected)?
+
+    let .Some(py_inc) = bridge_langs.py_find_python_include(root) else {
+        fail rc_problem("python", "Python.h include directory not found.")
+    }
+    let base_c = bridge_langs.py_render_accel_c(selected, built.interface)
+    let bt0 = std.sys.Clock.now()
+    let base_so = bridge_langs.py_compile_accel(selected, built.interface, built.target, root, py_inc, true)?
+    let bt1 = std.sys.Clock.now()
+    let baseline_build_ms = (bt1 - bt0) / 1_000_000
+
+    let gen = bridge_langs.pack_target(.Python, project, full, config, built)?
+    let out_dir = std.path.join(root, "out/python")
+    let published = bridge_build.publish_output(out_dir, move gen)?
+    let .Some(whl_path) = find_wheel_file(published.root) else {
+        fail rc_problem(published.root, "No Python wheel produced.")
+    }
+
+    let site_dir = std.path.join(root, "py-site")
+    std.sys.Fs.make_dir_all(site_dir) catch {
+        std.sys.IoError { .. } => fail rc_problem(site_dir, "Could not create py-site dir.")
+    }
+
+    let proto_c = render_record_codec_proto_c(built.interface, make_user_disp)
+    let op_c_bytes = measure_marked_section_bytes(
+        proto_c, "/* BEGIN_MAKE_USER_CODEC */\n", "/* END_MAKE_USER_CODEC */\n",
+    )
+    let proto_so_path = std.path.join(site_dir, "_record_codec_proto.abi3.so")
+    let (proto_build_ms, proto_so_bytes) = rc_compile_proto_so(
+        proto_c, built.target, root, py_inc, proto_so_path,
+    )?
+
+    let env = consumer_env_without_blood([
+        "PYTHONPATH=$site_dir",
+        "PYTHONDONTWRITEBYTECODE=1",
+        "RECORD_CODEC_WARMUP=$warmup",
+        "RECORD_CODEC_SAMPLES=$samples",
+    ])
+    let unpack = run_consumer(python_bin, ["-m", "zipfile", "-e", whl_path, site_dir.clone()], root, env)?
+    assert_consumer_ok("unpack wheel", unpack)
+    let cmd = std.sys.command(python_bin)
+    cmd.cwd = root.clone()
+    cmd.args = ["-c", PYTHON_RECORD_CODEC_SCRIPT]
+    cmd.env = .Some(env)
+    cmd.timeout_ns = RECORD_CODEC_TIMEOUT_NS
+    let exec = bridge_build.run(cmd)?
+    let payload = rc_parse_payload(exec)?
+
+    let code_size = RecordCodecCodeSize {
+        generic_make_user_py_bytes: payload.generic_make_user_py_bytes,
+        generic_init_py_bytes: payload.generic_init_py_bytes,
+        baseline_accel_c_bytes: base_c.len(),
+        baseline_accel_so_bytes: base_so.len(),
+        baseline_accel_build_ms: baseline_build_ms,
+        specialized_op_c_bytes: op_c_bytes,
+        specialized_proto_c_bytes: proto_c.len(),
+        specialized_proto_so_bytes: proto_so_bytes,
+        specialized_build_ms: proto_build_ms,
+    }
+    let rec = rc_choose_recommendation(payload.cases, op_c_bytes)
+    RecordCodecReport {
+        host,
+        parity: payload.parity,
+        code_size,
+        cases: payload.cases,
+        generic_fallback_retained: true,
+        recommendation: rec,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn synthetic_record_codec_report(
+    all_match: bool,
+    error_matches: u64,
+    fallback_ok: bool,
+    fallback_retained: bool,
+) -> RecordCodecReport {
+    RecordCodecReport {
+        host: BenchHostInfo {
+            os: "darwin",
+            arch: "arm64",
+            cpu: "synthetic",
+            build_mode: "release",
+            blood: "0.0.23",
+            python: "3.14",
+            node: "24",
+            go: "unavailable",
+        },
+        parity: RecordCodecParitySummary {
+            valid_cases_checked: 6,
+            invalid_cases_checked: 17,
+            error_type_matches: error_matches,
+            fallback_unsupported_ok: fallback_ok,
+            all_match,
+        },
+        code_size: RecordCodecCodeSize {
+            generic_make_user_py_bytes: 1200,
+            generic_init_py_bytes: 3400,
+            baseline_accel_c_bytes: 15000,
+            baseline_accel_so_bytes: 34000,
+            baseline_accel_build_ms: 120,
+            specialized_op_c_bytes: 4200,
+            specialized_proto_c_bytes: 11000,
+            specialized_proto_so_bytes: 34000,
+            specialized_build_ms: 115,
+        },
+        cases: [
+            RecordCodecCaseMetric {
+                case_id: "unicode_some",
+                warmup: 200,
+                samples: 1000,
+                generic_median_ns: 6000,
+                generic_p95_ns: 7500,
+                generic_calls_per_sec: 166666,
+                specialized_median_ns: 1500,
+                specialized_p95_ns: 2000,
+                specialized_calls_per_sec: 666666,
+                speedup_pct: 400,
+                parity_ok: all_match,
+            },
+        ],
+        generic_fallback_retained: fallback_retained,
+        recommendation: "synthetic",
+    }
+}
+
+test "record_codec_bench validates parity and rejects mismatches" {
+    let ok = validate_record_codec_report(synthetic_record_codec_report(true, 17, true, true))
+    assert ok.valid && ok.issues.is_empty()
+
+    let bad_parity = validate_record_codec_report(synthetic_record_codec_report(false, 17, true, true))
+    assert !bad_parity.valid
+
+    let bad_err = validate_record_codec_report(synthetic_record_codec_report(true, 16, true, true))
+    assert !bad_err.valid
+
+    let bad_fb = validate_record_codec_report(synthetic_record_codec_report(true, 17, false, true))
+    assert !bad_fb.valid
+
+    let no_fb = validate_record_codec_report(synthetic_record_codec_report(true, 17, true, false))
+    assert !no_fb.valid
+}
+
+test "record_codec_bench evaluates specialized make_user codec parity and throughput" {
+    provide { std.sys.Host } {
+        if e2e_resolve_tool("python3").is_none() || e2e_resolve_tool("clang").is_none() {
+            return
+        }
+        let report = run_record_codec_benchmark(200, 1000) catch {
+            e => {
+                dbg("run_record_codec_benchmark failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+                assert false
+                return
+            }
+        }
+        let val = validate_record_codec_report(report)
+        if !val.valid {
+            dbg(val.issues)
+        }
+        assert val.valid
+        assert report.parity.valid_cases_checked == 6
+        assert report.parity.invalid_cases_checked == 17
+        assert report.parity.error_type_matches == 17
+        assert report.parity.fallback_unsupported_ok
+        assert report.generic_fallback_retained
+        assert report.cases.len() == 4
+        assert report.code_size.specialized_op_c_bytes > 0
+        assert report.code_size.specialized_proto_so_bytes > 0
+
+        let md = format_record_codec_report(report)
+        let _ = dbg("\n$md")
+        assert md.contains("ascii_none")
+        assert md.contains("unicode_some")
+        assert md.contains("many_roles")
+        assert md.contains("overflow_record")
+    }
+}

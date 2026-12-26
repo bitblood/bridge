@@ -1,0 +1,1008 @@
+namespace bridge_testkit
+
+// ---------------------------------------------------------------------------
+// R05: Feature Exclusion In-Place Regeneration E2E Tests
+// Proves that excluding the final stream operation or the final Arrow
+// operation from a mixed project:
+//   1. Flags the old generated output as stale (`stale_output`, status == 1)
+//      on Python, Node, and Go.
+//   2. Regenerates in place, updating files and manifests so unused stream or
+//      Arrow helpers are completely dropped.
+//   3. Keeps unrelated exports (e.g. `add(a, b)`) working cleanly in isolated
+//      Python 3 and Node.js consumers with `blood` removed from PATH.
+//   4. Produces a clean `check` (status == 0, !stale) after a second identical
+//      generation on Python, Node, and Go.
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Shared pipeline & assertion helpers
+// ---------------------------------------------------------------------------
+
+priv struct FePublishedNodeGo {
+    node: bridge_build.PublishedOutput
+    go: bridge_build.PublishedOutput
+}
+
+priv fn fe_ensure_parent(out_dir: str) needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let parent = std.path.parent(out_dir) ?? ""
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch {
+            _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "test_io",
+                location: parent,
+                message: "failed to create output parent directory",
+                fix: "check temp workspace permissions",
+            })
+        }
+    }
+}
+
+priv fn fe_publish_seed_with_config(
+    project: bridge_build.Project,
+    host: bridge_build.Target,
+    cfg: bridge_build.Config,
+    tid: bridge_core.TargetId,
+    out_dir: str,
+) -> bridge_build.PublishedOutput
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let plan = bridge_langs.prepare_target_plan(tid, project.description(), cfg.target_config(tid))?
+    let abi = bridge_build.native_interface_for_target(project, plan.selected, plan.info.library_kind, host)?
+    let gen = bridge_langs.pack_target_plan_check(project, plan, abi)?
+    gen.artifact = bridge_build.Artifact {
+        library: plan.info.library_kind,
+        target: host.clone(),
+        identity: abi.identity.clone(),
+        files: [bridge_core.File { path: "lib/seed_artifact.bin", bytes: [1u8] }],
+    }
+    fe_ensure_parent(out_dir)?
+    bridge_build.publish_output(out_dir, move gen)?
+}
+
+priv fn fe_check_one_with_config(
+    project: bridge_build.Project,
+    host: bridge_build.Target,
+    cfg: bridge_build.Config,
+    tid: bridge_core.TargetId,
+    out_dir: str,
+) -> bridge_build.CheckResult
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let config = cfg.target_config(tid)
+    let plan = bridge_langs.prepare_target_plan(tid, project.description(), config)?
+    let abi = bridge_build.native_interface_for_target(project, plan.selected, plan.info.library_kind, host)?
+    let expected = bridge_langs.pack_target_plan_check(project, plan, abi)?
+    bridge_build.check_output(out_dir, expected, true)?
+}
+
+priv fn fe_write_bridge_toml(pkg_dir: str, content: str)
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let path = std.path.join(pkg_dir, "bridge.toml")
+    std.sys.write_text(path, content) catch {
+        _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "test_io",
+            location: path,
+            message: "failed to write bridge.toml",
+            fix: "check temp workspace permissions",
+        })
+    }
+}
+
+priv fn fe_read_file(out_dir: str, rel: str) -> str needs { std.sys.Fs } {
+    let path = std.path.join(out_dir, rel)
+    std.sys.Fs.read_text(path) catch {
+        _ => {
+            dbg("fe_read_file failed for $path")
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn fe_assert_contains(label: str, content: str, needle: str) {
+    if !content.contains(needle) {
+        dbg("$label: expected substring '$needle' to be present")
+        assert false
+    }
+}
+
+priv fn fe_assert_absent(label: str, content: str, needle: str) {
+    if content.contains(needle) {
+        dbg("$label: expected substring '$needle' to be absent")
+        assert false
+    }
+}
+
+priv fn fe_has_stale_diag(chk: bridge_build.CheckResult) -> bool {
+    for d in chk.report.diagnostics {
+        if d.code == "stale_output" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn fe_assert_stale(label: str, chk: bridge_build.CheckResult) {
+    let has_code = fe_has_stale_diag(chk)
+    if !chk.stale || chk.status != 1 || !has_code {
+        dbg("$label: expected stale_output (status=1, stale=true), got status=${chk.status}, stale=${chk.stale}")
+        for d in chk.report.diagnostics {
+            dbg("  diag: ${d.code}: ${d.message}")
+        }
+        assert false
+    }
+}
+
+priv fn fe_assert_clean(label: str, chk: bridge_build.CheckResult) {
+    if chk.stale || chk.status != 0 || !chk.report.diagnostics.is_empty() || !chk.report.changes.is_empty() {
+        dbg("$label: expected clean check (status=0, stale=false), got status=${chk.status}, stale=${chk.stale}")
+        for d in chk.report.diagnostics {
+            dbg("  diag: ${d.code}: ${d.message}")
+        }
+        assert false
+    }
+}
+
+priv fn fe_run_python_wheel(
+    python_bin: str,
+    root: str,
+    site_subdir: str,
+    py_out: str,
+    script: str,
+    label: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(whl_path) = find_wheel_file(py_out) else {
+        dbg("$label: no wheel file found in $py_out")
+        assert false
+        return
+    }
+    let site_dir = std.path.join(root, site_subdir)
+    std.sys.Fs.make_dir_all(site_dir) catch { _ => { assert false; return } }
+    let env = consumer_env_without_blood(["PYTHONPATH=$site_dir", "PYTHONDONTWRITEBYTECODE=1"])
+
+    let unpack = run_consumer(python_bin, ["-m", "zipfile", "-e", whl_path, site_dir], root, env) catch {
+        e => {
+            dbg("$label wheel unpack failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert_consumer_ok("$label wheel unpack", unpack)
+
+    let exec = run_consumer(python_bin, ["-c", script.clone()], root, env) catch {
+        e => {
+            dbg("$label python execution failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert_consumer_ok("$label python execution", exec)
+}
+
+priv fn fe_run_node_sdk(
+    node_bin: str,
+    root: str,
+    node_out: str,
+    script: str,
+    label: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let sdk_entry = std.path.join(std.path.join(node_out, "dist"), "index.js")
+    let env = consumer_env_without_blood(["BRIDGE_NODE_SDK=$sdk_entry"])
+    let exec = run_consumer(node_bin, ["--input-type=module", "-e", script.clone()], root, env) catch {
+        e => {
+            dbg("$label node execution failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert_consumer_ok("$label node execution", exec)
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 1: Excluding the final stream operation from a mixed project
+// ---------------------------------------------------------------------------
+
+priv const MIX_STREAM_SOURCE: str = r#"
+namespace mix_stream
+
+pub struct CounterState {
+    pub factor: i64
+}
+
+pub fn open_counter(factor: i64) -> CounterState {
+    CounterState { factor }
+}
+
+pub fn close_counter(move state: CounterState) {
+    let _ = state
+}
+
+pub struct FeedState {
+    pub tag: str
+}
+
+pub fn open_feed(tag: str) -> FeedState {
+    FeedState { tag: tag.clone() }
+}
+
+pub fn close_feed(move state: FeedState) {
+    let _ = state
+}
+
+pub fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+pub service ItemSink {
+    fn emit(item: str) -> () fails { bridge_core.StreamStopped }
+}
+
+@derive(bridge_core.Api)
+@bridge_core.Api(
+    open: "mix_stream.open_counter",
+    layer: "mix_stream.CounterLayer",
+    close: "mix_stream.close_counter"
+)
+pub service Counter {
+    fn scale(value: i64) -> i64
+}
+
+pub layer CounterLayer(state: view CounterState): Counter {
+    fn scale(value: i64) -> i64 {
+        state.factor * value
+    }
+}
+
+@derive(bridge_core.Api)
+@bridge_core.Api(
+    open: "mix_stream.open_feed",
+    layer: "mix_stream.FeedLayer",
+    close: "mix_stream.close_feed"
+)
+pub service StreamFeed {
+    @bridge_core.Stream(sink: "mix_stream.ItemSink")
+    fn watch(prefix: str, count: u32) -> () fails { bridge_core.StreamStopped }
+}
+
+pub layer FeedLayer(state: view FeedState): StreamFeed needs { ItemSink } {
+    fn watch(prefix: str, count: u32) -> () fails { bridge_core.StreamStopped } {
+        for i in 0..count.to_u64() {
+            ItemSink.emit("${state.tag}:$prefix:$i")?
+        }
+    }
+}
+"#
+
+priv const MIX_STREAM_TOML_BEFORE: str = r#"
+exports = ["mix_stream.add"]
+
+[targets.python]
+package = "mix_stream"
+models = "native"
+formatter = "none"
+
+[targets.node]
+package = "mix-stream-sdk"
+models = "native"
+errors = "throw"
+formatter = "none"
+
+[targets.go]
+module = "example.com/mix-stream"
+package = "mixstream"
+models = "native"
+formatter = "none"
+"#
+
+priv const MIX_STREAM_TOML_AFTER: str = r#"
+exports = ["mix_stream.add"]
+
+[targets.python]
+package = "mix_stream"
+models = "native"
+formatter = "none"
+exclude = ["mix_stream.StreamFeed"]
+
+[targets.node]
+package = "mix-stream-sdk"
+models = "native"
+errors = "throw"
+formatter = "none"
+exclude = ["mix_stream.StreamFeed"]
+
+[targets.go]
+module = "example.com/mix-stream"
+package = "mixstream"
+models = "native"
+formatter = "none"
+exclude = ["mix_stream.StreamFeed"]
+"#
+
+priv const MIX_STREAM_PYTHON_AFTER_SCRIPT: str = r#"
+import asyncio
+import shutil
+import mix_stream
+from mix_stream import _runtime
+
+assert shutil.which("blood") is None, "blood must not be on consumer PATH"
+
+assert mix_stream.add(19, 23) == 42
+assert asyncio.run(mix_stream.add_async(100, -58)) == 42
+
+with mix_stream.Counter(factor=3) as counter:
+    assert counter.scale(14) == 42
+
+assert not hasattr(mix_stream, "StreamFeed"), "excluded stream service must not exist"
+assert not hasattr(_runtime, "_StreamReader"), "_StreamReader must be dropped"
+assert not hasattr(_runtime, "_AsyncStreamReader"), "_AsyncStreamReader must be dropped"
+assert not hasattr(_runtime, "_SEL_STREAM_START"), "_SEL_STREAM_START must be dropped"
+"#
+
+priv const MIX_STREAM_NODE_AFTER_SCRIPT: str = r#"
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+
+for (const dir of (process.env.PATH || "").split(":").filter(Boolean)) {
+  assert.equal(fs.existsSync(path.join(dir, "blood")), false, "blood must not be on consumer PATH");
+}
+
+const sdk = await import(process.env.BRIDGE_NODE_SDK);
+assert.equal(sdk.addSync(19n, 23n), 42n);
+assert.equal(await sdk.add(100n, -58n), 42n);
+assert.equal(sdk.StreamFeed, undefined, "excluded stream service must not exist");
+
+const counter = await sdk.Counter.open(3n);
+try {
+  assert.equal(await counter.scale(14n), 42n);
+} finally {
+  await counter.close();
+}
+"#
+
+priv fn fe_copy_minimal_bridge_core(dest_dir: str)
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    std.sys.Fs.make_dir_all(dest_dir) catch {
+        _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "test_io",
+            location: dest_dir.clone(),
+            message: "failed to create minimal bridge_core dir",
+            fix: "check temp workspace permissions",
+        })
+    }
+    for name in ["package.blood", "bridge_core.blood", "derive.blood", "ir.blood"] {
+        let src = std.path.join("pkg/bridge-core", name)
+        let dst = std.path.join(dest_dir, name)
+        let text = std.sys.Fs.read_text(src) catch {
+            _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "test_io",
+                location: src,
+                message: "failed to read bridge-core file",
+                fix: "run from workspace root",
+            })
+        }
+        std.sys.write_text(dst, text) catch {
+            _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "test_io",
+                location: dst,
+                message: "failed to write minimal bridge-core file",
+                fix: "check temp workspace permissions",
+            })
+        }
+    }
+}
+
+priv fn create_mix_stream_workspace(prefix: str) -> (str, str)
+        needs { std.sys.Fs, std.sys.Clock } fails { bridge_core.Problem } {
+    let root = create_temp_workspace(
+        prefix,
+        "mix_stream_ws_unused",
+        [
+            WorkspaceFile {
+                path: "workspace.blood",
+                content: "Workspace {\n    members: [\"pkg/bridge-core\", \"pkg/mix-stream\"]\n}\n",
+            },
+            WorkspaceFile {
+                path: "pkg/mix-stream/package.blood",
+                content: "Package {\n    name: \"mix_stream\"\n    deps: [Dep { name: \"bridge_core\" }]\n}\n",
+            },
+            WorkspaceFile { path: "pkg/mix-stream/mix_stream.blood", content: MIX_STREAM_SOURCE },
+            WorkspaceFile { path: "pkg/mix-stream/bridge.toml", content: MIX_STREAM_TOML_BEFORE },
+        ],
+        "",
+    )?
+    errdefer remove_temp_workspace(root)
+    let _ = try std.sys.Fs.remove(std.path.join(root, "package.blood"))
+    fe_copy_minimal_bridge_core(std.path.join(root, "pkg/bridge-core"))?
+    (root.clone(), std.path.join(root, "pkg/mix-stream"))
+}
+
+priv fn verify_stream_python_before(py_out: str, py_pub: bridge_build.PublishedOutput) needs { std.sys.Fs } {
+    assert py_pub.inventory.description.versions.features.contains("streams")
+    let py_rt = fe_read_file(py_out, "mix_stream/_runtime.py")
+    fe_assert_contains("stream-before py _runtime.py", py_rt, "class _StreamReader")
+    fe_assert_contains("stream-before py _runtime.py", py_rt, "_SEL_STREAM_START")
+    let py_cli = fe_read_file(py_out, "mix_stream/_clients.py")
+    fe_assert_contains("stream-before py _clients.py", py_cli, "def watch(")
+}
+
+priv fn verify_stream_python_after(py_out: str, py_pub: bridge_build.PublishedOutput) needs { std.sys.Fs } {
+    assert !py_pub.inventory.description.versions.features.contains("streams")
+    assert py_pub.inventory.description.versions.features.contains("clients")
+    let py_rt = fe_read_file(py_out, "mix_stream/_runtime.py")
+    fe_assert_absent("stream-after py _runtime.py", py_rt, "_StreamReader")
+    fe_assert_absent("stream-after py _runtime.py", py_rt, "_AsyncStreamReader")
+    fe_assert_absent("stream-after py _runtime.py", py_rt, "_SEL_STREAM_START")
+    fe_assert_absent("stream-after py _runtime.py", py_rt, "_SEL_STREAM_DEMAND")
+    fe_assert_absent("stream-after py _runtime.py", py_rt, "_SEL_STREAM_STOP")
+    let py_cli = fe_read_file(py_out, "mix_stream/_clients.py")
+    fe_assert_absent("stream-after py _clients.py", py_cli, "_StreamReader")
+    fe_assert_absent("stream-after py _clients.py", py_cli, "def watch(")
+    fe_assert_absent("stream-after py _clients.py", py_cli, "StreamFeed")
+}
+
+priv fn verify_stream_node_go_before(
+    node_out: str,
+    node_pub: bridge_build.PublishedOutput,
+    go_out: str,
+    go_pub: bridge_build.PublishedOutput,
+) needs { std.sys.Fs } {
+    assert node_pub.inventory.description.versions.features.contains("streams")
+    assert go_pub.inventory.description.versions.features.contains("streams")
+
+    let node_js = fe_read_file(node_out, "dist/index.js")
+    fe_assert_contains("stream-before node index.js", node_js, "_createStreamIterator")
+    fe_assert_contains("stream-before node index.js", node_js, "_streamFinalizer")
+    let node_dts = fe_read_file(node_out, "dist/index.d.ts")
+    fe_assert_contains("stream-before node index.d.ts", node_dts, "watch(")
+
+    let go_pkg = fe_read_file(go_out, "mixstream.go")
+    fe_assert_contains("stream-before go mixstream.go", go_pkg, "Watch(")
+    fe_assert_contains("stream-before go mixstream.go", go_pkg, "\"iter\"")
+}
+
+priv fn verify_stream_node_go_after(
+    node_out: str,
+    node_pub: bridge_build.PublishedOutput,
+    go_out: str,
+    go_pub: bridge_build.PublishedOutput,
+) needs { std.sys.Fs } {
+    assert !node_pub.inventory.description.versions.features.contains("streams")
+    assert !go_pub.inventory.description.versions.features.contains("streams")
+    assert node_pub.inventory.description.versions.features.contains("clients")
+    assert go_pub.inventory.description.versions.features.contains("clients")
+
+    let node_js = fe_read_file(node_out, "dist/index.js")
+    fe_assert_absent("stream-after node index.js", node_js, "_createStreamIterator")
+    fe_assert_absent("stream-after node index.js", node_js, "_streamFinalizer")
+    fe_assert_absent("stream-after node index.js", node_js, "watch(")
+    let node_dts = fe_read_file(node_out, "dist/index.d.ts")
+    fe_assert_absent("stream-after node index.d.ts", node_dts, "watch(")
+    fe_assert_absent("stream-after node index.d.ts", node_dts, "AsyncIterableIterator")
+
+    let go_pkg = fe_read_file(go_out, "mixstream.go")
+    fe_assert_absent("stream-after go mixstream.go", go_pkg, "Watch(")
+    fe_assert_absent("stream-after go mixstream.go", go_pkg, "StreamStart")
+    fe_assert_absent("stream-after go mixstream.go", go_pkg, "\"iter\"")
+}
+
+priv fn fe_check_with_config(
+    project: bridge_build.Project,
+    host: bridge_build.Target,
+    cfg: bridge_build.Config,
+    targets: Vec<(bridge_core.TargetId, str, str)>,
+    expect_stale: bool,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    for (tid, out_dir, tag) in targets {
+        let chk = fe_check_one_with_config(project, host, cfg, tid, out_dir) catch {
+            e => {
+                dbg("$tag check failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+                assert false
+                return
+            }
+        }
+        if expect_stale { fe_assert_stale(tag, chk) } else { fe_assert_clean(tag, chk) }
+    }
+}
+
+priv fn fe_publish_python_in_project(
+    project: bridge_build.Project,
+    py_out: str,
+    built: bridge_build.BuiltLibrary,
+) -> bridge_build.PublishedOutput
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let py_plan = bridge_langs.prepare_target_plan(.Python, project.description(), project.config().target_config(.Python))?
+    fe_ensure_parent(py_out)?
+    let py_gen = bridge_langs.pack_target_plan(project, py_plan, built)?
+    bridge_build.publish_output(py_out, move py_gen)?
+}
+
+priv fn fe_publish_node_go_in_project(
+    project: bridge_build.Project,
+    node_out: str,
+    go_out: str,
+    static_built: bridge_build.BuiltLibrary,
+) -> FePublishedNodeGo
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let desc = project.description()
+    let node_plan = bridge_langs.prepare_target_plan(.Node, desc, project.config().target_config(.Node))?
+    let go_plan = bridge_langs.prepare_target_plan(.Go, desc, project.config().target_config(.Go))?
+
+    fe_ensure_parent(node_out)?
+    let node_gen = bridge_langs.pack_target_plan(project, node_plan, static_built)?
+    let node = bridge_build.publish_output(node_out, move node_gen)?
+
+    fe_ensure_parent(go_out)?
+    let go_gen = bridge_langs.pack_target_plan(project, go_plan, static_built)?
+    let go = bridge_build.publish_output(go_out, move go_gen)?
+
+    FePublishedNodeGo { node, go }
+}
+
+priv fn run_stream_exclusion_python_e2e()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(python_bin) = e2e_resolve_tool("python3") else {
+        dbg("python3 not found on PATH")
+        assert false
+        return
+    }
+    let (root, pkg_dir) = create_mix_stream_workspace("bridge-fe-stream-py") catch {
+        e => { dbg("create_mix_stream_workspace failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    defer remove_temp_workspace(root)
+
+    fe_write_bridge_toml(pkg_dir, MIX_STREAM_TOML_AFTER) catch {
+        e => { dbg("write stream after toml failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let before_cfg = bridge_build.parse_config(MIX_STREAM_TOML_BEFORE) catch {
+        e => { dbg("stream-py parse before toml failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let req = bridge_build.CliRequest { action: .Generate, project_dir: pkg_dir.clone() }
+    let project = bridge_build.open_project(req) catch {
+        e => { dbg("stream-py open failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    defer project.close()
+    let host = bridge_build.host_target(project.work) catch {
+        e => { dbg("stream-py host failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+
+    let py_out = std.path.join(pkg_dir, "out/python")
+    let targets: Vec<(bridge_core.TargetId, str, str)> = [(.Python, py_out.clone(), "stream-py")]
+    let pub1 = fe_publish_seed_with_config(project, host, before_cfg, .Python, py_out) catch {
+        e => { dbg("stream-py publish failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    verify_stream_python_before(py_out, pub1)
+    fe_check_with_config(project, host, before_cfg, targets, false)
+
+    let after_cfg = project.config()
+    fe_check_with_config(project, host, after_cfg, targets, true)
+
+    let py_plan = bridge_langs.prepare_target_plan(.Python, project.description(), after_cfg.target_config(.Python)) catch {
+        e => { dbg("stream-py after plan failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let built = bridge_build.build_library(project, py_plan.selected, .Shared) catch {
+        e => { dbg("stream-py after build failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let pub2 = fe_publish_python_in_project(project, py_out, built) catch {
+        e => { dbg("stream-py regen publish failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    verify_stream_python_after(py_out, pub2)
+    fe_run_python_wheel(python_bin, root, "py-site-after", py_out, MIX_STREAM_PYTHON_AFTER_SCRIPT, "stream-after")
+
+    let _ = fe_publish_python_in_project(project, py_out, built) catch {
+        e => { dbg("stream-py second publish failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    fe_check_with_config(project, host, after_cfg, targets, false)
+}
+
+priv fn run_stream_exclusion_node_go_e2e()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(node_bin) = e2e_resolve_tool("node") else {
+        dbg("node not found on PATH")
+        assert false
+        return
+    }
+    let (root, pkg_dir) = create_mix_stream_workspace("bridge-fe-stream-ng") catch {
+        e => { dbg("create_mix_stream_workspace failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    defer remove_temp_workspace(root)
+
+    fe_write_bridge_toml(pkg_dir, MIX_STREAM_TOML_AFTER) catch {
+        e => { dbg("write stream after toml failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let before_cfg = bridge_build.parse_config(MIX_STREAM_TOML_BEFORE) catch {
+        e => { dbg("stream-ng parse before toml failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let req = bridge_build.CliRequest { action: .Generate, project_dir: pkg_dir.clone() }
+    let project = bridge_build.open_project(req) catch {
+        e => { dbg("stream-ng open failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    defer project.close()
+    let host = bridge_build.host_target(project.work) catch {
+        e => { dbg("stream-ng host failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+
+    let node_out = std.path.join(pkg_dir, "out/node")
+    let go_out = std.path.join(pkg_dir, "out/go")
+    let targets: Vec<(bridge_core.TargetId, str, str)> = [
+        (.Node, node_out.clone(), "stream-ng node"),
+        (.Go, go_out.clone(), "stream-ng go"),
+    ]
+    let node_pub = fe_publish_seed_with_config(project, host, before_cfg, .Node, node_out) catch {
+        e => { dbg("stream-ng node publish failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let go_pub = fe_publish_seed_with_config(project, host, before_cfg, .Go, go_out) catch {
+        e => { dbg("stream-ng go publish failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    verify_stream_node_go_before(node_out, node_pub, go_out, go_pub)
+    fe_check_with_config(project, host, before_cfg, targets, false)
+
+    let after_cfg = project.config()
+    fe_check_with_config(project, host, after_cfg, targets, true)
+
+    let node_plan = bridge_langs.prepare_target_plan(.Node, project.description(), after_cfg.target_config(.Node)) catch {
+        e => { dbg("stream-ng after plan failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let built = bridge_build.build_library(project, node_plan.selected, .Static) catch {
+        e => { dbg("stream-ng after build failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let gen2 = fe_publish_node_go_in_project(project, node_out, go_out, built) catch {
+        e => { dbg("stream-ng regen publish failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    verify_stream_node_go_after(node_out, gen2.node, go_out, gen2.go)
+    fe_run_node_sdk(node_bin, root, node_out, MIX_STREAM_NODE_AFTER_SCRIPT, "stream-after")
+
+    let _ = fe_publish_node_go_in_project(project, node_out, go_out, built) catch {
+        e => { dbg("stream-ng second publish failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    fe_check_with_config(project, host, after_cfg, targets, false)
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 2: Excluding the final Arrow operation from a mixed project
+// ---------------------------------------------------------------------------
+
+priv const MIX_ARROW_SOURCE: str = r#"
+namespace mix_arrow
+
+pub fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+pub fn empty_batch() -> bridge_core.ArrowBatch {
+    bridge_core.ArrowBatch.from_ptrs(0, 0)
+}
+"#
+
+priv const MIX_ARROW_TOML_BEFORE: str = r#"
+exports = ["mix_arrow.*"]
+
+[targets.python]
+package = "mix_arrow"
+models = "native"
+formatter = "none"
+
+[targets.node]
+package = "mix-arrow-sdk"
+models = "native"
+errors = "throw"
+formatter = "none"
+
+[targets.go]
+module = "example.com/mix-arrow"
+package = "mixarrow"
+models = "native"
+formatter = "none"
+"#
+
+priv const MIX_ARROW_TOML_AFTER: str = r#"
+exports = ["mix_arrow.*"]
+
+[targets.python]
+package = "mix_arrow"
+models = "native"
+formatter = "none"
+exclude = ["mix_arrow.empty_batch"]
+
+[targets.node]
+package = "mix-arrow-sdk"
+models = "native"
+errors = "throw"
+formatter = "none"
+exclude = ["mix_arrow.empty_batch"]
+
+[targets.go]
+module = "example.com/mix-arrow"
+package = "mixarrow"
+models = "native"
+formatter = "none"
+exclude = ["mix_arrow.empty_batch"]
+"#
+
+priv const MIX_ARROW_PYTHON_AFTER_SCRIPT: str = r#"
+import asyncio
+import shutil
+import mix_arrow
+from mix_arrow import _runtime
+
+assert shutil.which("blood") is None, "blood must not be on consumer PATH"
+assert _runtime._accel is not None, "_bridge_accel abi3 extension must be loaded"
+
+assert mix_arrow.add(19, 23) == 42
+assert asyncio.run(mix_arrow.add_async(100, -58)) == 42
+
+assert not hasattr(mix_arrow, "ArrowBatch"), "ArrowBatch must be dropped from top-level module"
+assert not hasattr(mix_arrow, "empty_batch"), "excluded empty_batch must not exist"
+assert not hasattr(_runtime, "ArrowBatch"), "ArrowBatch must be dropped from _runtime"
+assert not hasattr(_runtime, "_SEL_ARROW_TAKE"), "_SEL_ARROW_TAKE must be dropped"
+assert not hasattr(_runtime._accel, "arrow_take_capsules"), "arrow_take_capsules must be dropped from abi3 accel"
+"#
+
+priv const MIX_ARROW_NODE_AFTER_SCRIPT: str = r#"
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+
+for (const dir of (process.env.PATH || "").split(":").filter(Boolean)) {
+  assert.equal(fs.existsSync(path.join(dir, "blood")), false, "blood must not be on consumer PATH");
+}
+
+const sdk = await import(process.env.BRIDGE_NODE_SDK);
+assert.equal(sdk.addSync(19n, 23n), 42n);
+assert.equal(await sdk.add(100n, -58n), 42n);
+assert.equal(sdk.ArrowBatch, undefined, "ArrowBatch must be dropped");
+assert.equal(sdk.emptyBatch, undefined, "excluded emptyBatch must not exist");
+assert.equal(sdk.emptyBatchSync, undefined, "excluded emptyBatchSync must not exist");
+"#
+
+priv fn create_mix_arrow_workspace(prefix: str) -> (str, str)
+        needs { std.sys.Fs, std.sys.Clock } fails { bridge_core.Problem } {
+    let root = create_temp_workspace(
+        prefix,
+        "mix_arrow_ws_unused",
+        [
+            WorkspaceFile {
+                path: "workspace.blood",
+                content: "Workspace {\n    members: [\"pkg/bridge-core\", \"pkg/mix-arrow\"]\n}\n",
+            },
+            WorkspaceFile {
+                path: "pkg/bridge-core/package.blood",
+                content: "Package {\n    name: \"bridge_core\"\n}\n",
+            },
+            WorkspaceFile { path: "pkg/bridge-core/bridge_core.blood", content: E2E_ARROW_CORE_STUB },
+            WorkspaceFile {
+                path: "pkg/mix-arrow/package.blood",
+                content: "Package {\n    name: \"mix_arrow\"\n    deps: [Dep { name: \"bridge_core\" }]\n}\n",
+            },
+            WorkspaceFile { path: "pkg/mix-arrow/mix_arrow.blood", content: MIX_ARROW_SOURCE },
+            WorkspaceFile { path: "pkg/mix-arrow/bridge.toml", content: MIX_ARROW_TOML_BEFORE },
+        ],
+        "",
+    )?
+    errdefer remove_temp_workspace(root)
+    let _ = try std.sys.Fs.remove(std.path.join(root, "package.blood"))
+    (root.clone(), std.path.join(root, "pkg/mix-arrow"))
+}
+
+priv fn verify_arrow_python_before(py_out: str, py_pub: bridge_build.PublishedOutput) needs { std.sys.Fs } {
+    assert py_pub.inventory.description.versions.features.contains("arrow")
+    let py_rt = fe_read_file(py_out, "mix_arrow/_runtime.py")
+    fe_assert_contains("arrow-before py _runtime.py", py_rt, "class ArrowBatch")
+    fe_assert_contains("arrow-before py _runtime.py", py_rt, "__arrow_c_array__")
+    fe_assert_contains("arrow-before py _runtime.py", py_rt, "_SEL_ARROW_TAKE")
+}
+
+priv fn verify_arrow_python_after(py_out: str, py_pub: bridge_build.PublishedOutput) needs { std.sys.Fs } {
+    assert !py_pub.inventory.description.versions.features.contains("arrow")
+    let py_rt = fe_read_file(py_out, "mix_arrow/_runtime.py")
+    fe_assert_absent("arrow-after py _runtime.py", py_rt, "ArrowBatch")
+    fe_assert_absent("arrow-after py _runtime.py", py_rt, "__arrow_c_array__")
+    fe_assert_absent("arrow-after py _runtime.py", py_rt, "_SEL_ARROW_TAKE")
+    let py_init = fe_read_file(py_out, "mix_arrow/__init__.py")
+    fe_assert_absent("arrow-after py __init__.py", py_init, "ArrowBatch")
+    fe_assert_absent("arrow-after py __init__.py", py_init, "empty_batch")
+    let py_readme = fe_read_file(py_out, "README.md")
+    fe_assert_absent("arrow-after py README.md", py_readme, "ArrowBatch")
+}
+
+priv fn verify_arrow_node_go_before(
+    node_out: str,
+    node_pub: bridge_build.PublishedOutput,
+    go_out: str,
+    go_pub: bridge_build.PublishedOutput,
+) needs { std.sys.Fs } {
+    assert node_pub.inventory.description.versions.features.contains("arrow")
+    assert go_pub.inventory.description.versions.features.contains("arrow")
+
+    let node_js = fe_read_file(node_out, "dist/index.js")
+    fe_assert_contains("arrow-before node index.js", node_js, "class ArrowBatch")
+    fe_assert_contains("arrow-before node index.js", node_js, "readArrowBatch")
+    let node_dts = fe_read_file(node_out, "dist/index.d.ts")
+    fe_assert_contains("arrow-before node index.d.ts", node_dts, "ArrowBatch")
+
+    let go_abi = fe_read_file(go_out, "internal/bridgeabi/abi.go")
+    fe_assert_contains("arrow-before go abi.go", go_abi, "CMD_ARROW_TAKE")
+    let go_types = fe_read_file(go_out, "internal/bridgeabi/types.go")
+    fe_assert_contains("arrow-before go types.go", go_types, "type ArrowBatch struct")
+    let go_wire = fe_read_file(go_out, "internal/bridgeabi/wire.go")
+    fe_assert_contains("arrow-before go wire.go", go_wire, "ReadArrowBatch")
+    let go_pkg = fe_read_file(go_out, "mixarrow.go")
+    fe_assert_contains("arrow-before go mixarrow.go", go_pkg, "ArrowBatch")
+}
+
+priv fn verify_arrow_node_go_after(
+    node_out: str,
+    node_pub: bridge_build.PublishedOutput,
+    go_out: str,
+    go_pub: bridge_build.PublishedOutput,
+) needs { std.sys.Fs } {
+    assert !node_pub.inventory.description.versions.features.contains("arrow")
+    assert !go_pub.inventory.description.versions.features.contains("arrow")
+
+    let node_js = fe_read_file(node_out, "dist/index.js")
+    fe_assert_absent("arrow-after node index.js", node_js, "ArrowBatch")
+    fe_assert_absent("arrow-after node index.js", node_js, "writeArrowBatch")
+    fe_assert_absent("arrow-after node index.js", node_js, "readArrowBatch")
+    fe_assert_absent("arrow-after node index.js", node_js, "emptyBatch")
+    let node_dts = fe_read_file(node_out, "dist/index.d.ts")
+    fe_assert_absent("arrow-after node index.d.ts", node_dts, "ArrowBatch")
+    fe_assert_absent("arrow-after node index.d.ts", node_dts, "emptyBatch")
+    let node_readme = fe_read_file(node_out, "README.md")
+    fe_assert_absent("arrow-after node README.md", node_readme, "ArrowBatch")
+
+    let go_abi = fe_read_file(go_out, "internal/bridgeabi/abi.go")
+    fe_assert_absent("arrow-after go abi.go", go_abi, "CMD_ARROW_TAKE")
+    fe_assert_absent("arrow-after go abi.go", go_abi, "ArrowTake")
+    let go_types = fe_read_file(go_out, "internal/bridgeabi/types.go")
+    fe_assert_absent("arrow-after go types.go", go_types, "ArrowBatch")
+    fe_assert_absent("arrow-after go types.go", go_types, "TakeCData")
+    let go_wire = fe_read_file(go_out, "internal/bridgeabi/wire.go")
+    fe_assert_absent("arrow-after go wire.go", go_wire, "WriteArrowBatch")
+    fe_assert_absent("arrow-after go wire.go", go_wire, "ReadArrowBatch")
+    let go_pkg = fe_read_file(go_out, "mixarrow.go")
+    fe_assert_absent("arrow-after go mixarrow.go", go_pkg, "ArrowBatch")
+    fe_assert_absent("arrow-after go mixarrow.go", go_pkg, "EmptyBatch")
+    let go_readme = fe_read_file(go_out, "README.md")
+    fe_assert_absent("arrow-after go README.md", go_readme, "ArrowBatch")
+}
+
+priv fn run_arrow_exclusion_python_e2e()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(python_bin) = e2e_resolve_tool("python3") else {
+        dbg("python3 not found on PATH")
+        assert false
+        return
+    }
+    let (root, pkg_dir) = create_mix_arrow_workspace("bridge-fe-arrow-py") catch {
+        e => { dbg("create_mix_arrow_workspace failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    defer remove_temp_workspace(root)
+
+    fe_write_bridge_toml(pkg_dir, MIX_ARROW_TOML_AFTER) catch {
+        e => { dbg("write arrow after toml failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let before_cfg = bridge_build.parse_config(MIX_ARROW_TOML_BEFORE) catch {
+        e => { dbg("arrow-py parse before toml failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let req = bridge_build.CliRequest { action: .Generate, project_dir: pkg_dir.clone() }
+    let project = bridge_build.open_project(req) catch {
+        e => { dbg("arrow-py open failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    defer project.close()
+    let host = bridge_build.host_target(project.work) catch {
+        e => { dbg("arrow-py host failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+
+    let py_out = std.path.join(pkg_dir, "out/python")
+    let targets: Vec<(bridge_core.TargetId, str, str)> = [(.Python, py_out.clone(), "arrow-py")]
+    let pub1 = fe_publish_seed_with_config(project, host, before_cfg, .Python, py_out) catch {
+        e => { dbg("arrow-py publish failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    verify_arrow_python_before(py_out, pub1)
+    fe_check_with_config(project, host, before_cfg, targets, false)
+
+    let after_cfg = project.config()
+    fe_check_with_config(project, host, after_cfg, targets, true)
+
+    let py_plan = bridge_langs.prepare_target_plan(.Python, project.description(), after_cfg.target_config(.Python)) catch {
+        e => { dbg("arrow-py after plan failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let built = bridge_build.build_library(project, py_plan.selected, .Shared) catch {
+        e => { dbg("arrow-py after build failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let pub2 = fe_publish_python_in_project(project, py_out, built) catch {
+        e => { dbg("arrow-py regen publish failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    verify_arrow_python_after(py_out, pub2)
+    fe_run_python_wheel(python_bin, root, "py-site-after", py_out, MIX_ARROW_PYTHON_AFTER_SCRIPT, "arrow-after")
+
+    let _ = fe_publish_python_in_project(project, py_out, built) catch {
+        e => { dbg("arrow-py second publish failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    fe_check_with_config(project, host, after_cfg, targets, false)
+}
+
+priv fn run_arrow_exclusion_node_go_e2e()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(node_bin) = e2e_resolve_tool("node") else {
+        dbg("node not found on PATH")
+        assert false
+        return
+    }
+    let (root, pkg_dir) = create_mix_arrow_workspace("bridge-fe-arrow-ng") catch {
+        e => { dbg("create_mix_arrow_workspace failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    defer remove_temp_workspace(root)
+
+    fe_write_bridge_toml(pkg_dir, MIX_ARROW_TOML_AFTER) catch {
+        e => { dbg("write arrow after toml failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let before_cfg = bridge_build.parse_config(MIX_ARROW_TOML_BEFORE) catch {
+        e => { dbg("arrow-ng parse before toml failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let req = bridge_build.CliRequest { action: .Generate, project_dir: pkg_dir.clone() }
+    let project = bridge_build.open_project(req) catch {
+        e => { dbg("arrow-ng open failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    defer project.close()
+    let host = bridge_build.host_target(project.work) catch {
+        e => { dbg("arrow-ng host failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+
+    let node_out = std.path.join(pkg_dir, "out/node")
+    let go_out = std.path.join(pkg_dir, "out/go")
+    let targets: Vec<(bridge_core.TargetId, str, str)> = [
+        (.Node, node_out.clone(), "arrow-ng node"),
+        (.Go, go_out.clone(), "arrow-ng go"),
+    ]
+    let node_pub = fe_publish_seed_with_config(project, host, before_cfg, .Node, node_out) catch {
+        e => { dbg("arrow-ng node publish failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let go_pub = fe_publish_seed_with_config(project, host, before_cfg, .Go, go_out) catch {
+        e => { dbg("arrow-ng go publish failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    verify_arrow_node_go_before(node_out, node_pub, go_out, go_pub)
+    fe_check_with_config(project, host, before_cfg, targets, false)
+
+    let after_cfg = project.config()
+    fe_check_with_config(project, host, after_cfg, targets, true)
+
+    let node_plan = bridge_langs.prepare_target_plan(.Node, project.description(), after_cfg.target_config(.Node)) catch {
+        e => { dbg("arrow-ng after plan failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let built = bridge_build.build_library(project, node_plan.selected, .Static) catch {
+        e => { dbg("arrow-ng after build failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let gen2 = fe_publish_node_go_in_project(project, node_out, go_out, built) catch {
+        e => { dbg("arrow-ng regen publish failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    verify_arrow_node_go_after(node_out, gen2.node, go_out, gen2.go)
+    fe_run_node_sdk(node_bin, root, node_out, MIX_ARROW_NODE_AFTER_SCRIPT, "arrow-after")
+
+    let _ = fe_publish_node_go_in_project(project, node_out, go_out, built) catch {
+        e => { dbg("arrow-ng second publish failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    fe_check_with_config(project, host, after_cfg, targets, false)
+}
+
+test "feature_exclusion: excluding final stream on Python flags stale, drops stream helpers on regen, runs unrelated export, and passes clean re-check" {
+    provide { std.sys.Host } {
+        run_stream_exclusion_python_e2e()
+    }
+}
+
+test "feature_exclusion: excluding final stream on Node and Go flags stale, drops stream helpers on regen, runs unrelated export, and passes clean re-check" {
+    provide { std.sys.Host } {
+        run_stream_exclusion_node_go_e2e()
+    }
+}
+
+test "feature_exclusion: excluding final Arrow op on Python flags stale, drops Arrow helpers on regen, runs unrelated export, and passes clean re-check" {
+    provide { std.sys.Host } {
+        run_arrow_exclusion_python_e2e()
+    }
+}
+
+test "feature_exclusion: excluding final Arrow op on Node and Go flags stale, drops Arrow helpers on regen, runs unrelated export, and passes clean re-check" {
+    provide { std.sys.Host } {
+        run_arrow_exclusion_node_go_e2e()
+    }
+}

@@ -1,0 +1,459 @@
+namespace bridge_testkit
+
+// ---------------------------------------------------------------------------
+// Shared cross-language expected values & direct Blood verification helpers
+// ---------------------------------------------------------------------------
+
+/// Record with a list matching the `calc.User` contract used by E2E consumers.
+@derive(std.Eq)
+pub struct SharedUser {
+    pub id: u64
+    pub name: str
+    pub email: Option<str>
+    pub age: u8
+    pub active: bool
+    pub roles: Vec<str>
+}
+
+/// Typed declared failure matching `calc.CalcError`.
+@derive(Copy, std.Eq)
+pub enum SharedCalcError {
+    DivideByZero
+    NegativeInput { value: i64 }
+}
+
+/// Typed input arguments for one shared contract operation.
+@derive(std.Eq)
+pub enum SharedInput {
+    Add { a: i64, b: i64 }
+    SafeDiv { a: i64, b: i64 }
+    RepeatText { text: str, count: u32 }
+    MakeUser { id: u64, name: str, age: u8, roles: Vec<str> }
+}
+
+/// Typed success return value for one shared contract operation.
+@derive(std.Eq)
+pub enum SharedValue {
+    I64(i64)
+    Text(str)
+    User(SharedUser)
+}
+
+/// Expected or actual outcome of invoking a shared contract operation.
+@derive(std.Eq)
+pub enum SharedOutcome {
+    Ok(SharedValue)
+    Err(SharedCalcError)
+}
+
+/// One shared cross-language test case with exact expected outcome.
+@derive(std.Eq)
+pub struct SharedCase {
+    pub id: str
+    pub operation: str
+    pub input: SharedInput
+    pub expected: SharedOutcome
+}
+
+/// One field-level mismatch between expected and actual outcomes.
+@derive(std.Eq)
+pub struct CaseMismatch {
+    pub case_id: str
+    pub operation: str
+    pub field: str
+    pub expected: str
+    pub actual: str
+}
+
+// ---------------------------------------------------------------------------
+// Direct Blood reference implementations for the shared `calc` contract
+// ---------------------------------------------------------------------------
+
+pub fn shared_calc_add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+pub fn shared_calc_safe_div(a: i64, b: i64) -> i64 fails { SharedCalcError } {
+    if b == 0 {
+        fail .DivideByZero
+    }
+    if a < 0 {
+        fail .NegativeInput { value: a }
+    }
+    a / b
+}
+
+pub fn shared_calc_repeat_text(s: str, count: u32) -> str {
+    let out = ""
+    for _ in 0..count.to_u64() {
+        out.push(s)
+    }
+    out
+}
+
+pub fn shared_calc_make_user(id: u64, name: str, age: u8, roles: Vec<str>) -> SharedUser {
+    SharedUser {
+        id,
+        name: name.clone(),
+        email: .None,
+        age,
+        active: true,
+        roles: roles.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared cross-language dataset
+// ---------------------------------------------------------------------------
+
+/// Canonical cross-language test cases covering `add`, `safe_div` (success and
+/// declared failures with typed payloads), multi-byte Unicode, 64-bit integer
+/// exactness beyond `2^53`, and a record containing a list.
+pub fn shared_cases() -> Vec<SharedCase> {
+    [
+        SharedCase {
+            id: "add_basic",
+            operation: "add",
+            input: .Add { a: 19, b: 23 },
+            expected: .Ok(.I64(42)),
+        },
+        SharedCase {
+            id: "add_i64_exact",
+            operation: "add",
+            input: .Add { a: 9007199254740992, b: 5 },
+            expected: .Ok(.I64(9007199254740997)),
+        },
+        SharedCase {
+            id: "safe_div_ok",
+            operation: "safe_div",
+            input: .SafeDiv { a: 10, b: 2 },
+            expected: .Ok(.I64(5)),
+        },
+        SharedCase {
+            id: "safe_div_by_zero",
+            operation: "safe_div",
+            input: .SafeDiv { a: 10, b: 0 },
+            expected: .Err(.DivideByZero),
+        },
+        SharedCase {
+            id: "safe_div_negative",
+            operation: "safe_div",
+            input: .SafeDiv { a: -9007199254740993, b: 2 },
+            expected: .Err(.NegativeInput { value: -9007199254740993 }),
+        },
+        SharedCase {
+            id: "repeat_text_unicode",
+            operation: "repeat_text",
+            input: .RepeatText { text: "café-🚀-世界", count: 3 },
+            expected: .Ok(.Text("café-🚀-世界café-🚀-世界café-🚀-世界")),
+        },
+        SharedCase {
+            id: "make_user_record",
+            operation: "make_user",
+            input: .MakeUser {
+                id: 9007199254740995,
+                name: "Ada Lovelace",
+                age: 36,
+                roles: ["admin", "dev", "日本語"],
+            },
+            expected: .Ok(.User(SharedUser {
+                id: 9007199254740995,
+                name: "Ada Lovelace",
+                email: .None,
+                age: 36,
+                active: true,
+                roles: ["admin", "dev", "日本語"],
+            })),
+        },
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Direct Blood evaluation & field-level mismatch reporting
+// ---------------------------------------------------------------------------
+
+/// Execute a shared case directly in Blood without any SDK or FFI layer.
+pub fn eval_shared_case_direct(c: SharedCase) -> SharedOutcome {
+    match c.input {
+        .Add { a, b } => .Ok(.I64(shared_calc_add(a, b)))
+        .SafeDiv { a, b } => {
+            match try shared_calc_safe_div(a, b) {
+                .Ok(v) => .Ok(.I64(v))
+                .Err(e) => .Err(e)
+            }
+        }
+        .RepeatText { text, count } => .Ok(.Text(shared_calc_repeat_text(text, count)))
+        .MakeUser { id, name, age, roles } => {
+            .Ok(.User(shared_calc_make_user(id, name, age, roles)))
+        }
+    }
+}
+
+priv fn push_mismatch(
+    mut out: Vec<CaseMismatch>,
+    c: SharedCase,
+    field: str,
+    expected: str,
+    actual: str,
+) {
+    out.push(CaseMismatch {
+        case_id: c.id.clone(),
+        operation: c.operation.clone(),
+        field: field.clone(),
+        expected: expected.clone(),
+        actual: actual.clone(),
+    })
+}
+
+priv fn format_option_str(v: Option<str>) -> str {
+    match v {
+        .Some(s) => "Some($s)"
+        .None => "None"
+    }
+}
+
+priv fn value_kind_name(v: SharedValue) -> str {
+    match v {
+        .I64(_) => "i64"
+        .Text(_) => "str"
+        .User(_) => "user"
+    }
+}
+
+priv fn error_variant_name(e: SharedCalcError) -> str {
+    match e {
+        .DivideByZero => "DivideByZero"
+        .NegativeInput { .. } => "NegativeInput"
+    }
+}
+
+priv fn compare_user_fields(
+    mut out: Vec<CaseMismatch>,
+    c: SharedCase,
+    exp: SharedUser,
+    act: SharedUser,
+) {
+    if exp.id != act.id {
+        push_mismatch(mut out, c, "value.id", "${exp.id}", "${act.id}")
+    }
+    if exp.name != act.name {
+        push_mismatch(mut out, c, "value.name", exp.name, act.name)
+    }
+    if exp.email != act.email {
+        push_mismatch(
+            mut out,
+            c,
+            "value.email",
+            format_option_str(exp.email),
+            format_option_str(act.email),
+        )
+    }
+    if exp.age != act.age {
+        push_mismatch(mut out, c, "value.age", "${exp.age}", "${act.age}")
+    }
+    if exp.active != act.active {
+        push_mismatch(mut out, c, "value.active", "${exp.active}", "${act.active}")
+    }
+    if exp.roles.len() != act.roles.len() {
+        push_mismatch(
+            mut out,
+            c,
+            "value.roles.len",
+            "${exp.roles.len()}",
+            "${act.roles.len()}",
+        )
+        return
+    }
+    for i in 0..exp.roles.len() {
+        if exp.roles[i] != act.roles[i] {
+            push_mismatch(mut out, c, "value.roles[$i]", exp.roles[i], act.roles[i])
+        }
+    }
+}
+
+priv fn compare_values(
+    mut out: Vec<CaseMismatch>,
+    c: SharedCase,
+    exp: SharedValue,
+    act: SharedValue,
+) {
+    match exp {
+        .I64(ev) => {
+            if act is .I64(av) {
+                if ev != av {
+                    push_mismatch(mut out, c, "value", "$ev", "$av")
+                }
+            } else {
+                push_mismatch(mut out, c, "value.kind", "i64", value_kind_name(act))
+            }
+        }
+        .Text(ev) => {
+            if act is .Text(av) {
+                if ev != av {
+                    push_mismatch(mut out, c, "value", ev, av)
+                }
+            } else {
+                push_mismatch(mut out, c, "value.kind", "str", value_kind_name(act))
+            }
+        }
+        .User(eu) => {
+            if act is .User(au) {
+                compare_user_fields(mut out, c, eu, au)
+            } else {
+                push_mismatch(mut out, c, "value.kind", "user", value_kind_name(act))
+            }
+        }
+    }
+}
+
+priv fn compare_errors(
+    mut out: Vec<CaseMismatch>,
+    c: SharedCase,
+    exp: SharedCalcError,
+    act: SharedCalcError,
+) {
+    let exp_variant = error_variant_name(exp)
+    let act_variant = error_variant_name(act)
+    if exp_variant != act_variant {
+        push_mismatch(mut out, c, "error.variant", exp_variant, act_variant)
+        return
+    }
+    if exp is .NegativeInput { value: ev } && act is .NegativeInput { value: av } {
+        if ev != av {
+            push_mismatch(mut out, c, "error.value", "$ev", "$av")
+        }
+    }
+}
+
+/// Compare `c.expected` against `actual`, returning every mismatch with exact
+/// `case_id`, `operation`, and `field` identification.
+pub fn compare_shared_case(c: SharedCase, actual: SharedOutcome) -> Vec<CaseMismatch> {
+    let out: Vec<CaseMismatch> = []
+    match c.expected {
+        .Ok(ev) => {
+            match actual {
+                .Ok(av) => compare_values(mut out, c, ev, av)
+                .Err(ae) => {
+                    push_mismatch(
+                        mut out,
+                        c,
+                        "outcome",
+                        "ok(${value_kind_name(ev)})",
+                        "err(${error_variant_name(ae)})",
+                    )
+                }
+            }
+        }
+        .Err(ee) => {
+            match actual {
+                .Ok(av) => {
+                    push_mismatch(
+                        mut out,
+                        c,
+                        "outcome",
+                        "err(${error_variant_name(ee)})",
+                        "ok(${value_kind_name(av)})",
+                    )
+                }
+                .Err(ae) => compare_errors(mut out, c, ee, ae)
+            }
+        }
+    }
+    out
+}
+
+/// Evaluate all `cases` directly in Blood and collect any field-level mismatches.
+pub fn verify_shared_cases_direct(cases: Vec<SharedCase>) -> Vec<CaseMismatch> {
+    let all: Vec<CaseMismatch> = []
+    for c in cases {
+        let actual = eval_shared_case_direct(c)
+        let diffs = compare_shared_case(c, actual)
+        for m in diffs {
+            all.push(m.clone())
+        }
+    }
+    all
+}
+
+/// Format mismatches into a readable multi-line report naming each case and field.
+pub fn format_case_mismatches(mismatches: Vec<CaseMismatch>) -> str {
+    let lines: Vec<str> = []
+    for m in mismatches {
+        lines.push(
+            "case=${m.case_id} op=${m.operation} field=${m.field} expected=${m.expected} actual=${m.actual}",
+        )
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Assert that all `cases` pass direct Blood evaluation with zero mismatches.
+pub fn assert_shared_cases_direct(cases: Vec<SharedCase>) {
+    let mismatches = verify_shared_cases_direct(cases)
+    if !mismatches.is_empty() {
+        dbg(format_case_mismatches(mismatches))
+    }
+    assert mismatches.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// Lossless JSON export for Python, Node, and Go consumers
+// (All 64-bit integers are encoded as decimal strings to avoid f64 rounding.)
+// ---------------------------------------------------------------------------
+
+priv fn encode_input_json(input: SharedInput) -> str {
+    match input {
+        .Add { a, b } => "{\"a\":\"$a\",\"b\":\"$b\"}"
+        .SafeDiv { a, b } => "{\"a\":\"$a\",\"b\":\"$b\"}"
+        .RepeatText { text, count } => {
+            "{\"text\":${std.json.encode(text)},\"count\":$count}"
+        }
+        .MakeUser { id, name, age, roles } => {
+            "{\"id\":\"$id\",\"name\":${std.json.encode(name)},\"age\":$age,\"roles\":${std.json.encode(roles)}}"
+        }
+    }
+}
+
+priv fn encode_user_json(u: SharedUser) -> str {
+    let email_json = match u.email {
+        .Some(s) => std.json.encode(s)
+        .None => "null"
+    }
+    "{\"id\":\"${u.id}\",\"name\":${std.json.encode(u.name)},\"email\":$email_json,\"age\":${u.age},\"active\":${u.active},\"roles\":${std.json.encode(u.roles)}}"
+}
+
+priv fn encode_outcome_json(outcome: SharedOutcome) -> str {
+    match outcome {
+        .Ok(v) => {
+            match v {
+                .I64(n) => "{\"status\":\"ok\",\"kind\":\"i64\",\"value\":\"$n\"}"
+                .Text(s) => "{\"status\":\"ok\",\"kind\":\"str\",\"value\":${std.json.encode(s)}}"
+                .User(u) => "{\"status\":\"ok\",\"kind\":\"user\",\"value\":${encode_user_json(u)}}"
+            }
+        }
+        .Err(e) => {
+            match e {
+                .DivideByZero => {
+                    "{\"status\":\"err\",\"error\":{\"type\":\"CalcError\",\"variant\":\"DivideByZero\"}}"
+                }
+                .NegativeInput { value } => {
+                    "{\"status\":\"err\",\"error\":{\"type\":\"CalcError\",\"variant\":\"NegativeInput\",\"value\":\"$value\"}}"
+                }
+            }
+        }
+    }
+}
+
+/// Serialize `cases` as JSON with 64-bit integers encoded as exact decimal strings.
+pub fn shared_cases_json_for(cases: Vec<SharedCase>) -> str {
+    let items: Vec<str> = []
+    for c in cases {
+        let entry = "{\"id\":${std.json.encode(c.id)},\"operation\":${std.json.encode(c.operation)},\"input\":${encode_input_json(c.input)},\"expected\":${encode_outcome_json(c.expected)}}"
+        items.push(entry)
+    }
+    "[${std.text.join(items, ",")}]"
+}
+
+/// Serialize the canonical `shared_cases()` dataset as lossless JSON for host consumers.
+pub fn shared_cases_json() -> str {
+    shared_cases_json_for(shared_cases())
+}

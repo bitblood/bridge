@@ -1,0 +1,80 @@
+namespace bridge_testkit
+
+// ---------------------------------------------------------------------------
+// Cross-language contract matrix executed via `bridge_testkit`
+// ---------------------------------------------------------------------------
+
+test "all targets render greetings fixture cleanly and deterministically" {
+    let d = greetings_description()
+    assert_all_targets_render(d)
+}
+
+test "all targets render shape fixture in both native and validated model modes" {
+    let d = shape_description()
+    assert_all_targets_render(d)
+    assert_shape_models_all_targets(d)
+}
+
+test "all targets render rich fixture with clients, callbacks, pages, streams, and plain enums" {
+    let d = rich_description()
+    assert_all_targets_render(d)
+}
+
+test "all targets enforce strict Apache Arrow isolation" {
+    let plain_d = greetings_description()
+    let arrow_d = arrow_description()
+    assert_arrow_isolation_all_targets(plain_d, arrow_d)
+}
+
+test "all targets support renames, exclusions, and reject dangling renames" {
+    let d = greetings_description()
+    assert_renames_and_excludes_all_targets(d)
+}
+
+test "temp workspace builder creates a valid zero-dep Blood project inspected by bridge_build" {
+    provide { std.sys.Host } {
+        run_temp_workspace_test()
+    }
+}
+
+priv fn run_temp_workspace_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let toml = """
+exports = ["calc.add", "calc.sum_range", "calc.make_user"]
+
+[targets.python]
+package = "calc"
+formatter = "none"
+
+[targets.node]
+package = "calc-sdk"
+formatter = "none"
+
+[targets.go]
+module = "example.com/calc"
+formatter = "none"
+"""
+    let root = plain_calc_workspace("bridge-testkit-calc", toml) catch {
+        e => {
+            dbg("plain_calc_workspace failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer remove_temp_workspace(root)
+
+    let req = bridge_build.CliRequest { action: .Preview, project_dir: root.clone() }
+    let project = bridge_build.open_project(req) catch {
+        e => {
+            dbg("open_project failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer project.close()
+
+    assert project.package_name() == "calc"
+    assert project.configured_targets() == [.Python, .Node, .Go]
+
+    let desc = project.description()
+    assert_all_targets_render(desc)
+}

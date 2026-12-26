@@ -1,0 +1,559 @@
+namespace bridge_testkit
+
+// ---------------------------------------------------------------------------
+// Generated Go Module Consumer E2E Verification (T04)
+// - Separate Go application outside the generated SDK module using a local
+//   module replacement (`replace example.com/calc => ../calc-go-sdk`)
+// - `CGO_ENABLED=1`, `GOPROXY=off`, `GOTOOLCHAIN=local`, `blood` removed from PATH
+// - Exercises F03 name-collision reproducers (`Area(w, h)` and `CollideParams(err, out_buf)`)
+// - Exercises all T01 shared cases (`shared_cases_json()`) including exact 64-bit
+//   integers, declared typed errors, Unicode, and record + list + optional email
+// - Verifies generated `go.mod` declares Go 1.26+
+// ---------------------------------------------------------------------------
+
+priv const GO_MOD_CALC_SOURCE: str = r#"
+namespace calc
+
+pub struct User {
+    pub id: u64
+    pub name: str
+    pub email: Option<str>
+    pub age: u8
+    pub active: bool
+    pub roles: Vec<str>
+}
+
+pub enum CalcError {
+    DivideByZero
+    NegativeInput { value: i64 }
+}
+
+pub fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+pub fn area(w: i32, h: i32) -> i32 {
+    w * h
+}
+
+pub fn collide_params(err: str, out_buf: i32) -> i32 fails { CalcError } {
+    if out_buf < 0 {
+        fail .NegativeInput { value: out_buf.to_i64() }
+    }
+    err.len().to_i32() + out_buf
+}
+
+pub fn safe_div(a: i64, b: i64) -> i64 fails { CalcError } {
+    if b == 0 {
+        fail .DivideByZero
+    }
+    if a < 0 {
+        fail .NegativeInput { value: a }
+    }
+    a / b
+}
+
+pub fn repeat_text(s: str, count: u32) -> str {
+    let out = ""
+    for _ in 0..count.to_u64() {
+        out.push(s)
+    }
+    out
+}
+
+pub fn make_user(id: u64, name: str, age: u8, roles: Vec<str>) -> User {
+    User {
+        id,
+        name: name.clone(),
+        email: .None,
+        age,
+        active: true,
+        roles: roles.clone(),
+    }
+}
+"#
+
+priv const GO_MOD_BRIDGE_TOML: str = r#"
+exports = ["calc.*"]
+
+[targets.go]
+module = "example.com/calc"
+package = "calc"
+models = "native"
+formatter = "none"
+"#
+
+priv const GO_CONSUMER_MOD: str = r#"module example.com/consumer
+
+go 1.26
+
+require example.com/calc v0.0.0
+
+replace example.com/calc => ../calc-go-sdk
+"#
+
+priv const GO_CONSUMER_TEST_PART1: str = r#"package consumer
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+
+	"example.com/calc"
+)
+
+type sharedCase struct {
+	ID        string          `json:"id"`
+	Operation string          `json:"operation"`
+	Input     json.RawMessage `json:"input"`
+	Expected  sharedExpected  `json:"expected"`
+}
+
+type sharedExpected struct {
+	Status string          `json:"status"`
+	Kind   string          `json:"kind"`
+	Value  json.RawMessage `json:"value"`
+	Error  *sharedErrExp   `json:"error"`
+}
+
+type sharedErrExp struct {
+	Type    string `json:"type"`
+	Variant string `json:"variant"`
+	Value   string `json:"value"`
+}
+
+type addInput struct {
+	A string `json:"a"`
+	B string `json:"b"`
+}
+
+type repeatInput struct {
+	Text  string `json:"text"`
+	Count uint32 `json:"count"`
+}
+
+type makeUserInput struct {
+	ID    string   `json:"id"`
+	Name  string   `json:"name"`
+	Age   uint8    `json:"age"`
+	Roles []string `json:"roles"`
+}
+
+type expectedUser struct {
+	ID     string   `json:"id"`
+	Name   string   `json:"name"`
+	Email  *string  `json:"email"`
+	Age    uint8    `json:"age"`
+	Active bool     `json:"active"`
+	Roles  []string `json:"roles"`
+}
+
+func TestNoBloodOnConsumerPath(t *testing.T) {
+	p, err := exec.LookPath("blood")
+	if err == nil {
+		t.Fatalf("expected blood to be absent from consumer PATH, found %q", p)
+	}
+}
+
+func TestGeneratedGoModVersion(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "calc-go-sdk", "go.mod"))
+	if err != nil {
+		t.Fatalf("read generated go.mod: %v", err)
+	}
+	re := regexp.MustCompile(`(?m)^go\s+1\.(\d+)(?:\.\d+)?\s*$`)
+	m := re.FindStringSubmatch(string(data))
+	if len(m) < 2 {
+		t.Fatalf("go directive not found in generated go.mod:\n%s", string(data))
+	}
+	minor, err := strconv.Atoi(m[1])
+	if err != nil || minor < 26 {
+		t.Fatalf("expected Go 1.26+ in generated go.mod, got:\n%s", string(data))
+	}
+}
+
+func TestNameCollisionReproducers(t *testing.T) {
+	gotArea, err := calc.Area(6, 7)
+	if err != nil {
+		t.Fatalf("Area(6, 7) unexpected error: %v", err)
+	}
+	if gotArea != 42 {
+		t.Fatalf("Area(6, 7) = %d, want 42", gotArea)
+	}
+
+	gotCollide, err := calc.CollideParams("hello", 10)
+	if err != nil {
+		t.Fatalf("CollideParams(\"hello\", 10) unexpected error: %v", err)
+	}
+	if gotCollide != 15 {
+		t.Fatalf("CollideParams(\"hello\", 10) = %d, want 15", gotCollide)
+	}
+
+	_, err = calc.CollideParams("boom", -3)
+	if err == nil {
+		t.Fatal("CollideParams(\"boom\", -3) expected error, got nil")
+	}
+	var calcErr calc.CalcError
+	if !errors.As(err, &calcErr) {
+		t.Fatalf("CollideParams error %T does not satisfy calc.CalcError", err)
+	}
+	var negErr *calc.CalcNegativeInputError
+	if !errors.As(err, &negErr) {
+		t.Fatalf("CollideParams error %T is not *calc.CalcNegativeInputError", err)
+	}
+	if negErr.Value != -3 {
+		t.Fatalf("CollideParams NegativeInput.Value = %d, want -3", negErr.Value)
+	}
+}
+"#
+
+priv const GO_CONSUMER_TEST_PART2: str = r#"
+func mustParseI64(t *testing.T, s string) int64 {
+	t.Helper()
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		t.Fatalf("parse int64 %q: %v", s, err)
+	}
+	return v
+}
+
+func mustParseU64(t *testing.T, s string) uint64 {
+	t.Helper()
+	v, err := strconv.ParseUint(s, 10, 64)
+	if err != nil {
+		t.Fatalf("parse uint64 %q: %v", s, err)
+	}
+	return v
+}
+
+func checkExpectedError(t *testing.T, c sharedCase, gotErr error) {
+	t.Helper()
+	if gotErr == nil {
+		t.Fatalf("case=%s op=%s field=outcome expected=err(%s) actual=ok", c.ID, c.Operation, c.Expected.Error.Variant)
+	}
+	var calcErr calc.CalcError
+	if !errors.As(gotErr, &calcErr) {
+		t.Fatalf("case=%s op=%s field=error.type expected=CalcError actual=%T", c.ID, c.Operation, gotErr)
+	}
+	switch c.Expected.Error.Variant {
+	case "DivideByZero":
+		var dz *calc.CalcDivideByZeroError
+		if !errors.As(gotErr, &dz) {
+			t.Fatalf("case=%s op=%s field=error.variant expected=DivideByZero actual=%T", c.ID, c.Operation, gotErr)
+		}
+	case "NegativeInput":
+		var neg *calc.CalcNegativeInputError
+		if !errors.As(gotErr, &neg) {
+			t.Fatalf("case=%s op=%s field=error.variant expected=NegativeInput actual=%T", c.ID, c.Operation, gotErr)
+		}
+		wantVal := mustParseI64(t, c.Expected.Error.Value)
+		if neg.Value != wantVal {
+			t.Fatalf("case=%s op=%s field=error.value expected=%d actual=%d", c.ID, c.Operation, wantVal, neg.Value)
+		}
+	default:
+		t.Fatalf("case=%s unknown expected error variant %q", c.ID, c.Expected.Error.Variant)
+	}
+}
+
+func checkUser(t *testing.T, c sharedCase, exp expectedUser, act calc.User) {
+	t.Helper()
+	wantID := mustParseU64(t, exp.ID)
+	if act.ID != wantID {
+		t.Fatalf("case=%s op=%s field=value.id expected=%d actual=%d", c.ID, c.Operation, wantID, act.ID)
+	}
+	if act.Name != exp.Name {
+		t.Fatalf("case=%s op=%s field=value.name expected=%q actual=%q", c.ID, c.Operation, exp.Name, act.Name)
+	}
+	if (exp.Email == nil) != (act.Email == nil) || (exp.Email != nil && *exp.Email != *act.Email) {
+		t.Fatalf("case=%s op=%s field=value.email expected=%v actual=%v", c.ID, c.Operation, exp.Email, act.Email)
+	}
+	if act.Age != exp.Age {
+		t.Fatalf("case=%s op=%s field=value.age expected=%d actual=%d", c.ID, c.Operation, exp.Age, act.Age)
+	}
+	if act.Active != exp.Active {
+		t.Fatalf("case=%s op=%s field=value.active expected=%v actual=%v", c.ID, c.Operation, exp.Active, act.Active)
+	}
+	if len(act.Roles) != len(exp.Roles) {
+		t.Fatalf("case=%s op=%s field=value.roles.len expected=%d actual=%d", c.ID, c.Operation, len(exp.Roles), len(act.Roles))
+	}
+	for i := range exp.Roles {
+		if act.Roles[i] != exp.Roles[i] {
+			t.Fatalf("case=%s op=%s field=value.roles[%d] expected=%q actual=%q", c.ID, c.Operation, i, exp.Roles[i], act.Roles[i])
+		}
+	}
+}
+
+func runSharedCase(t *testing.T, c sharedCase) {
+	t.Helper()
+	switch c.Operation {
+	case "add":
+		var in addInput
+		if err := json.Unmarshal(c.Input, &in); err != nil {
+			t.Fatalf("unmarshal add input: %v", err)
+		}
+		got, err := calc.Add(mustParseI64(t, in.A), mustParseI64(t, in.B))
+		if err != nil {
+			t.Fatalf("case=%s op=add unexpected error: %v", c.ID, err)
+		}
+		var wantStr string
+		if err := json.Unmarshal(c.Expected.Value, &wantStr); err != nil {
+			t.Fatalf("unmarshal add expected: %v", err)
+		}
+		want := mustParseI64(t, wantStr)
+		if got != want {
+			t.Fatalf("case=%s op=add field=value expected=%d actual=%d", c.ID, want, got)
+		}
+	case "safe_div":
+		var in addInput
+		if err := json.Unmarshal(c.Input, &in); err != nil {
+			t.Fatalf("unmarshal safe_div input: %v", err)
+		}
+		got, err := calc.SafeDiv(mustParseI64(t, in.A), mustParseI64(t, in.B))
+		if c.Expected.Status == "err" {
+			checkExpectedError(t, c, err)
+			return
+		}
+		if err != nil {
+			t.Fatalf("case=%s op=safe_div unexpected error: %v", c.ID, err)
+		}
+		var wantStr string
+		if err := json.Unmarshal(c.Expected.Value, &wantStr); err != nil {
+			t.Fatalf("unmarshal safe_div expected: %v", err)
+		}
+		want := mustParseI64(t, wantStr)
+		if got != want {
+			t.Fatalf("case=%s op=safe_div field=value expected=%d actual=%d", c.ID, want, got)
+		}
+	case "repeat_text":
+		var in repeatInput
+		if err := json.Unmarshal(c.Input, &in); err != nil {
+			t.Fatalf("unmarshal repeat_text input: %v", err)
+		}
+		got, err := calc.RepeatText(in.Text, in.Count)
+		if err != nil {
+			t.Fatalf("case=%s op=repeat_text unexpected error: %v", c.ID, err)
+		}
+		var want string
+		if err := json.Unmarshal(c.Expected.Value, &want); err != nil {
+			t.Fatalf("unmarshal repeat_text expected: %v", err)
+		}
+		if got != want {
+			t.Fatalf("case=%s op=repeat_text field=value expected=%q actual=%q", c.ID, want, got)
+		}
+	case "make_user":
+		var in makeUserInput
+		if err := json.Unmarshal(c.Input, &in); err != nil {
+			t.Fatalf("unmarshal make_user input: %v", err)
+		}
+		got, err := calc.MakeUser(mustParseU64(t, in.ID), in.Name, in.Age, in.Roles)
+		if err != nil {
+			t.Fatalf("case=%s op=make_user unexpected error: %v", c.ID, err)
+		}
+		var exp expectedUser
+		if err := json.Unmarshal(c.Expected.Value, &exp); err != nil {
+			t.Fatalf("unmarshal make_user expected: %v", err)
+		}
+		checkUser(t, c, exp, got)
+	default:
+		t.Fatalf("unsupported operation %q in case %s", c.Operation, c.ID)
+	}
+}
+
+func TestSharedCases(t *testing.T) {
+	raw, err := os.ReadFile("shared_cases.json")
+	if err != nil {
+		t.Fatalf("read shared_cases.json: %v", err)
+	}
+	var cases []sharedCase
+	if err := json.Unmarshal(raw, &cases); err != nil {
+		t.Fatalf("unmarshal shared_cases.json: %v", err)
+	}
+	if len(cases) < 7 {
+		t.Fatalf("expected at least 7 shared cases, got %d", len(cases))
+	}
+	for _, c := range cases {
+		c := c
+		t.Run(fmt.Sprintf("%s_%s", c.ID, strings.ReplaceAll(c.Operation, ".", "_")), func(t *testing.T) {
+			runSharedCase(t, c)
+		})
+	}
+}
+"#
+
+priv fn go_mod_resolve_tool(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path_env) = std.sys.Env.var_non_empty("PATH") else { return .None }
+    for dir in path_env.split(":") {
+        if dir.is_empty() { continue }
+        let candidate = std.path.join(dir, name)
+        if (try std.sys.Fs.resolve(candidate)) is .Ok(resolved) {
+            if (try std.sys.Fs.stat(resolved)) is .Ok(st) && st.kind is .File {
+                return .Some(resolved)
+            }
+        }
+    }
+    .None
+}
+
+/// Build a consumer environment with every directory containing `blood`
+/// removed from `PATH`, while preserving `go`, `clang`/`cc`, and offline flags.
+priv fn go_mod_env_without_blood(extra: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let kept: Vec<str> = []
+    if std.sys.Env.var_non_empty("PATH") is .Some(path_env) {
+        for dir in path_env.split(":") {
+            if dir.is_empty() { continue }
+            let blood_bin = std.path.join(dir, "blood")
+            if (try std.sys.Fs.stat(blood_bin)) is .Ok(_) { continue }
+            kept.push(dir.clone())
+        }
+    }
+    let env: Vec<str> = [
+        "LC_ALL=C",
+        "PATH=${std.text.join(kept, ":")}",
+        "CGO_ENABLED=1",
+        "GOPROXY=off",
+        "GOSUMDB=off",
+        "GOTOOLCHAIN=local",
+    ]
+    for key in ["HOME", "TMPDIR", "GOCACHE", "GOMODCACHE", "GOPATH"] {
+        if std.sys.Env.var_non_empty(key) is .Some(v) {
+            env.push("$key=$v")
+        }
+    }
+    for item in extra {
+        env.push(item.clone())
+    }
+    env
+}
+
+priv fn go_mod_run(program: str, args: Vec<str>, cwd: str, env: Vec<str>)
+        -> std.sys.BytesOutput needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let cmd = std.sys.command(program)
+    cmd.cwd = cwd.clone()
+    cmd.args = args.clone()
+    cmd.env = .Some(env.clone())
+    bridge_build.run(cmd)?
+}
+
+priv fn go_mod_assert_ok(label: str, out: std.sys.BytesOutput) {
+    let ok = out.status is .Code { code } && code == 0
+    if !ok {
+        dbg(out.status)
+        let stderr = std.text.from_utf8(out.stderr) ?? "<non-utf8 stderr>"
+        let stdout = std.text.from_utf8(out.stdout) ?? "<non-utf8 stdout>"
+        dbg("$label failed\nstdout: $stdout\nstderr: $stderr")
+    }
+    assert ok
+}
+
+priv fn go_mod_build_and_publish(producer_root: str, sdk_dir: str)
+        -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let req = bridge_build.CliRequest { action: .Generate, project_dir: producer_root.clone() }
+    let project = bridge_build.open_project(req)?
+    defer project.close()
+
+    let info = bridge_langs.target_info(.Go)
+    let config = project.config().target_config(.Go)
+    let full = project.description()
+    let sel = bridge_langs.validate_target(.Go, full, config)?
+    let selected = bridge_core.select(full, sel)?
+    let built = bridge_build.build_library(project, selected, info.library_kind)?
+    let gen = bridge_langs.pack_target(.Go, project, full, config, built)?
+    let published = bridge_build.publish_output(sdk_dir, move gen)?
+    published.root
+}
+
+priv fn go_mod_write_file(path: str, content: str) needs { std.sys.Fs } {
+    let ok = (try std.sys.Fs.write(path, std.bytes.of_str(content))) is .Ok(_)
+    assert ok
+}
+
+priv fn go_mod_assert_generated_go_mod(sdk_dir: str) needs { std.sys.Fs } {
+    let go_mod_path = std.path.join(sdk_dir, "go.mod")
+    let text = std.sys.Fs.read_text(go_mod_path) catch {
+        _ => {
+            dbg("failed to read generated go.mod at $go_mod_path")
+            assert false
+            return
+        }
+    }
+    assert text.contains("module example.com/calc")
+    assert text.contains("\ngo 1.26")
+}
+
+priv fn run_go_module_consumer_e2e() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(go_bin) = go_mod_resolve_tool("go") else {
+        dbg("go compiler not found on PATH; Go 1.26+ is required for T04")
+        assert false
+        return
+    }
+    let producer_root = create_temp_workspace(
+        "bridge-e2e-go-producer",
+        "calc",
+        [WorkspaceFile { path: "calc.blood", content: GO_MOD_CALC_SOURCE }],
+        GO_MOD_BRIDGE_TOML,
+    ) catch {
+        e => {
+            dbg("create producer workspace failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer remove_temp_workspace(producer_root)
+
+    let consumer_root = create_temp_workspace("bridge-e2e-go-consumer", "unused_consumer", [], "") catch {
+        e => {
+            dbg("create consumer workspace failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer remove_temp_workspace(consumer_root)
+
+    let sdk_dir = std.path.join(consumer_root, "calc-go-sdk")
+    let published = go_mod_build_and_publish(producer_root, sdk_dir) catch {
+        e => {
+            dbg("go build_and_publish failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    go_mod_assert_generated_go_mod(published)
+
+    let app_dir = std.path.join(consumer_root, "consumer-app")
+    std.sys.Fs.make_dir_all(app_dir) catch { _ => { assert false; return } }
+    go_mod_write_file(std.path.join(app_dir, "go.mod"), GO_CONSUMER_MOD)
+    go_mod_write_file(std.path.join(app_dir, "shared_cases.json"), shared_cases_json())
+    go_mod_write_file(
+        std.path.join(app_dir, "consumer_test.go"),
+        "$GO_CONSUMER_TEST_PART1$GO_CONSUMER_TEST_PART2",
+    )
+
+    let env = go_mod_env_without_blood([])
+    let out = go_mod_run(go_bin, ["test", "-v", "./..."], app_dir, env) catch {
+        e => {
+            dbg("go test invocation failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    go_mod_assert_ok("go module consumer test", out)
+    let stdout = std.text.from_utf8(out.stdout) ?? ""
+    assert stdout.contains("PASS")
+    assert stdout.contains("TestNameCollisionReproducers")
+    assert stdout.contains("TestSharedCases")
+    assert stdout.contains("add_i64_exact")
+    assert stdout.contains("safe_div_negative")
+    assert stdout.contains("make_user_record")
+}
+
+test "go module consumer compiles with cgo and passes shared cases and name collision reproducers offline without blood" {
+    provide { std.sys.Host } {
+        run_go_module_consumer_e2e()
+    }
+}

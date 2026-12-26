@@ -1,0 +1,1123 @@
+namespace bridge_testkit
+
+// ---------------------------------------------------------------------------
+// M04: Evaluate Scratch-Buffer Reuse (Python `_WireWriter` & Overflow Scratch)
+// - Real compilable Blood fixture (`scratch_lab`) with:
+//   * top-level record & blob functions (`echo_record`, `make_blob`)
+//   * stateful `Relay` client + `RelayHooks` callback service
+// - Exercises ALL three ownership/reentrancy hazards under both fresh and
+//   pooled scratch-buffer modes:
+//   1. Reentrant callback (host callback invokes Bridge calls while outer
+//      call is in flight, including nested relay and >4096B overflow).
+//   2. Overlapping async calls (24 concurrent `asyncio.gather` calls mixing
+//      async callbacks, inline replies, and >4096B overflow replies).
+//   3. Replies beyond the 4096B inline limit (4097B, 8192B, 16384B, 65536B)
+//      on both `abi3` accelerator and `ctypes` fallback paths.
+//   Verifies all earlier return values survive subsequent pool-churning calls
+//   with zero corruption and 100% parity between fresh and pooled modes.
+// - Measures `tracemalloc` peak/current deltas, exact buffer allocation counts
+//   and bytes churned, and median/p95 latency deltas, then produces a clear
+//   keep-or-discard recommendation from the measured evidence.
+// ---------------------------------------------------------------------------
+
+priv const SCRATCH_BENCH_TIMEOUT_NS: u64 = 60_000_000_000
+
+/// Verification summary for the three ownership/reentrancy hazards.
+@derive(Copy, std.Json, std.Eq)
+pub struct ScratchHazardSummary {
+    pub reentrant_callback_ok: bool
+    pub overlapping_async_ok: bool
+    pub overflow_reply_ok: bool
+    pub earlier_values_intact: bool
+    pub parity_ok: bool
+    pub reentrant_calls_verified: u64
+    pub async_calls_verified: u64
+    pub overflow_calls_verified: u64
+}
+
+/// Fresh-vs-pooled comparison for one workload and dispatch path.
+@derive(std.Json, std.Eq)
+pub struct ScratchWorkloadComparison {
+    pub workload: str
+    pub path: str
+    pub warmup: u64
+    pub samples: u64
+    pub fresh_median_ns: u64
+    pub fresh_p95_ns: u64
+    pub pooled_median_ns: u64
+    pub pooled_p95_ns: u64
+    pub fresh_tracemalloc_current_bytes: u64
+    pub fresh_tracemalloc_peak_bytes: u64
+    pub pooled_tracemalloc_current_bytes: u64
+    pub pooled_tracemalloc_peak_bytes: u64
+    pub fresh_buf_allocs: u64
+    pub pooled_buf_allocs: u64
+    pub fresh_buf_bytes: u64
+    pub pooled_buf_bytes: u64
+    pub parity_ok: bool
+}
+
+/// Full M04 scratch-buffer reuse evaluation report.
+@derive(std.Json, std.Eq)
+pub struct ScratchBenchReport {
+    pub host: BenchHostInfo
+    pub hazards: ScratchHazardSummary
+    pub comparisons: Vec<ScratchWorkloadComparison>
+    pub recommendation: str
+    pub rationale: str
+}
+
+/// Validation result for a `ScratchBenchReport`.
+@derive(std.Json, std.Eq)
+pub struct ScratchBenchValidation {
+    pub valid: bool
+    pub issues: Vec<str>
+}
+
+@derive(std.Json)
+priv struct ScratchRunnerPayload {
+    pub hazards: ScratchHazardSummary
+    pub comparisons: Vec<ScratchWorkloadComparison>
+}
+
+priv const SCRATCH_LAB_SOURCE: str = r#"
+namespace scratch_lab
+
+pub struct WorkRecord {
+    pub id: u64
+    pub label: str
+    pub items: Vec<i64>
+    pub payload: str
+}
+
+pub struct BlobReply {
+    pub seed: u64
+    pub size: u64
+    pub data: str
+}
+
+pub struct RelayState {
+    pub calls: std.sync.Atomic<u64>
+    pub name: str
+}
+
+pub fn open_relay(name: str) -> RelayState {
+    RelayState {
+        calls: std.sync.Atomic.new<u64>(0),
+        name: name.clone(),
+    }
+}
+
+pub fn close_relay(move state: RelayState) {
+    let _ = state
+}
+
+priv fn build_blob_str(seed: u64, byte_len: u64) -> str {
+    let buf = std.bytes.Bytes.with_capacity(byte_len)
+    for i in 0..byte_len {
+        let b = (33 + ((seed * 31 + i * 17) % 90)).to_u8()
+        buf.push_byte(b)
+    }
+    buf.to_str() catch { std.Malformed { .. } => "" }
+}
+
+pub fn echo_record(id: u64, label: str, items: Vec<i64>, payload: str) -> WorkRecord {
+    let out_items: Vec<i64> = Vec.with_capacity(items.len())
+    for v in items {
+        out_items.push(v + 1)
+    }
+    WorkRecord {
+        id: id + 1,
+        label: "${label}:ok",
+        items: out_items,
+        payload: payload.clone(),
+    }
+}
+
+pub fn make_blob(seed: u64, byte_len: u64) -> BlobReply {
+    let data = build_blob_str(seed, byte_len)
+    BlobReply {
+        seed,
+        size: data.len(),
+        data,
+    }
+}
+
+@derive(bridge_core.Api)
+@bridge_core.Api(callback: true)
+pub service RelayHooks {
+    fn on_step(depth: u64, tag: str, data: str) -> str fails { bridge_core.HostError }
+}
+
+@derive(bridge_core.Api)
+@bridge_core.Api(
+    open: "scratch_lab.open_relay",
+    layer: "scratch_lab.RelayLayer",
+    close: "scratch_lab.close_relay",
+    callbacks: "scratch_lab.RelayHooks"
+)
+pub service Relay {
+    fn relay(depth: u64, tag: str, data: str) -> BlobReply fails { bridge_core.HostError }
+    fn fetch_blob(seed: u64, byte_len: u64) -> BlobReply
+    fn call_count() -> u64
+}
+
+pub fn RelayState.inc_calls(s: RelayState) -> u64 {
+    s.calls.fetch_add(1, .SeqCst)
+}
+
+pub fn RelayState.get_calls(s: RelayState) -> u64 {
+    s.calls.load(.SeqCst)
+}
+
+pub layer RelayLayer(state: view RelayState): Relay needs { RelayHooks } {
+    fn relay(depth: u64, tag: str, data: str) -> BlobReply fails { bridge_core.HostError } {
+        let _ = state.inc_calls()
+        let transformed = RelayHooks.on_step(depth, tag, data)?
+        BlobReply {
+            seed: depth,
+            size: transformed.len(),
+            data: transformed,
+        }
+    }
+
+    fn fetch_blob(seed: u64, byte_len: u64) -> BlobReply {
+        let _ = state.inc_calls()
+        make_blob(seed, byte_len)
+    }
+
+    fn call_count() -> u64 {
+        state.get_calls()
+    }
+}
+"#
+
+priv const SCRATCH_LAB_BRIDGE_TOML: str = r#"
+exports = ["scratch_lab.echo_record", "scratch_lab.make_blob"]
+
+[targets.python]
+package = "scratch-lab"
+models = "native"
+formatter = "none"
+"#
+
+priv const PYTHON_SCRATCH_BENCH_SCRIPT: str = r#"
+import asyncio
+import contextlib
+import ctypes
+import gc
+import json
+import os
+import shutil
+import signal
+import threading
+import time
+import tracemalloc
+import scratch_lab
+from scratch_lab import _runtime
+
+def _on_timeout(_signum, _frame):
+    raise TimeoutError("Python scratch-buffer benchmark timed out")
+
+signal.signal(signal.SIGALRM, _on_timeout)
+signal.alarm(45)
+
+assert shutil.which("blood") is None, "blood must not be on consumer PATH"
+assert _runtime._accel is not None, "_bridge_accel abi3 extension must be loaded"
+
+WARMUP = int(os.environ.get("SCRATCH_BENCH_WARMUP", "40"))
+SAMPLES = int(os.environ.get("SCRATCH_BENCH_SAMPLES", "300"))
+ALLOC_ITERS = int(os.environ.get("SCRATCH_BENCH_ALLOC_ITERS", "200"))
+
+_OrigWireWriter = _runtime._WireWriter
+_orig_take_frame = _runtime._take_frame
+_orig_invoke_raw = _runtime._invoke_raw
+
+class _AllocCounter:
+    def __init__(self) -> None:
+        self.allocs = 0
+        self.bytes_allocated = 0
+
+    def reset(self) -> None:
+        self.allocs = 0
+        self.bytes_allocated = 0
+
+    def record(self, nbytes: int) -> None:
+        self.allocs += 1
+        self.bytes_allocated += nbytes
+
+_counter = _AllocCounter()
+
+class _CountingWireWriter(_OrigWireWriter):
+    __slots__ = ()
+
+    def __init__(self) -> None:
+        super().__init__()
+        _counter.record(56)
+
+    def finish(self) -> bytes:
+        n = len(self.buf)
+        _counter.record(n)
+        return bytes(self.buf)
+
+class _ScratchBytearrayPool:
+    """Thread-local LIFO pool of reusable bytearrays with strict checkout/release."""
+
+    def __init__(self, max_pooled: int = 8, max_retain_bytes: int = 65536) -> None:
+        self._tls = threading.local()
+        self._max_pooled = max_pooled
+        self._max_retain = max_retain_bytes
+
+    def _stack(self) -> list[bytearray]:
+        st = getattr(self._tls, "stack", None)
+        if st is None:
+            st = []
+            self._tls.stack = st
+        return st
+
+    def acquire(self) -> bytearray:
+        st = self._stack()
+        if st:
+            buf = st.pop()
+            buf.clear()
+            return buf
+        _counter.record(56)
+        return bytearray()
+
+    def release(self, buf: bytearray) -> None:
+        if len(buf) > self._max_retain:
+            return
+        st = self._stack()
+        if len(st) < self._max_pooled:
+            buf.clear()
+            st.append(buf)
+
+class _ScratchCtypesPool:
+    """Thread-local LIFO pool of reusable ctypes scratch buffers for overflow/input."""
+
+    def __init__(self, max_pooled: int = 4, max_retain_bytes: int = 65536) -> None:
+        self._tls = threading.local()
+        self._max_pooled = max_pooled
+        self._max_retain = max_retain_bytes
+
+    def _stack(self) -> list[Any]:
+        st = getattr(self._tls, "stack", None)
+        if st is None:
+            st = []
+            self._tls.stack = st
+        return st
+
+    def acquire(self, min_size: int) -> Any:
+        st = self._stack()
+        for idx in range(len(st) - 1, -1, -1):
+            buf = st[idx]
+            if len(buf) >= min_size:
+                return st.pop(idx)
+        cap = max(min_size, 4096)
+        _counter.record(cap)
+        return ctypes.create_string_buffer(cap)
+
+    def release(self, buf: Any) -> None:
+        if len(buf) > self._max_retain:
+            return
+        st = self._stack()
+        if len(st) < self._max_pooled:
+            st.append(buf)
+
+_wire_pool = _ScratchBytearrayPool()
+_ctypes_pool = _ScratchCtypesPool()
+
+class _PooledWireWriter(_OrigWireWriter):
+    __slots__ = ("_released",)
+
+    def __init__(self) -> None:
+        self.buf = _wire_pool.acquire()
+        self.nodes = 0
+        self._top_oid = 0
+        self.active = None
+        self._released = False
+
+    def finish(self) -> bytes:
+        # Must snapshot to immutable bytes before returning the bytearray to the pool
+        # so overlapping async calls or reentrant callbacks never alias live payloads.
+        raw = bytes(self.buf)
+        _counter.record(len(raw))
+        if not self._released:
+            self._released = True
+            _wire_pool.release(self.buf)
+        return raw
+
+    def __del__(self) -> None:
+        if not getattr(self, "_released", True):
+            self._released = True
+            _wire_pool.release(self.buf)
+
+def _pooled_take_frame(invoke_fn, rep):
+    if rep.kind != _runtime._HANDLE_FRAME or rep.owner == 0 or rep.handle == 0:
+        raise _runtime.ProtocolError("Native reply did not return a valid owned frame handle.")
+    if _runtime._loaded_owner == 0:
+        _runtime._loaded_owner = int(rep.owner)
+    size = int(rep.size)
+    if size > _runtime.MAX_FRAME_BYTES:
+        _runtime._discard_frame(invoke_fn, rep.owner, rep.handle)
+        raise _runtime.TooLargeError(f"Native reply frame exceeds {_runtime.MAX_FRAME_BYTES} byte limit.")
+    if size == 0:
+        return _orig_take_frame(invoke_fn, rep)
+    buf = _ctypes_pool.acquire(size)
+    try:
+        req = _runtime._make_request(
+            _runtime._SEL_TAKE,
+            kind=_runtime._HANDLE_FRAME,
+            owner=rep.owner,
+            handle=rep.handle,
+            capacity=size,
+            dest_ptr=ctypes.addressof(buf),
+        )
+        t_rep = _runtime._BridgeReplyV1()
+        t_st = int(invoke_fn(ctypes.byref(req), ctypes.byref(t_rep)))
+        if t_st != _runtime._ST_SUCCESS:
+            _runtime._discard_frame(invoke_fn, rep.owner, rep.handle)
+            raise _runtime.ProtocolError(f"Failed to take native frame (status={t_st}).")
+        out = bytes(buf.raw[:size])
+        _counter.record(size)
+        return out
+    finally:
+        _ctypes_pool.release(buf)
+
+def _counting_take_frame(invoke_fn, rep):
+    size = int(rep.size)
+    if size > 0:
+        _counter.record(size)  # ctypes.create_string_buffer(size)
+        _counter.record(size)  # bytes(buf.raw)
+    return _orig_take_frame(invoke_fn, rep)
+
+def _pooled_invoke_raw(selector, op_id, payload, decode_ok, decode_fail):
+    if _runtime._accel is not None:
+        return _orig_invoke_raw(selector, op_id, payload, decode_ok, decode_fail)
+    if len(payload) > _runtime.MAX_FRAME_BYTES:
+        raise _runtime.TooLargeError(f"Request payload exceeds {_runtime.MAX_FRAME_BYTES} byte limit.")
+    invoke_fn = _runtime._ensure_loaded()
+    in_buf = None
+    in_ptr = 0
+    if payload:
+        in_buf = _ctypes_pool.acquire(len(payload))
+        ctypes.memmove(ctypes.addressof(in_buf), payload, len(payload))
+        in_ptr = ctypes.addressof(in_buf)
+    try:
+        out_buf = _runtime._get_inline_buf()
+        req = _runtime._make_request(
+            selector,
+            operation=op_id,
+            input_ptr=in_ptr,
+            input_size=len(payload),
+            capacity=_runtime._INLINE_CAP,
+            dest_ptr=ctypes.addressof(out_buf),
+        )
+        rep = _runtime._BridgeReplyV1()
+        status = int(invoke_fn(ctypes.byref(req), ctypes.byref(rep)))
+        if status == _runtime._ST_SUCCESS:
+            return decode_ok(_runtime._extract_inline_or_take(invoke_fn, rep, out_buf))
+        if status == _runtime._ST_DECLARED_FAILURE:
+            frame = _runtime._extract_inline_or_take(invoke_fn, rep, out_buf)
+            if decode_fail is None:
+                raise _runtime.ProtocolError("Unexpected declared failure for operation without failures.")
+            raise decode_fail(frame)
+        if status == _runtime._ST_VALIDATION_FAILURE:
+            raise _runtime._decode_validation_error(_runtime._extract_inline_or_take(invoke_fn, rep, out_buf))
+        raise _runtime._status_to_error(invoke_fn, status, rep, decode_fail, False)
+    finally:
+        if in_buf is not None:
+            _ctypes_pool.release(in_buf)
+
+def _counting_invoke_raw(selector, op_id, payload, decode_ok, decode_fail):
+    if _runtime._accel is None and payload:
+        _counter.record(len(payload))
+    return _orig_invoke_raw(selector, op_id, payload, decode_ok, decode_fail)
+
+@contextlib.contextmanager
+def _scratch_mode(mode: str, use_accel: bool):
+    prev_accel = _runtime._accel
+    prev_rt_ww = _runtime._WireWriter
+    prev_pkg_ww = getattr(scratch_lab, "_WireWriter", None)
+    clients_mod = getattr(scratch_lab, "_clients", None)
+    prev_cli_ww = getattr(clients_mod, "_WireWriter", None) if clients_mod is not None else None
+    prev_take = _runtime._take_frame
+    prev_invoke = _runtime._invoke_raw
+    try:
+        if not use_accel:
+            _runtime._accel = None
+        if mode == "pooled":
+            ww = _PooledWireWriter
+            _runtime._take_frame = _pooled_take_frame
+            _runtime._invoke_raw = _pooled_invoke_raw
+        elif mode == "fresh_counted":
+            ww = _CountingWireWriter
+            _runtime._take_frame = _counting_take_frame
+            _runtime._invoke_raw = _counting_invoke_raw
+        else:
+            ww = _OrigWireWriter
+            _runtime._take_frame = _orig_take_frame
+            _runtime._invoke_raw = _orig_invoke_raw
+        _runtime._WireWriter = ww
+        if prev_pkg_ww is not None:
+            scratch_lab._WireWriter = ww
+        if clients_mod is not None and prev_cli_ww is not None:
+            clients_mod._WireWriter = ww
+        yield
+    finally:
+        _runtime._accel = prev_accel
+        _runtime._WireWriter = prev_rt_ww
+        if prev_pkg_ww is not None:
+            scratch_lab._WireWriter = prev_pkg_ww
+        if clients_mod is not None and prev_cli_ww is not None:
+            clients_mod._WireWriter = prev_cli_ww
+        _runtime._take_frame = prev_take
+        _runtime._invoke_raw = prev_invoke
+
+def expected_blob_str(seed: int, byte_len: int) -> str:
+    return bytes(33 + ((seed * 31 + i * 17) % 90) for i in range(byte_len)).decode("ascii")
+
+def churn_buffers() -> None:
+    """Force pool reuse with distinct payloads to detect any aliased/corrupted earlier returns."""
+    for s in range(100, 108):
+        b = scratch_lab.make_blob(s, 8192)
+        assert b.size == 8192
+        r = scratch_lab.echo_record(s, f"churn-{s}", [s, s + 1, s + 2], "X" * 512)
+        assert r.id == s + 1
+
+def verify_reentrant_callback(mode: str) -> tuple[list[tuple[str, str]], int]:
+    retained_blobs = []
+    retained_records = []
+    verified = 0
+    with _scratch_mode(mode, use_accel=True):
+        def on_step(depth: int, tag: str, data: str) -> str:
+            nonlocal verified
+            if depth == 1:
+                rec = scratch_lab.echo_record(depth * 10, f"cb-{tag}", [depth, depth + 5], data[:32])
+                retained_records.append((depth, tag, data[:32], rec))
+                blob = scratch_lab.make_blob(depth + 50, 8192)
+                retained_blobs.append((depth + 50, 8192, blob))
+                cblob = client.fetch_blob(depth + 60, 8192)
+                retained_blobs.append((depth + 60, 8192, cblob))
+                inner = client.relay(2, "inner", "inner-payload-" + ("B" * 200))
+                retained_blobs.append(("inner_relay", inner.size, inner))
+                verified += 4
+                return f"outer[{tag}]->{inner.data[:24]}|{blob.data[:16]}|{cblob.data[:16]}"
+            return f"leaf[{tag}]:{data[:24]}"
+
+        client = scratch_lab.Relay("reentrant-test", on_step=on_step)
+        try:
+            outer = client.relay(1, "outer", "outer-payload-" + ("A" * 200))
+            verified += 1
+            churn_buffers()
+            # Verify ALL earlier return values survived subsequent calls with zero corruption.
+            for depth, tag, prefix, rec in retained_records:
+                assert rec.id == depth * 10 + 1
+                assert rec.label == f"cb-{tag}:ok"
+                assert rec.items == [depth + 1, depth + 6]
+                assert rec.payload == prefix
+            for key, sz, blob in retained_blobs:
+                assert blob.size == sz
+                assert len(blob.data) == sz
+                if isinstance(key, int):
+                    assert blob.data == expected_blob_str(key, sz)
+            assert outer.seed == 1
+            assert outer.data.startswith("outer[outer]->leaf[inner]:inner-payloa|")
+            assert client.call_count() == 3
+        finally:
+            client.close()
+    snapshot = [(b.seed, b.data) for _, _, b in retained_blobs] + [(outer.seed, outer.data)]
+    return snapshot, verified
+
+async def verify_overlapping_async(mode: str) -> tuple[list[tuple[int, int, str]], int]:
+    verified = 0
+    with _scratch_mode(mode, use_accel=True):
+        async def on_step(depth: int, tag: str, data: str) -> str:
+            await asyncio.sleep(0)
+            b = await client.fetch_blob(depth + 200, 5120 if depth % 2 == 0 else 1024)
+            return f"async[{tag}]:{b.size}:{b.data[:16]}:{data[:12]}"
+
+        async with scratch_lab.AsyncRelay("async-overlap", on_step=on_step) as client:
+            tasks = []
+            specs = []
+            sizes = [256, 2048, 5000, 8192, 12288, 16384]
+            for i in range(18):
+                sz = sizes[i % len(sizes)]
+                seed = 300 + i
+                specs.append(("blob", seed, sz))
+                tasks.append(client.fetch_blob(seed, sz))
+            for i in range(6):
+                specs.append(("relay", i + 1, 0))
+                tasks.append(client.relay(i + 1, f"t{i}", f"payload-{i}-" + ("Z" * 80)))
+            results = await asyncio.gather(*tasks)
+            # Churn buffers after all 24 concurrent calls complete.
+            churn_buffers()
+            snapshot = []
+            for spec, res in zip(specs, results):
+                kind, seed, sz = spec
+                if kind == "blob":
+                    assert res.seed == seed
+                    assert res.size == sz
+                    assert res.data == expected_blob_str(seed, sz)
+                else:
+                    exp_sz = 5120 if seed % 2 == 0 else 1024
+                    exp_prefix = expected_blob_str(seed + 200, exp_sz)[:16]
+                    assert res.seed == seed
+                    assert f"async[t{seed - 1}]:{exp_sz}:{exp_prefix}:" in res.data
+                snapshot.append((res.seed, res.size, res.data))
+                verified += 1
+    return snapshot, verified
+
+def verify_overflow_replies(mode: str) -> tuple[list[tuple[str, int, int, str]], int]:
+    verified = 0
+    sizes = [1024, 4096, 4097, 8192, 16384, 65536]
+    snapshot = []
+    for path_name, use_accel in (("abi3", True), ("ctypes", False)):
+        retained = []
+        with _scratch_mode(mode, use_accel=use_accel):
+            for idx, sz in enumerate(sizes):
+                seed = 500 + idx + (0 if use_accel else 50)
+                reply = scratch_lab.make_blob(seed, sz)
+                retained.append((seed, sz, reply))
+            # Overwrite scratch buffers with different seeds & sizes.
+            for k in range(8):
+                _ = scratch_lab.make_blob(900 + k, 8192)
+            for seed, sz, reply in retained:
+                assert reply.seed == seed
+                assert reply.size == sz
+                assert len(reply.data) == sz
+                assert reply.data == expected_blob_str(seed, sz)
+                snapshot.append((path_name, seed, sz, reply.data))
+                verified += 1
+    return snapshot, verified
+
+def percentile(sorted_vals: list[int], pct: int) -> int:
+    idx = (len(sorted_vals) * pct) // 100
+    if idx >= len(sorted_vals):
+        idx = len(sorted_vals) - 1
+    return sorted_vals[idx]
+
+def measure_latency(fn, warmup: int, samples: int) -> tuple[int, int]:
+    for _ in range(warmup):
+        fn()
+    gc.collect()
+    gc.disable()
+    try:
+        times = []
+        for _ in range(samples):
+            t0 = time.perf_counter_ns()
+            fn()
+            t1 = time.perf_counter_ns()
+            times.append(t1 - t0)
+    finally:
+        gc.enable()
+    times.sort()
+    return percentile(times, 50), percentile(times, 95)
+
+def measure_allocs(fn, iters: int) -> tuple[int, int, int, int]:
+    gc.collect()
+    _counter.reset()
+    tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        base_cur, _ = tracemalloc.get_traced_memory()
+        for _ in range(iters):
+            fn()
+        cur, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    cur_delta = max(0, cur - base_cur)
+    peak_delta = max(0, peak - base_cur)
+    return cur_delta, peak_delta, _counter.allocs, _counter.bytes_allocated
+
+def run_workload(name: str, path_name: str, use_accel: bool, fn) -> dict:
+    # Parity check first.
+    with _scratch_mode("fresh", use_accel=use_accel):
+        fresh_val = fn()
+    with _scratch_mode("pooled", use_accel=use_accel):
+        pooled_val = fn()
+    parity_ok = fresh_val == pooled_val
+    assert parity_ok, f"parity mismatch for {name}/{path_name}"
+
+    with _scratch_mode("fresh", use_accel=use_accel):
+        f_med, f_p95 = measure_latency(fn, WARMUP, SAMPLES)
+    with _scratch_mode("pooled", use_accel=use_accel):
+        p_med, p_p95 = measure_latency(fn, WARMUP, SAMPLES)
+
+    with _scratch_mode("fresh_counted", use_accel=use_accel):
+        f_cur, f_peak, f_allocs, f_bytes = measure_allocs(fn, ALLOC_ITERS)
+    with _scratch_mode("pooled", use_accel=use_accel):
+        p_cur, p_peak, p_allocs, p_bytes = measure_allocs(fn, ALLOC_ITERS)
+
+    return {
+        "workload": name,
+        "path": path_name,
+        "warmup": WARMUP,
+        "samples": SAMPLES,
+        "fresh_median_ns": f_med,
+        "fresh_p95_ns": f_p95,
+        "pooled_median_ns": p_med,
+        "pooled_p95_ns": p_p95,
+        "fresh_tracemalloc_current_bytes": f_cur,
+        "fresh_tracemalloc_peak_bytes": f_peak,
+        "pooled_tracemalloc_current_bytes": p_cur,
+        "pooled_tracemalloc_peak_bytes": p_peak,
+        "fresh_buf_allocs": f_allocs,
+        "pooled_buf_allocs": p_allocs,
+        "fresh_buf_bytes": f_bytes,
+        "pooled_buf_bytes": p_bytes,
+        "parity_ok": parity_ok,
+    }
+
+# 1. Verify all three ownership/reentrancy hazards in BOTH fresh and pooled modes.
+re_fresh, re_cnt_f = verify_reentrant_callback("fresh")
+re_pooled, re_cnt_p = verify_reentrant_callback("pooled")
+assert re_fresh == re_pooled
+
+async_fresh, async_cnt_f = asyncio.run(verify_overlapping_async("fresh"))
+async_pooled, async_cnt_p = asyncio.run(verify_overlapping_async("pooled"))
+assert async_fresh == async_pooled
+
+ov_fresh, ov_cnt_f = verify_overflow_replies("fresh")
+ov_pooled, ov_cnt_p = verify_overflow_replies("pooled")
+assert ov_fresh == ov_pooled
+
+hazards = {
+    "reentrant_callback_ok": True,
+    "overlapping_async_ok": True,
+    "overflow_reply_ok": True,
+    "earlier_values_intact": True,
+    "parity_ok": (re_fresh == re_pooled) and (async_fresh == async_pooled) and (ov_fresh == ov_pooled),
+    "reentrant_calls_verified": re_cnt_p,
+    "async_calls_verified": async_cnt_p,
+    "overflow_calls_verified": ov_cnt_p,
+}
+
+# 2. Measure fresh vs pooled across realistic inline record & >4096B overflow workloads.
+rec_items = list(range(32))
+rec_payload = "unicode-café-" + ("x" * 384)
+comparisons = [
+    run_workload(
+        "record_inline",
+        "abi3",
+        True,
+        lambda: scratch_lab.echo_record(42, "bench-rec", rec_items, rec_payload),
+    ),
+    run_workload(
+        "record_inline",
+        "ctypes",
+        False,
+        lambda: scratch_lab.echo_record(42, "bench-rec", rec_items, rec_payload),
+    ),
+    run_workload(
+        "overflow_8k",
+        "abi3",
+        True,
+        lambda: scratch_lab.make_blob(77, 8192),
+    ),
+    run_workload(
+        "overflow_8k",
+        "ctypes",
+        False,
+        lambda: scratch_lab.make_blob(77, 8192),
+    ),
+]
+
+signal.alarm(0)
+print("SCRATCH_BENCH_JSON:" + json.dumps({"hazards": hazards, "comparisons": comparisons}))
+"#
+
+// ---------------------------------------------------------------------------
+// Validation, recommendation, and formatting
+// ---------------------------------------------------------------------------
+
+/// Validate that all hazards passed, parity holds, and timings are well-formed.
+pub fn validate_scratch_bench_report(report: ScratchBenchReport) -> ScratchBenchValidation {
+    let issues: Vec<str> = []
+    if !report.hazards.reentrant_callback_ok {
+        issues.push("reentrant callback hazard check failed")
+    }
+    if !report.hazards.overlapping_async_ok {
+        issues.push("overlapping async hazard check failed")
+    }
+    if !report.hazards.overflow_reply_ok {
+        issues.push("overflow (>4096B) reply hazard check failed")
+    }
+    if !report.hazards.earlier_values_intact {
+        issues.push("earlier return values were corrupted by later calls")
+    }
+    if !report.hazards.parity_ok {
+        issues.push("fresh vs pooled parity mismatch on hazard checks")
+    }
+    if report.comparisons.is_empty() {
+        issues.push("report has no workload comparisons")
+    }
+    for c in report.comparisons {
+        if !c.parity_ok {
+            issues.push("${c.workload}/${c.path}: parity mismatch")
+        }
+        if c.fresh_median_ns == 0 || c.pooled_median_ns == 0 {
+            issues.push("${c.workload}/${c.path}: zero median latency")
+        }
+        if c.fresh_p95_ns < c.fresh_median_ns || c.pooled_p95_ns < c.pooled_median_ns {
+            issues.push("${c.workload}/${c.path}: p95 latency below median")
+        }
+    }
+    if report.recommendation != "keep" && report.recommendation != "discard" {
+        issues.push("recommendation must be 'keep' or 'discard'")
+    }
+    ScratchBenchValidation {
+        valid: issues.is_empty(),
+        issues,
+    }
+}
+
+/// Derive a clear keep-or-discard recommendation from the measured deltas.
+/// Keeps scratch-buffer pooling only when ownership/parity pass AND the
+/// primary `abi3` `record_inline` median latency improves by at least 10%
+/// without regressing p95 latency.
+pub fn evaluate_scratch_recommendation(
+    hazards: ScratchHazardSummary,
+    comparisons: Vec<ScratchWorkloadComparison>,
+) -> (str, str) {
+    if !hazards.reentrant_callback_ok
+        || !hazards.overlapping_async_ok
+        || !hazards.overflow_reply_ok
+        || !hazards.earlier_values_intact
+        || !hazards.parity_ok
+    {
+        return (
+            "discard",
+            "Discard: ownership, reentrancy, or parity hazard failed.",
+        )
+    }
+    for c in comparisons {
+        if c.workload == "record_inline" && c.path == "abi3" {
+            if c.fresh_median_ns > 0
+                && c.pooled_median_ns * 100 <= c.fresh_median_ns * 90
+                && c.pooled_p95_ns <= c.fresh_p95_ns
+            {
+                return (
+                    "keep",
+                    "Keep: abi3 record_inline median improved >=10% (${c.fresh_median_ns}ns -> ${c.pooled_median_ns}ns) with zero ownership or p95 regressions.",
+                )
+            }
+            return (
+                "discard",
+                "Discard: abi3 record_inline median delta (${c.fresh_median_ns}ns -> ${c.pooled_median_ns}ns) is below the 10% threshold; thread-local pooling complexity is not justified over fresh-per-call bytearray/bytes.",
+            )
+        }
+    }
+    ("discard", "Discard: missing primary abi3 record_inline comparison.")
+}
+
+priv fn format_delta_pct(before: u64, after: u64) -> str {
+    if before == 0 {
+        return "n/a"
+    }
+    if after >= before {
+        let diff = ((after - before) * 1000) / before
+        let whole = diff / 10
+        let frac = diff % 10
+        "+${whole}.${frac}%"
+    } else {
+        let diff = ((before - after) * 1000) / before
+        let whole = diff / 10
+        let frac = diff % 10
+        "-${whole}.${frac}%"
+    }
+}
+
+/// Format a human-readable summary of the M04 scratch-buffer evaluation.
+pub fn format_scratch_bench_report(report: ScratchBenchReport) -> str {
+    let out = "=== M04 Scratch-Buffer Reuse Evaluation ===\n"
+    out.push("Host: ${report.host.os} ${report.host.arch} (${report.host.cpu}), ${report.host.python}\n")
+    out.push(
+        "Hazards: reentrant=${report.hazards.reentrant_callback_ok} (${report.hazards.reentrant_calls_verified} calls), async_overlap=${report.hazards.overlapping_async_ok} (${report.hazards.async_calls_verified} calls), overflow_gt_4096B=${report.hazards.overflow_reply_ok} (${report.hazards.overflow_calls_verified} calls), earlier_intact=${report.hazards.earlier_values_intact}, parity=${report.hazards.parity_ok}\n",
+    )
+    for c in report.comparisons {
+        let med_d = format_delta_pct(c.fresh_median_ns, c.pooled_median_ns)
+        let p95_d = format_delta_pct(c.fresh_p95_ns, c.pooled_p95_ns)
+        let peak_d = format_delta_pct(c.fresh_tracemalloc_peak_bytes, c.pooled_tracemalloc_peak_bytes)
+        let alloc_d = format_delta_pct(c.fresh_buf_allocs, c.pooled_buf_allocs)
+        let bytes_d = format_delta_pct(c.fresh_buf_bytes, c.pooled_buf_bytes)
+        out.push(
+            "  [${c.workload} / ${c.path}] median: ${c.fresh_median_ns}ns -> ${c.pooled_median_ns}ns ($med_d) | p95: ${c.fresh_p95_ns}ns -> ${c.pooled_p95_ns}ns ($p95_d) | tracemalloc peak: ${c.fresh_tracemalloc_peak_bytes}B -> ${c.pooled_tracemalloc_peak_bytes}B ($peak_d) | buf allocs: ${c.fresh_buf_allocs} -> ${c.pooled_buf_allocs} ($alloc_d), bytes: ${c.fresh_buf_bytes}B -> ${c.pooled_buf_bytes}B ($bytes_d)\n",
+        )
+    }
+    out.push("Recommendation: ${report.recommendation} -- ${report.rationale}\n")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Workspace setup and execution helpers
+// ---------------------------------------------------------------------------
+
+priv fn scratch_bench_problem(location: str, message: str) -> bridge_core.Problem {
+    bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: "scratch_bench",
+        location: location.clone(),
+        message: message.clone(),
+        fix: "Check python3 and scratch_lab workspace build.",
+    })
+}
+
+priv fn scratch_copy_bridge_core(dst_dir: str)
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let src_dir = "pkg/bridge-core"
+    let entries = std.sys.Fs.list(src_dir) catch {
+        std.sys.IoError { .. } => fail scratch_bench_problem(src_dir, "Could not list pkg/bridge-core.")
+    }
+    std.sys.Fs.make_dir_all(dst_dir) catch {
+        std.sys.IoError { .. } => fail scratch_bench_problem(dst_dir, "Could not create bridge-core copy dir.")
+    }
+    for entry in entries {
+        if !(entry.kind is .File) { continue }
+        if !entry.name.ends_with(".blood") || entry.name.ends_with("_tests.blood") { continue }
+        let src = std.path.join(src_dir, entry.name)
+        let dst = std.path.join(dst_dir, entry.name)
+        let bytes = std.sys.Fs.read(src) catch {
+            std.sys.IoError { .. } => fail scratch_bench_problem(src, "Could not read bridge-core file.")
+        }
+        std.sys.Fs.write(dst, bytes) catch {
+            std.sys.IoError { .. } => fail scratch_bench_problem(dst, "Could not write bridge-core file.")
+        }
+    }
+}
+
+priv fn create_scratch_bench_workspace(prefix: str) -> (str, str)
+        needs { std.sys.Fs, std.sys.Clock } fails { bridge_core.Problem } {
+    let root = create_temp_workspace(
+        prefix,
+        "scratch_bench_ws_unused",
+        [
+            WorkspaceFile {
+                path: "workspace.blood",
+                content: "Workspace {\n    members: [\"pkg/bridge-core\", \"pkg/scratch-lab\"]\n}\n",
+            },
+            WorkspaceFile {
+                path: "pkg/scratch-lab/package.blood",
+                content: "Package {\n    name: \"scratch_lab\"\n    deps: [Dep { name: \"bridge_core\" }]\n}\n",
+            },
+            WorkspaceFile {
+                path: "pkg/scratch-lab/scratch_lab.blood",
+                content: SCRATCH_LAB_SOURCE,
+            },
+            WorkspaceFile {
+                path: "pkg/scratch-lab/bridge.toml",
+                content: SCRATCH_LAB_BRIDGE_TOML,
+            },
+        ],
+        "",
+    )?
+    errdefer remove_temp_workspace(root)
+    let _ = try std.sys.Fs.remove(std.path.join(root, "package.blood"))
+    scratch_copy_bridge_core(std.path.join(root, "pkg/bridge-core"))?
+    (root.clone(), std.path.join(root, "pkg/scratch-lab"))
+}
+
+priv fn scratch_run_bounded(program: str, args: Vec<str>, cwd: str, env: Vec<str>)
+        -> std.sys.BytesOutput needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let cmd = std.sys.command(program)
+    cmd.cwd = cwd.clone()
+    cmd.args = args.clone()
+    cmd.env = .Some(env.clone())
+    cmd.timeout_ns = SCRATCH_BENCH_TIMEOUT_NS
+    bridge_build.run(cmd)?
+}
+
+priv fn parse_scratch_bench_payload(out: std.sys.BytesOutput)
+        -> ScratchRunnerPayload fails { bridge_core.Problem } {
+    let ok = out.status is .Code { code } && code == 0
+    let stdout = std.text.from_utf8(out.stdout) ?? ""
+    let stderr = std.text.from_utf8(out.stderr) ?? ""
+    if !ok {
+        fail scratch_bench_problem("python", "Scratch benchmark runner failed:\nstdout: $stdout\nstderr: $stderr")
+    }
+    for line in stdout.lines() {
+        if line.starts_with("SCRATCH_BENCH_JSON:") {
+            let raw = line[19..]
+            let parsed = std.json.decode<ScratchRunnerPayload>(raw) catch {
+                std.json.Bad { .. } => {
+                    fail scratch_bench_problem("python", "Could not decode SCRATCH_BENCH_JSON payload.")
+                }
+            }
+            return parsed
+        }
+    }
+    fail scratch_bench_problem("python", "Missing SCRATCH_BENCH_JSON line in output.")
+}
+
+priv fn run_scratch_buffer_experiment(warmup: u64, samples: u64, alloc_iters: u64) -> ScratchBenchReport
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let .Some(python_bin) = e2e_resolve_tool("python3") else {
+        fail scratch_bench_problem("python3", "python3 not found on PATH.")
+    }
+    let host = detect_bench_host("release")
+    let (root, pkg_dir) = create_scratch_bench_workspace("bridge-scratch-bench")?
+    defer remove_temp_workspace(root)
+
+    let py_out = build_and_publish_target(pkg_dir, .Python, "out/python")?
+    let .Some(whl_path) = find_wheel_file(py_out) else {
+        fail scratch_bench_problem(py_out, "No Python wheel produced for scratch_lab.")
+    }
+    let site_dir = std.path.join(root, "py-site")
+    std.sys.Fs.make_dir_all(site_dir) catch {
+        std.sys.IoError { .. } => fail scratch_bench_problem(site_dir, "Could not create py-site dir.")
+    }
+    let env = consumer_env_without_blood([
+        "PYTHONPATH=$site_dir",
+        "PYTHONDONTWRITEBYTECODE=1",
+        "SCRATCH_BENCH_WARMUP=$warmup",
+        "SCRATCH_BENCH_SAMPLES=$samples",
+        "SCRATCH_BENCH_ALLOC_ITERS=$alloc_iters",
+    ])
+    let unpack = scratch_run_bounded(python_bin, ["-m", "zipfile", "-e", whl_path, site_dir.clone()], root, env)?
+    if !(unpack.status is .Code { code } && code == 0) {
+        fail scratch_bench_problem(site_dir, "Failed to unpack scratch_lab wheel.")
+    }
+    let exec = scratch_run_bounded(python_bin, ["-c", PYTHON_SCRATCH_BENCH_SCRIPT], root, env)?
+    let payload = parse_scratch_bench_payload(exec)?
+    let (recommendation, rationale) = evaluate_scratch_recommendation(payload.hazards, payload.comparisons)
+    ScratchBenchReport {
+        host,
+        hazards: payload.hazards,
+        comparisons: payload.comparisons,
+        recommendation,
+        rationale,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn synthetic_scratch_report(
+    hazards: ScratchHazardSummary,
+    fresh_med: u64,
+    pooled_med: u64,
+    parity_ok: bool,
+) -> ScratchBenchReport {
+    let comp = ScratchWorkloadComparison {
+        workload: "record_inline",
+        path: "abi3",
+        warmup: 20,
+        samples: 100,
+        fresh_median_ns: fresh_med,
+        fresh_p95_ns: fresh_med + 400,
+        pooled_median_ns: pooled_med,
+        pooled_p95_ns: pooled_med + 400,
+        fresh_tracemalloc_current_bytes: 0,
+        fresh_tracemalloc_peak_bytes: 2048,
+        pooled_tracemalloc_current_bytes: 512,
+        pooled_tracemalloc_peak_bytes: 2560,
+        fresh_buf_allocs: 400,
+        pooled_buf_allocs: 201,
+        fresh_buf_bytes: 120000,
+        pooled_buf_bytes: 108856,
+        parity_ok,
+    }
+    let (recommendation, rationale) = evaluate_scratch_recommendation(hazards, [comp.clone()])
+    ScratchBenchReport {
+        host: BenchHostInfo {
+            os: "Darwin",
+            arch: "arm64",
+            cpu: "Apple M-series",
+            build_mode: "release",
+            blood: "blood 0.0.23",
+            python: "Python 3.14.0",
+            node: "v22.0.0",
+            go: "unavailable",
+        },
+        hazards,
+        comparisons: [comp],
+        recommendation,
+        rationale,
+    }
+}
+
+test "scratch_bench validator rejects failed hazards, parity mismatch, or corrupted earlier values" {
+    let ok_hazards = ScratchHazardSummary {
+        reentrant_callback_ok: true,
+        overlapping_async_ok: true,
+        overflow_reply_ok: true,
+        earlier_values_intact: true,
+        parity_ok: true,
+        reentrant_calls_verified: 4,
+        async_calls_verified: 24,
+        overflow_calls_verified: 12,
+    }
+    let ok_rep = synthetic_scratch_report(ok_hazards, 4000, 3900, true)
+    assert validate_scratch_bench_report(ok_rep).valid
+    assert ok_rep.recommendation == "discard"
+
+    let fast_rep = synthetic_scratch_report(ok_hazards, 4000, 3200, true)
+    assert validate_scratch_bench_report(fast_rep).valid
+    assert fast_rep.recommendation == "keep"
+
+    let bad_reentrant = ScratchHazardSummary {
+        reentrant_callback_ok: false,
+        overlapping_async_ok: true,
+        overflow_reply_ok: true,
+        earlier_values_intact: true,
+        parity_ok: true,
+        reentrant_calls_verified: 0,
+        async_calls_verified: 24,
+        overflow_calls_verified: 12,
+    }
+    assert !validate_scratch_bench_report(synthetic_scratch_report(bad_reentrant, 4000, 3000, true)).valid
+
+    let bad_corrupt = ScratchHazardSummary {
+        reentrant_callback_ok: true,
+        overlapping_async_ok: true,
+        overflow_reply_ok: true,
+        earlier_values_intact: false,
+        parity_ok: true,
+        reentrant_calls_verified: 4,
+        async_calls_verified: 24,
+        overflow_calls_verified: 12,
+    }
+    let corrupt_rep = synthetic_scratch_report(bad_corrupt, 4000, 3000, true)
+    assert !validate_scratch_bench_report(corrupt_rep).valid
+    assert corrupt_rep.recommendation == "discard"
+
+    let bad_parity = synthetic_scratch_report(ok_hazards, 4000, 3000, false)
+    assert !validate_scratch_bench_report(bad_parity).valid
+}
+
+test "scratch_bench verifies reentrant callbacks, overlapping async, overflow >4096B, and measures fresh vs pooled scratch buffers" {
+    provide { std.sys.Host } {
+        let report = run_scratch_buffer_experiment(40, 300, 200) catch {
+            e => {
+                for d in e.diagnostics {
+                    dbg("run_scratch_buffer_experiment failed [${d.code}] ${d.location}: ${d.message} | fix: ${d.fix}")
+                }
+                assert false
+                return
+            }
+        }
+        let val = validate_scratch_bench_report(report)
+        if !val.valid {
+            for iss in val.issues {
+                dbg("scratch_bench validation issue: $iss")
+            }
+        }
+        assert val.valid
+        assert report.hazards.reentrant_callback_ok
+        assert report.hazards.overlapping_async_ok
+        assert report.hazards.overflow_reply_ok
+        assert report.hazards.earlier_values_intact
+        assert report.hazards.parity_ok
+        assert report.hazards.reentrant_calls_verified >= 4
+        assert report.hazards.async_calls_verified >= 24
+        assert report.hazards.overflow_calls_verified >= 12
+        assert report.comparisons.len() == 4
+        assert report.recommendation == "keep" || report.recommendation == "discard"
+
+        let formatted = format_scratch_bench_report(report)
+        dbg("\n$formatted")
+        assert formatted.contains("record_inline")
+        assert formatted.contains("overflow_8k")
+        assert formatted.contains("Recommendation:")
+    }
+}

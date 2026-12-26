@@ -1,0 +1,714 @@
+namespace bridge_testkit
+
+// ---------------------------------------------------------------------------
+// Reusable synthetic `bridge_core.Description` + `bridge_core.Interface`
+// fixtures and temporary real Blood workspace builders
+// ---------------------------------------------------------------------------
+
+/// One relative source file to materialize inside a temporary Blood workspace.
+pub struct WorkspaceFile {
+    pub path: str
+    pub content: str
+}
+
+priv fn make_versions(features: Vec<str>) -> bridge_core.Versions {
+    bridge_core.Versions {
+        blood: bridge_core.BLOOD_VERSION,
+        producer: bridge_core.VERSION,
+        schema: 1,
+        abi: 1,
+        features: features.clone(),
+    }
+}
+
+/// Plain structs and functions with zero Shape metadata and zero Arrow types.
+pub fn greetings_description() -> bridge_core.Description {
+    let person = bridge_core.Value {
+        origin: "greetings.Person",
+        kind: .Record,
+        fields: [
+            bridge_core.Field { name: "name", ty: "str", doc: "Display name." },
+            bridge_core.Field { name: "age", ty: "u8", doc: "Age in years." },
+        ],
+        doc: "A person to greet.",
+    }
+    let greeting = bridge_core.Value {
+        origin: "greetings.Greeting",
+        kind: .Record,
+        fields: [
+            bridge_core.Field { name: "message", ty: "str", doc: "Rendered greeting text." },
+            bridge_core.Field { name: "count", ty: "i64", doc: "Greeting counter." },
+        ],
+        doc: "Structured greeting response.",
+    }
+    let entries: Vec<bridge_core.Declaration> = [
+        bridge_core.Declaration {
+            origin: "greetings.greet",
+            kind: .Function,
+            doc: "Build a greeting for a person.",
+            operations: [bridge_core.Operation {
+                origin: "greetings.greet",
+                params: [
+                    bridge_core.Field { name: "person", ty: "greetings.Person" },
+                    bridge_core.Field { name: "count", ty: "i64" },
+                ],
+                result: "greetings.Greeting",
+                doc: "Build a greeting for a person.",
+                dispatch: 1,
+            }],
+        },
+        bridge_core.Declaration {
+            origin: "greetings.add",
+            kind: .Function,
+            doc: "Add two signed integers.",
+            operations: [bridge_core.Operation {
+                origin: "greetings.add",
+                params: [
+                    bridge_core.Field { name: "a", ty: "i64" },
+                    bridge_core.Field { name: "b", ty: "i64" },
+                ],
+                result: "i64",
+                doc: "Add two signed integers.",
+                dispatch: 2,
+            }],
+        },
+        bridge_core.Declaration {
+            origin: "greetings.echo",
+            kind: .Quick,
+            doc: "Fast synchronous echo.",
+            operations: [bridge_core.Operation {
+                origin: "greetings.echo",
+                params: [bridge_core.Field { name: "text", ty: "str" }],
+                result: "str",
+                doc: "Fast synchronous echo.",
+                dispatch: 3,
+            }],
+        },
+    ]
+    bridge_core.Description {
+        versions: make_versions(["quick"]),
+        package: "greetings",
+        version: "0.1.0",
+        entries,
+        values: [person, greeting],
+        sources: [],
+        capabilities: [],
+    }
+}
+
+priv fn shape_user_value() -> bridge_core.Value {
+    bridge_core.Value {
+        origin: "shop.User",
+        kind: .Record,
+        fields: [
+            bridge_core.Field { name: "age", ty: "u8", doc: "Adult age." },
+            bridge_core.Field { name: "email", ty: "str", doc: "Contact email." },
+            bridge_core.Field { name: "tags", ty: "list<str>", doc: "Unique labels." },
+            bridge_core.Field {
+                name: "referral_code",
+                ty: "str",
+                fallback: .Computed,
+                doc: "Computed default referral code.",
+            },
+        ],
+        doc: "Validated customer record.",
+    }
+}
+
+priv fn shape_order_value() -> bridge_core.Value {
+    bridge_core.Value {
+        origin: "shop.Order",
+        kind: .Record,
+        fields: [
+            bridge_core.Field { name: "code", ty: "str", doc: "Order reference." },
+            bridge_core.Field { name: "quantity", ty: "u8", doc: "Item count." },
+            bridge_core.Field { name: "discount", ty: "u8", doc: "Percentage discount." },
+            bridge_core.Field {
+                name: "note",
+                ty: "opt<str>",
+                fallback: .Literal { kind: "none", value: "none" },
+                doc: "Optional delivery note.",
+            },
+        ],
+        doc: "Validated purchase order.",
+    }
+}
+
+priv fn shape_sources() -> Vec<bridge_core.Source> {
+    [
+        bridge_core.Source {
+            origin: "shop.User",
+            shape: true,
+            validation: [
+                bridge_core.Validation { field: "", rule: "model_check", deferred: true },
+            ],
+        },
+        bridge_core.Source {
+            origin: "shop.User.age",
+            validation: [
+                bridge_core.Validation { field: "age", rule: "min", arguments: ["18"] },
+                bridge_core.Validation { field: "age", rule: "max", arguments: ["120"] },
+            ],
+        },
+        bridge_core.Source {
+            origin: "shop.User.email",
+            validation: [
+                bridge_core.Validation { field: "email", rule: "min_len", arguments: ["5"] },
+                bridge_core.Validation { field: "email", rule: "max_len", arguments: ["120"] },
+                bridge_core.Validation { field: "email", rule: "starts_with", arguments: ["user_"] },
+                bridge_core.Validation { field: "email", rule: "ends_with", arguments: [".com"] },
+                bridge_core.Validation { field: "email", rule: "format", arguments: ["email"] },
+            ],
+        },
+        bridge_core.Source {
+            origin: "shop.User.tags",
+            validation: [
+                bridge_core.Validation { field: "tags", rule: "min_items", arguments: ["1"] },
+                bridge_core.Validation { field: "tags", rule: "unique_items" },
+            ],
+        },
+        bridge_core.Source {
+            origin: "shop.User.referral_code",
+            computed_default: .Some("shop.default_referral"),
+        },
+        bridge_core.Source {
+            origin: "shop.Order",
+            shape: true,
+            validation: [
+                bridge_core.Validation { field: "", rule: "order_invariant", deferred: true },
+            ],
+        },
+        bridge_core.Source {
+            origin: "shop.Order.code",
+            validation: [
+                bridge_core.Validation { field: "code", rule: "min_len", arguments: ["4"] },
+                bridge_core.Validation { field: "code", rule: "max_len", arguments: ["32"] },
+                bridge_core.Validation { field: "code", rule: "starts_with", arguments: ["ORD-"] },
+            ],
+        },
+        bridge_core.Source {
+            origin: "shop.Order.quantity",
+            validation: [
+                bridge_core.Validation { field: "quantity", rule: "min", arguments: ["1"] },
+                bridge_core.Validation { field: "quantity", rule: "max", arguments: ["99"] },
+            ],
+        },
+    ]
+}
+
+/// User/Order structs with `u8` + Shape constraints (`min`, `max`, `min_len`,
+/// `max_len`, `starts_with`, `ends_with`, `unique_items`, `email` format,
+/// computed default, and deferred custom model checks).
+pub fn shape_description() -> bridge_core.Description {
+    let values: Vec<bridge_core.Value> = [
+        shape_user_value(),
+        shape_order_value(),
+        bridge_core.Value { origin: "list<str>", kind: .List, args: ["str"] },
+        bridge_core.Value { origin: "opt<str>", kind: .Option, args: ["str"] },
+    ]
+    let entries: Vec<bridge_core.Declaration> = [
+        bridge_core.Declaration {
+            origin: "shop.create_user",
+            kind: .Function,
+            doc: "Create a validated user.",
+            operations: [bridge_core.Operation {
+                origin: "shop.create_user",
+                params: [bridge_core.Field { name: "user", ty: "shop.User" }],
+                result: "shop.User",
+                doc: "Create a validated user.",
+                dispatch: 1,
+            }],
+        },
+        bridge_core.Declaration {
+            origin: "shop.submit_order",
+            kind: .Function,
+            doc: "Submit a validated purchase order.",
+            operations: [bridge_core.Operation {
+                origin: "shop.submit_order",
+                params: [bridge_core.Field { name: "order", ty: "shop.Order" }],
+                result: "shop.Order",
+                doc: "Submit a validated purchase order.",
+                dispatch: 2,
+            }],
+        },
+    ]
+    bridge_core.Description {
+        versions: make_versions(["shape"]),
+        package: "shop",
+        version: "0.2.0",
+        entries,
+        values,
+        sources: shape_sources(),
+        capabilities: [],
+    }
+}
+
+priv fn rich_values() -> Vec<bridge_core.Value> {
+    [
+        bridge_core.Value {
+            origin: "rich.Role",
+            kind: .Enum,
+            variants: [
+                bridge_core.Variant { name: "Admin", fields: [], positional: false, doc: "" },
+                bridge_core.Variant { name: "Member", fields: [], positional: false, doc: "" },
+                bridge_core.Variant { name: "Guest", fields: [], positional: false, doc: "" },
+            ],
+            doc: "Unit-only role enum.",
+        },
+        bridge_core.Value {
+            origin: "rich.Atom",
+            kind: .Enum,
+            plain: true,
+            variants: [
+                bridge_core.Variant {
+                    name: "Text",
+                    fields: [bridge_core.Field { name: "v", ty: "str" }],
+                    positional: true,
+                    doc: "",
+                },
+                bridge_core.Variant {
+                    name: "Flag",
+                    fields: [bridge_core.Field { name: "v", ty: "bool" }],
+                    positional: true,
+                    doc: "",
+                },
+                bridge_core.Variant {
+                    name: "Num",
+                    fields: [bridge_core.Field { name: "v", ty: "i64" }],
+                    positional: true,
+                    doc: "",
+                },
+            ],
+            doc: "Plain union value.",
+        },
+        bridge_core.Value {
+            origin: "rich.Error",
+            kind: .Enum,
+            variants: [
+                bridge_core.Variant {
+                    name: "NotFound",
+                    fields: [bridge_core.Field { name: "id", ty: "str" }],
+                    positional: false,
+                    doc: "Record was not found.",
+                },
+                bridge_core.Variant { name: "Denied", fields: [], positional: false, doc: "Access denied." },
+            ],
+            doc: "Domain failure enum.",
+        },
+        bridge_core.Value {
+            origin: "rich.Profile",
+            kind: .Record,
+            fields: [
+                bridge_core.Field { name: "role", ty: "rich.Role" },
+                bridge_core.Field { name: "atom", ty: "rich.Atom" },
+                bridge_core.Field { name: "tags", ty: "list<str>" },
+                bridge_core.Field { name: "scores", ty: "map<str, i64>" },
+                bridge_core.Field { name: "nickname", ty: "opt<str>" },
+                bridge_core.Field { name: "bio_patch", ty: "patch<str>" },
+                bridge_core.Field { name: "check", ty: "res<i64, rich.Error>" },
+                bridge_core.Field { name: "created_at", ty: "std.time.Timestamp" },
+                bridge_core.Field { name: "ttl", ty: "std.time.Duration" },
+                bridge_core.Field { name: "payload", ty: "bytes" },
+            ],
+            doc: "Comprehensive container and temporal record.",
+        },
+        bridge_core.Value {
+            origin: "rich.Page",
+            kind: .Record,
+            fields: [
+                bridge_core.Field { name: "items", ty: "list<str>" },
+                bridge_core.Field { name: "next", ty: "opt<u64>" },
+            ],
+            doc: "Paged list response.",
+        },
+        bridge_core.Value { origin: "list<str>", kind: .List, args: ["str"] },
+        bridge_core.Value { origin: "map<str, i64>", kind: .Map, args: ["str", "i64"] },
+        bridge_core.Value { origin: "opt<str>", kind: .Option, args: ["str"] },
+        bridge_core.Value { origin: "opt<u64>", kind: .Option, args: ["u64"] },
+        bridge_core.Value { origin: "patch<str>", kind: .Patch, args: ["str"] },
+        bridge_core.Value { origin: "res<i64, rich.Error>", kind: .Result, args: ["i64", "rich.Error"] },
+        bridge_core.Value { origin: "std.time.Timestamp", kind: .Timestamp },
+        bridge_core.Value { origin: "std.time.Duration", kind: .Duration },
+        bridge_core.Value { origin: "bytes", kind: .Bytes },
+    ]
+}
+
+priv fn rich_client_declaration() -> bridge_core.Declaration {
+    bridge_core.Declaration {
+        origin: "rich.Store",
+        kind: .Client,
+        doc: "Stateful key-value store client.",
+        client: .Some(bridge_core.Binding {
+            open: "rich.open_store",
+            layer: "rich.store_layer",
+            close: "rich.close_store",
+            callbacks: ["rich.Hooks"],
+        }),
+        operations: [
+            bridge_core.Operation {
+                origin: "rich.Store.get",
+                params: [bridge_core.Field { name: "key", ty: "str" }],
+                result: "opt<str>",
+                failures: ["rich.Error"],
+                doc: "Look up a value by key.",
+                dispatch: 11,
+            },
+            bridge_core.Operation {
+                origin: "rich.Store.list",
+                params: [
+                    bridge_core.Field { name: "prefix", ty: "str" },
+                    bridge_core.Field { name: "after", ty: "opt<u64>" },
+                    bridge_core.Field { name: "limit", ty: "u32" },
+                ],
+                result: "rich.Page",
+                delivery: .Page { after: "after", limit: "limit", size: 50, item: "str" },
+                doc: "Iterate paginated keys.",
+                dispatch: 12,
+            },
+            bridge_core.Operation {
+                origin: "rich.Store.watch",
+                params: [bridge_core.Field { name: "topic", ty: "str" }],
+                result: "()",
+                delivery: .Stream {
+                    sink: "rich.Sink",
+                    item: "str",
+                    stop: "bridge_core.StreamStopped",
+                    demand: 1,
+                },
+                doc: "Stream live events for a topic.",
+                dispatch: 13,
+            },
+        ],
+    }
+}
+
+/// Comprehensive fixture exercising plain enums, `Option`, `Vec`, `Map`,
+/// `FieldPatch`, `Result`, `Timestamp`, `Duration`, `Bytes`, stateful clients,
+/// host callbacks, pagination, and live streams.
+pub fn rich_description() -> bridge_core.Description {
+    let entries: Vec<bridge_core.Declaration> = [
+        bridge_core.Declaration {
+            origin: "rich.update_profile",
+            kind: .Function,
+            doc: "Apply a profile update.",
+            operations: [bridge_core.Operation {
+                origin: "rich.update_profile",
+                params: [bridge_core.Field { name: "profile", ty: "rich.Profile" }],
+                result: "rich.Profile",
+                failures: ["rich.Error"],
+                doc: "Apply a profile update.",
+                dispatch: 1,
+            }],
+        },
+        bridge_core.Declaration {
+            origin: "rich.ping",
+            kind: .Quick,
+            doc: "Synchronous ping.",
+            operations: [bridge_core.Operation {
+                origin: "rich.ping",
+                params: [bridge_core.Field { name: "atom", ty: "rich.Atom" }],
+                result: "str",
+                doc: "Synchronous ping.",
+                dispatch: 2,
+            }],
+        },
+        rich_client_declaration(),
+    ]
+    let callbacks: Vec<bridge_core.Declaration> = [
+        bridge_core.Declaration {
+            origin: "rich.Hooks",
+            kind: .Callback,
+            doc: "Host event callbacks.",
+            operations: [bridge_core.Operation {
+                origin: "rich.Hooks.on_event",
+                params: [bridge_core.Field { name: "message", ty: "str" }],
+                result: "bool",
+                host_error: true,
+                doc: "Receive one event from Blood.",
+                dispatch: 20,
+            }],
+        },
+    ]
+    let clients: Vec<bridge_core.ClientFacts> = [
+        bridge_core.ClientFacts {
+            origin: "rich.Store",
+            layer: "rich.store_layer",
+            state: "rich.StoreState",
+            by_view: true,
+            shareable: true,
+            needs_cleanup: true,
+            open: bridge_core.Operation {
+                origin: "rich.open_store",
+                params: [bridge_core.Field { name: "dsn", ty: "str" }],
+                result: "rich.StoreState",
+                failures: ["rich.Error"],
+                dispatch: 10,
+            },
+            close: .Some(bridge_core.Operation {
+                origin: "rich.close_store",
+                params: [bridge_core.Field { name: "state", ty: "rich.StoreState", mode: .Move }],
+                result: "()",
+                dispatch: 14,
+            }),
+        },
+    ]
+    bridge_core.Description {
+        versions: make_versions([
+            "callbacks",
+            "clients",
+            "failures",
+            "pages",
+            "plain_enums",
+            "quick",
+            "streams",
+        ]),
+        package: "rich_sdk",
+        version: "1.0.0",
+        entries,
+        callbacks,
+        clients,
+        values: rich_values(),
+        sources: [],
+        capabilities: ["Net", "Clock"],
+    }
+}
+
+/// Zero-copy Apache Arrow C Data Interface input and output fixture.
+pub fn arrow_description() -> bridge_core.Description {
+    let values: Vec<bridge_core.Value> = [
+        bridge_core.Value { origin: "bridge_core.ArrowBatch", kind: .ArrowBatch },
+        bridge_core.Value {
+            origin: "analytics.Summary",
+            kind: .Record,
+            fields: [
+                bridge_core.Field { name: "rows", ty: "u64" },
+                bridge_core.Field { name: "label", ty: "str" },
+            ],
+            doc: "Columnar ingest summary.",
+        },
+    ]
+    let entries: Vec<bridge_core.Declaration> = [
+        bridge_core.Declaration {
+            origin: "analytics.query_batch",
+            kind: .Function,
+            doc: "Run a query and return a zero-copy Arrow batch.",
+            operations: [bridge_core.Operation {
+                origin: "analytics.query_batch",
+                params: [bridge_core.Field { name: "sql", ty: "str" }],
+                result: "bridge_core.ArrowBatch",
+                doc: "Run a query and return a zero-copy Arrow batch.",
+                dispatch: 1,
+            }],
+        },
+        bridge_core.Declaration {
+            origin: "analytics.ingest_batch",
+            kind: .Function,
+            doc: "Ingest an Arrow batch and return row count summary.",
+            operations: [bridge_core.Operation {
+                origin: "analytics.ingest_batch",
+                params: [bridge_core.Field { name: "batch", ty: "bridge_core.ArrowBatch" }],
+                result: "analytics.Summary",
+                doc: "Ingest an Arrow batch and return row count summary.",
+                dispatch: 2,
+            }],
+        },
+    ]
+    bridge_core.Description {
+        versions: make_versions(["arrow"]),
+        package: "analytics",
+        version: "0.3.0",
+        entries,
+        values,
+        sources: [],
+        capabilities: [],
+    }
+}
+
+/// Deterministic `bridge_core.Interface` derived from `d`, automatically
+/// enabling Apache Arrow C Data Interface commands only when `d` uses Arrow.
+pub fn sample_interface(d: bridge_core.Description) -> bridge_core.Interface {
+    let api = bridge_build.native_api_hash(d)
+    let impl_hash = std.enc.hex_32(std.hash.blake3(std.bytes.of_str("impl:$api:${d.package}")))
+    let build_hash = std.enc.hex_32(std.hash.blake3(std.bytes.of_str("build:$impl_hash")))
+    let id = bridge_core.LibraryIdentity {
+        target: "darwin-arm64",
+        api,
+        implementation: impl_hash,
+        build: build_hash,
+    }
+    bridge_build.describe_native(id, bridge_core.uses_arrow(d))
+}
+
+// ---------------------------------------------------------------------------
+// Temporary real Blood workspace builders
+// ---------------------------------------------------------------------------
+
+priv fn workspace_io_error(path: str, message: str) -> bridge_core.Problem {
+    bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: "testkit_io",
+        location: path.clone(),
+        message: message.clone(),
+        fix: "Check temporary directory permissions and available disk space.",
+    })
+}
+
+/// Materialize an isolated temporary Blood package on disk with `package.blood`,
+/// optional `bridge.toml`, and any number of source files.
+pub fn create_temp_workspace(
+    prefix: str,
+    pkg_name: str,
+    files: Vec<WorkspaceFile>,
+    bridge_toml: str,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { bridge_core.Problem } {
+    let base = std.sys.Fs.resolve("/tmp") catch { std.sys.IoError { .. } => "/tmp" }
+    let (pid, nonce) = std.sys.Fs.temp_seed(prefix)
+    let tick = std.sys.Clock.now()
+    let root = ""
+    for attempt in 0..64 {
+        let candidate = std.path.join(base, "$prefix-$pid-$nonce-$tick-$attempt")
+        if (try std.sys.Fs.create_dir_mode(candidate, 0o700)) is .Ok(_) {
+            root = candidate
+            break
+        }
+    }
+    if root.is_empty() {
+        fail workspace_io_error(base, "Could not allocate a unique temporary workspace directory.")
+    }
+    errdefer remove_temp_workspace(root)
+
+    let manifest = "Package { name: ${std.json.encode(pkg_name)} }\n"
+    let manifest_path = std.path.join(root, "package.blood")
+    std.sys.write_text(manifest_path, manifest) catch {
+        _ => fail workspace_io_error(manifest_path, "Failed to write package.blood.")
+    }
+
+    for f in files {
+        let full = std.path.join(root, f.path)
+        let parent = std.path.parent(full) ?? ""
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent) catch {
+                _ => fail workspace_io_error(parent, "Failed to create workspace subdirectory.")
+            }
+        }
+        std.sys.write_text(full, f.content) catch {
+            _ => fail workspace_io_error(full, "Failed to write workspace file.")
+        }
+    }
+
+    if !bridge_toml.is_empty() {
+        let toml_path = std.path.join(root, "bridge.toml")
+        std.sys.write_text(toml_path, bridge_toml) catch {
+            _ => fail workspace_io_error(toml_path, "Failed to write bridge.toml.")
+        }
+    }
+    root
+}
+
+/// Recursively delete a temporary workspace created by `create_temp_workspace`.
+pub fn remove_temp_workspace(root: str) needs { std.sys.Fs } {
+    for _ in 0..2 {
+        let result = try std.sys.Fs.remove_tree(root)
+        if result is .Ok(_) { return }
+        if result is .Err(err) && !(err.kind is .NotEmpty) { return }
+    }
+}
+
+/// Create a ready-to-compile real Blood 0.0.23 package (`calc`) containing
+/// `add`, `sum_range`, `make_user`, and `User`, with ZERO `bridge_core` dependency.
+pub fn plain_calc_workspace(prefix: str, bridge_toml: str) -> str
+        needs { std.sys.Fs, std.sys.Clock } fails { bridge_core.Problem } {
+    let src = """
+namespace calc
+
+pub struct User {
+    pub name: str
+    pub age: u8
+}
+
+pub fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+pub fn sum_range(n: i64) -> i64 {
+    let total: i64 = 0
+    let i: i64 = 0
+    while i < n {
+        total += i
+        i += 1
+    }
+    total
+}
+
+pub fn make_user(name: str, age: u8) -> User {
+    User { name: name.clone(), age }
+}
+"""
+    create_temp_workspace(prefix, "calc", [WorkspaceFile { path: "calc.blood", content: src }], bridge_toml)?
+}
+
+// ---------------------------------------------------------------------------
+// Reusable README Quickstart greeter fixture & README snippet helper
+// ---------------------------------------------------------------------------
+
+/// Exact `greeter/greeter.blood` source from `README.md` (`#quickstart`).
+pub const GREETER_SOURCE: str = r#"
+namespace greeter
+
+pub struct User {
+    pub id: u64
+    pub name: str
+    pub roles: Vec<str>
+}
+
+pub enum GreetError {
+    EmptyName
+}
+
+pub fn greet(user: User) -> str fails { GreetError } {
+    if user.name.trim().is_empty() {
+        fail .EmptyName
+    }
+    "Hello, ${user.name} (#${user.id})!"
+}
+"#
+
+/// Exact `greeter/bridge.toml` configuration from `README.md` (`#quickstart`).
+pub const GREETER_BRIDGE_TOML: str = r#"
+exports = ["greeter.greet"]
+
+[targets.python]
+package = "greeter"
+models = "dataclass"
+
+[targets.node]
+package = "greeter-sdk"
+models = "types"
+
+[targets.go]
+module = "example.com/greeter"
+models = "struct"
+"#
+
+/// Materialize the exact README quickstart `greeter` Blood workspace on disk.
+pub fn create_greeter_workspace(prefix: str) -> str
+        needs { std.sys.Fs, std.sys.Clock } fails { bridge_core.Problem } {
+    create_temp_workspace(
+        prefix,
+        "greeter",
+        [WorkspaceFile { path: "greeter.blood", content: GREETER_SOURCE }],
+        GREETER_BRIDGE_TOML,
+    )?
+}
+
+/// Extract the exact fenced code block for `lang` under `## Usage` in a
+/// generated SDK `README.md`.
+pub fn extract_readme_usage_block(readme: str, lang: str) -> Option<str> {
+    let usage_marker = "## Usage\n"
+    let usage_pos = readme.find(usage_marker) catch { NotFound => return .None }
+    let after_usage = readme[usage_pos + usage_marker.len()..]
+    let fence_open = "```$lang\n"
+    let open_pos = after_usage.find(fence_open) catch { NotFound => return .None }
+    let body = after_usage[open_pos + fence_open.len()..]
+    let close_pos = body.find("\n```") catch { NotFound => return .None }
+    .Some(body[..close_pos].clone())
+}

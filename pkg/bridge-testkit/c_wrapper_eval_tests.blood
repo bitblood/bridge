@@ -1,0 +1,1044 @@
+namespace bridge_testkit
+
+// ---------------------------------------------------------------------------
+// D05: Evaluate the next backend with a typed C11 consumer over Bridge v1 ABI
+// - Typed C11 wrapper over `b<build>_invoke` for:
+//   1. scalar (`calc.add`, including exact 64-bit i64 beyond 2^53)
+//   2. record (`calc.make_user`, with list + Unicode + optional email)
+//   3. declared failure (`calc.safe_div`: ok / DivideByZero / NegativeInput)
+// - Exercises explicit C ownership/cleanup (freeing strings/lists, idempotent
+//   free, overflow FRAME TAKE and DISCARD, zero live allocations)
+// - Compares C consumer results directly against T01 `shared_cases()`
+// - Runs compiled C binary with `blood` removed from PATH
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct CWrapperOps {
+    add_op: u32
+    safe_div_op: u32
+    make_user_op: u32
+}
+
+@derive(std.Json)
+priv struct CEvalUser {
+    id: str = ""
+    name: str = ""
+    has_email: bool = false
+    email: str = ""
+    age: u8 = 0
+    active: bool = false
+    roles: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct CEvalEntry {
+    id: str = ""
+    status: str = ""
+    kind: str = ""
+    value_i64: str = ""
+    user: CEvalUser = CEvalUser {}
+    error_variant: str = ""
+    error_value: str = ""
+}
+
+@derive(std.Json)
+priv struct CEvalReport {
+    results: Vec<CEvalEntry> = []
+    ownership_checks_ok: bool = false
+    live_allocs: u64 = 0
+}
+
+priv const C_EVAL_CALC_SOURCE: str = r#"
+namespace calc
+
+pub struct User {
+    pub id: u64
+    pub name: str
+    pub email: Option<str>
+    pub age: u8
+    pub active: bool
+    pub roles: Vec<str>
+}
+
+pub enum CalcError {
+    DivideByZero
+    NegativeInput { value: i64 }
+}
+
+pub fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+pub fn safe_div(a: i64, b: i64) -> i64 fails { CalcError } {
+    if b == 0 {
+        fail .DivideByZero
+    }
+    if a < 0 {
+        fail .NegativeInput { value: a }
+    }
+    a / b
+}
+
+pub fn make_user(id: u64, name: str, age: u8, roles: Vec<str>) -> User {
+    User {
+        id,
+        name: name.clone(),
+        email: .None,
+        age,
+        active: true,
+        roles: roles.clone(),
+    }
+}
+"#
+
+priv const C_EVAL_BRIDGE_TOML: str = r#"
+exports = ["calc.*"]
+"#
+
+priv fn c_eval_find_op(d: bridge_core.Description, origin: str) -> u32 {
+    for entry in d.entries {
+        for op in entry.operations {
+            if op.origin == origin {
+                return op.dispatch
+            }
+        }
+    }
+    0
+}
+
+priv fn c_wrapper_header_source() -> str {
+    r#"#ifndef CALC_C_API_H
+#define CALC_C_API_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef enum {
+    CALC_OK = 0,
+    CALC_ERR_DIVIDE_BY_ZERO = 1,
+    CALC_ERR_NEGATIVE_INPUT = 2,
+    CALC_ERR_PROTOCOL = 3,
+    CALC_ERR_ALLOC = 4,
+    CALC_ERR_ABI = 5
+} calc_status_t;
+
+typedef struct {
+    calc_status_t code;
+    int64_t negative_value;
+    uint32_t abi_status;
+} calc_error_t;
+
+typedef struct {
+    uint64_t id;
+    char *name;
+    size_t name_len;
+    bool has_email;
+    char *email;
+    size_t email_len;
+    uint8_t age;
+    bool active;
+    char **roles;
+    size_t *role_lens;
+    size_t roles_len;
+} calc_user_t;
+
+void calc_user_free(calc_user_t *user);
+size_t calc_live_allocs(void);
+
+calc_status_t calc_add(int64_t a, int64_t b, int64_t *out, calc_error_t *err);
+
+calc_status_t calc_safe_div(
+    int64_t a, int64_t b, int64_t *out, calc_error_t *err);
+
+calc_status_t calc_safe_div_cap(
+    int64_t a, int64_t b, size_t inline_cap, int64_t *out, calc_error_t *err);
+
+calc_status_t calc_make_user(
+    uint64_t id,
+    const char *name, size_t name_len,
+    uint8_t age,
+    const char *const *roles, const size_t *role_lens, size_t roles_len,
+    calc_user_t *out,
+    calc_error_t *err);
+
+calc_status_t calc_make_user_cap(
+    uint64_t id,
+    const char *name, size_t name_len,
+    uint8_t age,
+    const char *const *roles, const size_t *role_lens, size_t roles_len,
+    size_t inline_cap,
+    calc_user_t *out,
+    calc_error_t *err);
+
+bool calc_verify_overflow_discard(int64_t a, int64_t b);
+
+#endif
+"#
+}
+
+priv fn c_wrapper_impl_preamble(built: bridge_build.BuiltLibrary, ops: CWrapperOps) -> str {
+    let id = built.interface.identity
+    """
+#include "calc_c_api.h"
+#include "bridge.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+enum {
+    SEL_DISPATCH = 2,
+    SEL_SIZE = 4,
+    SEL_TAKE = 5,
+    SEL_DISCARD = 6,
+    ST_SUCCESS = 1,
+    ST_DECLARED_FAILURE = 2,
+    ST_INVALID_HANDLE = 15,
+    KIND_FRAME = 5,
+    DEFAULT_INLINE_CAP = 4096
+};
+
+enum {
+    OP_ADD = ${ops.add_op},
+    OP_SAFE_DIV = ${ops.safe_div_op},
+    OP_MAKE_USER = ${ops.make_user_op}
+};
+
+static size_t g_live_allocs = 0;
+
+static void *calc_alloc(size_t n) {
+    void *p = malloc(n == 0 ? 1 : n);
+    if (p != NULL) g_live_allocs += 1;
+    return p;
+}
+
+static void calc_free(void *p) {
+    if (p != NULL) {
+        g_live_allocs -= 1;
+        free(p);
+    }
+}
+
+size_t calc_live_allocs(void) {
+    return g_live_allocs;
+}
+
+static bridge_request_v1 make_req(uint32_t selector) {
+    bridge_request_v1 q;
+    memset(&q, 0, sizeof q);
+    q.version = 1;
+    q.selector = selector;
+    q.target = "${id.target}";
+    q.api = "${id.api}";
+    q.implementation = "${id.implementation}";
+    q.build = "${id.build}";
+    return q;
+}
+
+static uint32_t invoke_raw(const bridge_request_v1 *q, bridge_reply_v1 *r) {
+    return ${built.symbol}(q, r);
+}
+"""
+}
+
+priv fn c_wrapper_impl_codec() -> str {
+    r#"
+typedef struct {
+    const uint8_t *buf;
+    size_t len;
+    size_t pos;
+} wire_rd_t;
+
+static bool rd_bytes(wire_rd_t *rd, void *dst, size_t n) {
+    if (n > rd->len - rd->pos) return false;
+    if (n > 0) memcpy(dst, rd->buf + rd->pos, n);
+    rd->pos += n;
+    return true;
+}
+
+static bool rd_u8(wire_rd_t *rd, uint8_t *v) { return rd_bytes(rd, v, 1); }
+static bool rd_u32(wire_rd_t *rd, uint32_t *v) { return rd_bytes(rd, v, 4); }
+static bool rd_u64(wire_rd_t *rd, uint64_t *v) { return rd_bytes(rd, v, 8); }
+static bool rd_i64(wire_rd_t *rd, int64_t *v) { return rd_bytes(rd, v, 8); }
+
+static bool rd_str(wire_rd_t *rd, char **out, size_t *out_len) {
+    uint32_t n = 0;
+    if (!rd_u32(rd, &n) || n > rd->len - rd->pos) return false;
+    char *s = (char *)calc_alloc((size_t)n + 1);
+    if (s == NULL) return false;
+    if (n > 0) memcpy(s, rd->buf + rd->pos, n);
+    s[n] = '\0';
+    rd->pos += n;
+    *out = s;
+    *out_len = (size_t)n;
+    return true;
+}
+
+typedef struct {
+    uint8_t *buf;
+    size_t len;
+    size_t cap;
+} wire_wr_t;
+
+static bool wr_reserve(wire_wr_t *wr, size_t extra) {
+    if (extra <= wr->cap - wr->len) return true;
+    size_t next = wr->cap == 0 ? 128 : wr->cap;
+    while (next - wr->len < extra) {
+        if (next > ((size_t)-1) / 2) return false;
+        next *= 2;
+    }
+    uint8_t *nb = (uint8_t *)calc_alloc(next);
+    if (nb == NULL) return false;
+    if (wr->len > 0) memcpy(nb, wr->buf, wr->len);
+    calc_free(wr->buf);
+    wr->buf = nb;
+    wr->cap = next;
+    return true;
+}
+
+static bool wr_bytes(wire_wr_t *wr, const void *src, size_t n) {
+    if (!wr_reserve(wr, n)) return false;
+    if (n > 0) memcpy(wr->buf + wr->len, src, n);
+    wr->len += n;
+    return true;
+}
+
+static bool wr_u8(wire_wr_t *wr, uint8_t v) { return wr_bytes(wr, &v, 1); }
+static bool wr_u32(wire_wr_t *wr, uint32_t v) { return wr_bytes(wr, &v, 4); }
+static bool wr_u64(wire_wr_t *wr, uint64_t v) { return wr_bytes(wr, &v, 8); }
+
+static bool wr_str(wire_wr_t *wr, const char *s, size_t n) {
+    if (n > 0xffffffffu) return false;
+    return wr_u32(wr, (uint32_t)n) && wr_bytes(wr, s, n);
+}
+
+static void discard_frame(uint64_t owner, uint64_t handle) {
+    bridge_request_v1 dq = make_req(SEL_DISCARD);
+    bridge_reply_v1 dr;
+    dq.kind = KIND_FRAME;
+    dq.owner = owner;
+    dq.handle = handle;
+    (void)invoke_raw(&dq, &dr);
+}
+
+static calc_status_t set_err(
+    calc_error_t *err, calc_status_t code, int64_t neg_val, uint32_t abi_st) {
+    if (err != NULL) {
+        err->code = code;
+        err->negative_value = neg_val;
+        err->abi_status = abi_st;
+    }
+    return code;
+}
+
+typedef struct {
+    uint8_t *bytes;
+    size_t len;
+    bool heap_owned;
+    uint32_t abi_status;
+} raw_reply_t;
+
+static calc_status_t dispatch_bytes(
+    uint32_t op,
+    const uint8_t *in_buf,
+    size_t in_len,
+    uint8_t *inline_buf,
+    size_t inline_cap,
+    raw_reply_t *out,
+    calc_error_t *err) {
+    memset(out, 0, sizeof *out);
+    if (in_len > 0xffffffffu || inline_cap > 0xffffffffu) {
+        return set_err(err, CALC_ERR_PROTOCOL, 0, 0);
+    }
+    bridge_request_v1 q = make_req(SEL_DISPATCH);
+    bridge_reply_v1 r;
+    q.operation = op;
+    q.input = in_buf;
+    q.input_size = (uint32_t)in_len;
+    if (inline_buf != NULL && inline_cap > 0) {
+        q.destination = inline_buf;
+        q.capacity = (uint32_t)inline_cap;
+    }
+    uint32_t st = invoke_raw(&q, &r);
+    out->abi_status = st;
+    if (st != ST_SUCCESS && st != ST_DECLARED_FAILURE) {
+        if (r.kind == KIND_FRAME && r.handle != 0) discard_frame(r.owner, r.handle);
+        return set_err(err, CALC_ERR_ABI, 0, st);
+    }
+    if (r.kind == 0) {
+        out->bytes = inline_buf;
+        out->len = r.size;
+        out->heap_owned = false;
+        return CALC_OK;
+    }
+    if (r.kind != KIND_FRAME || r.handle == 0) {
+        return set_err(err, CALC_ERR_PROTOCOL, 0, st);
+    }
+    uint8_t *heap = (uint8_t *)calc_alloc(r.size);
+    if (heap == NULL) {
+        discard_frame(r.owner, r.handle);
+        return set_err(err, CALC_ERR_ALLOC, 0, st);
+    }
+    bridge_request_v1 tq = make_req(SEL_TAKE);
+    bridge_reply_v1 tr;
+    tq.kind = KIND_FRAME;
+    tq.owner = r.owner;
+    tq.handle = r.handle;
+    tq.destination = heap;
+    tq.capacity = r.size;
+    uint32_t tst = invoke_raw(&tq, &tr);
+    if (tst != ST_SUCCESS || tr.size != r.size) {
+        calc_free(heap);
+        discard_frame(r.owner, r.handle);
+        return set_err(err, CALC_ERR_ABI, 0, tst);
+    }
+    out->bytes = heap;
+    out->len = tr.size;
+    out->heap_owned = true;
+    return CALC_OK;
+}
+
+static void raw_reply_free(raw_reply_t *rep) {
+    if (rep->heap_owned && rep->bytes != NULL) {
+        calc_free(rep->bytes);
+    }
+    rep->bytes = NULL;
+    rep->len = 0;
+    rep->heap_owned = false;
+}
+"#
+}
+
+priv fn c_wrapper_impl_ops() -> str {
+    r#"
+void calc_user_free(calc_user_t *user) {
+    if (user == NULL) return;
+    calc_free(user->name);
+    calc_free(user->email);
+    if (user->roles != NULL) {
+        for (size_t i = 0; i < user->roles_len; i++) {
+            calc_free(user->roles[i]);
+        }
+        calc_free(user->roles);
+    }
+    calc_free(user->role_lens);
+    memset(user, 0, sizeof *user);
+}
+
+static calc_status_t decode_calc_error(
+    const uint8_t *bytes, size_t len, calc_error_t *err) {
+    wire_rd_t rd = { bytes, len, 0 };
+    uint32_t variant = 0;
+    if (!rd_u32(&rd, &variant)) {
+        return set_err(err, CALC_ERR_PROTOCOL, 0, ST_DECLARED_FAILURE);
+    }
+    if (variant == 0 && rd.pos == rd.len) {
+        return set_err(err, CALC_ERR_DIVIDE_BY_ZERO, 0, ST_DECLARED_FAILURE);
+    }
+    if (variant == 1) {
+        int64_t val = 0;
+        if (rd_i64(&rd, &val) && rd.pos == rd.len) {
+            return set_err(err, CALC_ERR_NEGATIVE_INPUT, val, ST_DECLARED_FAILURE);
+        }
+    }
+    return set_err(err, CALC_ERR_PROTOCOL, 0, ST_DECLARED_FAILURE);
+}
+
+calc_status_t calc_add(int64_t a, int64_t b, int64_t *out, calc_error_t *err) {
+    if (out == NULL) return set_err(err, CALC_ERR_PROTOCOL, 0, 0);
+    uint8_t in_buf[16];
+    uint8_t inline_buf[64];
+    memcpy(in_buf, &a, 8);
+    memcpy(in_buf + 8, &b, 8);
+    raw_reply_t rep;
+    calc_status_t st = dispatch_bytes(
+        OP_ADD, in_buf, sizeof in_buf, inline_buf, sizeof inline_buf, &rep, err);
+    if (st != CALC_OK) return st;
+    if (rep.abi_status != ST_SUCCESS || rep.len != 8) {
+        raw_reply_free(&rep);
+        return set_err(err, CALC_ERR_PROTOCOL, 0, rep.abi_status);
+    }
+    memcpy(out, rep.bytes, 8);
+    raw_reply_free(&rep);
+    return set_err(err, CALC_OK, 0, ST_SUCCESS);
+}
+
+calc_status_t calc_safe_div_cap(
+    int64_t a, int64_t b, size_t inline_cap, int64_t *out, calc_error_t *err) {
+    if (out == NULL) return set_err(err, CALC_ERR_PROTOCOL, 0, 0);
+    uint8_t in_buf[16];
+    uint8_t inline_buf[256];
+    if (inline_cap > sizeof inline_buf) inline_cap = sizeof inline_buf;
+    memcpy(in_buf, &a, 8);
+    memcpy(in_buf + 8, &b, 8);
+    raw_reply_t rep;
+    calc_status_t st = dispatch_bytes(
+        OP_SAFE_DIV, in_buf, sizeof in_buf, inline_buf, inline_cap, &rep, err);
+    if (st != CALC_OK) return st;
+    if (rep.abi_status == ST_DECLARED_FAILURE) {
+        calc_status_t est = decode_calc_error(rep.bytes, rep.len, err);
+        raw_reply_free(&rep);
+        return est;
+    }
+    if (rep.len != 8) {
+        raw_reply_free(&rep);
+        return set_err(err, CALC_ERR_PROTOCOL, 0, rep.abi_status);
+    }
+    memcpy(out, rep.bytes, 8);
+    raw_reply_free(&rep);
+    return set_err(err, CALC_OK, 0, ST_SUCCESS);
+}
+
+calc_status_t calc_safe_div(
+    int64_t a, int64_t b, int64_t *out, calc_error_t *err) {
+    return calc_safe_div_cap(a, b, 256, out, err);
+}
+
+static bool decode_user(const uint8_t *bytes, size_t len, calc_user_t *out) {
+    memset(out, 0, sizeof *out);
+    wire_rd_t rd = { bytes, len, 0 };
+    uint8_t email_tag = 0;
+    uint8_t active_tag = 0;
+    uint32_t roles_count = 0;
+    if (!rd_u64(&rd, &out->id)) goto fail;
+    if (!rd_str(&rd, &out->name, &out->name_len)) goto fail;
+    if (!rd_u8(&rd, &email_tag) || email_tag > 1) goto fail;
+    out->has_email = (email_tag == 1);
+    if (out->has_email && !rd_str(&rd, &out->email, &out->email_len)) goto fail;
+    if (!rd_u8(&rd, &out->age)) goto fail;
+    if (!rd_u8(&rd, &active_tag) || active_tag > 1) goto fail;
+    out->active = (active_tag == 1);
+    if (!rd_u32(&rd, &roles_count)) goto fail;
+    if (roles_count > 0) {
+        out->roles = (char **)calc_alloc((size_t)roles_count * sizeof(char *));
+        out->role_lens = (size_t *)calc_alloc((size_t)roles_count * sizeof(size_t));
+        if (out->roles == NULL || out->role_lens == NULL) goto fail;
+        memset(out->roles, 0, (size_t)roles_count * sizeof(char *));
+        out->roles_len = (size_t)roles_count;
+        for (size_t i = 0; i < (size_t)roles_count; i++) {
+            if (!rd_str(&rd, &out->roles[i], &out->role_lens[i])) goto fail;
+        }
+    }
+    if (rd.pos != rd.len) goto fail;
+    return true;
+fail:
+    calc_user_free(out);
+    return false;
+}
+
+calc_status_t calc_make_user_cap(
+    uint64_t id,
+    const char *name, size_t name_len,
+    uint8_t age,
+    const char *const *roles, const size_t *role_lens, size_t roles_len,
+    size_t inline_cap,
+    calc_user_t *out,
+    calc_error_t *err) {
+    if (out == NULL || (roles_len > 0 && (roles == NULL || role_lens == NULL))) {
+        return set_err(err, CALC_ERR_PROTOCOL, 0, 0);
+    }
+    memset(out, 0, sizeof *out);
+    wire_wr_t wr = { NULL, 0, 0 };
+    bool enc_ok = wr_u64(&wr, id) && wr_str(&wr, name, name_len)
+        && wr_u8(&wr, age) && wr_u32(&wr, (uint32_t)roles_len);
+    for (size_t i = 0; enc_ok && i < roles_len; i++) {
+        enc_ok = wr_str(&wr, roles[i], role_lens[i]);
+    }
+    if (!enc_ok) {
+        calc_free(wr.buf);
+        return set_err(err, CALC_ERR_ALLOC, 0, 0);
+    }
+    uint8_t inline_buf[DEFAULT_INLINE_CAP];
+    if (inline_cap > sizeof inline_buf) inline_cap = sizeof inline_buf;
+    raw_reply_t rep;
+    calc_status_t st = dispatch_bytes(
+        OP_MAKE_USER, wr.buf, wr.len, inline_buf, inline_cap, &rep, err);
+    calc_free(wr.buf);
+    if (st != CALC_OK) return st;
+    if (rep.abi_status != ST_SUCCESS || !decode_user(rep.bytes, rep.len, out)) {
+        raw_reply_free(&rep);
+        return set_err(err, CALC_ERR_PROTOCOL, 0, rep.abi_status);
+    }
+    raw_reply_free(&rep);
+    return set_err(err, CALC_OK, 0, ST_SUCCESS);
+}
+
+calc_status_t calc_make_user(
+    uint64_t id,
+    const char *name, size_t name_len,
+    uint8_t age,
+    const char *const *roles, const size_t *role_lens, size_t roles_len,
+    calc_user_t *out,
+    calc_error_t *err) {
+    return calc_make_user_cap(
+        id, name, name_len, age, roles, role_lens, roles_len,
+        DEFAULT_INLINE_CAP, out, err);
+}
+
+bool calc_verify_overflow_discard(int64_t a, int64_t b) {
+    uint8_t in_buf[16];
+    uint8_t tiny[4];
+    memcpy(in_buf, &a, 8);
+    memcpy(in_buf + 8, &b, 8);
+    bridge_request_v1 q = make_req(SEL_DISPATCH);
+    bridge_reply_v1 r;
+    q.operation = OP_SAFE_DIV;
+    q.input = in_buf;
+    q.input_size = sizeof in_buf;
+    q.destination = tiny;
+    q.capacity = sizeof tiny;
+    if (invoke_raw(&q, &r) != ST_DECLARED_FAILURE) return false;
+    if (r.kind != KIND_FRAME || r.handle == 0) return false;
+    uint64_t f_owner = r.owner;
+    uint64_t f_handle = r.handle;
+    discard_frame(f_owner, f_handle);
+    bridge_request_v1 sq = make_req(SEL_SIZE);
+    bridge_reply_v1 sr;
+    sq.kind = KIND_FRAME;
+    sq.owner = f_owner;
+    sq.handle = f_handle;
+    return invoke_raw(&sq, &sr) == ST_INVALID_HANDLE;
+}
+"#
+}
+
+priv fn c_wrapper_impl_source(built: bridge_build.BuiltLibrary, ops: CWrapperOps) -> str {
+    let out = c_wrapper_impl_preamble(built, ops)
+    out.push(c_wrapper_impl_codec())
+    out.push(c_wrapper_impl_ops())
+    out
+}
+
+priv fn c_escape_bytes(s: str) -> str {
+    let hex = "0123456789abcdef"
+    let out = "\""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push("\\\"")
+        } else if b == 92 {
+            out.push("\\\\")
+        } else if b >= 32 && b < 127 {
+            out.push(s[i..i + 1])
+        } else {
+            let hi = (b / 16).to_u64()
+            let lo = (b % 16).to_u64()
+            out.push("\\x${hex[hi..hi + 1]}${hex[lo..lo + 1]}")
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn emit_c_case_call(mut out: str, c: SharedCase, idx: u64) -> bool {
+    let cid = c_escape_bytes(c.id)
+    match c.input {
+        .Add { a, b } => {
+            out.push("    run_add_case($cid, ${a}LL, ${b}LL, &first);\n")
+            true
+        }
+        .SafeDiv { a, b } => {
+            out.push("    run_safe_div_case($cid, ${a}LL, ${b}LL, &first);\n")
+            true
+        }
+        .MakeUser { id, name, age, roles } => {
+            out.push("    {\n")
+            out.push("        const char *roles_$idx[] = { ")
+            for ri in 0..roles.len() {
+                if ri > 0 { out.push(", ") }
+                out.push(c_escape_bytes(roles[ri]))
+            }
+            out.push(" };\n")
+            out.push("        const size_t lens_$idx[] = { ")
+            for ri in 0..roles.len() {
+                if ri > 0 { out.push(", ") }
+                out.push("${roles[ri].len()}u")
+            }
+            out.push(" };\n")
+            out.push("        run_make_user_case($cid, ${id}ULL, ${c_escape_bytes(name)}, ${name.len()}u, ${age}u, roles_$idx, lens_$idx, ${roles.len()}u, &first);\n")
+            out.push("    }\n")
+            true
+        }
+        .RepeatText { .. } => false
+    }
+}
+
+priv fn c_consumer_main_helpers() -> str {
+    r#"#include "calc_c_api.h"
+
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void print_json_str(const char *s, size_t n) {
+    putchar('"');
+    for (size_t i = 0; i < n; i++) {
+        unsigned char ch = (unsigned char)s[i];
+        if (ch == '"') fputs("\\\"", stdout);
+        else if (ch == '\\') fputs("\\\\", stdout);
+        else if (ch < 0x20) printf("\\u%04x", ch);
+        else putchar((int)ch);
+    }
+    putchar('"');
+}
+
+static void print_sep(bool *first) {
+    if (!*first) putchar(',');
+    *first = false;
+}
+
+static void run_add_case(const char *id, int64_t a, int64_t b, bool *first) {
+    int64_t out = 0;
+    calc_error_t err;
+    calc_status_t st = calc_add(a, b, &out, &err);
+    print_sep(first);
+    if (st == CALC_OK) {
+        printf("{\"id\":\"%s\",\"status\":\"ok\",\"kind\":\"i64\",\"value_i64\":\"%" PRId64 "\"}", id, out);
+    } else {
+        printf("{\"id\":\"%s\",\"status\":\"err\",\"error_variant\":\"AbiError\"}", id);
+    }
+}
+
+static void run_safe_div_case(const char *id, int64_t a, int64_t b, bool *first) {
+    int64_t out = 0;
+    calc_error_t err;
+    calc_status_t st = calc_safe_div(a, b, &out, &err);
+    print_sep(first);
+    if (st == CALC_OK) {
+        printf("{\"id\":\"%s\",\"status\":\"ok\",\"kind\":\"i64\",\"value_i64\":\"%" PRId64 "\"}", id, out);
+    } else if (st == CALC_ERR_DIVIDE_BY_ZERO) {
+        printf("{\"id\":\"%s\",\"status\":\"err\",\"error_variant\":\"DivideByZero\"}", id);
+    } else if (st == CALC_ERR_NEGATIVE_INPUT) {
+        printf("{\"id\":\"%s\",\"status\":\"err\",\"error_variant\":\"NegativeInput\",\"error_value\":\"%" PRId64 "\"}", id, err.negative_value);
+    } else {
+        printf("{\"id\":\"%s\",\"status\":\"err\",\"error_variant\":\"AbiError\"}", id);
+    }
+}
+
+static void run_make_user_case(
+    const char *id,
+    uint64_t uid,
+    const char *name, size_t name_len,
+    uint8_t age,
+    const char *const *roles, const size_t *role_lens, size_t roles_len,
+    bool *first) {
+    calc_user_t u;
+    calc_error_t err;
+    calc_status_t st = calc_make_user(
+        uid, name, name_len, age, roles, role_lens, roles_len, &u, &err);
+    print_sep(first);
+    if (st != CALC_OK) {
+        printf("{\"id\":\"%s\",\"status\":\"err\",\"error_variant\":\"AbiError\"}", id);
+        return;
+    }
+    printf("{\"id\":\"%s\",\"status\":\"ok\",\"kind\":\"user\",\"user\":{", id);
+    printf("\"id\":\"%" PRIu64 "\",\"name\":", u.id);
+    print_json_str(u.name, u.name_len);
+    printf(",\"has_email\":%s,\"email\":", u.has_email ? "true" : "false");
+    if (u.has_email) print_json_str(u.email, u.email_len);
+    else fputs("\"\"", stdout);
+    printf(",\"age\":%u,\"active\":%s,\"roles\":[", (unsigned)u.age, u.active ? "true" : "false");
+    for (size_t i = 0; i < u.roles_len; i++) {
+        if (i > 0) putchar(',');
+        print_json_str(u.roles[i], u.role_lens[i]);
+    }
+    fputs("]}}", stdout);
+    calc_user_free(&u);
+}
+
+static bool run_ownership_and_overflow_checks(void) {
+    /* 1. Large record > 4 KiB forces heap FRAME overflow + TAKE + full cleanup. */
+    char big_name[4200];
+    memset(big_name, 'Z', sizeof big_name);
+    const char *big_roles[300];
+    size_t big_lens[300];
+    for (size_t i = 0; i < 300; i++) {
+        big_roles[i] = "role_overflow_item";
+        big_lens[i] = 18;
+    }
+    calc_user_t u;
+    calc_error_t err;
+    if (calc_make_user(77ULL, big_name, sizeof big_name, 40, big_roles, big_lens, 300, &u, &err) != CALC_OK) {
+        return false;
+    }
+    bool ok = (u.id == 77ULL && u.name_len == sizeof big_name && u.roles_len == 300
+        && !u.has_email && u.active && memcmp(u.name, big_name, sizeof big_name) == 0
+        && strcmp(u.roles[299], "role_overflow_item") == 0);
+    calc_user_free(&u);
+    /* Verify idempotent double free. */
+    calc_user_free(&u);
+    if (!ok || calc_live_allocs() != 0) return false;
+
+    /* 2. Overflow DECLARED_FAILURE frame via 4-byte inline cap -> TAKE + decode. */
+    int64_t div_out = 0;
+    calc_status_t dst = calc_safe_div_cap(-9007199254740993LL, 2LL, 4, &div_out, &err);
+    if (dst != CALC_ERR_NEGATIVE_INPUT || err.negative_value != -9007199254740993LL) {
+        return false;
+    }
+    if (calc_live_allocs() != 0) return false;
+
+    /* 3. Overflow DECLARED_FAILURE frame -> explicit DISCARD -> INVALID_HANDLE. */
+    if (!calc_verify_overflow_discard(-42LL, 2LL)) return false;
+    return calc_live_allocs() == 0;
+}
+"#
+}
+
+priv fn c_consumer_main_source(cases: Vec<SharedCase>) -> str {
+    let out = c_consumer_main_helpers()
+    out.push("\nint main(void) {\n")
+    out.push("    fputs(\"{\\\"results\\\":[\", stdout);\n")
+    out.push("    bool first = true;\n")
+    for i in 0..cases.len() {
+        let _ = emit_c_case_call(mut out, cases[i], i)
+    }
+    out.push("    bool own_ok = run_ownership_and_overflow_checks();\n")
+    out.push("    printf(\"],\\\"ownership_checks_ok\\\":%s,\\\"live_allocs\\\":%zu}\\n\", own_ok ? \"true\" : \"false\", calc_live_allocs());\n")
+    out.push("    return own_ok ? 0 : 1;\n")
+    out.push("}\n")
+    out
+}
+
+priv fn entry_to_shared_outcome(entry: CEvalEntry) -> Option<SharedOutcome> {
+    if entry.status == "ok" {
+        if entry.kind == "i64" {
+            let v = std.num.parse_i64(entry.value_i64) catch {
+                std.Malformed { .. } => return .None
+                std.Overflow { .. } => return .None
+            }
+            return .Some(.Ok(.I64(v)))
+        }
+        if entry.kind == "user" {
+            let uid = std.num.parse_u64(entry.user.id) catch {
+                std.Malformed { .. } => return .None
+                std.Overflow { .. } => return .None
+            }
+            let email: Option<str> = if entry.user.has_email { .Some(entry.user.email.clone()) } else { .None }
+            return .Some(.Ok(.User(SharedUser {
+                id: uid,
+                name: entry.user.name.clone(),
+                email,
+                age: entry.user.age,
+                active: entry.user.active,
+                roles: entry.user.roles.clone(),
+            })))
+        }
+        return .None
+    }
+    if entry.status == "err" {
+        if entry.error_variant == "DivideByZero" {
+            return .Some(.Err(.DivideByZero))
+        }
+        if entry.error_variant == "NegativeInput" {
+            let v = std.num.parse_i64(entry.error_value) catch {
+                std.Malformed { .. } => return .None
+                std.Overflow { .. } => return .None
+            }
+            return .Some(.Err(.NegativeInput { value: v }))
+        }
+    }
+    .None
+}
+
+priv fn find_eval_entry(entries: Vec<CEvalEntry>, id: str) -> Option<CEvalEntry> {
+    for e in entries {
+        if e.id == id { return .Some(e.clone()) }
+    }
+    .None
+}
+
+priv fn verify_c_report_against_shared_cases(cases: Vec<SharedCase>, report: CEvalReport) {
+    assert report.ownership_checks_ok
+    assert report.live_allocs == 0
+
+    let mismatches: Vec<CaseMismatch> = []
+    let checked: u64 = 0
+    for c in cases {
+        if c.input is .RepeatText { .. } { continue }
+        checked += 1
+        let .Some(entry) = find_eval_entry(report.results, c.id) else {
+            dbg("missing C consumer result for shared case ${c.id}")
+            assert false
+            return
+        }
+        let .Some(actual) = entry_to_shared_outcome(entry) else {
+            dbg("could not decode C consumer outcome for ${c.id}")
+            assert false
+            return
+        }
+        for m in compare_shared_case(c, actual) {
+            mismatches.push(m.clone())
+        }
+    }
+    if !mismatches.is_empty() {
+        dbg(format_case_mismatches(mismatches))
+    }
+    assert checked == 6
+    assert mismatches.is_empty()
+}
+
+priv fn c_eval_env_without_blood() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let kept: Vec<str> = []
+    if std.sys.Env.var_non_empty("PATH") is .Some(path_env) {
+        for dir in path_env.split(":") {
+            if dir.is_empty() { continue }
+            let blood_bin = std.path.join(dir, "blood")
+            if (try std.sys.Fs.stat(blood_bin)) is .Ok(_) { continue }
+            kept.push(dir.clone())
+        }
+    }
+    let env: Vec<str> = ["LC_ALL=C", "PATH=${std.text.join(kept, ":")}"]
+    for key in ["HOME", "TMPDIR"] {
+        if std.sys.Env.var_non_empty(key) is .Some(v) {
+            env.push("$key=$v")
+        }
+    }
+    env
+}
+
+priv fn c_eval_run_cmd(program: str, args: Vec<str>, cwd: str, env: Option<Vec<str>>)
+        -> std.sys.BytesOutput needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let cmd = std.sys.command(program)
+    cmd.cwd = cwd.clone()
+    cmd.args = args.clone()
+    cmd.env = env.clone()
+    bridge_build.run(cmd)?
+}
+
+priv fn compile_and_execute_c_wrapper(
+    run_dir: str,
+    built: bridge_build.BuiltLibrary,
+    ops: CWrapperOps,
+    cases: Vec<SharedCase>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    std.sys.Fs.make_dir_all(run_dir) catch { _ => { assert false; return } }
+    std.sys.Fs.write(std.path.join(run_dir, built.filename), built.bytes) catch {
+        _ => { assert false; return }
+    }
+    std.sys.write_text(std.path.join(run_dir, "bridge.h"), built.header) catch {
+        _ => { assert false; return }
+    }
+    std.sys.write_text(std.path.join(run_dir, "calc_c_api.h"), c_wrapper_header_source()) catch {
+        _ => { assert false; return }
+    }
+    std.sys.write_text(std.path.join(run_dir, "calc_c_api.c"), c_wrapper_impl_source(built, ops)) catch {
+        _ => { assert false; return }
+    }
+    std.sys.write_text(std.path.join(run_dir, "c_consumer_main.c"), c_consumer_main_source(cases)) catch {
+        _ => { assert false; return }
+    }
+
+    let cc = c_eval_run_cmd(
+        "cc",
+        [
+            "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
+            "calc_c_api.c", "c_consumer_main.c", built.filename.clone(),
+            "-Wl,-rpath,.", "-o", "c_consumer",
+        ],
+        run_dir,
+        .None,
+    ) catch {
+        e => {
+            dbg("cc compile failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    if !(cc.status is .Code { code } && code == 0) {
+        let stderr = std.text.from_utf8(cc.stderr) ?? "<non-utf8 stderr>"
+        dbg("cc compile failed:\n$stderr")
+        assert false
+        return
+    }
+
+    let env = c_eval_env_without_blood()
+    let exec = c_eval_run_cmd(
+        std.path.join(run_dir, "c_consumer"),
+        [],
+        run_dir,
+        .Some(env),
+    ) catch {
+        e => {
+            dbg("c_consumer execution failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    let stdout = std.text.from_utf8(exec.stdout) ?? ""
+    if !(exec.status is .Code { code } && code == 0) {
+        let stderr = std.text.from_utf8(exec.stderr) ?? "<non-utf8 stderr>"
+        dbg("c_consumer exited nonzero:\nstdout=$stdout\nstderr=$stderr")
+        assert false
+        return
+    }
+    let report = std.json.decode<CEvalReport>(stdout) catch {
+        e => {
+            dbg("failed to decode C consumer JSON: ${std.text.show(e)}\nstdout=$stdout")
+            assert false
+            return
+        }
+    }
+    verify_c_report_against_shared_cases(cases, report)
+}
+
+priv fn run_c_wrapper_eval_e2e() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let root = create_temp_workspace(
+        "bridge-c-wrapper-eval",
+        "calc",
+        [WorkspaceFile { path: "calc.blood", content: C_EVAL_CALC_SOURCE }],
+        C_EVAL_BRIDGE_TOML,
+    ) catch {
+        e => {
+            dbg("create_temp_workspace failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer remove_temp_workspace(root)
+
+    let req = bridge_build.CliRequest { action: .Generate, project_dir: root.clone() }
+    let project = bridge_build.open_project(req) catch {
+        e => {
+            dbg("open_project failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer project.close()
+
+    let desc = project.description()
+    let ops = CWrapperOps {
+        add_op: c_eval_find_op(desc, "calc.add"),
+        safe_div_op: c_eval_find_op(desc, "calc.safe_div"),
+        make_user_op: c_eval_find_op(desc, "calc.make_user"),
+    }
+    assert ops.add_op > 0 && ops.safe_div_op > 0 && ops.make_user_op > 0
+
+    let built = bridge_build.build_library(project, desc, .Shared) catch {
+        e => {
+            dbg("build_library failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert built.kind == .Shared
+    assert !built.bytes.is_empty()
+
+    compile_and_execute_c_wrapper(std.path.join(root, "c_eval"), built, ops, shared_cases())
+}
+
+test "c_wrapper_eval typed C11 wrapper matches T01 shared_cases with explicit ownership and zero leaks" {
+    provide { std.sys.Host } {
+        run_c_wrapper_eval_e2e()
+    }
+}
+
+test "c_wrapper_eval keeps experimental C target out of default registry" {
+    let targets = bridge_langs.available_targets()
+    assert targets.len() == 3
+    for t in targets {
+        let name = bridge_core.TargetId.as_str(t.id)
+        assert name == "python" || name == "node" || name == "go"
+    }
+}

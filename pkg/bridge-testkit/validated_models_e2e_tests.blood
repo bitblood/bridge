@@ -1,0 +1,821 @@
+namespace bridge_testkit
+
+// ---------------------------------------------------------------------------
+// S03: Validated Python (Pydantic) & Node (Zod) + Plain Native Model E2E Tests
+//
+// Self-contained disposable Shape-backed `signup` package testing:
+//   - `name`: `min_len: 2`
+//   - `age`: `min: 18`
+//   - Blood-only custom/deferred rule: `name` cannot start with `"banned_"`
+//     (enforced in Blood, rejected with typed `SignupError.BannedName`)
+//
+// Plain (`models = "native"`) SDKs always compile and run live in isolated
+// Python 3 and Node.js consumers (with `blood` removed from `PATH`, and
+// without `pydantic` or `zod` installed).
+//
+// Validated (`models = "validated"`) SDKs compile natively, verify generated
+// source/metadata + syntax (`py_compile` / `node --check`), and probe host
+// `pydantic` / `zod` availability to run live consumer assertions when
+// equipped or explicitly record unavailable host validation libraries.
+// ---------------------------------------------------------------------------
+
+priv const SHAPE_VALIDATED_STUB: str = r#"
+namespace shape
+
+@derive(Copy, Eq)
+pub enum IssueCode {
+    Decode,
+    Missing,
+    Min,
+    Gt,
+    Max,
+    Lt,
+    MultipleOf,
+    Finite,
+    MinLen,
+    MaxLen,
+    StartsWith,
+    EndsWith,
+    MinItems,
+    MaxItems,
+    UniqueItems,
+    Format,
+    Custom,
+    InvalidLimits,
+    LimitExceeded,
+    UnsupportedProfile,
+}
+
+pub struct Issue {
+    pub path: str
+    pub code: IssueCode
+    pub message: str
+    pub at: Option<u64> = .None
+    pub field: Option<str> = .None
+}
+
+pub struct Error {
+    pub issues: Vec<Issue> = []
+    pub truncated: bool = false
+}
+
+pub struct Limits {}
+
+pub fn Limits.default() -> Limits {
+    Limits {}
+}
+
+pub trait Validate {
+    fn validate(value: Self, limits: Limits) fails { Error }
+}
+
+pub fn validate_with<T: Validate>(value: T, limits: Limits) fails { Error } {
+    Validate.validate(value, limits)?
+}
+
+pub fn parse<T: std.Json + Validate>(raw: str) -> T fails { Error } {
+    let decoded = std.json.decode<T>(raw) catch {
+        _ => fail Error {
+            issues: [Issue { path: "", code: .Decode, message: "invalid JSON" }],
+        }
+    }
+    Validate.validate(decoded, Limits.default())?
+    move decoded
+}
+
+pub struct Metadata {
+    pub title: Option<str> = .None
+    pub description: Option<str> = .None
+    pub deprecated: bool = false
+    pub read_only: bool = false
+    pub write_only: bool = false
+}
+
+pub struct Constraints {
+    pub min: Option<str> = .None
+    pub gt: Option<str> = .None
+    pub max: Option<str> = .None
+    pub lt: Option<str> = .None
+    pub multiple_of: Option<str> = .None
+    pub min_len: Option<u64> = .None
+    pub max_len: Option<u64> = .None
+    pub starts_with: Option<str> = .None
+    pub ends_with: Option<str> = .None
+    pub min_items: Option<u64> = .None
+    pub max_items: Option<u64> = .None
+    pub unique_items: bool = false
+    pub unique_items_schema: bool = false
+    pub items: Option<Box<Constraints>> = .None
+}
+
+@derive(Copy, Eq)
+pub enum Presence {
+    Required,
+    Optional,
+    Patch,
+    Defaulted,
+    OmitEmpty,
+}
+
+pub enum DefaultValue {
+    None,
+    Literal { value: std.json.Value },
+    Computed,
+}
+
+pub enum TypeRef {
+    Bool,
+    Str,
+    Int { signed: bool, bits: u8 },
+    Float { bits: u8 },
+    Vec { item: Box<TypeRef> },
+    Map { value: Box<TypeRef> },
+    Nullable { inner: Box<TypeRef> },
+    Named { id: str },
+}
+
+pub struct FieldSchema {
+    pub name: str
+    pub wire_name: str
+    pub alias: Option<str> = .None
+    pub ty: TypeRef
+    pub presence: Presence
+    pub omit_empty: bool = false
+    pub default_value: DefaultValue = .None
+    pub constraints: Constraints = Constraints {}
+    pub metadata: Metadata = Metadata {}
+    pub has_field_check: bool = false
+    pub missing_value: Option<std.json.Value> = .None
+}
+
+pub struct VariantSchema {
+    pub name: str
+    pub wire_name: str
+    pub fields: Vec<FieldSchema> = []
+    pub metadata: Metadata = Metadata {}
+}
+
+pub enum TypeKind {
+    Record { fields: Vec<FieldSchema>, deny_unknown_fields: bool },
+    Enum { variants: Vec<VariantSchema>, tag: Option<str>, deny_unknown_fields: bool },
+    Value { inner: TypeRef, format: Option<str>, constraints: Constraints },
+}
+
+pub struct TypeSchema {
+    pub id: str
+    pub name: str
+    pub kind: TypeKind
+    pub metadata: Metadata = Metadata {}
+    pub has_model_check: bool = false
+}
+
+pub struct Description {
+    priv root: TypeRef
+    priv defs: Vec<TypeSchema>
+}
+
+pub fn Description.defs(d: Description) -> [TypeSchema] {
+    d.defs
+}
+
+pub struct GraphBuilder {
+    priv defs: Vec<TypeSchema> = []
+}
+
+pub fn GraphBuilder.add_type(mut g: GraphBuilder, move ts: TypeSchema) {
+    for existing in g.defs {
+        if existing.id == ts.id { return }
+    }
+    g.defs.push(move ts)
+}
+
+pub trait Describe {
+    fn describe_ref(mut g: GraphBuilder) -> TypeRef
+}
+
+pub fn describe<T: Describe>() -> Description fails { Error } {
+    let g = GraphBuilder {}
+    let root = Describe.describe_ref<T>(mut g)
+    Description { root, defs: move g.defs }
+}
+"#
+
+priv const VALIDATED_SIGNUP_SOURCE: str = r#"
+namespace signup
+
+@derive(std.Json)
+pub struct Member {
+    pub name: str
+    pub age: u8
+}
+
+pub enum SignupError {
+    BannedName { handle: str }
+}
+
+impl shape.Describe for Member {
+    fn describe_ref(mut g: shape.GraphBuilder) -> shape.TypeRef {
+        g.add_type(shape.TypeSchema {
+            id: "signup.Member",
+            name: "Member",
+            kind: .Record {
+                fields: [
+                    shape.FieldSchema {
+                        name: "name",
+                        wire_name: "name",
+                        ty: .Str,
+                        presence: .Required,
+                        constraints: shape.Constraints { min_len: .Some(2) },
+                    },
+                    shape.FieldSchema {
+                        name: "age",
+                        wire_name: "age",
+                        ty: .Int { signed: false, bits: 8 },
+                        presence: .Required,
+                        constraints: shape.Constraints { min: .Some("18") },
+                    },
+                ],
+                deny_unknown_fields: false,
+            },
+            metadata: shape.Metadata {
+                description: .Some("Validated member record."),
+            },
+            has_model_check: true,
+        })
+        .Named { id: "signup.Member" }
+    }
+}
+
+impl shape.Validate for Member {
+    fn validate(value: Member, _limits: shape.Limits) fails { shape.Error } {
+        let issues: Vec<shape.Issue> = []
+        let chars: u64 = 0
+        for _ in value.name.chars() { chars += 1 }
+        if chars < 2 {
+            issues.push(shape.Issue {
+                path: "/name",
+                code: .MinLen,
+                message: "name must have at least 2 characters",
+                field: .Some("name"),
+            })
+        }
+        if value.age < 18 {
+            issues.push(shape.Issue {
+                path: "/age",
+                code: .Min,
+                message: "age must be at least 18",
+                field: .Some("age"),
+            })
+        }
+        if !issues.is_empty() {
+            fail shape.Error { issues: move issues }
+        }
+    }
+}
+
+pub fn register(member: Member) -> Member fails { SignupError } {
+    if member.name.starts_with("banned_") {
+        fail .BannedName { handle: member.name.clone() }
+    }
+    member.clone()
+}
+"#
+
+priv fn signup_bridge_toml(models_mode: str) -> str {
+    let out = "exports = [\"signup.*\"]\n\n"
+    out.push("[targets.python]\n")
+    out.push("package = \"signup\"\n")
+    out.push("models = \"$models_mode\"\n")
+    out.push("formatter = \"none\"\n\n")
+    out.push("[targets.node]\n")
+    out.push("package = \"signup-sdk\"\n")
+    out.push("models = \"$models_mode\"\n")
+    out.push("errors = \"throw\"\n")
+    out.push("formatter = \"none\"\n")
+    out
+}
+
+priv fn create_validated_signup_workspace(prefix: str, models_mode: str) -> (str, str)
+        needs { std.sys.Fs, std.sys.Clock } fails { bridge_core.Problem } {
+    let root = create_temp_workspace(
+        prefix,
+        "signup_ws_unused",
+        [
+            WorkspaceFile {
+                path: "workspace.blood",
+                content: "Workspace {\n    members: [\"pkg/shape\", \"pkg/signup\"]\n}\n",
+            },
+            WorkspaceFile {
+                path: "pkg/shape/package.blood",
+                content: "Package {\n    name: \"shape\"\n    version: \"0.2.0\"\n}\n",
+            },
+            WorkspaceFile {
+                path: "pkg/shape/shape.blood",
+                content: SHAPE_VALIDATED_STUB,
+            },
+            WorkspaceFile {
+                path: "pkg/signup/package.blood",
+                content: "Package {\n    name: \"signup\"\n    version: \"0.1.0\"\n    deps: [Dep { name: \"shape\" }]\n}\n",
+            },
+            WorkspaceFile {
+                path: "pkg/signup/signup.blood",
+                content: VALIDATED_SIGNUP_SOURCE,
+            },
+            WorkspaceFile {
+                path: "pkg/signup/bridge.toml",
+                content: signup_bridge_toml(models_mode),
+            },
+        ],
+        "",
+    )?
+    let _ = try std.sys.Fs.remove(std.path.join(root, "package.blood"))
+    (root.clone(), std.path.join(root, "pkg/signup"))
+}
+
+priv fn read_text_required(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch {
+        _ => {
+            dbg("failed to read file: $path")
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn probe_tool_available(program: str, args: Vec<str>, cwd: str, env: Vec<str>) -> bool
+        needs { std.sys.Process, std.sys.Clock } {
+    let out = run_consumer(program, args, cwd, env) catch { bridge_core.Problem { .. } => return false }
+    out.status is .Code { code } && code == 0
+}
+
+priv const PYTHON_NATIVE_SIGNUP_SCRIPT: str = r#"
+import asyncio
+import shutil
+import sys
+import signup
+
+assert shutil.which("blood") is None, "blood must not be on consumer PATH"
+assert "pydantic" not in sys.modules, "plain native SDK must not import pydantic"
+
+# 1. Allowed input (sync + async)
+ok = signup.register(signup.Member(name="Ada", age=25))
+assert ok.name == "Ada" and ok.age == 25
+ok_async = asyncio.run(signup.register_async(signup.Member(name="Ada", age=25)))
+assert ok_async.name == "Ada" and ok_async.age == 25
+
+# 2. Boundary input (len == 2, age == 18)
+boundary = signup.register(signup.Member(name="Al", age=18))
+assert boundary.name == "Al" and boundary.age == 18
+
+# 3. Shape field rules enforced at Blood boundary in plain native mode
+try:
+    signup.register(signup.Member(name="A", age=25))
+    raise AssertionError("expected ValidationError for short name")
+except signup.ValidationError as exc:
+    assert len(exc.issues) == 1
+    assert exc.issues[0].path == "/name"
+    assert exc.issues[0].field == "name"
+    assert exc.issues[0].code == "min_len"
+
+try:
+    signup.register(signup.Member(name="Ada", age=17))
+    raise AssertionError("expected ValidationError for underage")
+except signup.ValidationError as exc:
+    assert len(exc.issues) == 1
+    assert exc.issues[0].path == "/age"
+    assert exc.issues[0].field == "age"
+    assert exc.issues[0].code == "min"
+
+# 4. Blood-only rule rejects banned_* with typed SignupBannedNameError (sync + async)
+try:
+    signup.register(signup.Member(name="banned_user", age=25))
+    raise AssertionError("expected SignupBannedNameError")
+except signup.SignupBannedNameError as exc:
+    assert isinstance(exc, signup.SignupError)
+    assert exc.handle == "banned_user"
+
+try:
+    asyncio.run(signup.register_async(signup.Member(name="banned_user", age=25)))
+    raise AssertionError("expected async SignupBannedNameError")
+except signup.SignupBannedNameError as exc:
+    assert isinstance(exc, signup.SignupError)
+    assert exc.handle == "banned_user"
+"#
+
+priv const PYTHON_VALIDATED_SIGNUP_SCRIPT: str = r#"
+import asyncio
+import shutil
+import pydantic
+import signup
+
+assert shutil.which("blood") is None, "blood must not be on consumer PATH"
+assert issubclass(signup.Member, pydantic.BaseModel)
+
+# 1. Allowed input
+ok = signup.register(signup.Member(name="Ada", age=25))
+assert ok.name == "Ada" and ok.age == 25
+ok_async = asyncio.run(signup.register_async(signup.Member(name="Ada", age=25)))
+assert ok_async.name == "Ada" and ok_async.age == 25
+
+# 2. Boundary input (len == 2, age == 18)
+boundary = signup.register(signup.Member(name="Al", age=18))
+assert boundary.name == "Al" and boundary.age == 18
+
+# 3. Host-rejected by Pydantic on exact field (name: len == 1, age: 17)
+try:
+    signup.Member(name="A", age=25)
+    raise AssertionError("expected pydantic.ValidationError for name")
+except pydantic.ValidationError as exc:
+    locs = [err["loc"] for err in exc.errors()]
+    assert ("name",) in locs, f"expected ('name',) in {locs}"
+
+try:
+    signup.Member(name="Ada", age=17)
+    raise AssertionError("expected pydantic.ValidationError for age")
+except pydantic.ValidationError as exc:
+    locs = [err["loc"] for err in exc.errors()]
+    assert ("age",) in locs, f"expected ('age',) in {locs}"
+
+# 4. Blood-only rule: passes Pydantic, rejected by Blood with SignupBannedNameError
+banned = signup.Member(name="banned_ada", age=25)
+try:
+    signup.register(banned)
+    raise AssertionError("expected SignupBannedNameError from Blood")
+except signup.SignupBannedNameError as exc:
+    assert isinstance(exc, signup.SignupError)
+    assert exc.handle == "banned_ada"
+
+try:
+    asyncio.run(signup.register_async(banned))
+    raise AssertionError("expected async SignupBannedNameError from Blood")
+except signup.SignupBannedNameError as exc:
+    assert isinstance(exc, signup.SignupError)
+    assert exc.handle == "banned_ada"
+"#
+
+priv const NODE_NATIVE_SIGNUP_SCRIPT: str = r#"
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+
+for (const dir of (process.env.PATH || "").split(":").filter(Boolean)) {
+  assert.equal(fs.existsSync(path.join(dir, "blood")), false, "blood must not be on consumer PATH");
+}
+
+const sdk = await import(process.env.BRIDGE_NODE_SDK);
+const { register, registerSync, ValidationError, SignupError, SignupBannedNameError } = sdk;
+assert.equal("MemberSchema" in sdk, false, "plain native SDK must not export Zod MemberSchema");
+
+// 1. Allowed input (sync + async)
+assert.deepEqual(registerSync({ name: "Ada", age: 25 }), { name: "Ada", age: 25 });
+assert.deepEqual(await register({ name: "Ada", age: 25 }), { name: "Ada", age: 25 });
+
+// 2. Boundary input (len == 2, age == 18)
+assert.deepEqual(registerSync({ name: "Al", age: 18 }), { name: "Al", age: 18 });
+assert.deepEqual(await register({ name: "Al", age: 18 }), { name: "Al", age: 18 });
+
+// 3. Shape field rules enforced at Blood boundary in plain native mode
+assert.throws(
+  () => registerSync({ name: "A", age: 25 }),
+  (err) =>
+    err instanceof ValidationError &&
+    err.issues.length === 1 &&
+    err.issues[0].path === "/name" &&
+    err.issues[0].field === "name" &&
+    err.issues[0].code === "min_len",
+);
+assert.throws(
+  () => registerSync({ name: "Ada", age: 17 }),
+  (err) =>
+    err instanceof ValidationError &&
+    err.issues.length === 1 &&
+    err.issues[0].path === "/age" &&
+    err.issues[0].field === "age" &&
+    err.issues[0].code === "min",
+);
+
+// 4. Blood-only rule rejects banned_* with typed SignupBannedNameError (sync + async)
+assert.throws(
+  () => registerSync({ name: "banned_user", age: 25 }),
+  (err) =>
+    err instanceof SignupError &&
+    err instanceof SignupBannedNameError &&
+    err.handle === "banned_user",
+);
+await assert.rejects(
+  async () => register({ name: "banned_user", age: 25 }),
+  (err) =>
+    err instanceof SignupError &&
+    err instanceof SignupBannedNameError &&
+    err.handle === "banned_user",
+);
+"#
+
+priv const NODE_VALIDATED_SIGNUP_SCRIPT: str = r#"
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+
+for (const dir of (process.env.PATH || "").split(":").filter(Boolean)) {
+  assert.equal(fs.existsSync(path.join(dir, "blood")), false, "blood must not be on consumer PATH");
+}
+
+const {
+  MemberSchema,
+  register,
+  registerSync,
+  SignupError,
+  SignupBannedNameError,
+} = await import(process.env.BRIDGE_NODE_SDK);
+
+// 1. Allowed input
+const okIn = MemberSchema.parse({ name: "Ada", age: 25 });
+assert.deepEqual(registerSync(okIn), { name: "Ada", age: 25 });
+assert.deepEqual(await register(okIn), { name: "Ada", age: 25 });
+
+// 2. Boundary input (len == 2, age == 18)
+const boundaryIn = MemberSchema.parse({ name: "Al", age: 18 });
+assert.deepEqual(registerSync(boundaryIn), { name: "Al", age: 18 });
+assert.deepEqual(await register(boundaryIn), { name: "Al", age: 18 });
+
+// 3. Host-rejected by Zod on exact field (name: len == 1, age: 17)
+const badName = MemberSchema.safeParse({ name: "A", age: 25 });
+assert.equal(badName.success, false);
+assert.ok(badName.error.issues.some((i) => i.path.length === 1 && i.path[0] === "name"));
+
+const badAge = MemberSchema.safeParse({ name: "Ada", age: 17 });
+assert.equal(badAge.success, false);
+assert.ok(badAge.error.issues.some((i) => i.path.length === 1 && i.path[0] === "age"));
+
+// 4. Blood-only rule: passes Zod, rejected by Blood with SignupBannedNameError
+const bannedIn = MemberSchema.parse({ name: "banned_ada", age: 25 });
+assert.throws(
+  () => registerSync(bannedIn),
+  (err) =>
+    err instanceof SignupError &&
+    err instanceof SignupBannedNameError &&
+    err.handle === "banned_ada",
+);
+await assert.rejects(
+  async () => register(bannedIn),
+  (err) =>
+    err instanceof SignupError &&
+    err instanceof SignupBannedNameError &&
+    err.handle === "banned_ada",
+);
+"#
+
+priv fn unpack_python_wheel(python_bin: str, out_dir: str, root: str, env: Vec<str>) -> Option<str>
+        needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(whl_path) = find_wheel_file(out_dir) else {
+        dbg("no wheel file found in $out_dir")
+        assert false
+        return .None
+    }
+    let site_dir = std.path.join(root, "py-site")
+    std.sys.Fs.make_dir_all(site_dir) catch { _ => { assert false; return .None } }
+    let unpack = run_consumer(python_bin, ["-m", "zipfile", "-e", whl_path, site_dir.clone()], root, env) catch {
+        e => {
+            dbg("wheel unpack failed: ${e.diagnostics[0].message}")
+            assert false
+            return .None
+        }
+    }
+    assert_consumer_ok("python wheel unpack", unpack)
+    .Some(site_dir)
+}
+
+priv fn run_python_native_models_e2e() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(python_bin) = e2e_resolve_tool("python3") else {
+        dbg("python3 not found on PATH")
+        assert false
+        return
+    }
+    let (root, pkg_dir) = create_validated_signup_workspace("bridge-val-py-native", "native") catch {
+        e => {
+            dbg("create_validated_signup_workspace failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer remove_temp_workspace(root)
+
+    let out_dir = build_and_publish_target(pkg_dir, .Python, "out/python") catch {
+        e => {
+            dbg("python native build failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+
+    let pyproj = read_text_required(std.path.join(out_dir, "pyproject.toml"))
+    assert !pyproj.contains("pydantic")
+
+    let site_dir = std.path.join(root, "py-site")
+    let env = consumer_env_without_blood(["PYTHONPATH=$site_dir", "PYTHONDONTWRITEBYTECODE=1"])
+    let .Some(unpacked) = unpack_python_wheel(python_bin, out_dir, root, env) else { return }
+
+    let init_py = read_text_required(std.path.join(unpacked, "signup/__init__.py"))
+    assert !init_py.contains("pydantic")
+
+    let exec = run_consumer(python_bin, ["-c", PYTHON_NATIVE_SIGNUP_SCRIPT], root, env) catch {
+        e => {
+            dbg("python native models e2e failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert_consumer_ok("python native models execution", exec)
+}
+
+priv fn run_node_native_models_e2e() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(node_bin) = e2e_resolve_tool("node") else {
+        dbg("node not found on PATH")
+        assert false
+        return
+    }
+    let (root, pkg_dir) = create_validated_signup_workspace("bridge-val-node-native", "native") catch {
+        e => {
+            dbg("create_validated_signup_workspace failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer remove_temp_workspace(root)
+
+    let out_dir = build_and_publish_target(pkg_dir, .Node, "out/node") catch {
+        e => {
+            dbg("node native build failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+
+    let pkg_json = read_text_required(std.path.join(out_dir, "package.json"))
+    assert !pkg_json.contains("\"zod\"")
+    let sdk_entry = std.path.join(std.path.join(out_dir, "dist"), "index.js")
+    let js_src = read_text_required(sdk_entry)
+    assert !js_src.contains("from \"zod\"")
+
+    let env = consumer_env_without_blood(["BRIDGE_NODE_SDK=$sdk_entry"])
+    let exec = run_consumer(node_bin, ["--input-type=module", "-e", NODE_NATIVE_SIGNUP_SCRIPT], root, env) catch {
+        e => {
+            dbg("node native models e2e failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert_consumer_ok("node native models execution", exec)
+}
+
+priv fn run_python_validated_models_e2e() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(python_bin) = e2e_resolve_tool("python3") else {
+        dbg("python3 not found on PATH")
+        assert false
+        return
+    }
+    let (root, pkg_dir) = create_validated_signup_workspace("bridge-val-py-pydantic", "validated") catch {
+        e => {
+            dbg("create_validated_signup_workspace failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer remove_temp_workspace(root)
+
+    let out_dir = build_and_publish_target(pkg_dir, .Python, "out/python") catch {
+        e => {
+            dbg("python validated build failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+
+    let pyproj = read_text_required(std.path.join(out_dir, "pyproject.toml"))
+    let readme = read_text_required(std.path.join(out_dir, "README.md"))
+    assert pyproj.contains("pydantic")
+    assert readme.contains("Validation")
+    assert readme.contains("model_check")
+
+    let site_dir = std.path.join(root, "py-site")
+    let env = consumer_env_without_blood(["PYTHONPATH=$site_dir", "PYTHONDONTWRITEBYTECODE=1"])
+    let .Some(unpacked) = unpack_python_wheel(python_bin, out_dir, root, env) else { return }
+
+    let init_path = std.path.join(unpacked, "signup/__init__.py")
+    let runtime_path = std.path.join(unpacked, "signup/_runtime.py")
+    let init_py = read_text_required(init_path)
+    assert init_py.contains("class Member(BaseModel)")
+    assert init_py.contains("min_length=2")
+    assert init_py.contains("ge=18")
+
+    let py_check = run_consumer(python_bin, ["-m", "py_compile", init_path, runtime_path], root, env) catch {
+        e => {
+            dbg("py_compile failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert_consumer_ok("python validated py_compile", py_check)
+
+    if !probe_tool_available(python_bin, ["-c", "import pydantic"], root, env) {
+        dbg("UNAVAILABLE_TOOL: python3 pydantic not installed on this host; validated Python SDK verified via native wheel build, source assertions, and py_compile")
+        return
+    }
+
+    let exec = run_consumer(python_bin, ["-c", PYTHON_VALIDATED_SIGNUP_SCRIPT], root, env) catch {
+        e => {
+            dbg("python validated models e2e failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert_consumer_ok("python validated models execution", exec)
+}
+
+priv fn run_node_validated_models_e2e() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(node_bin) = e2e_resolve_tool("node") else {
+        dbg("node not found on PATH")
+        assert false
+        return
+    }
+    let (root, pkg_dir) = create_validated_signup_workspace("bridge-val-node-zod", "validated") catch {
+        e => {
+            dbg("create_validated_signup_workspace failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer remove_temp_workspace(root)
+
+    let out_dir = build_and_publish_target(pkg_dir, .Node, "out/node") catch {
+        e => {
+            dbg("node validated build failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+
+    let pkg_json = read_text_required(std.path.join(out_dir, "package.json"))
+    let readme = read_text_required(std.path.join(out_dir, "README.md"))
+    let sdk_entry = std.path.join(std.path.join(out_dir, "dist"), "index.js")
+    let dts_path = std.path.join(std.path.join(out_dir, "dist"), "index.d.ts")
+    let js_src = read_text_required(sdk_entry)
+    let dts_src = read_text_required(dts_path)
+
+    assert pkg_json.contains("\"zod\"")
+    assert readme.contains("Validation")
+    assert readme.contains("model_check")
+    assert js_src.contains("from \"zod\"")
+    assert js_src.contains(".refine((value) => [...value].length >= 2)")
+    assert js_src.contains(".min(18)")
+    assert js_src.contains("export const MemberSchema")
+    assert dts_src.contains("MemberSchema: z.ZodType<Member>")
+
+    let env = consumer_env_without_blood(["BRIDGE_NODE_SDK=$sdk_entry"])
+    let syntax = run_consumer(node_bin, ["--check", sdk_entry], root, env) catch {
+        e => {
+            dbg("node --check failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert_consumer_ok("node validated syntax check", syntax)
+
+    if !probe_tool_available(node_bin, ["--input-type=module", "-e", "await import('zod')"], root, env) {
+        dbg("UNAVAILABLE_TOOL: node zod not installed on this host; validated Node SDK verified via native addon build, source assertions, and node --check")
+        return
+    }
+
+    let exec = run_consumer(node_bin, ["--input-type=module", "-e", NODE_VALIDATED_SIGNUP_SCRIPT], root, env) catch {
+        e => {
+            dbg("node validated models e2e failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert_consumer_ok("node validated models execution", exec)
+}
+
+test "validated_models plain native Python SDK executes without pydantic and enforces Blood rules" {
+    provide { std.sys.Host } {
+        run_python_native_models_e2e()
+    }
+}
+
+test "validated_models plain native Node SDK executes without zod and enforces Blood rules" {
+    provide { std.sys.Host } {
+        run_node_native_models_e2e()
+    }
+}
+
+test "validated_models Python validated SDK checks Pydantic live when available or syntax-checks" {
+    provide { std.sys.Host } {
+        run_python_validated_models_e2e()
+    }
+}
+
+test "validated_models Node validated SDK checks Zod live when available or syntax-checks" {
+    provide { std.sys.Host } {
+        run_node_validated_models_e2e()
+    }
+}

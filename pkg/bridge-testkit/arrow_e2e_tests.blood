@@ -1,0 +1,621 @@
+namespace bridge_testkit
+
+// ---------------------------------------------------------------------------
+// T07: Nonempty nullable Arrow batch transfer E2E tests
+// - Compilable Blood fixture transferring nonempty nullable int64 Arrow batches
+//   with counted C ArrowSchema & ArrowArray release callbacks
+// - Verifies actual values & null bitmap [10, None, 30, 42] on sync & async paths
+//   in both `abi3` accelerator and `ctypes` fallback modes (with `blood` off PATH)
+// - Verifies exact single release (count == 1) on consumer release, capsule GC,
+//   explicit close(), and unconsumed abandonment (__del__)
+// - Verifies second __arrow_c_array__() take is rejected with ClosedError
+// - Verifies PyArrow import when installed, otherwise records unavailability
+// ---------------------------------------------------------------------------
+
+priv const ARROW_FIXTURE_C: str = r#"
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+#ifndef ARROW_C_DATA_INTERFACE
+#define ARROW_C_DATA_INTERFACE
+struct ArrowSchema {
+    const char *format;
+    const char *name;
+    const char *metadata;
+    int64_t flags;
+    int64_t n_children;
+    struct ArrowSchema **children;
+    struct ArrowSchema *dictionary;
+    void (*release)(struct ArrowSchema *);
+    void *private_data;
+};
+struct ArrowArray {
+    int64_t length;
+    int64_t null_count;
+    int64_t offset;
+    int64_t n_buffers;
+    int64_t n_children;
+    const void **buffers;
+    struct ArrowArray **children;
+    struct ArrowArray *dictionary;
+    void (*release)(struct ArrowArray *);
+    void *private_data;
+};
+#endif
+
+static _Atomic uint64_t g_schema_releases = 0;
+static _Atomic uint64_t g_array_releases = 0;
+
+typedef struct {
+    struct ArrowSchema staging;
+} fixture_schema_box_t;
+
+typedef struct {
+    struct ArrowArray staging;
+    const void *buffers[2];
+    uint8_t validity[1];
+    int64_t values[4];
+} fixture_array_box_t;
+
+static void fixture_release_schema(struct ArrowSchema *s) {
+    if (!s || !s->release) return;
+    atomic_fetch_add_explicit(&g_schema_releases, 1, memory_order_acq_rel);
+    free(s->private_data);
+    s->private_data = NULL;
+    s->release = NULL;
+}
+
+static void fixture_release_array(struct ArrowArray *a) {
+    if (!a || !a->release) return;
+    atomic_fetch_add_explicit(&g_array_releases, 1, memory_order_acq_rel);
+    free(a->private_data);
+    a->private_data = NULL;
+    a->release = NULL;
+}
+
+uint64_t arrow_fixture_make_schema(void) {
+    fixture_schema_box_t *box = (fixture_schema_box_t *)calloc(1, sizeof(*box));
+    if (!box) return 0;
+    box->staging.format = "l";
+    box->staging.name = "values";
+    box->staging.metadata = NULL;
+    box->staging.flags = 2; /* ARROW_FLAG_NULLABLE */
+    box->staging.n_children = 0;
+    box->staging.children = NULL;
+    box->staging.dictionary = NULL;
+    box->staging.release = fixture_release_schema;
+    box->staging.private_data = box;
+    return (uint64_t)(uintptr_t)&box->staging;
+}
+
+uint64_t arrow_fixture_make_array(void) {
+    fixture_array_box_t *box = (fixture_array_box_t *)calloc(1, sizeof(*box));
+    if (!box) return 0;
+    /* [10, null, 30, 42]: validity bits 0, 2, 3 set -> 0b00001101 = 0x0D */
+    box->validity[0] = 0x0Du;
+    box->values[0] = 10;
+    box->values[1] = 0;
+    box->values[2] = 30;
+    box->values[3] = 42;
+    box->buffers[0] = box->validity;
+    box->buffers[1] = box->values;
+    box->staging.length = 4;
+    box->staging.null_count = 1;
+    box->staging.offset = 0;
+    box->staging.n_buffers = 2;
+    box->staging.n_children = 0;
+    box->staging.buffers = box->buffers;
+    box->staging.children = NULL;
+    box->staging.dictionary = NULL;
+    box->staging.release = fixture_release_array;
+    box->staging.private_data = box;
+    return (uint64_t)(uintptr_t)&box->staging;
+}
+
+uint64_t arrow_fixture_schema_releases(void) {
+    return atomic_load_explicit(&g_schema_releases, memory_order_acquire);
+}
+
+uint64_t arrow_fixture_array_releases(void) {
+    return atomic_load_explicit(&g_array_releases, memory_order_acquire);
+}
+
+uint64_t arrow_fixture_reset_counts(void) {
+    atomic_store_explicit(&g_schema_releases, 0, memory_order_release);
+    atomic_store_explicit(&g_array_releases, 0, memory_order_release);
+    return 0;
+}
+"#
+
+priv const ARROW_NONEMPTY_SOURCE: str = r#"
+namespace arrow_demo
+
+pub fn wrap_batch(schema_ptr: u64, array_ptr: u64) -> bridge_core.ArrowBatch {
+    bridge_core.ArrowBatch.from_ptrs(schema_ptr, array_ptr)
+}
+"#
+
+priv const ARROW_NONEMPTY_PACKAGE_BLOOD: str = r#"Package {
+    name: "arrow_demo"
+    deps: [Dep { name: "bridge_core" }]
+}
+"#
+
+priv const ARROW_NONEMPTY_BRIDGE_TOML: str = r#"
+exports = ["arrow_demo.*"]
+
+[targets.python]
+package = "arrow-demo"
+models = "native"
+formatter = "none"
+"#
+
+priv const ARROW_NONEMPTY_CORE_STUB: str = r#"
+namespace bridge_core
+
+@derive(Copy, std.Json, std.Eq)
+pub struct ArrowBatch {
+    pub schema_ptr: u64 = 0
+    pub array_ptr: u64 = 0
+}
+
+pub fn ArrowBatch.from_ptrs(schema_ptr: u64, array_ptr: u64) -> ArrowBatch {
+    ArrowBatch { schema_ptr, array_ptr }
+}
+"#
+
+priv const PYTHON_NONEMPTY_ARROW_SCRIPT: str = r#"
+import asyncio
+import ctypes
+import gc
+import os
+import shutil
+import time
+import warnings
+import arrow_demo
+from arrow_demo import _runtime
+
+assert shutil.which("blood") is None, "blood must not be on consumer PATH"
+assert _runtime._accel is not None, "_bridge_accel abi3 extension must be loaded"
+
+fixture = ctypes.CDLL(os.environ["BRIDGE_ARROW_FIXTURE_LIB"])
+for fn_name in (
+    "arrow_fixture_make_schema",
+    "arrow_fixture_make_array",
+    "arrow_fixture_schema_releases",
+    "arrow_fixture_array_releases",
+    "arrow_fixture_reset_counts",
+):
+    fn = getattr(fixture, fn_name)
+    fn.argtypes = ()
+    fn.restype = ctypes.c_uint64
+
+_ARROW_SCHEMA_RELEASE = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+_ARROW_ARRAY_RELEASE = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+
+
+class _ArrowSchema(ctypes.Structure):
+    _fields_ = [
+        ("format", ctypes.c_char_p),
+        ("name", ctypes.c_char_p),
+        ("metadata", ctypes.c_char_p),
+        ("flags", ctypes.c_int64),
+        ("n_children", ctypes.c_int64),
+        ("children", ctypes.c_void_p),
+        ("dictionary", ctypes.c_void_p),
+        ("release", ctypes.c_void_p),
+        ("private_data", ctypes.c_void_p),
+    ]
+
+
+class _ArrowArray(ctypes.Structure):
+    _fields_ = [
+        ("length", ctypes.c_int64),
+        ("null_count", ctypes.c_int64),
+        ("offset", ctypes.c_int64),
+        ("n_buffers", ctypes.c_int64),
+        ("n_children", ctypes.c_int64),
+        ("buffers", ctypes.c_void_p),
+        ("children", ctypes.c_void_p),
+        ("dictionary", ctypes.c_void_p),
+        ("release", ctypes.c_void_p),
+        ("private_data", ctypes.c_void_p),
+    ]
+
+
+_PyCapsule_IsValid = ctypes.pythonapi.PyCapsule_IsValid
+_PyCapsule_IsValid.argtypes = (ctypes.py_object, ctypes.c_char_p)
+_PyCapsule_IsValid.restype = ctypes.c_int
+
+_PyCapsule_GetPointer = ctypes.pythonapi.PyCapsule_GetPointer
+_PyCapsule_GetPointer.argtypes = (ctypes.py_object, ctypes.c_char_p)
+_PyCapsule_GetPointer.restype = ctypes.c_void_p
+
+EXPECTED = [10, None, 30, 42]
+
+
+def read_and_verify_capsules(sc, ac, release_manually: bool, label: str) -> None:
+    assert _PyCapsule_IsValid(sc, b"arrow_schema") == 1, f"invalid schema capsule ({label})"
+    assert _PyCapsule_IsValid(ac, b"arrow_array") == 1, f"invalid array capsule ({label})"
+    s_ptr = _PyCapsule_GetPointer(sc, b"arrow_schema")
+    a_ptr = _PyCapsule_GetPointer(ac, b"arrow_array")
+    assert s_ptr and a_ptr, f"null capsule pointer ({label})"
+
+    schema = ctypes.cast(s_ptr, ctypes.POINTER(_ArrowSchema)).contents
+    array = ctypes.cast(a_ptr, ctypes.POINTER(_ArrowArray)).contents
+
+    assert schema.format == b"l", f"expected format b'l', got {schema.format!r} ({label})"
+    assert schema.name == b"values", f"expected name b'values', got {schema.name!r} ({label})"
+    assert schema.flags == 2, f"expected ARROW_FLAG_NULLABLE=2, got {schema.flags} ({label})"
+    assert schema.n_children == 0, f"expected 0 schema children ({label})"
+    assert schema.release != 0, f"expected non-null schema release callback ({label})"
+
+    assert array.length == 4, f"expected length 4, got {array.length} ({label})"
+    assert array.null_count == 1, f"expected null_count 1, got {array.null_count} ({label})"
+    assert array.offset == 0, f"expected offset 0, got {array.offset} ({label})"
+    assert array.n_buffers == 2, f"expected 2 buffers, got {array.n_buffers} ({label})"
+    assert array.n_children == 0, f"expected 0 array children ({label})"
+    assert array.buffers != 0, f"expected non-null buffers pointer ({label})"
+    assert array.release != 0, f"expected non-null array release callback ({label})"
+
+    bufs = ctypes.cast(array.buffers, ctypes.POINTER(ctypes.c_void_p))
+    validity_ptr = bufs[0]
+    values_ptr = bufs[1]
+    assert validity_ptr and values_ptr, f"expected non-null validity and value buffers ({label})"
+
+    bitmap = ctypes.cast(validity_ptr, ctypes.POINTER(ctypes.c_uint8))[0]
+    raw_vals = ctypes.cast(values_ptr, ctypes.POINTER(ctypes.c_int64))
+    decoded = [
+        int(raw_vals[i]) if ((bitmap >> i) & 1) else None
+        for i in range(array.length)
+    ]
+    assert decoded == EXPECTED, f"expected {EXPECTED}, got {decoded} ({label})"
+
+    if release_manually:
+        # Simulate an Arrow C Data consumer taking ownership and releasing structs itself.
+        arr_rel = _ARROW_ARRAY_RELEASE(array.release)
+        arr_rel(a_ptr)
+        array.release = 0
+        sch_rel = _ARROW_SCHEMA_RELEASE(schema.release)
+        sch_rel(s_ptr)
+        schema.release = 0
+
+
+def assert_counts(exp_schema: int, exp_array: int, label: str) -> None:
+    got_s = int(fixture.arrow_fixture_schema_releases())
+    got_a = int(fixture.arrow_fixture_array_releases())
+    assert got_s == exp_schema, f"{label}: schema_releases={got_s}, expected {exp_schema}"
+    assert got_a == exp_array, f"{label}: array_releases={got_a}, expected {exp_array}"
+
+
+def fetch_nonempty_batch(use_async: bool):
+    s_raw = int(fixture.arrow_fixture_make_schema())
+    a_raw = int(fixture.arrow_fixture_make_array())
+    assert s_raw and a_raw, "fixture allocation failed"
+    if use_async:
+        batch = asyncio.run(arrow_demo.wrap_batch_async(s_raw, a_raw))
+    else:
+        batch = arrow_demo.wrap_batch(s_raw, a_raw)
+    # ARROW_REGISTER must have zeroed the source staging structs' release pointers.
+    src_schema = ctypes.cast(s_raw, ctypes.POINTER(_ArrowSchema)).contents
+    src_array = ctypes.cast(a_raw, ctypes.POINTER(_ArrowArray)).contents
+    assert src_schema.release is None, "source ArrowSchema.release was not zeroed on move"
+    assert src_array.release is None, "source ArrowArray.release was not zeroed on move"
+    return batch
+
+
+def verify_mode(mode: str, use_async: bool) -> None:
+    tag = f"{mode}/{'async' if use_async else 'sync'}"
+
+    # 1. Normal consumption where consumer invokes release callbacks directly
+    fixture.arrow_fixture_reset_counts()
+    b = fetch_nonempty_batch(use_async)
+    assert isinstance(b, arrow_demo.ArrowBatch), tag
+    assert_counts(0, 0, f"{tag}/before-take")
+    sc, ac = b.__arrow_c_array__()
+    # Second take/export on already-consumed batch must fail cleanly
+    try:
+        b.__arrow_c_array__()
+        raise AssertionError(f"expected ClosedError on second take ({tag})")
+    except arrow_demo.ClosedError:
+        pass
+    read_and_verify_capsules(sc, ac, release_manually=True, label=f"{tag}/manual-release")
+    assert_counts(1, 1, f"{tag}/after-manual-release")
+    # Dropping capsules and calling close() must not double-release
+    del sc, ac
+    gc.collect()
+    b.close()
+    assert_counts(1, 1, f"{tag}/after-manual-gc-and-close")
+
+    # 2. Normal consumption where capsule destructors perform release on GC
+    fixture.arrow_fixture_reset_counts()
+    b_gc = fetch_nonempty_batch(use_async)
+    sc2, ac2 = b_gc.__arrow_c_array__()
+    read_and_verify_capsules(sc2, ac2, release_manually=False, label=f"{tag}/capsule-gc")
+    assert_counts(0, 0, f"{tag}/before-capsule-gc")
+    del sc2, ac2
+    gc.collect()
+    assert_counts(1, 1, f"{tag}/after-capsule-gc")
+
+    # 3. Abandonment via explicit close() without consuming
+    fixture.arrow_fixture_reset_counts()
+    b_closed = fetch_nonempty_batch(use_async)
+    assert_counts(0, 0, f"{tag}/before-close")
+    b_closed.close()
+    assert_counts(1, 1, f"{tag}/after-close")
+    b_closed.close()
+    assert_counts(1, 1, f"{tag}/after-second-close")
+    try:
+        b_closed.__arrow_c_array__()
+        raise AssertionError(f"expected ClosedError after close() ({tag})")
+    except arrow_demo.ClosedError:
+        pass
+
+    # 4. Abandonment via GC (__del__) without consuming or closing
+    fixture.arrow_fixture_reset_counts()
+    b_drop = fetch_nonempty_batch(use_async)
+    assert_counts(0, 0, f"{tag}/before-drop")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", ResourceWarning)
+        del b_drop
+        gc.collect()
+        if use_async:
+            for _ in range(100):
+                if int(fixture.arrow_fixture_array_releases()) >= 1:
+                    break
+                time.sleep(0.005)
+                gc.collect()
+    assert_counts(1, 1, f"{tag}/after-drop")
+    assert any(issubclass(w.category, ResourceWarning) for w in caught), f"expected ResourceWarning ({tag})"
+
+
+# Verify abi3 fast path (sync + async)
+verify_mode("abi3", use_async=False)
+verify_mode("abi3", use_async=True)
+
+# Verify ctypes fallback path (sync + async)
+saved_accel = _runtime._accel
+_runtime._accel = None
+try:
+    verify_mode("ctypes", use_async=False)
+    verify_mode("ctypes", use_async=True)
+finally:
+    _runtime._accel = saved_accel
+gc.collect()
+
+# Optional PyArrow verification when installed in the host Python environment
+try:
+    import pyarrow as pa
+except ImportError:
+    print("PYARROW_RESULT=unavailable")
+else:
+    fixture.arrow_fixture_reset_counts()
+    b_pa = fetch_nonempty_batch(use_async=False)
+    sc_pa, ac_pa = b_pa.__arrow_c_array__()
+    arr = pa.Array._import_from_c_capsule(sc_pa, ac_pa)
+    assert arr.type == pa.int64(), f"unexpected pyarrow type: {arr.type}"
+    assert arr.null_count == 1, f"unexpected pyarrow null_count: {arr.null_count}"
+    assert arr.to_pylist() == EXPECTED, f"unexpected pyarrow values: {arr.to_pylist()}"
+    del sc_pa, ac_pa, arr
+    gc.collect()
+    assert_counts(1, 1, "pyarrow")
+    print(f"PYARROW_RESULT=verified version={pa.__version__}")
+
+print("ARROW_NONEMPTY_OK abi3=sync+async ctypes=sync+async")
+"#
+
+priv fn arrow_e2e_resolve_tool(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path_env) = std.sys.Env.var_non_empty("PATH") else { return .None }
+    for dir in path_env.split(":") {
+        if dir.is_empty() { continue }
+        let candidate = std.path.join(dir, name)
+        if (try std.sys.Fs.resolve(candidate)) is .Ok(resolved) {
+            if (try std.sys.Fs.stat(resolved)) is .Ok(st) && st.kind is .File {
+                return .Some(resolved)
+            }
+        }
+    }
+    .None
+}
+
+priv fn arrow_e2e_env_without_blood(extra: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let kept: Vec<str> = []
+    if std.sys.Env.var_non_empty("PATH") is .Some(path_env) {
+        for dir in path_env.split(":") {
+            if dir.is_empty() { continue }
+            let blood_bin = std.path.join(dir, "blood")
+            if (try std.sys.Fs.stat(blood_bin)) is .Ok(_) { continue }
+            kept.push(dir.clone())
+        }
+    }
+    let env: Vec<str> = [
+        "LC_ALL=C",
+        "PATH=${std.text.join(kept, ":")}",
+    ]
+    for key in ["HOME", "TMPDIR"] {
+        if std.sys.Env.var_non_empty(key) is .Some(v) {
+            env.push("$key=$v")
+        }
+    }
+    for item in extra {
+        env.push(item.clone())
+    }
+    env
+}
+
+priv fn arrow_e2e_run(program: str, args: Vec<str>, cwd: str, env: Vec<str>)
+        -> std.sys.BytesOutput needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let cmd = std.sys.command(program)
+    cmd.cwd = cwd.clone()
+    cmd.args = args.clone()
+    cmd.env = .Some(env.clone())
+    bridge_build.run(cmd)?
+}
+
+priv fn arrow_e2e_assert_ok(label: str, out: std.sys.BytesOutput) -> str {
+    let stdout = std.text.from_utf8(out.stdout) ?? "<non-utf8 stdout>"
+    let ok = out.status is .Code { code } && code == 0
+    if !ok {
+        dbg(out.status)
+        let stderr = std.text.from_utf8(out.stderr) ?? "<non-utf8 stderr>"
+        dbg("$label failed\nstdout: $stdout\nstderr: $stderr")
+    }
+    assert ok
+    stdout
+}
+
+priv fn arrow_e2e_find_wheel(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return .None }
+    for entry in entries {
+        if entry.name.ends_with(".whl") {
+            return .Some(std.path.join(dir, entry.name))
+        }
+    }
+    .None
+}
+
+priv fn create_nonempty_arrow_workspace(prefix: str) -> (str, str)
+        needs { std.sys.Fs, std.sys.Clock } fails { bridge_core.Problem } {
+    let root = create_temp_workspace(
+        prefix,
+        "arrow_ws_unused",
+        [
+            WorkspaceFile {
+                path: "workspace.blood",
+                content: "Workspace {\n    members: [\"pkg/bridge-core\", \"pkg/arrow-demo\"]\n}\n",
+            },
+            WorkspaceFile {
+                path: "pkg/bridge-core/package.blood",
+                content: "Package {\n    name: \"bridge_core\"\n}\n",
+            },
+            WorkspaceFile {
+                path: "pkg/bridge-core/bridge_core.blood",
+                content: ARROW_NONEMPTY_CORE_STUB,
+            },
+            WorkspaceFile {
+                path: "pkg/arrow-demo/package.blood",
+                content: ARROW_NONEMPTY_PACKAGE_BLOOD,
+            },
+            WorkspaceFile {
+                path: "pkg/arrow-demo/arrow_demo.blood",
+                content: ARROW_NONEMPTY_SOURCE,
+            },
+            WorkspaceFile {
+                path: "pkg/arrow-demo/bridge.toml",
+                content: ARROW_NONEMPTY_BRIDGE_TOML,
+            },
+            WorkspaceFile {
+                path: "arrow_fixture.c",
+                content: ARROW_FIXTURE_C,
+            },
+        ],
+        "",
+    )?
+    let _ = try std.sys.Fs.remove(std.path.join(root, "package.blood"))
+    (root.clone(), std.path.join(root, "pkg/arrow-demo"))
+}
+
+priv fn build_nonempty_arrow_python(pkg_dir: str)
+        -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let req = bridge_build.CliRequest { action: .Generate, project_dir: pkg_dir.clone() }
+    let project = bridge_build.open_project(req)?
+    defer project.close()
+
+    let info = bridge_langs.target_info(.Python)
+    let config = project.config().target_config(.Python)
+    let full = project.description()
+    let sel = bridge_langs.validate_target(.Python, full, config)?
+    let selected = bridge_core.select(full, sel)?
+    let built = bridge_build.build_library(project, selected, info.library_kind)?
+    let gen = bridge_langs.pack_target(.Python, project, full, config, built)?
+    let out_dir = std.path.join(pkg_dir, "out/python")
+    let published = bridge_build.publish_output(out_dir, move gen)?
+    published.root
+}
+
+priv fn compile_arrow_fixture_lib(clang_bin: str, root: str, env: Vec<str>) -> str
+        needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let src = std.path.join(root, "arrow_fixture.c")
+    let lib = std.path.join(root, "libarrow_fixture.so")
+    let out = arrow_e2e_run(clang_bin, ["-shared", "-fPIC", "-O2", src, "-o", lib.clone()], root, env)?
+    let _ = arrow_e2e_assert_ok("compile arrow_fixture.c", out)
+    lib
+}
+
+priv fn run_nonempty_arrow_e2e() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(python_bin) = arrow_e2e_resolve_tool("python3") else {
+        dbg("python3 not found on PATH")
+        assert false
+        return
+    }
+    let .Some(clang_bin) = arrow_e2e_resolve_tool("clang") else {
+        dbg("clang not found on PATH")
+        assert false
+        return
+    }
+    let (root, pkg_dir) = create_nonempty_arrow_workspace("bridge-e2e-arrow-nonempty") catch {
+        e => {
+            dbg("create_nonempty_arrow_workspace failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer remove_temp_workspace(root)
+
+    let py_out = build_nonempty_arrow_python(pkg_dir) catch {
+        e => {
+            dbg("nonempty arrow python build failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    let .Some(whl_path) = arrow_e2e_find_wheel(py_out) else {
+        dbg("no arrow wheel file found in $py_out")
+        assert false
+        return
+    }
+
+    let site_dir = std.path.join(root, "py-site")
+    std.sys.Fs.make_dir_all(site_dir) catch { _ => { assert false; return } }
+    let base_env = arrow_e2e_env_without_blood(["PYTHONPATH=$site_dir", "PYTHONDONTWRITEBYTECODE=1"])
+
+    let fixture_lib = compile_arrow_fixture_lib(clang_bin, root, base_env) catch {
+        e => {
+            dbg("compile_arrow_fixture_lib failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    let env = arrow_e2e_env_without_blood([
+        "PYTHONPATH=$site_dir",
+        "PYTHONDONTWRITEBYTECODE=1",
+        "BRIDGE_ARROW_FIXTURE_LIB=$fixture_lib",
+    ])
+
+    let unpack = arrow_e2e_run(python_bin, ["-m", "zipfile", "-e", whl_path, site_dir], root, env) catch {
+        e => {
+            dbg("arrow wheel unpack failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    let _ = arrow_e2e_assert_ok("python nonempty arrow wheel unpack", unpack)
+
+    let exec = arrow_e2e_run(python_bin, ["-c", PYTHON_NONEMPTY_ARROW_SCRIPT], root, env) catch {
+        e => {
+            dbg("python nonempty arrow e2e run failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    let stdout = arrow_e2e_assert_ok("python nonempty arrow e2e execution", exec)
+    assert stdout.contains("ARROW_NONEMPTY_OK abi3=sync+async ctypes=sync+async")
+    assert stdout.contains("PYARROW_RESULT=")
+}
+
+test "e2e transfers nonempty nullable Arrow batch with counted release callbacks across sync/async and abi3/ctypes" {
+    provide { std.sys.Host } {
+        run_nonempty_arrow_e2e()
+    }
+}

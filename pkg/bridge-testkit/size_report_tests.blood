@@ -1,0 +1,203 @@
+namespace bridge_testkit
+
+// ---------------------------------------------------------------------------
+// Tests for R01: SDK Size & Cold-Import Measurement Report
+// ---------------------------------------------------------------------------
+
+priv fn find_role_path(files: Vec<ArtifactEntry>, role: str) -> Option<str> {
+    for f in files {
+        if f.role == role {
+            return .Some(f.path.clone())
+        }
+    }
+    .None
+}
+
+priv fn verify_missing_vs_empty_artifact()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let (cleanup_root, project_dir) = create_size_project_workspace(
+        .Scalar,
+        "bridge-size-missing-vs-empty",
+    ) catch {
+        e => {
+            dbg("create_size_project_workspace failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer remove_temp_workspace(cleanup_root)
+
+    let (out_dir, expected_files) = build_published_for_measurement(
+        project_dir,
+        .Python,
+        "out/python",
+    ) catch {
+        e => {
+            dbg("build_published_for_measurement failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+
+    let subject = MeasureSubject {
+        project: "scalar",
+        target: "python",
+        package_name: "scalar",
+        out_dir: out_dir.clone(),
+    }
+
+    // 1. Baseline: all expected files exist; `scalar/py.typed` is a genuine 0-byte empty file.
+    let baseline = measure_published_sdk(
+        subject,
+        expected_files,
+        [],
+        .NotApplicable,
+    )
+    assert baseline.missing_artifacts.is_empty()
+    assert baseline.empty_files.contains("scalar/py.typed")
+    assert !baseline.source_bytes.is_missing()
+    assert (baseline.source_bytes.bytes_opt() ?? 0) > 0
+    assert !baseline.packaged_bytes.is_missing()
+    assert (baseline.packaged_bytes.bytes_opt() ?? 0) > 0
+
+    let .Some(pkg_rel) = find_role_path(baseline.files, "package") else {
+        dbg("expected a .whl package artifact in Python SDK")
+        assert false
+        return
+    }
+    let pkg_full = std.path.join(out_dir, pkg_rel)
+
+    // 2. Truncate the wheel to 0 bytes: must be reported as an empty file, NOT missing.
+    std.sys.Fs.write(pkg_full, []) catch {
+        _ => {
+            dbg("failed to truncate $pkg_full")
+            assert false
+            return
+        }
+    }
+    let with_empty = measure_published_sdk(
+        subject,
+        expected_files,
+        [],
+        .NotApplicable,
+    )
+    assert with_empty.missing_artifacts.is_empty()
+    assert with_empty.empty_files.contains(pkg_rel)
+    assert with_empty.packaged_bytes.is_empty_file()
+    assert !with_empty.packaged_bytes.is_missing()
+    assert with_empty.packaged_bytes == .Present { bytes: 0 }
+    assert with_empty.packaged_bytes.format() == "0 B (empty)"
+
+    // 3. Delete the wheel completely: must be reported as MISSING, NOT empty.
+    std.sys.Fs.remove(pkg_full) catch {
+        _ => {
+            dbg("failed to remove $pkg_full")
+            assert false
+            return
+        }
+    }
+    let with_missing = measure_published_sdk(
+        subject,
+        expected_files,
+        [],
+        .NotApplicable,
+    )
+    assert with_missing.missing_artifacts.contains(pkg_rel)
+    assert !with_missing.empty_files.contains(pkg_rel)
+    assert with_missing.packaged_bytes.is_missing()
+    assert !with_missing.packaged_bytes.is_empty_file()
+    assert with_missing.packaged_bytes == .Missing { expected: pkg_rel.clone() }
+    assert with_missing.packaged_bytes.format().starts_with("MISSING (")
+
+    let rendered = format_size_report(SizeReport {
+        host: HostToolchain {
+            os: "test-os",
+            arch: "test-arch",
+            blood: "test-blood",
+            python: "test-py",
+            node: "test-node",
+            npm: "test-npm",
+            go: "test-go",
+        },
+        entries: [with_empty, with_missing],
+    })
+    assert rendered.contains("0 B (empty)")
+    assert rendered.contains("MISSING ($pkg_rel)")
+}
+
+priv fn verify_project_baseline(project: SizeProject, targets: Vec<bridge_core.TargetId>)
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let report = measure_baseline_report(
+        [project],
+        targets,
+    ) catch {
+        e => {
+            dbg("measure_baseline_report(${project.label()}) failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+
+    let formatted = format_size_report(report)
+    dbg("\n$formatted")
+
+    assert !report.host.os.is_empty() && report.host.os != "unavailable"
+    assert !report.host.arch.is_empty() && report.host.arch != "unavailable"
+    assert report.entries.len() == targets.len()
+
+    for e in report.entries {
+        assert e.missing_artifacts.is_empty()
+        assert (e.source_bytes.bytes_opt() ?? 0) > 0
+        assert (e.native_bytes.bytes_opt() ?? 0) > 0
+
+        if e.target == "python" {
+            assert (e.packaged_bytes.bytes_opt() ?? 0) > 0
+            assert e.empty_files.contains("${e.package_name}/py.typed")
+            if e.cold_import is .Measured { ms } {
+                assert ms >= 0.0
+            } else {
+                assert false
+            }
+        } else if e.target == "node" {
+            assert (e.packaged_bytes.bytes_opt() ?? 0) > 0
+            if e.cold_import is .Measured { ms } {
+                assert ms >= 0.0
+            } else {
+                assert false
+            }
+        } else if e.target == "go" {
+            assert e.packaged_bytes == .NotApplicable
+            assert e.cold_import == .NotApplicable
+        }
+    }
+}
+
+test "size_report distinguishes missing artifact from 0-byte empty file on generated SDK" {
+    provide { std.sys.Host } {
+        verify_missing_vs_empty_artifact()
+    }
+}
+
+test "size_report measures scalar baseline across Python, Node, and Go" {
+    provide { std.sys.Host } {
+        verify_project_baseline(.Scalar, [.Python, .Node, .Go])
+    }
+}
+
+test "size_report measures greeter baseline across Python, Node, and Go" {
+    provide { std.sys.Host } {
+        verify_project_baseline(.Greeter, [.Python, .Node, .Go])
+    }
+}
+
+test "size_report measures full-feature baseline for Python" {
+    provide { std.sys.Host } {
+        verify_project_baseline(.Full, [.Python])
+    }
+}
+
+test "size_report measures full-feature baseline for Node and Go" {
+    provide { std.sys.Host } {
+        verify_project_baseline(.Full, [.Node, .Go])
+    }
+}

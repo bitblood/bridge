@@ -1,0 +1,1036 @@
+namespace bridge_testkit
+
+// ---------------------------------------------------------------------------
+// M03: Opt-In Scalar Batching Prototype & Crossover Benchmark
+// - Prototypes an explicit opt-in bounded batch validator
+//   (`validate_score_batch`) alongside the unchanged scalar validator
+//   (`validate_score`) in a self-contained test workspace.
+// - Verifies empty list, repeated values, ordering preservation, exact
+//   failing index reporting (first, middle, last), and batch bound enforcement
+//   before recording timings.
+// - Compares single-crossing batched calls against repeated single calls across
+//   batch sizes 1, 8, 32, 128, and 1024 in Python (`abi3` + `ctypes`) and Node
+//   (`napi-fast`), recording throughput, allocation estimates, and exact
+//   crossover batch size.
+// - Leaves all default generated APIs unchanged.
+// ---------------------------------------------------------------------------
+
+priv const BATCH_BENCH_TIMEOUT_NS: u64 = 60_000_000_000
+
+/// Correctness verification flags for all required opt-in batching edge cases.
+@derive(Copy, std.Json, std.Eq)
+pub struct BatchEdgeChecks {
+    pub empty_list_ok: bool
+    pub repeated_values_ok: bool
+    pub ordering_preserved_ok: bool
+    pub invalid_first_index_ok: bool
+    pub invalid_middle_index_ok: bool
+    pub invalid_last_index_ok: bool
+    pub bound_limit_ok: bool
+}
+
+/// One measured batch-size comparison between repeated single calls and a
+/// single-crossing batched call.
+@derive(std.Json, std.Eq)
+pub struct BatchBenchEntry {
+    pub runtime: str
+    pub binding: str
+    pub binding_detail: str
+    pub batch_size: u64
+    pub warmup: u64
+    pub samples: u64
+    pub verified: bool
+    pub single_median_ns: u64
+    pub single_p95_ns: u64
+    pub single_items_per_sec: u64
+    pub batch_median_ns: u64
+    pub batch_p95_ns: u64
+    pub batch_items_per_sec: u64
+    pub speedup_x100: u64
+    pub single_alloc_bytes: u64
+    pub batch_alloc_bytes: u64
+}
+
+/// Exact batch size at which batching pays off for one runtime/binding pair.
+@derive(std.Json, std.Eq)
+pub struct BatchCrossoverSummary {
+    pub runtime: str
+    pub binding_detail: str
+    pub crossover_batch_size: u64
+    pub max_speedup_x100: u64
+    pub max_speedup_batch_size: u64
+}
+
+/// Full M03 batching prototype benchmark report.
+@derive(std.Json, std.Eq)
+pub struct BatchBenchReport {
+    pub host: BenchHostInfo
+    pub python_checks: BatchEdgeChecks
+    pub node_checks: Option<BatchEdgeChecks>
+    pub memory_notes: Vec<str>
+    pub entries: Vec<BatchBenchEntry>
+    pub crossovers: Vec<BatchCrossoverSummary>
+}
+
+/// Validation result for a `BatchBenchReport`.
+@derive(std.Json, std.Eq)
+pub struct BatchBenchValidation {
+    pub valid: bool
+    pub issues: Vec<str>
+}
+
+@derive(std.Json, std.Eq)
+priv struct BatchRunnerPayload {
+    pub checks: BatchEdgeChecks
+    pub entries: Vec<BatchBenchEntry>
+    pub memory_note: str
+}
+
+// ---------------------------------------------------------------------------
+// Self-contained prototype Blood module (default Bridge APIs untouched)
+// ---------------------------------------------------------------------------
+
+priv const BATCH_VALIDATOR_SOURCE: str = r#"
+namespace validator
+
+pub const MAX_BATCH_SIZE: u64 = 4096
+
+pub enum ScoreError {
+    OutOfRange { value: i64 }
+}
+
+pub enum BatchScoreError {
+    BatchTooLarge { len: u64, max: u64 }
+    InvalidElement { index: u64, value: i64 }
+}
+
+pub fn validate_score(score: i64) -> i64 fails { ScoreError } {
+    if score < 0 || score > 100 {
+        fail .OutOfRange { value: score }
+    }
+    score * 2 + 1
+}
+
+pub fn validate_score_batch(scores: Vec<i64>) -> Vec<i64> fails { BatchScoreError } {
+    if scores.len() > MAX_BATCH_SIZE {
+        fail .BatchTooLarge { len: scores.len(), max: MAX_BATCH_SIZE }
+    }
+    let out: Vec<i64> = Vec.with_capacity(scores.len())
+    let i: u64 = 0
+    for score in scores {
+        let normalized = validate_score(score) catch {
+            ScoreError.OutOfRange { value } => {
+                fail .InvalidElement { index: i, value }
+            }
+        }
+        out.push(normalized)
+        i += 1
+    }
+    out
+}
+"#
+
+priv const BATCH_VALIDATOR_BRIDGE_TOML: str = r#"
+exports = ["validator.*"]
+
+[targets.python]
+package = "validator"
+models = "native"
+formatter = "none"
+
+[targets.node]
+package = "validator-sdk"
+models = "native"
+errors = "throw"
+formatter = "none"
+"#
+
+// ---------------------------------------------------------------------------
+// Host consumer benchmark scripts (Python abi3 + ctypes, Node napi-fast)
+// ---------------------------------------------------------------------------
+
+priv const PYTHON_BATCH_BENCH_SCRIPT: str = r#"
+import gc
+import json
+import os
+import shutil
+import time
+import tracemalloc
+import validator
+from validator import _runtime
+
+assert shutil.which("blood") is None, "blood must not be on consumer PATH"
+assert _runtime._accel is not None, "_bridge_accel abi3 extension must be loaded"
+
+WARMUP = int(os.environ["BATCH_BENCH_WARMUP"])
+SAMPLES = int(os.environ["BATCH_BENCH_SAMPLES"])
+BATCH_SIZES = [1, 8, 32, 128, 1024]
+
+
+def summarize(durs):
+    durs.sort()
+    n = len(durs)
+    med = durs[n // 2]
+    p95 = durs[min(n - 1, (n * 95 - 1) // 100)]
+    return med, p95
+
+
+def make_batch(n: int):
+    return [(i * 17 + 3) % 101 for i in range(n)]
+
+
+def run_single_loop(xs):
+    return [validator.validate_score(x) for x in xs]
+
+
+def verify_invalid_case(xs, expected_index: int, expected_value: int) -> bool:
+    single_idx = -1
+    single_val = None
+    for idx, x in enumerate(xs):
+        try:
+            validator.validate_score(x)
+        except validator.ScoreOutOfRangeError as e:
+            single_idx = idx
+            single_val = e.value
+            break
+    if single_idx != expected_index or single_val != expected_value:
+        return False
+
+    try:
+        validator.validate_score_batch(xs)
+        return False
+    except validator.BatchScoreInvalidElementError as e:
+        return e.index == expected_index and e.value == expected_value
+
+
+def verify_edge_cases():
+    empty_ok = (validator.validate_score_batch([]) == [] and run_single_loop([]) == [])
+
+    rep = [42, 42, 42, 42, 42]
+    rep_ok = (
+        validator.validate_score_batch(rep) == [85, 85, 85, 85, 85]
+        and validator.validate_score_batch(rep) == run_single_loop(rep)
+    )
+
+    ordered = [99, 0, 50, 1, 100, 7, 33]
+    order_ok = (
+        validator.validate_score_batch(ordered) == [199, 1, 101, 3, 201, 15, 67]
+        and validator.validate_score_batch(ordered) == run_single_loop(ordered)
+    )
+
+    inv_first = verify_invalid_case([-1, 10, 20], 0, -1)
+    inv_mid = verify_invalid_case([10, 20, 105, 30], 2, 105)
+    inv_last = verify_invalid_case([10, 20, 30, -99], 3, -99)
+
+    bound_ok = False
+    try:
+        validator.validate_score_batch([10] * 4097)
+    except validator.BatchScoreBatchTooLargeError as e:
+        bound_ok = (e.len == 4097 and e.max == 4096)
+
+    return {
+        "empty_list_ok": empty_ok,
+        "repeated_values_ok": rep_ok,
+        "ordering_preserved_ok": order_ok,
+        "invalid_first_index_ok": inv_first,
+        "invalid_middle_index_ok": inv_mid,
+        "invalid_last_index_ok": inv_last,
+        "bound_limit_ok": bound_ok,
+    }
+
+
+def measure_alloc_bytes(fn, reps: int) -> int:
+    gc.collect()
+    tracemalloc.start()
+    try:
+        before = tracemalloc.take_snapshot()
+        keep = [fn() for _ in range(reps)]
+        after = tracemalloc.take_snapshot()
+        _ = len(keep)
+    finally:
+        tracemalloc.stop()
+    diff = after.compare_to(before, "lineno")
+    total = sum(stat.size_diff for stat in diff if stat.size_diff > 0)
+    return max(0, total // reps)
+
+
+def bench_binding(binding: str, detail: str):
+    checks = verify_edge_cases()
+    entries = []
+    for n in BATCH_SIZES:
+        xs = make_batch(n)
+        single_out = run_single_loop(xs)
+        batch_out = validator.validate_score_batch(xs)
+        verified = (batch_out == single_out and len(batch_out) == n)
+
+        inner = 32 if n <= 8 else (8 if n <= 32 else 1)
+        for _ in range(WARMUP):
+            run_single_loop(xs)
+            validator.validate_score_batch(xs)
+
+        single_durs = []
+        for _ in range(SAMPLES):
+            t0 = time.perf_counter_ns()
+            for _ in range(inner):
+                run_single_loop(xs)
+            t1 = time.perf_counter_ns()
+            single_durs.append(max(1, (t1 - t0) // inner))
+
+        batch_durs = []
+        for _ in range(SAMPLES):
+            t0 = time.perf_counter_ns()
+            for _ in range(inner):
+                validator.validate_score_batch(xs)
+            t1 = time.perf_counter_ns()
+            batch_durs.append(max(1, (t1 - t0) // inner))
+
+        s_med, s_p95 = summarize(single_durs)
+        b_med, b_p95 = summarize(batch_durs)
+        s_ips = int((n * 1_000_000_000) // max(1, s_med))
+        b_ips = int((n * 1_000_000_000) // max(1, b_med))
+        speedup_x100 = int((s_med * 100) // max(1, b_med))
+
+        alloc_reps = 20 if n <= 128 else 8
+        s_alloc = measure_alloc_bytes(lambda: run_single_loop(xs), alloc_reps)
+        b_alloc = measure_alloc_bytes(lambda: validator.validate_score_batch(xs), alloc_reps)
+
+        entries.append({
+            "runtime": "python",
+            "binding": binding,
+            "binding_detail": detail,
+            "batch_size": n,
+            "warmup": WARMUP,
+            "samples": SAMPLES,
+            "verified": verified,
+            "single_median_ns": s_med,
+            "single_p95_ns": s_p95,
+            "single_items_per_sec": s_ips,
+            "batch_median_ns": b_med,
+            "batch_p95_ns": b_p95,
+            "batch_items_per_sec": b_ips,
+            "speedup_x100": speedup_x100,
+            "single_alloc_bytes": s_alloc,
+            "batch_alloc_bytes": b_alloc,
+        })
+    return checks, entries
+
+
+abi3_checks, abi3_entries = bench_binding("accelerator", "abi3")
+
+saved_accel = _runtime._accel
+_runtime._accel = None
+try:
+    ctypes_checks, ctypes_entries = bench_binding("fallback", "ctypes")
+finally:
+    _runtime._accel = saved_accel
+
+combined_checks = {
+    k: bool(abi3_checks[k] and ctypes_checks[k])
+    for k in abi3_checks
+}
+
+payload = {
+    "checks": combined_checks,
+    "entries": abi3_entries + ctypes_entries,
+    "memory_note": (
+        "Python alloc bytes measured via tracemalloc snapshot delta per call "
+        "(outside timed loops); reflects Python-side output list/int objects "
+        "plus wire payload buffers (not native Blood Vec<i64> temporaries)."
+    ),
+}
+print("BATCH_BENCH_JSON:" + json.dumps(payload))
+"#
+
+priv const NODE_BATCH_BENCH_SCRIPT: str = r#"
+import fs from "node:fs";
+import path from "node:path";
+
+for (const dir of (process.env.PATH || "").split(":").filter(Boolean)) {
+  if (fs.existsSync(path.join(dir, "blood"))) {
+    throw new Error("blood must not be on consumer PATH");
+  }
+}
+
+const WARMUP = Number(process.env.BATCH_BENCH_WARMUP);
+const SAMPLES = Number(process.env.BATCH_BENCH_SAMPLES);
+const BATCH_SIZES = [1, 8, 32, 128, 1024];
+
+const sdk = await import(process.env.BRIDGE_NODE_SDK);
+
+function summarize(durs) {
+  durs.sort((a, b) => a - b);
+  const n = durs.length;
+  const med = durs[Math.floor(n / 2)];
+  const p95 = durs[Math.min(n - 1, Math.floor((n * 95 - 1) / 100))];
+  return [med, p95];
+}
+
+function makeBatch(n) {
+  const out = new Array(n);
+  for (let i = 0; i < n; i++) {
+    out[i] = BigInt((i * 17 + 3) % 101);
+  }
+  return out;
+}
+
+function runSingleLoop(xs) {
+  const out = new Array(xs.length);
+  for (let i = 0; i < xs.length; i++) {
+    out[i] = sdk.validateScoreSync(xs[i]);
+  }
+  return out;
+}
+
+function sameBigIntArray(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function verifyInvalidCase(xs, expectedIndex, expectedValue) {
+  let singleIdx = -1;
+  let singleVal = null;
+  for (let i = 0; i < xs.length; i++) {
+    try {
+      sdk.validateScoreSync(xs[i]);
+    } catch (err) {
+      singleIdx = i;
+      singleVal = err.value;
+      break;
+    }
+  }
+  if (singleIdx !== expectedIndex || singleVal !== expectedValue) {
+    return false;
+  }
+  try {
+    sdk.validateScoreBatchSync(xs);
+    return false;
+  } catch (err) {
+    return (
+      err instanceof sdk.BatchScoreError
+      && err.constructor.name === "BatchScoreInvalidElementError"
+      && BigInt(err.index) === BigInt(expectedIndex)
+      && BigInt(err.value) === expectedValue
+    );
+  }
+}
+
+function verifyEdgeCases() {
+  const emptyOk = (
+    sameBigIntArray(sdk.validateScoreBatchSync([]), [])
+    && sameBigIntArray(runSingleLoop([]), [])
+  );
+
+  const rep = [42n, 42n, 42n, 42n, 42n];
+  const repExpected = [85n, 85n, 85n, 85n, 85n];
+  const repOk = (
+    sameBigIntArray(sdk.validateScoreBatchSync(rep), repExpected)
+    && sameBigIntArray(sdk.validateScoreBatchSync(rep), runSingleLoop(rep))
+  );
+
+  const ordered = [99n, 0n, 50n, 1n, 100n, 7n, 33n];
+  const ordExpected = [199n, 1n, 101n, 3n, 201n, 15n, 67n];
+  const orderOk = (
+    sameBigIntArray(sdk.validateScoreBatchSync(ordered), ordExpected)
+    && sameBigIntArray(sdk.validateScoreBatchSync(ordered), runSingleLoop(ordered))
+  );
+
+  const invFirst = verifyInvalidCase([-1n, 10n, 20n], 0, -1n);
+  const invMid = verifyInvalidCase([10n, 20n, 105n, 30n], 2, 105n);
+  const invLast = verifyInvalidCase([10n, 20n, 30n, -99n], 3, -99n);
+
+  let boundOk = false;
+  try {
+    sdk.validateScoreBatchSync(new Array(4097).fill(10n));
+  } catch (err) {
+    boundOk = (
+      err instanceof sdk.BatchScoreError
+      && err.constructor.name === "BatchScoreBatchTooLargeError"
+      && BigInt(err.len) === 4097n
+      && BigInt(err.max) === 4096n
+    );
+  }
+
+  return {
+    empty_list_ok: emptyOk,
+    repeated_values_ok: repOk,
+    ordering_preserved_ok: orderOk,
+    invalid_first_index_ok: invFirst,
+    invalid_middle_index_ok: invMid,
+    invalid_last_index_ok: invLast,
+    bound_limit_ok: boundOk,
+  };
+}
+
+function measureHeapDeltaBytes(fn, reps) {
+  const before = process.memoryUsage().heapUsed;
+  const keep = new Array(reps);
+  for (let i = 0; i < reps; i++) {
+    keep[i] = fn();
+  }
+  const after = process.memoryUsage().heapUsed;
+  if (keep.length === 0) return 0;
+  return after > before ? Math.floor((after - before) / reps) : 0;
+}
+
+const checks = verifyEdgeCases();
+const entries = [];
+
+for (const n of BATCH_SIZES) {
+  const xs = makeBatch(n);
+  const singleOut = runSingleLoop(xs);
+  const batchOut = sdk.validateScoreBatchSync(xs);
+  const verified = sameBigIntArray(batchOut, singleOut) && batchOut.length === n;
+
+  const inner = n <= 8 ? 32 : (n <= 32 ? 8 : 1);
+  for (let i = 0; i < WARMUP; i++) {
+    runSingleLoop(xs);
+    sdk.validateScoreBatchSync(xs);
+  }
+
+  const singleDurs = [];
+  for (let i = 0; i < SAMPLES; i++) {
+    const t0 = process.hrtime.bigint();
+    for (let k = 0; k < inner; k++) {
+      runSingleLoop(xs);
+    }
+    const t1 = process.hrtime.bigint();
+    singleDurs.push(Math.max(1, Math.floor(Number(t1 - t0) / inner)));
+  }
+
+  const batchDurs = [];
+  for (let i = 0; i < SAMPLES; i++) {
+    const t0 = process.hrtime.bigint();
+    for (let k = 0; k < inner; k++) {
+      sdk.validateScoreBatchSync(xs);
+    }
+    const t1 = process.hrtime.bigint();
+    batchDurs.push(Math.max(1, Math.floor(Number(t1 - t0) / inner)));
+  }
+
+  const [sMed, sP95] = summarize(singleDurs);
+  const [bMed, bP95] = summarize(batchDurs);
+  const sIps = Math.floor((n * 1_000_000_000) / Math.max(1, sMed));
+  const bIps = Math.floor((n * 1_000_000_000) / Math.max(1, bMed));
+  const speedupX100 = Math.floor((sMed * 100) / Math.max(1, bMed));
+
+  const allocReps = n <= 128 ? 64 : 16;
+  const sAlloc = measureHeapDeltaBytes(() => runSingleLoop(xs), allocReps);
+  const bAlloc = measureHeapDeltaBytes(() => sdk.validateScoreBatchSync(xs), allocReps);
+
+  entries.push({
+    runtime: "node",
+    binding: "accelerator",
+    binding_detail: "napi-fast",
+    batch_size: n,
+    warmup: WARMUP,
+    samples: SAMPLES,
+    verified,
+    single_median_ns: sMed,
+    single_p95_ns: sP95,
+    single_items_per_sec: sIps,
+    batch_median_ns: bMed,
+    batch_p95_ns: bP95,
+    batch_items_per_sec: bIps,
+    speedup_x100: speedupX100,
+    single_alloc_bytes: sAlloc,
+    batch_alloc_bytes: bAlloc,
+  });
+}
+
+const payload = {
+  checks,
+  entries,
+  memory_note:
+    "Node alloc bytes estimated via V8 process.memoryUsage().heapUsed delta "
+    + "(retained array over small pass outside timed loops; subject to V8 GC noise).",
+};
+console.log("BATCH_BENCH_JSON:" + JSON.stringify(payload));
+"#
+
+// ---------------------------------------------------------------------------
+// Crossover calculation, validation, and Markdown formatting
+// ---------------------------------------------------------------------------
+
+priv fn batch_edge_checks_all_ok(c: BatchEdgeChecks) -> bool {
+    c.empty_list_ok
+        && c.repeated_values_ok
+        && c.ordering_preserved_ok
+        && c.invalid_first_index_ok
+        && c.invalid_middle_index_ok
+        && c.invalid_last_index_ok
+        && c.bound_limit_ok
+}
+
+priv fn batch_validate_edge_checks(label: str, c: BatchEdgeChecks, mut issues: Vec<str>) {
+    if !c.empty_list_ok { issues.push("$label: empty_list_ok failed") }
+    if !c.repeated_values_ok { issues.push("$label: repeated_values_ok failed") }
+    if !c.ordering_preserved_ok { issues.push("$label: ordering_preserved_ok failed") }
+    if !c.invalid_first_index_ok { issues.push("$label: invalid_first_index_ok failed") }
+    if !c.invalid_middle_index_ok { issues.push("$label: invalid_middle_index_ok failed") }
+    if !c.invalid_last_index_ok { issues.push("$label: invalid_last_index_ok failed") }
+    if !c.bound_limit_ok { issues.push("$label: bound_limit_ok failed") }
+}
+
+/// Compute the smallest batch size where single-crossing batching beats
+/// repeated single calls (`batch_median_ns < single_median_ns`) for each
+/// `(runtime, binding_detail)` series.
+pub fn batch_compute_crossovers(entries: Vec<BatchBenchEntry>) -> Vec<BatchCrossoverSummary> {
+    let keys: Vec<str> = []
+    let runtimes: Vec<str> = []
+    let details: Vec<str> = []
+    for e in entries {
+        let key = "${e.runtime}:${e.binding_detail}"
+        if !keys.contains(key) {
+            keys.push(key)
+            runtimes.push(e.runtime.clone())
+            details.push(e.binding_detail.clone())
+        }
+    }
+
+    let out: Vec<BatchCrossoverSummary> = []
+    for idx in 0..keys.len() {
+        let rt = runtimes[idx].clone()
+        let detail = details[idx].clone()
+        let crossover: u64 = 0
+        let max_speedup: u64 = 0
+        let max_size: u64 = 0
+        for e in entries {
+            if e.runtime != rt || e.binding_detail != detail { continue }
+            if e.batch_median_ns < e.single_median_ns {
+                if crossover == 0 || e.batch_size < crossover {
+                    crossover = e.batch_size
+                }
+            }
+            if e.speedup_x100 > max_speedup {
+                max_speedup = e.speedup_x100
+                max_size = e.batch_size
+            }
+        }
+        out.push(BatchCrossoverSummary {
+            runtime: rt,
+            binding_detail: detail,
+            crossover_batch_size: crossover,
+            max_speedup_x100: max_speedup,
+            max_speedup_batch_size: max_size,
+        })
+    }
+    out
+}
+
+/// Validate that all edge checks passed and every timing entry is verified.
+pub fn validate_batch_bench_report(report: BatchBenchReport) -> BatchBenchValidation {
+    let issues: Vec<str> = []
+    batch_validate_edge_checks("python", report.python_checks, mut issues)
+    if report.node_checks is .Some(nc) {
+        batch_validate_edge_checks("node", nc, mut issues)
+    }
+    if report.entries.is_empty() {
+        issues.push("No batch benchmark entries were recorded.")
+    }
+    for e in report.entries {
+        let tag = "${e.runtime}/${e.binding_detail}@${e.batch_size}"
+        if !e.verified {
+            issues.push("$tag: batched result did not match repeated single calls")
+        }
+        if e.batch_size == 0 {
+            issues.push("$tag: batch_size must be > 0")
+        }
+        if e.single_median_ns == 0 || e.batch_median_ns == 0 {
+            issues.push("$tag: median duration must be > 0")
+        }
+        if e.single_p95_ns < e.single_median_ns || e.batch_p95_ns < e.batch_median_ns {
+            issues.push("$tag: p95 must be >= median")
+        }
+        if e.single_items_per_sec == 0 || e.batch_items_per_sec == 0 {
+            issues.push("$tag: throughput must be > 0")
+        }
+    }
+    BatchBenchValidation { valid: issues.is_empty(), issues }
+}
+
+priv fn batch_fmt_us(ns: u64) -> str {
+    let whole = ns / 1000
+    let frac = (ns % 1000) / 10
+    let frac_s = if frac < 10 { "0$frac" } else { "$frac" }
+    "$whole.${frac_s} us"
+}
+
+priv fn batch_fmt_ips(ips: u64) -> str {
+    if ips >= 1_000_000 {
+        let whole = ips / 1_000_000
+        let frac = (ips % 1_000_000) / 10_000
+        let frac_s = if frac < 10 { "0$frac" } else { "$frac" }
+        "$whole.${frac_s}M/s"
+    } else if ips >= 1_000 {
+        let whole = ips / 1_000
+        let frac = (ips % 1_000) / 10
+        let frac_s = if frac < 10 { "0$frac" } else { "$frac" }
+        "$whole.${frac_s}K/s"
+    } else {
+        "$ips/s"
+    }
+}
+
+priv fn batch_fmt_speedup(x100: u64) -> str {
+    let whole = x100 / 100
+    let frac = x100 % 100
+    let frac_s = if frac < 10 { "0$frac" } else { "$frac" }
+    "$whole.${frac_s}x"
+}
+
+/// Format a `BatchBenchReport` as a reproducible Markdown summary & table.
+pub fn format_batch_bench_report(report: BatchBenchReport) -> str {
+    let lines: Vec<str> = [
+        "# Bridge Opt-In Scalar Batching Prototype Report (M03)",
+        "",
+        "- Host: ${report.host.os} ${report.host.arch}",
+        "- CPU: ${report.host.cpu}",
+        "- Build mode: ${report.host.build_mode}",
+        "- Blood: ${report.host.blood}",
+        "- Python: ${report.host.python}",
+        "- Node: ${report.host.node}",
+        "- Default generated APIs: unchanged (explicit `validate_score_batch` prototype only)",
+        "",
+        "## Payoff / Crossover Summary",
+        "",
+    ]
+    for c in report.crossovers {
+        let cross_s = if c.crossover_batch_size == 0 {
+            "no payoff up to tested max"
+        } else {
+            "batch_size >= ${c.crossover_batch_size}"
+        }
+        let max_s = batch_fmt_speedup(c.max_speedup_x100)
+        lines.push(
+            "- ${c.runtime} (${c.binding_detail}): crossover at $cross_s (peak $max_s at N=${c.max_speedup_batch_size})",
+        )
+    }
+    lines.push("")
+    lines.push("| Runtime | Binding | N | Single med / p95 | Batch med / p95 | Single items/s | Batch items/s | Speedup | Alloc B/call (S / B) |")
+    lines.push("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for e in report.entries {
+        let s_lat = "${batch_fmt_us(e.single_median_ns)} / ${batch_fmt_us(e.single_p95_ns)}"
+        let b_lat = "${batch_fmt_us(e.batch_median_ns)} / ${batch_fmt_us(e.batch_p95_ns)}"
+        let s_ips = batch_fmt_ips(e.single_items_per_sec)
+        let b_ips = batch_fmt_ips(e.batch_items_per_sec)
+        let sp = batch_fmt_speedup(e.speedup_x100)
+        let alloc_s = "${e.single_alloc_bytes} / ${e.batch_alloc_bytes}"
+        lines.push(
+            "| ${e.runtime} | ${e.binding_detail} | ${e.batch_size} | $s_lat | $b_lat | $s_ips | $b_ips | $sp | $alloc_s |",
+        )
+    }
+    lines.push("")
+    lines.push("## Memory / Allocation Notes")
+    lines.push("")
+    for note in report.memory_notes {
+        lines.push("- $note")
+    }
+    std.text.join(lines, "\n")
+}
+
+// ---------------------------------------------------------------------------
+// Workspace setup, target build, and host runner helpers
+// ---------------------------------------------------------------------------
+
+priv fn batch_bench_problem(location: str, message: str) -> bridge_core.Problem {
+    bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: "batch_bench",
+        location: location.clone(),
+        message: message.clone(),
+        fix: "Check python3/node availability and temporary workspace permissions.",
+    })
+}
+
+priv fn batch_bench_run(program: str, args: Vec<str>, cwd: str, env: Vec<str>)
+        -> std.sys.BytesOutput needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let cmd = std.sys.command(program)
+    cmd.cwd = cwd.clone()
+    cmd.args = args.clone()
+    cmd.env = .Some(env.clone())
+    cmd.timeout_ns = BATCH_BENCH_TIMEOUT_NS
+    bridge_build.run(cmd)?
+}
+
+priv fn batch_bench_build_target(root: str, tid: bridge_core.TargetId, out_subdir: str)
+        -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let req = bridge_build.CliRequest { action: .Generate, project_dir: root.clone() }
+    let project = bridge_build.open_project(req)?
+    defer project.close()
+
+    let info = bridge_langs.target_info(tid)
+    let config = project.config().target_config(tid)
+    let full = project.description()
+    let sel = bridge_langs.validate_target(tid, full, config)?
+    let selected = bridge_core.select(full, sel)?
+    let built = bridge_build.build_library(project, selected, info.library_kind)?
+    let gen = bridge_langs.pack_target(tid, project, full, config, built)?
+    let out_dir = std.path.join(root, out_subdir)
+    let published = bridge_build.publish_output(out_dir, move gen)?
+    published.root
+}
+
+priv fn batch_bench_parse_payload(label: str, out: std.sys.BytesOutput)
+        -> BatchRunnerPayload fails { bridge_core.Problem } {
+    let ok = out.status is .Code { code } && code == 0
+    let stdout = std.text.from_utf8(out.stdout) ?? ""
+    let stderr = std.text.from_utf8(out.stderr) ?? ""
+    if !ok {
+        fail batch_bench_problem(label, "$label batch benchmark runner failed:\nstdout: $stdout\nstderr: $stderr")
+    }
+    for line in stdout.lines() {
+        if line.starts_with("BATCH_BENCH_JSON:") {
+            let raw = line[17..]
+            let parsed = std.json.decode<BatchRunnerPayload>(raw) catch {
+                std.json.Bad { .. } => {
+                    fail batch_bench_problem(label, "Could not decode BATCH_BENCH_JSON from $label.")
+                }
+            }
+            return parsed
+        }
+    }
+    fail batch_bench_problem(label, "Missing BATCH_BENCH_JSON output line from $label.")
+}
+
+priv fn batch_bench_run_python(root: str, warmup: u64, samples: u64)
+        -> BatchRunnerPayload needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let .Some(python_bin) = bench_resolve_tool("python3") else {
+        fail batch_bench_problem("python3", "python3 not found on PATH.")
+    }
+    let py_out = batch_bench_build_target(root, .Python, "out/python")?
+    let .Some(whl_path) = find_wheel_file(py_out) else {
+        fail batch_bench_problem(py_out, "No Python wheel produced for batch validator.")
+    }
+    let site_dir = std.path.join(root, "py-site")
+    std.sys.Fs.make_dir_all(site_dir) catch {
+        std.sys.IoError { .. } => fail batch_bench_problem(site_dir, "Could not create py-site dir.")
+    }
+    let env = bench_env_without_blood([
+        "PYTHONPATH=$site_dir",
+        "PYTHONDONTWRITEBYTECODE=1",
+        "BATCH_BENCH_WARMUP=$warmup",
+        "BATCH_BENCH_SAMPLES=$samples",
+    ])
+    let unpack = batch_bench_run(python_bin, ["-m", "zipfile", "-e", whl_path, site_dir], root, env)?
+    if !(unpack.status is .Code { code } && code == 0) {
+        fail batch_bench_problem(py_out, "Failed to unpack batch validator Python wheel.")
+    }
+    let exec = batch_bench_run(python_bin, ["-c", PYTHON_BATCH_BENCH_SCRIPT], root, env)?
+    batch_bench_parse_payload("python", exec)?
+}
+
+priv fn batch_bench_run_node(root: str, warmup: u64, samples: u64)
+        -> Option<BatchRunnerPayload> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let .Some(node_bin) = bench_resolve_tool("node") else {
+        return .None
+    }
+    let node_out = batch_bench_build_target(root, .Node, "out/node")?
+    let sdk_entry = std.path.join(std.path.join(node_out, "dist"), "index.js")
+    let env = bench_env_without_blood([
+        "BRIDGE_NODE_SDK=$sdk_entry",
+        "BATCH_BENCH_WARMUP=$warmup",
+        "BATCH_BENCH_SAMPLES=$samples",
+    ])
+    let exec = batch_bench_run(node_bin, ["--input-type=module", "-e", NODE_BATCH_BENCH_SCRIPT], root, env)?
+    .Some(batch_bench_parse_payload("node", exec)?)
+}
+
+priv fn run_scalar_batch_benchmark(warmup: u64, samples: u64) -> BatchBenchReport
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let host = detect_bench_host("release")
+    let root = create_temp_workspace(
+        "bridge-batch-bench",
+        "validator",
+        [WorkspaceFile { path: "validator.blood", content: BATCH_VALIDATOR_SOURCE }],
+        BATCH_VALIDATOR_BRIDGE_TOML,
+    )?
+    defer remove_temp_workspace(root)
+
+    let py_payload = batch_bench_run_python(root, warmup, samples)?
+    let node_payload = batch_bench_run_node(root, warmup, samples)?
+
+    let entries: Vec<BatchBenchEntry> = []
+    let memory_notes: Vec<str> = [py_payload.memory_note.clone()]
+    for e in py_payload.entries {
+        entries.push(e.clone())
+    }
+    let node_checks: Option<BatchEdgeChecks> = match node_payload {
+        .Some(np) => {
+            memory_notes.push(np.memory_note.clone())
+            for e in np.entries {
+                entries.push(e.clone())
+            }
+            .Some(np.checks)
+        }
+        .None => .None
+    }
+
+    let crossovers = batch_compute_crossovers(entries)
+    BatchBenchReport {
+        host,
+        python_checks: py_payload.checks,
+        node_checks,
+        memory_notes,
+        entries,
+        crossovers,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn synthetic_batch_entry(
+    runtime: str,
+    detail: str,
+    batch_size: u64,
+    single_med: u64,
+    batch_med: u64,
+    verified: bool,
+) -> BatchBenchEntry {
+    BatchBenchEntry {
+        runtime: runtime.clone(),
+        binding: "accelerator",
+        binding_detail: detail.clone(),
+        batch_size,
+        warmup: 20,
+        samples: 100,
+        verified,
+        single_median_ns: single_med,
+        single_p95_ns: single_med + 50,
+        single_items_per_sec: (batch_size * 1_000_000_000) / single_med,
+        batch_median_ns: batch_med,
+        batch_p95_ns: batch_med + 50,
+        batch_items_per_sec: (batch_size * 1_000_000_000) / batch_med,
+        speedup_x100: (single_med * 100) / batch_med,
+        single_alloc_bytes: 64 * batch_size,
+        batch_alloc_bytes: 64 * batch_size + 128,
+    }
+}
+
+priv fn synthetic_all_ok_checks() -> BatchEdgeChecks {
+    BatchEdgeChecks {
+        empty_list_ok: true,
+        repeated_values_ok: true,
+        ordering_preserved_ok: true,
+        invalid_first_index_ok: true,
+        invalid_middle_index_ok: true,
+        invalid_last_index_ok: true,
+        bound_limit_ok: true,
+    }
+}
+
+priv fn synthetic_batch_host() -> BenchHostInfo {
+    BenchHostInfo {
+        os: "Darwin",
+        arch: "arm64",
+        cpu: "Apple M-series",
+        build_mode: "release",
+        blood: "blood 0.0.23",
+        python: "Python 3.13.0",
+        node: "v22.0.0",
+        go: "unavailable",
+    }
+}
+
+priv fn has_batch_entry(entries: Vec<BatchBenchEntry>, runtime: str, detail: str, batch_size: u64) -> bool {
+    for e in entries {
+        if e.runtime == runtime && e.binding_detail == detail && e.batch_size == batch_size {
+            return true
+        }
+    }
+    false
+}
+
+test "batch_bench validates report integrity and computes crossover batch size" {
+    let entries: Vec<BatchBenchEntry> = [
+        synthetic_batch_entry("python", "abi3", 1, 200, 1200, true),
+        synthetic_batch_entry("python", "abi3", 8, 1600, 1800, true),
+        synthetic_batch_entry("python", "abi3", 32, 6400, 3200, true),
+        synthetic_batch_entry("python", "abi3", 128, 25600, 8000, true),
+        synthetic_batch_entry("python", "never", 1, 200, 1000, true),
+        synthetic_batch_entry("python", "never", 8, 1600, 2000, true),
+    ]
+    let crossovers = batch_compute_crossovers(entries)
+    assert crossovers.len() == 2
+    assert crossovers[0].runtime == "python"
+    assert crossovers[0].binding_detail == "abi3"
+    assert crossovers[0].crossover_batch_size == 32
+    assert crossovers[0].max_speedup_x100 == 320
+    assert crossovers[0].max_speedup_batch_size == 128
+    assert crossovers[1].binding_detail == "never"
+    assert crossovers[1].crossover_batch_size == 0
+
+    let good = BatchBenchReport {
+        host: synthetic_batch_host(),
+        python_checks: synthetic_all_ok_checks(),
+        node_checks: .None,
+        memory_notes: ["test note"],
+        entries,
+        crossovers,
+    }
+    let ok_val = validate_batch_bench_report(good)
+    assert ok_val.valid
+    assert ok_val.issues.is_empty()
+
+    let bad_checks = BatchEdgeChecks {
+        empty_list_ok: true,
+        repeated_values_ok: true,
+        ordering_preserved_ok: true,
+        invalid_first_index_ok: true,
+        invalid_middle_index_ok: false,
+        invalid_last_index_ok: true,
+        bound_limit_ok: true,
+    }
+    let bad_report = BatchBenchReport {
+        host: synthetic_batch_host(),
+        python_checks: bad_checks,
+        node_checks: .None,
+        memory_notes: [],
+        entries: [synthetic_batch_entry("python", "abi3", 8, 1600, 1800, false)],
+        crossovers: [],
+    }
+    let bad_val = validate_batch_bench_report(bad_report)
+    assert !bad_val.valid
+    assert bad_val.issues.len() >= 2
+}
+
+test "batch_bench verifies opt-in scalar batching semantics and measures crossover across Python and Node" {
+    provide { std.sys.Host } {
+        let report = run_scalar_batch_benchmark(30, 120) catch {
+            e => {
+                dbg("run_scalar_batch_benchmark failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+                assert false
+                return
+            }
+        }
+        let val = validate_batch_bench_report(report)
+        if !val.valid {
+            for iss in val.issues {
+                dbg("validation issue: $iss")
+            }
+        }
+        assert val.valid
+        assert batch_edge_checks_all_ok(report.python_checks)
+        if report.node_checks is .Some(nc) {
+            assert batch_edge_checks_all_ok(nc)
+        }
+
+        let sizes: Vec<u64> = [1, 8, 32, 128, 1024]
+        for n in sizes {
+            assert has_batch_entry(report.entries, "python", "abi3", n)
+            assert has_batch_entry(report.entries, "python", "ctypes", n)
+            if report.node_checks is .Some(_) {
+                assert has_batch_entry(report.entries, "node", "napi-fast", n)
+            }
+        }
+
+        let formatted = format_batch_bench_report(report)
+        dbg("\n$formatted")
+        assert formatted.contains("abi3")
+        assert formatted.contains("ctypes")
+        assert formatted.contains("1024")
+    }
+}

@@ -1,0 +1,215 @@
+namespace bridge_testkit
+
+// ---------------------------------------------------------------------------
+// Tests for shared cross-language expected values & direct Blood verification
+// ---------------------------------------------------------------------------
+
+test "shared_cases dataset covers add, safe_div, Unicode, and record with list" {
+    let cases = shared_cases()
+    assert cases.len() >= 6
+
+    let has_add = false
+    let safe_div_ok = false
+    let safe_div_err = false
+    let has_unicode = false
+    let has_record_list = false
+    let seen_ids: Vec<str> = []
+
+    for c in cases {
+        assert !c.id.is_empty()
+        assert !seen_ids.contains(c.id)
+        seen_ids.push(c.id.clone())
+
+        if c.operation == "add" {
+            has_add = true
+        }
+        if c.operation == "safe_div" {
+            match c.expected {
+                .Ok(_) => safe_div_ok = true
+                .Err(_) => safe_div_err = true
+            }
+        }
+        if c.operation == "repeat_text" {
+            if c.expected is .Ok(.Text(s)) && !s.is_empty() && s.len() > 20 {
+                has_unicode = true
+            }
+        }
+        if c.operation == "make_user" {
+            if c.expected is .Ok(.User(u)) && !u.roles.is_empty() {
+                has_record_list = true
+            }
+        }
+    }
+
+    assert has_add
+    assert safe_div_ok
+    assert safe_div_err
+    assert has_unicode
+    assert has_record_list
+}
+
+test "shared_cases direct Blood verification passes all cases" {
+    let cases = shared_cases()
+    let mismatches = verify_shared_cases_direct(cases)
+    if !mismatches.is_empty() {
+        dbg(format_case_mismatches(mismatches))
+    }
+    assert mismatches.is_empty()
+    assert_shared_cases_direct(cases)
+}
+
+test "shared_cases mismatch identifies case and field for 64-bit integer delta" {
+    let cases = shared_cases()
+    let mutated = false
+    for i in 0..cases.len() {
+        if cases[i].id == "add_i64_exact" {
+            cases[i].expected = .Ok(.I64(9007199254740996))
+            mutated = true
+        }
+    }
+    assert mutated
+
+    let mismatches = verify_shared_cases_direct(cases)
+    assert mismatches.len() == 1
+    assert mismatches[0].case_id == "add_i64_exact"
+    assert mismatches[0].operation == "add"
+    assert mismatches[0].field == "value"
+    assert mismatches[0].expected == "9007199254740996"
+    assert mismatches[0].actual == "9007199254740997"
+
+    let formatted = format_case_mismatches(mismatches)
+    assert formatted.contains("add_i64_exact")
+    assert formatted.contains("value")
+}
+
+test "shared_cases mismatch identifies case and field for typed error payload and variant" {
+    let cases = shared_cases()
+    for i in 0..cases.len() {
+        if cases[i].id == "safe_div_negative" {
+            // Change only the 64-bit error payload by 1 (f64 would lose this bit)
+            cases[i].expected = .Err(.NegativeInput { value: -9007199254740992 })
+        }
+        if cases[i].id == "safe_div_by_zero" {
+            cases[i].expected = .Err(.NegativeInput { value: 0 })
+        }
+        if cases[i].id == "safe_div_ok" {
+            cases[i].expected = .Err(.DivideByZero)
+        }
+    }
+
+    let mismatches = verify_shared_cases_direct(cases)
+    assert mismatches.len() == 3
+
+    let found_payload = false
+    let found_variant = false
+    let found_outcome = false
+    for m in mismatches {
+        if m.case_id == "safe_div_negative" && m.field == "error.value" {
+            assert m.expected == "-9007199254740992"
+            assert m.actual == "-9007199254740993"
+            found_payload = true
+        }
+        if m.case_id == "safe_div_by_zero" && m.field == "error.variant" {
+            assert m.expected == "NegativeInput"
+            assert m.actual == "DivideByZero"
+            found_variant = true
+        }
+        if m.case_id == "safe_div_ok" && m.field == "outcome" {
+            found_outcome = true
+        }
+    }
+    assert found_payload
+    assert found_variant
+    assert found_outcome
+}
+
+test "shared_cases mismatch identifies case and field for record and list fields" {
+    let cases = shared_cases()
+    for i in 0..cases.len() {
+        if cases[i].id == "make_user_record" {
+            if cases[i].expected is .Ok(.User(u)) {
+                let bad = SharedUser {
+                    id: u.id - 1,
+                    name: "Wrong Name",
+                    email: u.email.clone(),
+                    age: u.age,
+                    active: u.active,
+                    roles: ["admin", "wrong_role", "日本語"],
+                }
+                cases[i].expected = .Ok(.User(bad))
+            }
+        }
+    }
+
+    let mismatches = verify_shared_cases_direct(cases)
+    assert mismatches.len() == 3
+
+    let fields: Vec<str> = []
+    for m in mismatches {
+        assert m.case_id == "make_user_record"
+        assert m.operation == "make_user"
+        fields.push(m.field.clone())
+    }
+    assert fields.contains("value.id")
+    assert fields.contains("value.name")
+    assert fields.contains("value.roles[1]")
+}
+
+test "shared_cases mismatch identifies Unicode value and list length differences" {
+    let cases = shared_cases()
+    for i in 0..cases.len() {
+        if cases[i].id == "repeat_text_unicode" {
+            cases[i].expected = .Ok(.Text("corrupted"))
+        }
+        if cases[i].id == "make_user_record" {
+            if cases[i].expected is .Ok(.User(u)) {
+                let bad = SharedUser {
+                    id: u.id,
+                    name: u.name.clone(),
+                    email: u.email.clone(),
+                    age: u.age,
+                    active: u.active,
+                    roles: ["admin"],
+                }
+                cases[i].expected = .Ok(.User(bad))
+            }
+        }
+    }
+
+    let mismatches = verify_shared_cases_direct(cases)
+    assert mismatches.len() == 2
+
+    let found_unicode = false
+    let found_roles_len = false
+    for m in mismatches {
+        if m.case_id == "repeat_text_unicode" && m.field == "value" {
+            found_unicode = true
+        }
+        if m.case_id == "make_user_record" && m.field == "value.roles.len" {
+            found_roles_len = true
+        }
+    }
+    assert found_unicode
+    assert found_roles_len
+}
+
+test "shared_cases_json encodes valid JSON preserving exact 64-bit integers and Unicode" {
+    let raw = shared_cases_json()
+    let pretty = std.json.format_pretty(raw) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    assert !pretty.is_empty()
+    // 64-bit integers encoded as exact decimal strings so JS/Python/Go preserve all bits
+    assert raw.contains("\"9007199254740997\"")
+    assert raw.contains("\"-9007199254740993\"")
+    assert raw.contains("\"9007199254740995\"")
+    // Unicode preserved
+    assert raw.contains("café")
+    assert raw.contains("日本語")
+    // Typed error variants preserved
+    assert raw.contains("\"DivideByZero\"")
+    assert raw.contains("\"NegativeInput\"")
+}

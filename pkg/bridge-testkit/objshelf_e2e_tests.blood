@@ -1,0 +1,642 @@
+namespace bridge_testkit
+
+// ---------------------------------------------------------------------------
+// S06: Stateful In-Memory Object Store (ObjShelf-Style) E2E Tests
+// - Exercises a second stateful library (`objshelf`) in a disposable temporary
+//   Blood workspace with zero network, zero credentials, and no sibling
+//   checkout required by the standard gate.
+// - Operations on the in-memory `Shelf` client:
+//     * `put(key: str, data: Vec<u8>) -> ()`       (wire type `Bytes`)
+//     * `get(key: str) -> Vec<u8> fails { ShelfError }` (`ShelfError.NotFound { key }`)
+//     * `list(prefix: str) -> ()` (`@bridge_core.Stream` yielding keys + `StreamStopped`)
+//     * `stats() -> ShelfStats` (verifies object count and stream cleanup)
+//     * `open_shelf` / `close_shelf` lifecycle
+//
+// Adapter scope vs ordinary exports (S06 requirement):
+// - Ordinary Bridge exports map `Vec<u8>` directly to host `Bytes` (`bytes` in
+//   Python, `Uint8Array` in Node) and map plain structs/enums (`ShelfStats`,
+//   `ShelfError.NotFound { key }`) with zero adapter boilerplate.
+// - An ObjShelf-style stateful client needs a thin Bridge adapter layer for:
+//   1. Wrapping mutable in-memory storage (`ShelfInner` with `Map<str, Vec<u8>>`)
+//      in `std.sync.Mutex<ShelfInner>` as the client state handle because
+//      Bridge requires `std.Shareable` state (which `std.sync.Mutex<T>` provides
+//      for `T: Portable`, whereas user-defined `linear struct`s do not auto-impl
+//      `Shareable`).
+//   2. Converting `std.bytes.Bytes` to/from `Vec<u8>` at the adapter boundary
+//      when the underlying store uses `std.bytes.Bytes` (Bridge maps `Vec<u8>`
+//      and `[u8]`, not `std.bytes.Bytes`, to `ValueKind.Bytes`).
+//   3. Declaring `@derive(bridge_core.Api)` on the client service (`open`,
+//      `layer`, `close`) and `@bridge_core.Stream(sink: "objshelf.KeySink")`
+//      on `list` so early consumer stop propagates `bridge_core.StreamStopped`.
+// ---------------------------------------------------------------------------
+
+priv const OBJSHELF_TIMEOUT_NS: u64 = 30_000_000_000
+
+priv const OBJSHELF_SOURCE: str = r#"
+namespace objshelf
+
+pub struct ShelfStats {
+    pub bucket: str
+    pub object_count: u64
+    pub active_streams: i64
+    pub cancelled_streams: i64
+    pub completed_streams: i64
+}
+
+pub enum ShelfError {
+    NotFound { key: str }
+}
+
+pub struct ShelfInner {
+    pub bucket: str
+    pub entries: Map<str, Vec<u8>>
+    pub active_streams: i64
+    pub cancelled_streams: i64
+    pub completed_streams: i64
+}
+
+pub fn open_shelf(bucket: str) -> std.sync.Mutex<ShelfInner> {
+    std.sync.Mutex.new(ShelfInner {
+        bucket: bucket.clone(),
+        entries: Map.new<str, Vec<u8>>(),
+        active_streams: 0,
+        cancelled_streams: 0,
+        completed_streams: 0,
+    })
+}
+
+pub fn close_shelf(move state: std.sync.Mutex<ShelfInner>) {
+    let _ = state.into_inner()
+}
+
+priv fn put_bytes(state: std.sync.Mutex<ShelfInner>, key: str, data: Vec<u8>) {
+    // Round-trip through std.bytes.Bytes to mirror an ObjShelf store that
+    // buffers raw bytes internally while exposing Vec<u8> across Bridge.
+    let buf = std.bytes.Bytes.with_capacity(data.len())
+    buf.push_bytes(data.view_of())
+    let stored = std.bytes.Bytes.into_vec(move buf)
+    state.with({ mut inner =>
+        inner.entries.insert(key.clone(), move stored)
+    })
+}
+
+priv fn get_bytes(state: std.sync.Mutex<ShelfInner>, key: str) -> Vec<u8> fails { ShelfError } {
+    let found: Option<Vec<u8>> = state.with({ mut inner =>
+        inner.entries.lookup(key)
+    })
+    let .Some(bytes) = found else {
+        fail ShelfError.NotFound { key: key.clone() }
+    }
+    bytes
+}
+
+priv fn start_list_snapshot(state: std.sync.Mutex<ShelfInner>, prefix: str) -> Vec<str> {
+    let keys: Vec<str> = state.with({ mut inner =>
+        inner.active_streams += 1
+        let out: Vec<str> = []
+        for k in inner.entries.keys_view() {
+            if k.starts_with(prefix) {
+                out.push(k.clone())
+            }
+        }
+        out
+    })
+    keys.sort()
+    keys
+}
+
+priv fn release_stream(state: std.sync.Mutex<ShelfInner>) {
+    state.with({ mut inner =>
+        inner.active_streams -= 1
+    })
+}
+
+priv fn bump_cancelled(state: std.sync.Mutex<ShelfInner>) {
+    state.with({ mut inner =>
+        inner.cancelled_streams += 1
+    })
+}
+
+priv fn bump_completed(state: std.sync.Mutex<ShelfInner>) {
+    state.with({ mut inner =>
+        inner.completed_streams += 1
+    })
+}
+
+priv fn read_stats(state: std.sync.Mutex<ShelfInner>) -> ShelfStats {
+    state.with({ mut inner =>
+        ShelfStats {
+            bucket: inner.bucket.clone(),
+            object_count: inner.entries.len(),
+            active_streams: inner.active_streams,
+            cancelled_streams: inner.cancelled_streams,
+            completed_streams: inner.completed_streams,
+        }
+    })
+}
+
+pub service KeySink {
+    fn emit(key: str) -> () fails { bridge_core.StreamStopped }
+}
+
+@derive(bridge_core.Api)
+@bridge_core.Api(
+    open: "objshelf.open_shelf",
+    layer: "objshelf.ShelfLayer",
+    close: "objshelf.close_shelf"
+)
+pub service Shelf {
+    fn put(key: str, data: Vec<u8>) -> ()
+    fn get(key: str) -> Vec<u8> fails { ShelfError }
+
+    @bridge_core.Stream(sink: "objshelf.KeySink")
+    fn list(prefix: str) -> () fails { bridge_core.StreamStopped }
+
+    fn stats() -> ShelfStats
+}
+
+pub layer ShelfLayer(state: view std.sync.Mutex<ShelfInner>): Shelf needs { KeySink } {
+    fn put(key: str, data: Vec<u8>) -> () {
+        put_bytes(state, key, data)
+    }
+
+    fn get(key: str) -> Vec<u8> fails { ShelfError } {
+        get_bytes(state, key)?
+    }
+
+    fn list(prefix: str) -> () fails { bridge_core.StreamStopped } {
+        let keys = start_list_snapshot(state, prefix)
+        defer release_stream(state)
+        for key in keys {
+            KeySink.emit(key) catch {
+                bridge_core.StreamStopped { .. } => {
+                    bump_cancelled(state)
+                    fail bridge_core.StreamStopped {}
+                }
+            }
+        }
+        bump_completed(state)
+    }
+
+    fn stats() -> ShelfStats {
+        read_stats(state)
+    }
+}
+"#
+
+priv const OBJSHELF_BRIDGE_TOML: str = r#"
+[targets.python]
+package = "objshelf"
+models = "native"
+formatter = "none"
+
+[targets.node]
+package = "objshelf-sdk"
+models = "native"
+errors = "throw"
+formatter = "none"
+"#
+
+priv const OBJSHELF_PYTHON_SCRIPT: str = r#"
+import asyncio
+import shutil
+import signal
+import time
+import objshelf
+
+def _on_timeout(_signum, _frame):
+    raise TimeoutError("Python ObjShelf E2E test timed out")
+
+signal.signal(signal.SIGALRM, _on_timeout)
+signal.alarm(20)
+
+assert shutil.which("blood") is None, "blood must not be on consumer PATH"
+
+BINARY_PAYLOAD = bytes([0x00, 0x01, 0x7F, 0x80, 0xC0, 0xAF, 0xED, 0xA0, 0x80, 0xFE, 0xFF, 0x00])
+LARGE_PAYLOAD = bytes([i % 256 for i in range(6000)])
+EMPTY_PAYLOAD = b""
+
+def wait_sync_stats(client, predicate, desc: str):
+    deadline = time.monotonic() + 2.0
+    st = client.stats()
+    while not predicate(st):
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"timed out waiting for {desc}; last stats={st}")
+        time.sleep(0.002)
+        st = client.stats()
+    return st
+
+async def wait_async_stats(client, predicate, desc: str):
+    deadline = time.monotonic() + 2.0
+    st = await client.stats()
+    while not predicate(st):
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"timed out waiting for {desc}; last stats={st}")
+        await asyncio.sleep(0.002)
+        st = await client.stats()
+    return st
+
+def verify_sync() -> None:
+    client = objshelf.Shelf("mem-sync")
+
+    # 1. Put and read back exact bytes (binary/non-UTF-8, empty, large, overwrite).
+    client.put("bin/raw", BINARY_PAYLOAD)
+    client.put("bin/empty", EMPTY_PAYLOAD)
+    client.put("bin/large", LARGE_PAYLOAD)
+    assert client.get("bin/raw") == BINARY_PAYLOAD
+    assert client.get("bin/empty") == EMPTY_PAYLOAD
+    assert client.get("bin/large") == LARGE_PAYLOAD
+
+    updated = b"\xff\x00updated\xfe"
+    client.put("bin/raw", updated)
+    assert client.get("bin/raw") == updated
+
+    # 2. Missing key returns typed NotFound failure with key payload.
+    try:
+        client.get("missing/key-42")
+        raise AssertionError("expected ShelfNotFoundError")
+    except objshelf.ShelfNotFoundError as exc:
+        assert isinstance(exc, objshelf.ShelfError)
+        assert exc.key == "missing/key-42"
+
+    # 3. Listing stream: stop early after 1 item, verify cleanup, then drain full list.
+    for suffix in ("c", "a", "d", "b"):
+        client.put(f"logs/{suffix}", suffix.encode("utf-8"))
+    client.put("other/skip", b"x")
+
+    with client.list("logs/") as stream:
+        first = next(stream)
+        assert first == "logs/a", f"expected logs/a, got {first!r}"
+
+    st = wait_sync_stats(
+        client,
+        lambda s: s.cancelled_streams == 1 and s.active_streams == 0,
+        "sync early stream stop cleanup",
+    )
+    assert st.bucket == "mem-sync"
+    assert st.object_count == 8
+
+    with client.list("logs/") as stream:
+        all_logs = list(stream)
+    assert all_logs == ["logs/a", "logs/b", "logs/c", "logs/d"], f"got {all_logs}"
+
+    with client.list("none/") as stream:
+        assert list(stream) == []
+
+    st = wait_sync_stats(
+        client,
+        lambda s: s.completed_streams == 2 and s.active_streams == 0,
+        "sync stream completion cleanup",
+    )
+    assert st.cancelled_streams == 1
+
+    # 4. Close cleanly (double-close idempotent) and reject use-after-close.
+    client.close()
+    client.close()
+
+    for op in (
+        lambda: client.put("after/close", b"1"),
+        lambda: client.get("bin/raw"),
+        lambda: client.stats(),
+        lambda: list(client.list("logs/")),
+    ):
+        try:
+            op()
+            raise AssertionError("expected ClosedError after close")
+        except objshelf.ClosedError:
+            pass
+
+async def verify_async() -> None:
+    async with objshelf.AsyncShelf("mem-async") as client:
+        # 1. Put and read back exact bytes.
+        await client.put("bin/raw", BINARY_PAYLOAD)
+        await client.put("bin/empty", EMPTY_PAYLOAD)
+        await client.put("bin/large", LARGE_PAYLOAD)
+        assert await client.get("bin/raw") == BINARY_PAYLOAD
+        assert await client.get("bin/empty") == EMPTY_PAYLOAD
+        assert await client.get("bin/large") == LARGE_PAYLOAD
+
+        # 2. Missing key returns typed NotFound failure with key payload.
+        try:
+            await client.get("missing/async-key")
+            raise AssertionError("expected ShelfNotFoundError in async")
+        except objshelf.ShelfNotFoundError as exc:
+            assert isinstance(exc, objshelf.ShelfError)
+            assert exc.key == "missing/async-key"
+
+        # 3. Listing stream: stop early after 1 item, verify cleanup, then drain full list.
+        for suffix in ("3", "1", "2"):
+            await client.put(f"items/{suffix}", suffix.encode("utf-8"))
+
+        async with client.list("items/") as stream:
+            first = await anext(stream)
+            assert first == "items/1", f"expected items/1, got {first!r}"
+
+        await wait_async_stats(
+            client,
+            lambda s: s.cancelled_streams == 1 and s.active_streams == 0,
+            "async early stream stop cleanup",
+        )
+
+        seen = []
+        async with client.list("items/") as stream:
+            async for key in stream:
+                seen.append(key)
+        assert seen == ["items/1", "items/2", "items/3"]
+        await wait_async_stats(
+            client,
+            lambda s: s.completed_streams == 1 and s.active_streams == 0,
+            "async stream completion cleanup",
+        )
+
+        # 4. Close cleanly (double-close idempotent; __aexit__ is a third safe close)
+        #    and reject use-after-close.
+        await client.close()
+        await client.close()
+
+        for op in (
+            lambda: client.put("after/close", b"1"),
+            lambda: client.get("bin/raw"),
+            lambda: client.stats(),
+        ):
+            try:
+                await op()
+                raise AssertionError("expected ClosedError after async close")
+            except objshelf.ClosedError:
+                pass
+
+        try:
+            async with client.list("items/") as stream:
+                await anext(stream)
+            raise AssertionError("expected ClosedError on async list after close")
+        except objshelf.ClosedError:
+            pass
+
+verify_sync()
+asyncio.run(verify_async())
+signal.alarm(0)
+print("PYTHON_OBJSHELF_OK")
+"#
+
+priv const OBJSHELF_NODE_SCRIPT: str = r#"
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+
+const watchdog = setTimeout(() => {
+  console.error("TIMEOUT: Node ObjShelf E2E test deadlocked");
+  process.exit(124);
+}, 20000);
+watchdog.unref();
+
+for (const dir of (process.env.PATH || "").split(":").filter(Boolean)) {
+  assert.equal(fs.existsSync(path.join(dir, "blood")), false, "blood must not be on consumer PATH");
+}
+
+const { Shelf, ShelfError, ClosedError } = await import(process.env.BRIDGE_NODE_SDK);
+
+const BINARY_PAYLOAD = new Uint8Array([0x00, 0x01, 0x7f, 0x80, 0xc0, 0xaf, 0xed, 0xa0, 0x80, 0xfe, 0xff, 0x00]);
+const LARGE_PAYLOAD = new Uint8Array(6000);
+for (let i = 0; i < LARGE_PAYLOAD.length; i++) {
+  LARGE_PAYLOAD[i] = i % 256;
+}
+const EMPTY_PAYLOAD = new Uint8Array(0);
+
+async function waitStats(client, predicate, desc) {
+  const deadline = Date.now() + 2000;
+  let st = await client.stats();
+  while (!predicate(st)) {
+    if (Date.now() >= deadline) {
+      throw new Error(`timed out waiting for ${desc}; last stats=${JSON.stringify(st, (_, v) => typeof v === "bigint" ? v.toString() : v)}`);
+    }
+    await new Promise((r) => setTimeout(r, 2));
+    st = await client.stats();
+  }
+  return st;
+}
+
+const client = await Shelf.open("mem-node");
+
+// 1. Put and read back exact bytes (binary/non-UTF-8, empty, large, overwrite).
+await client.put("bin/raw", BINARY_PAYLOAD);
+await client.put("bin/empty", EMPTY_PAYLOAD);
+await client.put("bin/large", LARGE_PAYLOAD);
+
+assert.deepEqual(new Uint8Array(await client.get("bin/raw")), BINARY_PAYLOAD);
+assert.deepEqual(new Uint8Array(await client.get("bin/empty")), EMPTY_PAYLOAD);
+assert.deepEqual(new Uint8Array(await client.get("bin/large")), LARGE_PAYLOAD);
+
+const updated = new Uint8Array([0xff, 0x00, 0x6f, 0x6b, 0xfe]);
+await client.put("bin/raw", updated);
+assert.deepEqual(new Uint8Array(await client.get("bin/raw")), updated);
+
+// 2. Missing key returns typed NotFound failure with key payload.
+await assert.rejects(
+  async () => client.get("missing/node-key"),
+  (err) =>
+    err instanceof ShelfError &&
+    err.constructor.name === "ShelfNotFoundError" &&
+    err.key === "missing/node-key",
+);
+
+// 3. Listing stream: stop early after 1 item, verify cleanup, then drain full list.
+for (const suffix of ["c", "a", "d", "b"]) {
+  await client.put(`logs/${suffix}`, new TextEncoder().encode(suffix));
+}
+await client.put("other/skip", new Uint8Array([1]));
+
+let first = null;
+for await (const key of client.list("logs/")) {
+  first = key;
+  break;
+}
+assert.equal(first, "logs/a");
+
+let st = await waitStats(
+  client,
+  (s) => s.cancelledStreams === 1n && s.activeStreams === 0n,
+  "node early stream stop cleanup",
+);
+assert.equal(st.bucket, "mem-node");
+assert.equal(st.objectCount, 8n);
+
+const allLogs = [];
+for await (const key of client.list("logs/")) {
+  allLogs.push(key);
+}
+assert.deepEqual(allLogs, ["logs/a", "logs/b", "logs/c", "logs/d"]);
+
+const noneLogs = [];
+for await (const key of client.list("none/")) {
+  noneLogs.push(key);
+}
+assert.deepEqual(noneLogs, []);
+
+st = await waitStats(
+  client,
+  (s) => s.completedStreams === 2n && s.activeStreams === 0n,
+  "node stream completion cleanup",
+);
+assert.equal(st.cancelledStreams, 1n);
+
+// 4. Close cleanly (double-close idempotent) and reject use-after-close.
+await client.close();
+await client.close();
+
+await assert.rejects(async () => client.put("after/close", new Uint8Array([1])), (err) => err instanceof ClosedError);
+await assert.rejects(async () => client.get("bin/raw"), (err) => err instanceof ClosedError);
+await assert.rejects(async () => client.stats(), (err) => err instanceof ClosedError);
+await assert.rejects(
+  async () => {
+    for await (const _k of client.list("logs/")) {
+      // unreachable
+    }
+  },
+  (err) => err instanceof ClosedError,
+);
+
+clearTimeout(watchdog);
+console.log("NODE_OBJSHELF_OK");
+"#
+
+priv fn create_objshelf_workspace(prefix: str) -> (str, str)
+        needs { std.sys.Fs, std.sys.Clock } fails { bridge_core.Problem } {
+    let root = create_temp_workspace(
+        prefix,
+        "objshelf_ws_unused",
+        [
+            WorkspaceFile {
+                path: "workspace.blood",
+                content: "Workspace {\n    members: [\"pkg/bridge-core\", \"pkg/objshelf\"]\n}\n",
+            },
+            WorkspaceFile {
+                path: "pkg/objshelf/package.blood",
+                content: "Package {\n    name: \"objshelf\"\n    deps: [Dep { name: \"bridge_core\" }]\n}\n",
+            },
+            WorkspaceFile { path: "pkg/objshelf/objshelf.blood", content: OBJSHELF_SOURCE },
+            WorkspaceFile { path: "pkg/objshelf/bridge.toml", content: OBJSHELF_BRIDGE_TOML },
+        ],
+        "",
+    )?
+    errdefer remove_temp_workspace(root)
+    let _ = try std.sys.Fs.remove(std.path.join(root, "package.blood"))
+    client_cb_copy_bridge_core(std.path.join(root, "pkg/bridge-core"))?
+    (root.clone(), std.path.join(root, "pkg/objshelf"))
+}
+
+priv fn objshelf_run_bounded(program: str, args: Vec<str>, cwd: str, env: Vec<str>)
+        -> std.sys.BytesOutput needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let cmd = std.sys.command(program)
+    cmd.cwd = cwd.clone()
+    cmd.args = args.clone()
+    cmd.env = .Some(env.clone())
+    cmd.timeout_ns = OBJSHELF_TIMEOUT_NS
+    bridge_build.run(cmd)?
+}
+
+priv fn run_python_objshelf_e2e()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(python_bin) = e2e_resolve_tool("python3") else {
+        dbg("python3 not found on PATH")
+        assert false
+        return
+    }
+    let (root, pkg_dir) = create_objshelf_workspace("bridge-e2e-objshelf-py") catch {
+        e => {
+            dbg("create_objshelf_workspace failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer remove_temp_workspace(root)
+
+    let out_dir = build_and_publish_target(pkg_dir, .Python, "out/python") catch {
+        e => {
+            for d in e.diagnostics {
+                dbg("python objshelf build failed [${d.code}] ${d.location}: ${d.message} | fix: ${d.fix}")
+            }
+            assert false
+            return
+        }
+    }
+    let .Some(whl_path) = find_wheel_file(out_dir) else {
+        dbg("no wheel file found in $out_dir")
+        assert false
+        return
+    }
+    let site_dir = std.path.join(root, "py-site")
+    std.sys.Fs.make_dir_all(site_dir) catch { _ => { assert false; return } }
+    let env = consumer_env_without_blood(["PYTHONPATH=$site_dir", "PYTHONDONTWRITEBYTECODE=1"])
+
+    let unpack = objshelf_run_bounded(python_bin, ["-m", "zipfile", "-e", whl_path, site_dir], root, env) catch {
+        e => {
+            dbg("python objshelf wheel unpack failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert_consumer_ok("python objshelf wheel unpack", unpack)
+
+    let exec = objshelf_run_bounded(python_bin, ["-c", OBJSHELF_PYTHON_SCRIPT], root, env) catch {
+        e => {
+            dbg("python objshelf run failed [${e.diagnostics[0].code}]: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert_consumer_ok("python objshelf execution", exec)
+    let stdout = std.text.from_utf8(exec.stdout) ?? ""
+    assert stdout.contains("PYTHON_OBJSHELF_OK")
+}
+
+priv fn run_node_objshelf_e2e()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(node_bin) = e2e_resolve_tool("node") else {
+        dbg("node not found on PATH")
+        assert false
+        return
+    }
+    let (root, pkg_dir) = create_objshelf_workspace("bridge-e2e-objshelf-node") catch {
+        e => {
+            dbg("create_objshelf_workspace failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer remove_temp_workspace(root)
+
+    let out_dir = build_and_publish_target(pkg_dir, .Node, "out/node") catch {
+        e => {
+            for d in e.diagnostics {
+                dbg("node objshelf build failed [${d.code}] ${d.location}: ${d.message} | fix: ${d.fix}")
+            }
+            assert false
+            return
+        }
+    }
+    let sdk_entry = std.path.join(std.path.join(out_dir, "dist"), "index.js")
+    let env = consumer_env_without_blood(["BRIDGE_NODE_SDK=$sdk_entry"])
+
+    let exec = objshelf_run_bounded(node_bin, ["--input-type=module", "-e", OBJSHELF_NODE_SCRIPT], root, env) catch {
+        e => {
+            dbg("node objshelf run failed [${e.diagnostics[0].code}]: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert_consumer_ok("node objshelf execution", exec)
+    let stdout = std.text.from_utf8(exec.stdout) ?? ""
+    assert stdout.contains("NODE_OBJSHELF_OK")
+}
+
+test "e2e objshelf stateful client puts/gets bytes, surfaces NotFound, stops list stream cleanly, and closes in Python 3" {
+    provide { std.sys.Host } {
+        run_python_objshelf_e2e()
+    }
+}
+
+test "e2e objshelf stateful client puts/gets bytes, surfaces NotFound, stops list stream cleanly, and closes in Node" {
+    provide { std.sys.Host } {
+        run_node_objshelf_e2e()
+    }
+}

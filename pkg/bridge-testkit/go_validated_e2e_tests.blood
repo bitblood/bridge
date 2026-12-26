@@ -1,0 +1,262 @@
+namespace bridge_testkit
+
+// ---------------------------------------------------------------------------
+// S04: Validated Go Models E2E Test
+//
+// Builds a disposable Shape-backed `signup` Blood package (reusing the
+// self-contained `SHAPE_VALIDATED_STUB` and `VALIDATED_SIGNUP_SOURCE` from
+// `validated_models_e2e_tests.blood`), generates the Go SDK with
+// `models = "validated"`, verifies `go.mod` has zero external `require`
+// dependencies, and executes a standalone Go consumer via `go test -v ./...`
+// with `CGO_ENABLED=1`, `GOPROXY=off`, and `blood` removed from `PATH`.
+// ---------------------------------------------------------------------------
+
+priv const GO_VALIDATED_SIGNUP_TOML: str = r#"
+exports = ["signup.*"]
+
+[targets.go]
+module = "example.com/signup"
+package = "signup"
+models = "validated"
+formatter = "none"
+"#
+
+priv fn create_go_validated_signup_workspace(prefix: str) -> (str, str)
+        needs { std.sys.Fs, std.sys.Clock } fails { bridge_core.Problem } {
+    let root = create_temp_workspace(
+        prefix,
+        "signup_go_ws_unused",
+        [
+            WorkspaceFile {
+                path: "workspace.blood",
+                content: "Workspace {\n    members: [\"pkg/shape\", \"pkg/signup\"]\n}\n",
+            },
+            WorkspaceFile {
+                path: "pkg/shape/package.blood",
+                content: "Package {\n    name: \"shape\"\n    version: \"0.2.0\"\n}\n",
+            },
+            WorkspaceFile {
+                path: "pkg/shape/shape.blood",
+                content: SHAPE_VALIDATED_STUB,
+            },
+            WorkspaceFile {
+                path: "pkg/signup/package.blood",
+                content: "Package {\n    name: \"signup\"\n    version: \"0.1.0\"\n    deps: [Dep { name: \"shape\" }]\n}\n",
+            },
+            WorkspaceFile {
+                path: "pkg/signup/signup.blood",
+                content: VALIDATED_SIGNUP_SOURCE,
+            },
+            WorkspaceFile {
+                path: "pkg/signup/bridge.toml",
+                content: GO_VALIDATED_SIGNUP_TOML,
+            },
+        ],
+        "",
+    )?
+    let _ = try std.sys.Fs.remove(std.path.join(root, "package.blood"))
+    (root.clone(), std.path.join(root, "pkg/signup"))
+}
+
+priv const GO_CONSUMER_TEST_SOURCE: str = r#"package consumer_test
+
+import (
+	"errors"
+	"os/exec"
+	"testing"
+
+	"example.com/signup"
+)
+
+func TestNoBloodOnPath(t *testing.T) {
+	if p, err := exec.LookPath("blood"); err == nil {
+		t.Fatalf("blood must not be on consumer PATH, found: %s", p)
+	}
+}
+
+func TestAllowedAndBoundary(t *testing.T) {
+	cases := []struct {
+		label string
+		in    signup.Member
+	}{
+		{label: "allowed", in: signup.Member{Name: "Ada", Age: 25}},
+		{label: "boundary", in: signup.Member{Name: "Al", Age: 18}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.label, func(t *testing.T) {
+			if err := tc.in.Validate(); err != nil {
+				t.Fatalf("Validate() unexpectedly failed: %v", err)
+			}
+			got, err := signup.Register(tc.in)
+			if err != nil {
+				t.Fatalf("Register() unexpectedly failed: %v", err)
+			}
+			if got != tc.in {
+				t.Fatalf("Register() = %+v, want %+v", got, tc.in)
+			}
+		})
+	}
+}
+
+func assertValidationIssue(t *testing.T, label string, err error, wantPath, wantCode string, wantField bool) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("%s: expected *signup.ValidationError, got nil", label)
+	}
+	var ve *signup.ValidationError
+	if !errors.As(err, &ve) {
+		t.Fatalf("%s: expected *signup.ValidationError, got %T (%v)", label, err, err)
+	}
+	if len(ve.Issues) != 1 {
+		t.Fatalf("%s: expected 1 validation issue, got %d: %+v", label, len(ve.Issues), ve.Issues)
+	}
+	iss := ve.Issues[0]
+	if iss.Path != wantPath || iss.Code != wantCode {
+		t.Fatalf("%s: issue = {Path:%q Code:%q}, want {Path:%q Code:%q}", label, iss.Path, iss.Code, wantPath, wantCode)
+	}
+	if wantField {
+		wantFieldName := wantPath[1:]
+		if iss.Field == nil || *iss.Field != wantFieldName {
+			t.Fatalf("%s: expected issue.Field=%q, got %v", label, wantFieldName, iss.Field)
+		}
+	}
+}
+
+func TestRejectedLocallyAndAtNativeBoundary(t *testing.T) {
+	// 1. Value too short (name len == 1 < min_len 2)
+	shortName := signup.Member{Name: "A", Age: 25}
+	assertValidationIssue(t, "shortName.Validate", shortName.Validate(), "/name", "min_len", false)
+	_, err := signup.Register(shortName)
+	assertValidationIssue(t, "shortName.Register", err, "/name", "min_len", true)
+
+	// 2. Value too small for declared range (age == 17 < min 18 on u8)
+	underage := signup.Member{Name: "Ada", Age: 17}
+	assertValidationIssue(t, "underage.Validate", underage.Validate(), "/age", "min", false)
+	_, err = signup.Register(underage)
+	assertValidationIssue(t, "underage.Register", err, "/age", "min", true)
+
+	// 3. Both fields invalid simultaneously
+	bothBad := signup.Member{Name: "A", Age: 17}
+	var ve *signup.ValidationError
+	if err := bothBad.Validate(); !errors.As(err, &ve) || len(ve.Issues) != 2 {
+		t.Fatalf("bothBad.Validate() expected 2 issues, got err=%v", err)
+	}
+	ve = nil
+	if _, err := signup.Register(bothBad); !errors.As(err, &ve) || len(ve.Issues) != 2 {
+		t.Fatalf("bothBad.Register() expected 2 issues, got err=%v", err)
+	}
+}
+
+func TestBloodOnlyRule(t *testing.T) {
+	banned := signup.Member{Name: "banned_ada", Age: 25}
+	if err := banned.Validate(); err != nil {
+		t.Fatalf("Blood-only rule should pass local Validate(), got: %v", err)
+	}
+	_, err := signup.Register(banned)
+	if err == nil {
+		t.Fatalf("Register() expected SignupBannedNameError, got nil")
+	}
+	var groupErr signup.SignupError
+	if !errors.As(err, &groupErr) {
+		t.Fatalf("expected error implementing signup.SignupError, got %T (%v)", err, err)
+	}
+	var bannedErr *signup.SignupBannedNameError
+	if !errors.As(err, &bannedErr) {
+		t.Fatalf("expected *signup.SignupBannedNameError, got %T (%v)", err, err)
+	}
+	if bannedErr.Handle != "banned_ada" {
+		t.Fatalf("bannedErr.Handle = %q, want %q", bannedErr.Handle, "banned_ada")
+	}
+}
+"#
+
+priv fn write_go_consumer_files(consumer_dir: str, sdk_dir: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(consumer_dir) catch {
+        _ => {
+            dbg("failed to create Go consumer dir: $consumer_dir")
+            assert false
+            return false
+        }
+    }
+    let consumer_mod = "module example.com/consumer\n\ngo 1.26\n\nrequire example.com/signup v0.0.0\n\nreplace example.com/signup => $sdk_dir\n"
+    std.sys.write_text(std.path.join(consumer_dir, "go.mod"), consumer_mod) catch {
+        _ => {
+            dbg("failed to write consumer go.mod")
+            assert false
+            return false
+        }
+    }
+    std.sys.write_text(std.path.join(consumer_dir, "consumer_test.go"), GO_CONSUMER_TEST_SOURCE) catch {
+        _ => {
+            dbg("failed to write consumer_test.go")
+            assert false
+            return false
+        }
+    }
+    true
+}
+
+priv fn run_go_validated_models_e2e() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(go_bin) = e2e_resolve_tool("go") else {
+        dbg("go not found on PATH")
+        assert false
+        return
+    }
+    let (root, pkg_dir) = create_go_validated_signup_workspace("bridge-val-go") catch {
+        e => {
+            dbg("create_go_validated_signup_workspace failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer remove_temp_workspace(root)
+
+    let out_dir = build_and_publish_target(pkg_dir, .Go, "out/go") catch {
+        e => {
+            dbg("go validated build failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+
+    let go_mod = read_text_required(std.path.join(out_dir, "go.mod"))
+    assert go_mod.contains("module example.com/signup")
+    assert !go_mod.contains("require")
+
+    let readme = read_text_required(std.path.join(out_dir, "README.md"))
+    assert readme.contains("Validation")
+    assert readme.contains("model_check")
+
+    let signup_go = read_text_required(std.path.join(out_dir, "signup.go"))
+    assert signup_go.contains("func (m *Member) Validate() error")
+    assert signup_go.contains("utf8.RuneCountInString(m.Name) < 2")
+    assert signup_go.contains("m.Age < 18")
+
+    let consumer_dir = std.path.join(root, "go-consumer")
+    if !write_go_consumer_files(consumer_dir, out_dir) { return }
+
+    let env = consumer_env_without_blood([
+        "CGO_ENABLED=1",
+        "GOPROXY=off",
+    ])
+    let exec = run_consumer(go_bin, ["test", "-v", "./..."], consumer_dir, env) catch {
+        e => {
+            dbg("go validated models e2e failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert_consumer_ok("go validated models execution", exec)
+    let stdout = std.text.from_utf8(exec.stdout) ?? ""
+    assert stdout.contains("--- PASS: TestNoBloodOnPath")
+    assert stdout.contains("--- PASS: TestAllowedAndBoundary")
+    assert stdout.contains("--- PASS: TestRejectedLocallyAndAtNativeBoundary")
+    assert stdout.contains("--- PASS: TestBloodOnlyRule")
+    let _ = dbg("go test output:\n$stdout")
+}
+
+test "go validated models SDK compiles and passes Validate() and native Blood boundary checks without external deps" {
+    provide { std.sys.Host } {
+        run_go_validated_models_e2e()
+    }
+}

@@ -1,0 +1,1075 @@
+namespace bridge_testkit
+
+// ---------------------------------------------------------------------------
+// M02: Arrow Transfer Benchmark (Zero-Copy C Data Interface vs Materialized)
+// - Reuses the C Arrow C Data Interface producer pattern from
+//   `arrow_e2e_tests.blood` with configurable batch sizes (1,000 and 10,000).
+// - Verifies row count, null count, every value/null, and exact release counts
+//   (`schema_releases == 1`, `array_releases == 1`) BEFORE recording timings.
+// - Separately measures capsule creation, data consumption, and release.
+// - Reports rows/sec at two batch sizes alongside a comparable materialized
+//   `Vec<i64>` Bridge call of the same sizes.
+// ---------------------------------------------------------------------------
+
+priv const ARROW_BENCH_TIMEOUT_NS: u64 = 60_000_000_000
+
+/// One measured Arrow or materialized transfer path at a given batch size.
+@derive(std.Json, std.Eq)
+pub struct ArrowBenchEntry {
+    pub path: str
+    pub consumer: str
+    pub batch_size: u64
+    pub warmup: u64
+    pub samples: u64
+    pub verified: bool
+    pub verified_row_count: u64
+    pub verified_null_count: u64
+    pub verified_schema_releases: u64
+    pub verified_array_releases: u64
+    pub capsule_create_median_ns: u64
+    pub capsule_create_p95_ns: u64
+    pub consume_median_ns: u64
+    pub consume_p95_ns: u64
+    pub release_median_ns: u64
+    pub release_p95_ns: u64
+    pub total_median_ns: u64
+    pub total_p95_ns: u64
+    pub rows_per_sec: u64
+}
+
+/// Full Arrow transfer benchmark report including host info and PyArrow status.
+@derive(std.Json, std.Eq)
+pub struct ArrowBenchReport {
+    pub host: BenchHostInfo
+    pub pyarrow_status: str
+    pub entries: Vec<ArrowBenchEntry>
+}
+
+/// Validation result for an `ArrowBenchReport`.
+@derive(std.Json, std.Eq)
+pub struct ArrowBenchValidation {
+    pub valid: bool
+    pub issues: Vec<str>
+}
+
+priv const ARROW_BENCH_FIXTURE_C: str = r#"
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+#ifndef ARROW_C_DATA_INTERFACE
+#define ARROW_C_DATA_INTERFACE
+struct ArrowSchema {
+    const char *format;
+    const char *name;
+    const char *metadata;
+    int64_t flags;
+    int64_t n_children;
+    struct ArrowSchema **children;
+    struct ArrowSchema *dictionary;
+    void (*release)(struct ArrowSchema *);
+    void *private_data;
+};
+struct ArrowArray {
+    int64_t length;
+    int64_t null_count;
+    int64_t offset;
+    int64_t n_buffers;
+    int64_t n_children;
+    const void **buffers;
+    struct ArrowArray **children;
+    struct ArrowArray *dictionary;
+    void (*release)(struct ArrowArray *);
+    void *private_data;
+};
+#endif
+
+static _Atomic uint64_t g_schema_releases = 0;
+static _Atomic uint64_t g_array_releases = 0;
+
+typedef struct {
+    struct ArrowSchema staging;
+} bench_schema_box_t;
+
+typedef struct {
+    struct ArrowArray staging;
+    const void *buffers[2];
+    uint8_t *validity;
+    int64_t *values;
+} bench_array_box_t;
+
+static void bench_release_schema(struct ArrowSchema *s) {
+    if (!s || !s->release) return;
+    atomic_fetch_add_explicit(&g_schema_releases, 1, memory_order_acq_rel);
+    free(s->private_data);
+    s->private_data = NULL;
+    s->release = NULL;
+}
+
+static void bench_release_array(struct ArrowArray *a) {
+    if (!a || !a->release) return;
+    atomic_fetch_add_explicit(&g_array_releases, 1, memory_order_acq_rel);
+    bench_array_box_t *box = (bench_array_box_t *)a->private_data;
+    if (box) {
+        free(box->validity);
+        free(box->values);
+        free(box);
+    }
+    a->private_data = NULL;
+    a->release = NULL;
+}
+
+uint64_t arrow_bench_make_schema(void) {
+    bench_schema_box_t *box = (bench_schema_box_t *)calloc(1, sizeof(*box));
+    if (!box) return 0;
+    box->staging.format = "l";
+    box->staging.name = "values";
+    box->staging.metadata = NULL;
+    box->staging.flags = 2; /* ARROW_FLAG_NULLABLE */
+    box->staging.n_children = 0;
+    box->staging.children = NULL;
+    box->staging.dictionary = NULL;
+    box->staging.release = bench_release_schema;
+    box->staging.private_data = box;
+    return (uint64_t)(uintptr_t)&box->staging;
+}
+
+uint64_t arrow_bench_make_array(uint64_t n) {
+    bench_array_box_t *box = (bench_array_box_t *)calloc(1, sizeof(*box));
+    if (!box) return 0;
+    uint64_t bitmap_bytes = (n + 7u) / 8u;
+    if (bitmap_bytes == 0) bitmap_bytes = 1;
+    box->validity = (uint8_t *)calloc(bitmap_bytes, 1);
+    box->values = (int64_t *)calloc(n > 0 ? n : 1, sizeof(int64_t));
+    if (!box->validity || !box->values) {
+        free(box->validity);
+        free(box->values);
+        free(box);
+        return 0;
+    }
+    int64_t null_count = 0;
+    for (uint64_t i = 0; i < n; i++) {
+        if ((i % 4u) == 1u) {
+            box->values[i] = 0;
+            null_count += 1;
+        } else {
+            box->validity[i >> 3] |= (uint8_t)(1u << (i & 7u));
+            box->values[i] = (int64_t)(i * 7u + 13u);
+        }
+    }
+    box->buffers[0] = box->validity;
+    box->buffers[1] = box->values;
+    box->staging.length = (int64_t)n;
+    box->staging.null_count = null_count;
+    box->staging.offset = 0;
+    box->staging.n_buffers = 2;
+    box->staging.n_children = 0;
+    box->staging.buffers = box->buffers;
+    box->staging.children = NULL;
+    box->staging.dictionary = NULL;
+    box->staging.release = bench_release_array;
+    box->staging.private_data = box;
+    return (uint64_t)(uintptr_t)&box->staging;
+}
+
+uint64_t arrow_bench_schema_releases(void) {
+    return atomic_load_explicit(&g_schema_releases, memory_order_acquire);
+}
+
+uint64_t arrow_bench_array_releases(void) {
+    return atomic_load_explicit(&g_array_releases, memory_order_acquire);
+}
+
+uint64_t arrow_bench_reset_counts(void) {
+    atomic_store_explicit(&g_schema_releases, 0, memory_order_release);
+    atomic_store_explicit(&g_array_releases, 0, memory_order_release);
+    return 0;
+}
+"#
+
+priv const ARROW_BENCH_SOURCE: str = r#"
+namespace arrow_bench
+
+pub fn wrap_batch(schema_ptr: u64, array_ptr: u64) -> bridge_core.ArrowBatch {
+    bridge_core.ArrowBatch.from_ptrs(schema_ptr, array_ptr)
+}
+
+pub fn make_materialized_i64(count: u64) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity(count)
+    for i in 0..count {
+        if i % 4 == 1 {
+            out.push(0)
+        } else {
+            out.push((i * 7 + 13).to_i64())
+        }
+    }
+    out
+}
+"#
+
+priv const ARROW_BENCH_PACKAGE_BLOOD: str = r#"Package {
+    name: "arrow_bench"
+    deps: [Dep { name: "bridge_core" }]
+}
+"#
+
+priv const ARROW_BENCH_BRIDGE_TOML: str = r#"
+exports = ["arrow_bench.*"]
+
+[targets.python]
+package = "arrow-bench"
+models = "native"
+formatter = "none"
+"#
+
+priv const ARROW_BENCH_CORE_STUB: str = r#"
+namespace bridge_core
+
+@derive(Copy, std.Json, std.Eq)
+pub struct ArrowBatch {
+    pub schema_ptr: u64 = 0
+    pub array_ptr: u64 = 0
+}
+
+pub fn ArrowBatch.from_ptrs(schema_ptr: u64, array_ptr: u64) -> ArrowBatch {
+    ArrowBatch { schema_ptr, array_ptr }
+}
+"#
+
+priv const PYTHON_ARROW_BENCH_SCRIPT: str = r#"
+import ctypes
+import gc
+import json
+import os
+import shutil
+import time
+import arrow_bench
+from arrow_bench import _runtime
+
+assert shutil.which("blood") is None, "blood must not be on consumer PATH"
+assert _runtime._accel is not None, "_bridge_accel abi3 extension must be loaded"
+
+WARMUP = int(os.environ["ARROW_BENCH_WARMUP"])
+SAMPLES = int(os.environ["ARROW_BENCH_SAMPLES"])
+BATCH_SIZES = [1000, 10000]
+
+fixture = ctypes.CDLL(os.environ["BRIDGE_ARROW_BENCH_LIB"])
+fixture.arrow_bench_make_schema.argtypes = ()
+fixture.arrow_bench_make_schema.restype = ctypes.c_uint64
+fixture.arrow_bench_make_array.argtypes = (ctypes.c_uint64,)
+fixture.arrow_bench_make_array.restype = ctypes.c_uint64
+for fn_name in (
+    "arrow_bench_schema_releases",
+    "arrow_bench_array_releases",
+    "arrow_bench_reset_counts",
+):
+    fn = getattr(fixture, fn_name)
+    fn.argtypes = ()
+    fn.restype = ctypes.c_uint64
+
+_ARROW_SCHEMA_RELEASE = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+_ARROW_ARRAY_RELEASE = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+
+
+class _ArrowSchema(ctypes.Structure):
+    _fields_ = [
+        ("format", ctypes.c_char_p),
+        ("name", ctypes.c_char_p),
+        ("metadata", ctypes.c_char_p),
+        ("flags", ctypes.c_int64),
+        ("n_children", ctypes.c_int64),
+        ("children", ctypes.c_void_p),
+        ("dictionary", ctypes.c_void_p),
+        ("release", ctypes.c_void_p),
+        ("private_data", ctypes.c_void_p),
+    ]
+
+
+class _ArrowArray(ctypes.Structure):
+    _fields_ = [
+        ("length", ctypes.c_int64),
+        ("null_count", ctypes.c_int64),
+        ("offset", ctypes.c_int64),
+        ("n_buffers", ctypes.c_int64),
+        ("n_children", ctypes.c_int64),
+        ("buffers", ctypes.c_void_p),
+        ("children", ctypes.c_void_p),
+        ("dictionary", ctypes.c_void_p),
+        ("release", ctypes.c_void_p),
+        ("private_data", ctypes.c_void_p),
+    ]
+
+
+_PyCapsule_IsValid = ctypes.pythonapi.PyCapsule_IsValid
+_PyCapsule_IsValid.argtypes = (ctypes.py_object, ctypes.c_char_p)
+_PyCapsule_IsValid.restype = ctypes.c_int
+
+_PyCapsule_GetPointer = ctypes.pythonapi.PyCapsule_GetPointer
+_PyCapsule_GetPointer.argtypes = (ctypes.py_object, ctypes.c_char_p)
+_PyCapsule_GetPointer.restype = ctypes.c_void_p
+
+
+def summarize(durs):
+    durs.sort()
+    n = len(durs)
+    med = durs[n // 2]
+    p95 = durs[min(n - 1, (n * 95 - 1) // 100)]
+    return med, p95
+
+
+def expected_rows(n: int):
+    return [None if (i % 4 == 1) else (i * 7 + 13) for i in range(n)]
+
+
+def expected_materialized(n: int):
+    return [0 if (i % 4 == 1) else (i * 7 + 13) for i in range(n)]
+
+
+def expected_non_null_sum(n: int) -> int:
+    return sum(i * 7 + 13 for i in range(n) if (i % 4 != 1))
+
+
+def consume_ctypes_capsules(sc, ac, expected_len: int):
+    s_ptr = _PyCapsule_GetPointer(sc, b"arrow_schema")
+    a_ptr = _PyCapsule_GetPointer(ac, b"arrow_array")
+    schema = ctypes.cast(s_ptr, ctypes.POINTER(_ArrowSchema)).contents
+    array = ctypes.cast(a_ptr, ctypes.POINTER(_ArrowArray)).contents
+    bufs = ctypes.cast(array.buffers, ctypes.POINTER(ctypes.c_void_p))
+    bitmap_bytes = (array.length + 7) // 8
+    valid_buf = (ctypes.c_uint8 * bitmap_bytes).from_address(bufs[0])
+    val_raw_buf = (ctypes.c_uint8 * (array.length * 8)).from_address(bufs[1])
+    # Touch validity bitmap and int64 value buffer through zero-copy memoryview casts
+    valid_mv = memoryview(valid_buf).cast("B")
+    val_mv = memoryview(val_raw_buf).cast("B").cast("q")
+    first_val = val_mv[0]
+    last_val = val_mv[array.length - 1]
+    assert array.length == expected_len
+    assert len(valid_mv) == bitmap_bytes
+    assert len(val_mv) == expected_len
+    _ = valid_mv[0] ^ valid_mv[bitmap_bytes - 1]
+    return s_ptr, a_ptr, schema, array, first_val, last_val
+
+
+def release_ctypes_capsules(s_ptr, a_ptr, schema, array):
+    arr_rel = _ARROW_ARRAY_RELEASE(array.release)
+    arr_rel(a_ptr)
+    array.release = 0
+    sch_rel = _ARROW_SCHEMA_RELEASE(schema.release)
+    sch_rel(s_ptr)
+    schema.release = 0
+
+
+def verify_ctypes_arrow(n: int):
+    fixture.arrow_bench_reset_counts()
+    s_raw = int(fixture.arrow_bench_make_schema())
+    a_raw = int(fixture.arrow_bench_make_array(n))
+    batch = arrow_bench.wrap_batch(s_raw, a_raw)
+    sc, ac = batch.__arrow_c_array__()
+    assert _PyCapsule_IsValid(sc, b"arrow_schema") == 1
+    assert _PyCapsule_IsValid(ac, b"arrow_array") == 1
+
+    s_ptr = _PyCapsule_GetPointer(sc, b"arrow_schema")
+    a_ptr = _PyCapsule_GetPointer(ac, b"arrow_array")
+    schema = ctypes.cast(s_ptr, ctypes.POINTER(_ArrowSchema)).contents
+    array = ctypes.cast(a_ptr, ctypes.POINTER(_ArrowArray)).contents
+    assert schema.format == b"l", f"unexpected format: {schema.format!r}"
+    assert schema.name == b"values", f"unexpected name: {schema.name!r}"
+    assert schema.flags == 2, f"unexpected flags: {schema.flags}"
+    assert array.length == n, f"expected length {n}, got {array.length}"
+    exp_nulls = (n + 2) // 4
+    assert array.null_count == exp_nulls, f"expected null_count {exp_nulls}, got {array.null_count}"
+    assert array.n_buffers == 2
+
+    bufs = ctypes.cast(array.buffers, ctypes.POINTER(ctypes.c_void_p))
+    bitmap_bytes = (n + 7) // 8
+    bitmap = (ctypes.c_uint8 * bitmap_bytes).from_address(bufs[0])
+    raw_vals = (ctypes.c_int64 * n).from_address(bufs[1])
+    decoded = [
+        int(raw_vals[i]) if ((bitmap[i >> 3] >> (i & 7)) & 1) else None
+        for i in range(n)
+    ]
+    assert decoded == expected_rows(n), f"decoded Arrow values mismatch for n={n}"
+
+    v_rows = int(array.length)
+    v_nulls = int(array.null_count)
+    release_ctypes_capsules(s_ptr, a_ptr, schema, array)
+    del sc, ac, batch
+    gc.collect()
+    s_rel = int(fixture.arrow_bench_schema_releases())
+    a_rel = int(fixture.arrow_bench_array_releases())
+    assert s_rel == 1, f"expected schema_releases == 1, got {s_rel}"
+    assert a_rel == 1, f"expected array_releases == 1, got {a_rel}"
+    return v_rows, v_nulls, s_rel, a_rel
+
+
+def bench_ctypes_arrow(n: int):
+    v_rows, v_nulls, v_srel, v_arel = verify_ctypes_arrow(n)
+    fixture.arrow_bench_reset_counts()
+    for _ in range(WARMUP):
+        s_raw = int(fixture.arrow_bench_make_schema())
+        a_raw = int(fixture.arrow_bench_make_array(n))
+        batch = arrow_bench.wrap_batch(s_raw, a_raw)
+        sc, ac = batch.__arrow_c_array__()
+        s_ptr, a_ptr, schema, array, _, _ = consume_ctypes_capsules(sc, ac, n)
+        release_ctypes_capsules(s_ptr, a_ptr, schema, array)
+        del sc, ac, batch
+
+    create_durs = []
+    consume_durs = []
+    release_durs = []
+    total_durs = []
+    for _ in range(SAMPLES):
+        s_raw = int(fixture.arrow_bench_make_schema())
+        a_raw = int(fixture.arrow_bench_make_array(n))
+
+        t0 = time.perf_counter_ns()
+        batch = arrow_bench.wrap_batch(s_raw, a_raw)
+        sc, ac = batch.__arrow_c_array__()
+        t1 = time.perf_counter_ns()
+        s_ptr, a_ptr, schema, array, _, _ = consume_ctypes_capsules(sc, ac, n)
+        t2 = time.perf_counter_ns()
+        release_ctypes_capsules(s_ptr, a_ptr, schema, array)
+        t3 = time.perf_counter_ns()
+
+        del sc, ac, batch
+        create_durs.append(t1 - t0)
+        consume_durs.append(t2 - t1)
+        release_durs.append(t3 - t2)
+        total_durs.append(t3 - t0)
+
+    gc.collect()
+    expected_total_releases = WARMUP + SAMPLES
+    assert int(fixture.arrow_bench_schema_releases()) == expected_total_releases
+    assert int(fixture.arrow_bench_array_releases()) == expected_total_releases
+
+    c_med, c_p95 = summarize(create_durs)
+    r_med, r_p95 = summarize(consume_durs)
+    f_med, f_p95 = summarize(release_durs)
+    t_med, t_p95 = summarize(total_durs)
+    rps = (n * 1_000_000_000) // max(1, t_med)
+    return {
+        "path": "arrow_zero_copy",
+        "consumer": "ctypes_cdata",
+        "batch_size": n,
+        "warmup": WARMUP,
+        "samples": SAMPLES,
+        "verified": True,
+        "verified_row_count": v_rows,
+        "verified_null_count": v_nulls,
+        "verified_schema_releases": v_srel,
+        "verified_array_releases": v_arel,
+        "capsule_create_median_ns": c_med,
+        "capsule_create_p95_ns": c_p95,
+        "consume_median_ns": r_med,
+        "consume_p95_ns": r_p95,
+        "release_median_ns": f_med,
+        "release_p95_ns": f_p95,
+        "total_median_ns": t_med,
+        "total_p95_ns": t_p95,
+        "rows_per_sec": rps,
+    }
+
+
+def bench_pyarrow(pa, n: int):
+    fixture.arrow_bench_reset_counts()
+    s_raw = int(fixture.arrow_bench_make_schema())
+    a_raw = int(fixture.arrow_bench_make_array(n))
+    batch = arrow_bench.wrap_batch(s_raw, a_raw)
+    sc, ac = batch.__arrow_c_array__()
+    arr = pa.Array._import_from_c_capsule(sc, ac)
+    assert arr.type == pa.int64()
+    assert len(arr) == n
+    exp_nulls = (n + 2) // 4
+    assert arr.null_count == exp_nulls
+    assert arr.to_pylist() == expected_rows(n)
+    v_rows = len(arr)
+    v_nulls = arr.null_count
+    del sc, ac, arr, batch
+    gc.collect()
+    v_srel = int(fixture.arrow_bench_schema_releases())
+    v_arel = int(fixture.arrow_bench_array_releases())
+    assert v_srel == 1 and v_arel == 1
+
+    fixture.arrow_bench_reset_counts()
+    for _ in range(WARMUP):
+        s_raw = int(fixture.arrow_bench_make_schema())
+        a_raw = int(fixture.arrow_bench_make_array(n))
+        batch = arrow_bench.wrap_batch(s_raw, a_raw)
+        sc, ac = batch.__arrow_c_array__()
+        arr = pa.Array._import_from_c_capsule(sc, ac)
+        _ = arr.null_count
+        del sc, ac, arr, batch
+
+    create_durs = []
+    consume_durs = []
+    release_durs = []
+    total_durs = []
+    for _ in range(SAMPLES):
+        s_raw = int(fixture.arrow_bench_make_schema())
+        a_raw = int(fixture.arrow_bench_make_array(n))
+
+        t0 = time.perf_counter_ns()
+        batch = arrow_bench.wrap_batch(s_raw, a_raw)
+        sc, ac = batch.__arrow_c_array__()
+        t1 = time.perf_counter_ns()
+        arr = pa.Array._import_from_c_capsule(sc, ac)
+        _ = arr.buffers()[1]
+        t2 = time.perf_counter_ns()
+        del sc, ac, arr, batch
+        t3 = time.perf_counter_ns()
+
+        create_durs.append(t1 - t0)
+        consume_durs.append(t2 - t1)
+        release_durs.append(t3 - t2)
+        total_durs.append(t3 - t0)
+
+    gc.collect()
+    expected_total_releases = WARMUP + SAMPLES
+    assert int(fixture.arrow_bench_schema_releases()) == expected_total_releases
+    assert int(fixture.arrow_bench_array_releases()) == expected_total_releases
+
+    c_med, c_p95 = summarize(create_durs)
+    r_med, r_p95 = summarize(consume_durs)
+    f_med, f_p95 = summarize(release_durs)
+    t_med, t_p95 = summarize(total_durs)
+    rps = (n * 1_000_000_000) // max(1, t_med)
+    return {
+        "path": "arrow_zero_copy",
+        "consumer": f"pyarrow_{pa.__version__}",
+        "batch_size": n,
+        "warmup": WARMUP,
+        "samples": SAMPLES,
+        "verified": True,
+        "verified_row_count": v_rows,
+        "verified_null_count": v_nulls,
+        "verified_schema_releases": v_srel,
+        "verified_array_releases": v_arel,
+        "capsule_create_median_ns": c_med,
+        "capsule_create_p95_ns": c_p95,
+        "consume_median_ns": r_med,
+        "consume_p95_ns": r_p95,
+        "release_median_ns": f_med,
+        "release_p95_ns": f_p95,
+        "total_median_ns": t_med,
+        "total_p95_ns": t_p95,
+        "rows_per_sec": rps,
+    }
+
+
+def bench_materialized(n: int):
+    vals = arrow_bench.make_materialized_i64(n)
+    assert len(vals) == n, f"expected materialized len {n}, got {len(vals)}"
+    assert vals == expected_materialized(n), f"materialized values mismatch for n={n}"
+    assert sum(vals) == expected_non_null_sum(n)
+
+    for _ in range(WARMUP):
+        vals = arrow_bench.make_materialized_i64(n)
+        _ = vals[0] + vals[-1]
+        del vals
+
+    call_durs = []
+    consume_durs = []
+    release_durs = []
+    total_durs = []
+    for _ in range(SAMPLES):
+        t0 = time.perf_counter_ns()
+        vals = arrow_bench.make_materialized_i64(n)
+        t1 = time.perf_counter_ns()
+        _ = vals[0] + vals[-1]
+        t2 = time.perf_counter_ns()
+        del vals
+        t3 = time.perf_counter_ns()
+
+        call_durs.append(t1 - t0)
+        consume_durs.append(t2 - t1)
+        release_durs.append(t3 - t2)
+        total_durs.append(t3 - t0)
+
+    c_med, c_p95 = summarize(call_durs)
+    r_med, r_p95 = summarize(consume_durs)
+    f_med, f_p95 = summarize(release_durs)
+    t_med, t_p95 = summarize(total_durs)
+    rps = (n * 1_000_000_000) // max(1, t_med)
+    return {
+        "path": "materialized_vec_i64",
+        "consumer": "python_list",
+        "batch_size": n,
+        "warmup": WARMUP,
+        "samples": SAMPLES,
+        "verified": True,
+        "verified_row_count": n,
+        "verified_null_count": 0,
+        "verified_schema_releases": 0,
+        "verified_array_releases": 0,
+        "capsule_create_median_ns": c_med,
+        "capsule_create_p95_ns": c_p95,
+        "consume_median_ns": r_med,
+        "consume_p95_ns": r_p95,
+        "release_median_ns": f_med,
+        "release_p95_ns": f_p95,
+        "total_median_ns": t_med,
+        "total_p95_ns": t_p95,
+        "rows_per_sec": rps,
+    }
+
+
+entries = []
+pyarrow_mod = None
+pyarrow_status = "unavailable"
+try:
+    import pyarrow as _pa
+    pyarrow_mod = _pa
+    pyarrow_status = f"available ({_pa.__version__})"
+except ImportError:
+    pass
+
+for batch_size in BATCH_SIZES:
+    entries.append(bench_ctypes_arrow(batch_size))
+    if pyarrow_mod is not None:
+        entries.append(bench_pyarrow(pyarrow_mod, batch_size))
+    entries.append(bench_materialized(batch_size))
+
+payload = {
+    "pyarrow_status": pyarrow_status,
+    "entries": entries,
+}
+print("ARROW_BENCH_JSON:" + json.dumps(payload))
+"#
+
+@derive(std.Json)
+priv struct ArrowBenchRunnerPayload {
+    pub pyarrow_status: str
+    pub entries: Vec<ArrowBenchEntry>
+}
+
+// ---------------------------------------------------------------------------
+// Validation & Markdown report formatting
+// ---------------------------------------------------------------------------
+
+priv fn arrow_bench_expected_nulls(batch_size: u64) -> u64 {
+    (batch_size + 2) / 4
+}
+
+priv fn validate_arrow_bench_entry(entry: ArrowBenchEntry, mut issues: Vec<str>) {
+    let label = "${entry.path}/${entry.consumer}@${entry.batch_size}"
+    if !entry.verified {
+        issues.push("$label: pre-timing value/null verification failed.")
+    }
+    if entry.verified_row_count != entry.batch_size {
+        issues.push("$label: verified_row_count=${entry.verified_row_count}, expected ${entry.batch_size}.")
+    }
+    if entry.samples == 0 {
+        issues.push("$label: sample count must be > 0.")
+    }
+    if entry.path == "arrow_zero_copy" {
+        let exp_nulls = arrow_bench_expected_nulls(entry.batch_size)
+        if entry.verified_null_count != exp_nulls {
+            issues.push("$label: verified_null_count=${entry.verified_null_count}, expected $exp_nulls.")
+        }
+        if entry.verified_schema_releases != 1 {
+            issues.push("$label: schema_releases=${entry.verified_schema_releases}, expected 1.")
+        }
+        if entry.verified_array_releases != 1 {
+            issues.push("$label: array_releases=${entry.verified_array_releases}, expected 1.")
+        }
+    }
+}
+
+/// Validate that every entry passed row-count, value/null, and exact release checks.
+pub fn validate_arrow_bench_report(report: ArrowBenchReport) -> ArrowBenchValidation {
+    let issues: Vec<str> = []
+    if report.entries.is_empty() {
+        issues.push("Arrow benchmark report has no entries.")
+    }
+    for entry in report.entries {
+        validate_arrow_bench_entry(entry, mut issues)
+    }
+    ArrowBenchValidation {
+        valid: issues.is_empty(),
+        issues,
+    }
+}
+
+priv fn arrow_bench_fmt_us(ns: u64) -> str {
+    let whole = ns / 1000
+    let frac = (ns % 1000) / 10
+    let frac_s = if frac < 10 { "0$frac" } else { "$frac" }
+    "$whole.$frac_s us"
+}
+
+priv fn arrow_bench_fmt_rps(rps: u64) -> str {
+    if rps >= 1_000_000 {
+        let whole = rps / 1_000_000
+        let frac = (rps % 1_000_000) / 10_000
+        let frac_s = if frac < 10 { "0$frac" } else { "$frac" }
+        "$whole.${frac_s}M rows/s"
+    } else if rps >= 1_000 {
+        let whole = rps / 1_000
+        let frac = (rps % 1_000) / 10
+        let frac_s = if frac < 10 { "0$frac" } else { "$frac" }
+        "$whole.${frac_s}K rows/s"
+    } else {
+        "$rps rows/s"
+    }
+}
+
+/// Format an `ArrowBenchReport` as a reproducible Markdown table.
+pub fn format_arrow_bench_report(report: ArrowBenchReport) -> str {
+    let lines: Vec<str> = [
+        "# Bridge Arrow Transfer Benchmark Report (M02)",
+        "",
+        "- Host: ${report.host.os} ${report.host.arch}",
+        "- CPU: ${report.host.cpu}",
+        "- Build mode: ${report.host.build_mode}",
+        "- Blood: ${report.host.blood}",
+        "- Python: ${report.host.python}",
+        "- PyArrow: ${report.pyarrow_status}",
+        "",
+        "| Path | Consumer | Rows | Capsule / Call (med) | Consume (med) | Release (med) | Total (med / p95) | Throughput | Releases (S/A) |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
+    ]
+    for e in report.entries {
+        let create_s = arrow_bench_fmt_us(e.capsule_create_median_ns)
+        let consume_s = arrow_bench_fmt_us(e.consume_median_ns)
+        let release_s = arrow_bench_fmt_us(e.release_median_ns)
+        let total_s = "${arrow_bench_fmt_us(e.total_median_ns)} / ${arrow_bench_fmt_us(e.total_p95_ns)}"
+        let rps_s = arrow_bench_fmt_rps(e.rows_per_sec)
+        let rel_s = if e.path == "arrow_zero_copy" {
+            "${e.verified_schema_releases}/${e.verified_array_releases}"
+        } else {
+            "n/a"
+        }
+        lines.push(
+            "| ${e.path} | ${e.consumer} | ${e.batch_size} | $create_s | $consume_s | $release_s | $total_s | $rps_s | $rel_s |",
+        )
+    }
+    std.text.join(lines, "\n")
+}
+
+// ---------------------------------------------------------------------------
+// Workspace setup, build, and execution helpers
+// ---------------------------------------------------------------------------
+
+priv fn arrow_bench_problem(location: str, message: str) -> bridge_core.Problem {
+    bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: "arrow_bench",
+        location: location.clone(),
+        message: message.clone(),
+        fix: "Check python3, clang, and Arrow C Data fixture compilation.",
+    })
+}
+
+priv fn arrow_bench_resolve_tool(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path_env) = std.sys.Env.var_non_empty("PATH") else { return .None }
+    for dir in path_env.split(":") {
+        if dir.is_empty() { continue }
+        let candidate = std.path.join(dir, name)
+        if (try std.sys.Fs.resolve(candidate)) is .Ok(resolved) {
+            if (try std.sys.Fs.stat(resolved)) is .Ok(st) && st.kind is .File {
+                return .Some(resolved)
+            }
+        }
+    }
+    .None
+}
+
+priv fn arrow_bench_env_without_blood(extra: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let kept: Vec<str> = []
+    if std.sys.Env.var_non_empty("PATH") is .Some(path_env) {
+        for dir in path_env.split(":") {
+            if dir.is_empty() { continue }
+            let blood_bin = std.path.join(dir, "blood")
+            if (try std.sys.Fs.stat(blood_bin)) is .Ok(_) { continue }
+            kept.push(dir.clone())
+        }
+    }
+    let env: Vec<str> = [
+        "LC_ALL=C",
+        "PATH=${std.text.join(kept, ":")}",
+    ]
+    for key in ["HOME", "TMPDIR"] {
+        if std.sys.Env.var_non_empty(key) is .Some(v) {
+            env.push("$key=$v")
+        }
+    }
+    for item in extra {
+        env.push(item.clone())
+    }
+    env
+}
+
+priv fn arrow_bench_run(program: str, args: Vec<str>, cwd: str, env: Vec<str>)
+        -> std.sys.BytesOutput needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let cmd = std.sys.command(program)
+    cmd.cwd = cwd.clone()
+    cmd.args = args.clone()
+    cmd.env = .Some(env.clone())
+    cmd.timeout_ns = ARROW_BENCH_TIMEOUT_NS
+    bridge_build.run(cmd)?
+}
+
+priv fn arrow_bench_find_wheel(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return .None }
+    for entry in entries {
+        if entry.name.ends_with(".whl") {
+            return .Some(std.path.join(dir, entry.name))
+        }
+    }
+    .None
+}
+
+priv fn create_arrow_bench_workspace(prefix: str) -> (str, str)
+        needs { std.sys.Fs, std.sys.Clock } fails { bridge_core.Problem } {
+    let root = create_temp_workspace(
+        prefix,
+        "arrow_bench_unused",
+        [
+            WorkspaceFile {
+                path: "workspace.blood",
+                content: "Workspace {\n    members: [\"pkg/bridge-core\", \"pkg/arrow-bench\"]\n}\n",
+            },
+            WorkspaceFile {
+                path: "pkg/bridge-core/package.blood",
+                content: "Package {\n    name: \"bridge_core\"\n}\n",
+            },
+            WorkspaceFile {
+                path: "pkg/bridge-core/bridge_core.blood",
+                content: ARROW_BENCH_CORE_STUB,
+            },
+            WorkspaceFile {
+                path: "pkg/arrow-bench/package.blood",
+                content: ARROW_BENCH_PACKAGE_BLOOD,
+            },
+            WorkspaceFile {
+                path: "pkg/arrow-bench/arrow_bench.blood",
+                content: ARROW_BENCH_SOURCE,
+            },
+            WorkspaceFile {
+                path: "pkg/arrow-bench/bridge.toml",
+                content: ARROW_BENCH_BRIDGE_TOML,
+            },
+            WorkspaceFile {
+                path: "arrow_bench_fixture.c",
+                content: ARROW_BENCH_FIXTURE_C,
+            },
+        ],
+        "",
+    )?
+    let _ = try std.sys.Fs.remove(std.path.join(root, "package.blood"))
+    (root.clone(), std.path.join(root, "pkg/arrow-bench"))
+}
+
+priv fn build_arrow_bench_python(pkg_dir: str)
+        -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let req = bridge_build.CliRequest { action: .Generate, project_dir: pkg_dir.clone() }
+    let project = bridge_build.open_project(req)?
+    defer project.close()
+
+    let info = bridge_langs.target_info(.Python)
+    let config = project.config().target_config(.Python)
+    let full = project.description()
+    let sel = bridge_langs.validate_target(.Python, full, config)?
+    let selected = bridge_core.select(full, sel)?
+    let built = bridge_build.build_library(project, selected, info.library_kind)?
+    let gen = bridge_langs.pack_target(.Python, project, full, config, built)?
+    let out_dir = std.path.join(pkg_dir, "out/python")
+    let published = bridge_build.publish_output(out_dir, move gen)?
+    published.root
+}
+
+priv fn parse_arrow_bench_payload(out: std.sys.BytesOutput)
+        -> ArrowBenchRunnerPayload fails { bridge_core.Problem } {
+    let ok = out.status is .Code { code } && code == 0
+    let stdout = std.text.from_utf8(out.stdout) ?? ""
+    let stderr = std.text.from_utf8(out.stderr) ?? ""
+    if !ok {
+        fail arrow_bench_problem("python", "Arrow benchmark runner failed:\nstdout: $stdout\nstderr: $stderr")
+    }
+    for line in stdout.lines() {
+        if line.starts_with("ARROW_BENCH_JSON:") {
+            let raw = line[17..]
+            let parsed = std.json.decode<ArrowBenchRunnerPayload>(raw) catch {
+                std.json.Bad { .. } => {
+                    fail arrow_bench_problem("python", "Could not decode ARROW_BENCH_JSON payload.")
+                }
+            }
+            return parsed
+        }
+    }
+    fail arrow_bench_problem("python", "Missing ARROW_BENCH_JSON line in output.")
+}
+
+priv fn run_arrow_transfer_benchmark(warmup: u64, samples: u64) -> ArrowBenchReport
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let .Some(python_bin) = arrow_bench_resolve_tool("python3") else {
+        fail arrow_bench_problem("python3", "python3 not found on PATH.")
+    }
+    let .Some(clang_bin) = arrow_bench_resolve_tool("clang") else {
+        fail arrow_bench_problem("clang", "clang not found on PATH.")
+    }
+    let host = detect_bench_host("release")
+    let (root, pkg_dir) = create_arrow_bench_workspace("bridge-arrow-bench")?
+    defer remove_temp_workspace(root)
+
+    let py_out = build_arrow_bench_python(pkg_dir)?
+    let .Some(whl_path) = arrow_bench_find_wheel(py_out) else {
+        fail arrow_bench_problem(py_out, "No Python wheel produced for Arrow benchmark.")
+    }
+    let site_dir = std.path.join(root, "py-site")
+    std.sys.Fs.make_dir_all(site_dir) catch {
+        std.sys.IoError { .. } => fail arrow_bench_problem(site_dir, "Could not create py-site dir.")
+    }
+
+    let base_env = arrow_bench_env_without_blood(["PYTHONPATH=$site_dir", "PYTHONDONTWRITEBYTECODE=1"])
+    let src = std.path.join(root, "arrow_bench_fixture.c")
+    let lib = std.path.join(root, "libarrow_bench_fixture.so")
+    let cc_out = arrow_bench_run(clang_bin, ["-shared", "-fPIC", "-O2", src, "-o", lib.clone()], root, base_env)?
+    if !(cc_out.status is .Code { code } && code == 0) {
+        fail arrow_bench_problem(lib, "Failed to compile arrow_bench_fixture.c.")
+    }
+
+    let env = arrow_bench_env_without_blood([
+        "PYTHONPATH=$site_dir",
+        "PYTHONDONTWRITEBYTECODE=1",
+        "BRIDGE_ARROW_BENCH_LIB=$lib",
+        "ARROW_BENCH_WARMUP=$warmup",
+        "ARROW_BENCH_SAMPLES=$samples",
+    ])
+    let unpack = arrow_bench_run(python_bin, ["-m", "zipfile", "-e", whl_path, site_dir.clone()], root, env)?
+    if !(unpack.status is .Code { code } && code == 0) {
+        fail arrow_bench_problem(site_dir, "Failed to unpack Arrow benchmark wheel.")
+    }
+    let exec = arrow_bench_run(python_bin, ["-c", PYTHON_ARROW_BENCH_SCRIPT], root, env)?
+    let payload = parse_arrow_bench_payload(exec)?
+    ArrowBenchReport {
+        host,
+        pyarrow_status: payload.pyarrow_status,
+        entries: payload.entries,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn synthetic_arrow_entry(
+    batch_size: u64,
+    verified: bool,
+    verified_row_count: u64,
+    schema_releases: u64,
+    array_releases: u64,
+) -> ArrowBenchEntry {
+    ArrowBenchEntry {
+        path: "arrow_zero_copy",
+        consumer: "ctypes_cdata",
+        batch_size,
+        warmup: 20,
+        samples: 100,
+        verified,
+        verified_row_count,
+        verified_null_count: arrow_bench_expected_nulls(batch_size),
+        verified_schema_releases: schema_releases,
+        verified_array_releases: array_releases,
+        capsule_create_median_ns: 1200,
+        capsule_create_p95_ns: 1800,
+        consume_median_ns: 900,
+        consume_p95_ns: 1400,
+        release_median_ns: 400,
+        release_p95_ns: 700,
+        total_median_ns: 2500,
+        total_p95_ns: 3900,
+        rows_per_sec: 400_000_000,
+    }
+}
+
+priv fn synthetic_arrow_report(entry: ArrowBenchEntry) -> ArrowBenchReport {
+    ArrowBenchReport {
+        host: BenchHostInfo {
+            os: "Darwin",
+            arch: "arm64",
+            cpu: "Apple M-series",
+            build_mode: "release",
+            blood: "blood 0.0.23",
+            python: "Python 3.13.0",
+            node: "v22.0.0",
+            go: "unavailable",
+        },
+        pyarrow_status: "unavailable",
+        entries: [entry.clone()],
+    }
+}
+
+priv fn has_arrow_entry(entries: Vec<ArrowBenchEntry>, path: str, batch_size: u64) -> bool {
+    for e in entries {
+        if e.path == path && e.batch_size == batch_size {
+            return true
+        }
+    }
+    false
+}
+
+test "arrow_bench rejects mismatched row counts, values, or release counts" {
+    let ok_val = validate_arrow_bench_report(
+        synthetic_arrow_report(synthetic_arrow_entry(1000, true, 1000, 1, 1)),
+    )
+    assert ok_val.valid
+    assert ok_val.issues.is_empty()
+
+    let bad_row_count = validate_arrow_bench_report(
+        synthetic_arrow_report(synthetic_arrow_entry(1000, true, 999, 1, 1)),
+    )
+    assert !bad_row_count.valid
+
+    let bad_values = validate_arrow_bench_report(
+        synthetic_arrow_report(synthetic_arrow_entry(1000, false, 1000, 1, 1)),
+    )
+    assert !bad_values.valid
+
+    let bad_schema_rel = validate_arrow_bench_report(
+        synthetic_arrow_report(synthetic_arrow_entry(1000, true, 1000, 0, 1)),
+    )
+    assert !bad_schema_rel.valid
+
+    let bad_array_rel = validate_arrow_bench_report(
+        synthetic_arrow_report(synthetic_arrow_entry(1000, true, 1000, 1, 2)),
+    )
+    assert !bad_array_rel.valid
+}
+
+test "arrow_bench measures nullable int64 Arrow transfers vs materialized Vec<i64> at 1000 and 10000 rows" {
+    provide { std.sys.Host } {
+        let report = run_arrow_transfer_benchmark(20, 100) catch {
+            e => {
+                dbg("run_arrow_transfer_benchmark failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+                assert false
+                return
+            }
+        }
+        let val = validate_arrow_bench_report(report)
+        if !val.valid {
+            for iss in val.issues {
+                dbg("validation issue: $iss")
+            }
+        }
+        assert val.valid
+
+        assert has_arrow_entry(report.entries, "arrow_zero_copy", 1000)
+        assert has_arrow_entry(report.entries, "arrow_zero_copy", 10000)
+        assert has_arrow_entry(report.entries, "materialized_vec_i64", 1000)
+        assert has_arrow_entry(report.entries, "materialized_vec_i64", 10000)
+
+        for e in report.entries {
+            assert e.verified
+            assert e.total_median_ns > 0
+            assert e.total_p95_ns >= e.total_median_ns
+            assert e.rows_per_sec > 0
+        }
+
+        let formatted = format_arrow_bench_report(report)
+        dbg("\n$formatted")
+        assert formatted.contains("arrow_zero_copy")
+        assert formatted.contains("materialized_vec_i64")
+        assert formatted.contains("1000")
+        assert formatted.contains("10000")
+    }
+}

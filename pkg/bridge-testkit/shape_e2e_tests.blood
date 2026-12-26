@@ -1,0 +1,447 @@
+namespace bridge_testkit
+
+// ---------------------------------------------------------------------------
+// Real Shape `shape.Describe` probe discovery & cross-target propagation tests
+// (Self-contained minimal `shape` v0.2.0-compatible stub inside a temporary
+// workspace so the standard gate never requires a sibling checkout.)
+// ---------------------------------------------------------------------------
+
+priv const SHAPE_V020_STUB: str = r#"
+namespace shape
+
+pub struct Error {
+    pub message: str = ""
+}
+
+pub struct Metadata {
+    pub title: Option<str> = .None
+    pub description: Option<str> = .None
+    pub deprecated: bool = false
+    pub read_only: bool = false
+    pub write_only: bool = false
+}
+
+pub struct Constraints {
+    pub min: Option<str> = .None
+    pub gt: Option<str> = .None
+    pub max: Option<str> = .None
+    pub lt: Option<str> = .None
+    pub multiple_of: Option<str> = .None
+    pub min_len: Option<u64> = .None
+    pub max_len: Option<u64> = .None
+    pub starts_with: Option<str> = .None
+    pub ends_with: Option<str> = .None
+    pub min_items: Option<u64> = .None
+    pub max_items: Option<u64> = .None
+    pub unique_items: bool = false
+    pub unique_items_schema: bool = false
+    pub items: Option<Box<Constraints>> = .None
+}
+
+@derive(Copy, Eq)
+pub enum Presence {
+    Required,
+    Optional,
+    Patch,
+    Defaulted,
+    OmitEmpty,
+}
+
+pub enum DefaultValue {
+    None,
+    Literal { value: std.json.Value },
+    Computed,
+}
+
+pub enum TypeRef {
+    Bool,
+    Str,
+    Int { signed: bool, bits: u8 },
+    Float { bits: u8 },
+    Vec { item: Box<TypeRef> },
+    Map { value: Box<TypeRef> },
+    Nullable { inner: Box<TypeRef> },
+    Named { id: str },
+}
+
+pub struct FieldSchema {
+    pub name: str
+    pub wire_name: str
+    pub alias: Option<str> = .None
+    pub ty: TypeRef
+    pub presence: Presence
+    pub omit_empty: bool = false
+    pub default_value: DefaultValue = .None
+    pub constraints: Constraints = Constraints {}
+    pub metadata: Metadata = Metadata {}
+    pub has_field_check: bool = false
+    pub missing_value: Option<std.json.Value> = .None
+}
+
+pub struct VariantSchema {
+    pub name: str
+    pub wire_name: str
+    pub fields: Vec<FieldSchema> = []
+    pub metadata: Metadata = Metadata {}
+}
+
+pub enum TypeKind {
+    Record { fields: Vec<FieldSchema>, deny_unknown_fields: bool },
+    Enum { variants: Vec<VariantSchema>, tag: Option<str>, deny_unknown_fields: bool },
+    Value { inner: TypeRef, format: Option<str>, constraints: Constraints },
+}
+
+pub struct TypeSchema {
+    pub id: str
+    pub name: str
+    pub kind: TypeKind
+    pub metadata: Metadata = Metadata {}
+    pub has_model_check: bool = false
+}
+
+pub struct Description {
+    priv root: TypeRef
+    priv defs: Vec<TypeSchema>
+}
+
+pub fn Description.defs(d: Description) -> [TypeSchema] {
+    d.defs
+}
+
+pub struct GraphBuilder {
+    priv defs: Vec<TypeSchema> = []
+}
+
+pub fn GraphBuilder.add_type(mut g: GraphBuilder, move ts: TypeSchema) {
+    for existing in g.defs {
+        if existing.id == ts.id { return }
+    }
+    g.defs.push(move ts)
+}
+
+pub trait Describe {
+    fn describe_ref(mut g: GraphBuilder) -> TypeRef
+}
+
+pub fn describe<T: Describe>() -> Description fails { Error } {
+    let g = GraphBuilder {}
+    let root = Describe.describe_ref<T>(mut g)
+    Description { root, defs: move g.defs }
+}
+"#
+
+priv const SHAPE_SIGNUP_SOURCE: str = r#"
+namespace signup
+
+pub struct Member {
+    pub name: str
+    pub age: u8
+}
+
+impl shape.Describe for Member {
+    fn describe_ref(mut g: shape.GraphBuilder) -> shape.TypeRef {
+        g.add_type(shape.TypeSchema {
+            id: "signup.Member",
+            name: "Member",
+            kind: .Record {
+                fields: [
+                    shape.FieldSchema {
+                        name: "name",
+                        wire_name: "name",
+                        ty: .Str,
+                        presence: .Required,
+                        constraints: shape.Constraints { min_len: .Some(2) },
+                    },
+                    shape.FieldSchema {
+                        name: "age",
+                        wire_name: "age",
+                        ty: .Int { signed: false, bits: 8 },
+                        presence: .Required,
+                        constraints: shape.Constraints { min: .Some("18") },
+                    },
+                ],
+                deny_unknown_fields: false,
+            },
+            metadata: shape.Metadata {
+                description: .Some("Validated member record."),
+            },
+            has_model_check: true,
+        })
+        .Named { id: "signup.Member" }
+    }
+}
+
+pub fn is_allowed_member(m: Member) -> bool {
+    m.name != "root"
+}
+
+pub struct Note {
+    pub title: str
+    pub count: u32
+}
+
+pub fn register(member: Member) -> Member {
+    member.clone()
+}
+
+pub fn make_note(title: str, count: u32) -> Note {
+    Note { title: title.clone(), count }
+}
+"#
+
+priv const SHAPE_SIGNUP_BRIDGE_TOML: str = r#"
+exports = ["signup.*"]
+
+[targets.python]
+package = "signup"
+models = "validated"
+formatter = "none"
+
+[targets.node]
+package = "signup-sdk"
+models = "validated"
+formatter = "none"
+
+[targets.go]
+module = "example.com/signup"
+package = "signup"
+models = "validated"
+formatter = "none"
+"#
+
+priv fn create_shape_signup_workspace(prefix: str) -> (str, str)
+        needs { std.sys.Fs, std.sys.Clock } fails { bridge_core.Problem } {
+    let root = create_temp_workspace(
+        prefix,
+        "shape_ws_unused",
+        [
+            WorkspaceFile {
+                path: "workspace.blood",
+                content: "Workspace {\n    members: [\"pkg/shape\", \"pkg/signup\"]\n}\n",
+            },
+            WorkspaceFile {
+                path: "pkg/shape/package.blood",
+                content: "Package {\n    name: \"shape\"\n    version: \"0.2.0\"\n}\n",
+            },
+            WorkspaceFile {
+                path: "pkg/shape/shape.blood",
+                content: SHAPE_V020_STUB,
+            },
+            WorkspaceFile {
+                path: "pkg/signup/package.blood",
+                content: "Package {\n    name: \"signup\"\n    version: \"0.1.0\"\n    deps: [Dep { name: \"shape\" }]\n}\n",
+            },
+            WorkspaceFile {
+                path: "pkg/signup/signup.blood",
+                content: SHAPE_SIGNUP_SOURCE,
+            },
+            WorkspaceFile {
+                path: "pkg/signup/bridge.toml",
+                content: SHAPE_SIGNUP_BRIDGE_TOML,
+            },
+        ],
+        "",
+    )?
+    let _ = try std.sys.Fs.remove(std.path.join(root, "package.blood"))
+    (root.clone(), std.path.join(root, "pkg/signup"))
+}
+
+priv fn find_value_record(values: Vec<bridge_core.Value>, origin: str) -> Option<bridge_core.Value> {
+    for v in values {
+        if v.origin == origin && v.kind is .Record {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_source(sources: Vec<bridge_core.Source>, origin: str) -> Option<bridge_core.Source> {
+    for s in sources {
+        if s.origin == origin {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+priv fn has_validation_rule(
+    rules: Vec<bridge_core.Validation>,
+    field: str,
+    rule: str,
+    args: Vec<str>,
+    deferred: bool,
+) -> bool {
+    for r in rules {
+        if r.field == field && r.rule == rule && r.arguments == args && r.deferred == deferred {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_deferred_entry(rules: Vec<bridge_core.DeferredRule>, origin: str, rule: str) -> bool {
+    for r in rules {
+        if r.origin == origin && r.rule == rule {
+            return true
+        }
+    }
+    false
+}
+
+priv fn assert_shape_discovery(desc: bridge_core.Description) {
+    assert find_value_record(desc.values, "signup.Member").is_some()
+    assert find_value_record(desc.values, "signup.Note").is_some()
+
+    let .Some(member_src) = find_source(desc.sources, "signup.Member") else {
+        dbg("missing Shape source for signup.Member")
+        assert false
+        return
+    }
+    assert member_src.shape
+    assert member_src.doc == "Validated member record."
+    assert has_validation_rule(member_src.validation, "", "model_check", [], true)
+
+    let .Some(name_src) = find_source(desc.sources, "signup.Member.name") else {
+        dbg("missing Shape source for signup.Member.name")
+        assert false
+        return
+    }
+    assert has_validation_rule(name_src.validation, "name", "min_len", ["2"], false)
+
+    let .Some(age_src) = find_source(desc.sources, "signup.Member.age") else {
+        dbg("missing Shape source for signup.Member.age")
+        assert false
+        return
+    }
+    assert has_validation_rule(age_src.validation, "age", "min", ["18"], false)
+
+    // Plain unannotated struct must NOT be marked as Shape-backed or carry Shape rules.
+    for plain_origin in ["signup.Note", "signup.Note.title", "signup.Note.count"] {
+        if find_source(desc.sources, plain_origin) is .Some(plain_src) {
+            assert !plain_src.shape
+            assert plain_src.validation.is_empty()
+        }
+    }
+}
+
+priv fn assert_target_shape_rendered(id: bridge_core.TargetId, r: bridge_core.Rendered) {
+    assert has_deferred_entry(r.deferred, "signup.Member", "model_check")
+    assert !has_deferred_entry(r.deferred, "signup.Note", "model_check")
+
+    let readme = find_rendered_file(r, "README.md") ?? ""
+    assert readme.contains("Deferred Validation Rules")
+    assert readme.contains("model_check")
+
+    match id {
+        .Python => {
+            let pyproj = find_rendered_file(r, "pyproject.toml") ?? ""
+            let init_py = find_rendered_file(r, "signup/__init__.py") ?? ""
+            assert pyproj.contains("pydantic")
+            assert init_py.contains("class Member(BaseModel)")
+            assert init_py.contains("min_length=2")
+            assert init_py.contains("ge=18")
+            assert init_py.contains("class Note")
+            assert init_py.contains("def make_note(")
+        }
+        .Node => {
+            let pkg = find_rendered_file(r, "package.json") ?? ""
+            let js = find_rendered_file(r, "dist/index.js") ?? ""
+            let dts = find_rendered_file(r, "dist/index.d.ts") ?? ""
+            assert pkg.contains("\"zod\"")
+            assert js.contains("from \"zod\"")
+            assert js.contains(".refine((value) => [...value].length >= 2)")
+            assert js.contains(".min(18)")
+            assert dts.contains("interface Member")
+            assert dts.contains("interface Note")
+            assert dts.contains("function makeNote(")
+        }
+        .Go => {
+            let go_mod = find_rendered_file(r, "go.mod") ?? ""
+            let go_src = find_rendered_file(r, "signup.go") ?? ""
+            assert !go_mod.contains("require ")
+            assert go_src.contains("type Member struct")
+            assert go_src.contains("min=2")
+            assert go_src.contains("min=18")
+            assert go_src.contains("Validate() error")
+            assert go_src.contains("type Note struct")
+            assert go_src.contains("func MakeNote(")
+        }
+    }
+}
+
+priv fn run_shape_probe_discovery_test()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let (root, pkg_dir) = create_shape_signup_workspace("bridge-shape-discover") catch {
+        e => {
+            dbg("create_shape_signup_workspace failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer remove_temp_workspace(root)
+
+    let req = bridge_build.CliRequest { action: .Preview, project_dir: pkg_dir }
+    let project = bridge_build.open_project(req) catch {
+        e => {
+            dbg("open_project failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer project.close()
+
+    assert_shape_discovery(project.description())
+}
+
+priv fn run_shape_probe_all_targets_test()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let (root, pkg_dir) = create_shape_signup_workspace("bridge-shape-targets") catch {
+        e => {
+            dbg("create_shape_signup_workspace failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer remove_temp_workspace(root)
+
+    let req = bridge_build.CliRequest { action: .Preview, project_dir: pkg_dir }
+    let project = bridge_build.open_project(req) catch {
+        e => {
+            dbg("open_project failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer project.close()
+
+    let desc = project.description()
+    let abi = sample_interface(desc)
+    let targets = bridge_langs.available_targets()
+    assert targets.len() == 3
+
+    for info in targets {
+        let cfg = project.config().target_config(info.id)
+        assert_target_renders(info.id, desc, cfg, abi)
+        assert_target_deterministic(info.id, desc, cfg, abi)
+        let rendered = bridge_langs.render_target(info.id, desc, cfg, abi) catch {
+            e => {
+                dbg("render_target failed: ${e.diagnostics[0].message}")
+                assert false
+                return
+            }
+        }
+        assert_target_shape_rendered(info.id, rendered)
+    }
+}
+
+test "shape probe discovers Describe metadata and keeps plain struct unannotated" {
+    provide { std.sys.Host } {
+        run_shape_probe_discovery_test()
+    }
+}
+
+test "shape probe metadata reaches python, node, and go targets with deferred rule and plain struct" {
+    provide { std.sys.Host } {
+        run_shape_probe_all_targets_test()
+    }
+}

@@ -1,0 +1,635 @@
+namespace bridge_testkit
+
+// ---------------------------------------------------------------------------
+// Packaged Node.js Consumer E2E Verification (T03)
+// - Offline install of a local `npm pack` tarball with `--ignore-scripts`
+// - Public package-name import with `blood` removed from consumer PATH
+// - T01 shared cases + F01 Unicode boundary checks (sync & async)
+// - Both `throw` and `result` error modes with equivalent expected outcomes
+// - Generated README usage snippet execution from the installed package
+// - Deliberate expected-value mutation identifying case ID and field name
+// - Missing native addon failing the smoke test clearly (`WrongLibraryError`)
+// ---------------------------------------------------------------------------
+
+priv const NODE_PKG_CALC_SOURCE: str = r#"
+namespace calc
+
+pub struct User {
+    pub id: u64
+    pub name: str
+    pub email: Option<str>
+    pub age: u8
+    pub active: bool
+    pub roles: Vec<str>
+}
+
+pub enum CalcError {
+    DivideByZero
+    NegativeInput { value: i64 }
+}
+
+pub fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+pub fn safe_div(a: i64, b: i64) -> i64 fails { CalcError } {
+    if b == 0 {
+        fail .DivideByZero
+    }
+    if a < 0 {
+        fail .NegativeInput { value: a }
+    }
+    a / b
+}
+
+pub fn repeat_text(s: str, count: u32) -> str {
+    let out = ""
+    for _ in 0..count.to_u64() {
+        out.push(s)
+    }
+    out
+}
+
+pub fn make_user(id: u64, name: str, age: u8, roles: Vec<str>) -> User {
+    User {
+        id,
+        name: name.clone(),
+        email: .None,
+        age,
+        active: true,
+        roles: roles.clone(),
+    }
+}
+"#
+
+priv fn node_pkg_bridge_toml(pkg_name: str, error_mode: str) -> str {
+    "exports = [\"calc.*\"]\n\n[targets.node]\npackage = \"$pkg_name\"\nmodels = \"native\"\nerrors = \"$error_mode\"\nformatter = \"none\"\n"
+}
+
+priv fn node_pkg_resolve_tool(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path_env) = std.sys.Env.var_non_empty("PATH") else { return .None }
+    for dir in path_env.split(":") {
+        if dir.is_empty() { continue }
+        let candidate = std.path.join(dir, name)
+        if (try std.sys.Fs.resolve(candidate)) is .Ok(resolved) {
+            if (try std.sys.Fs.stat(resolved)) is .Ok(st) && st.kind is .File {
+                return .Some(resolved)
+            }
+        }
+    }
+    .None
+}
+
+priv fn node_pkg_env_without_blood(extra: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let kept: Vec<str> = []
+    if std.sys.Env.var_non_empty("PATH") is .Some(path_env) {
+        for dir in path_env.split(":") {
+            if dir.is_empty() { continue }
+            let blood_bin = std.path.join(dir, "blood")
+            if (try std.sys.Fs.stat(blood_bin)) is .Ok(_) { continue }
+            kept.push(dir.clone())
+        }
+    }
+    let env: Vec<str> = [
+        "LC_ALL=C",
+        "PATH=${std.text.join(kept, ":")}",
+    ]
+    for key in ["HOME", "TMPDIR"] {
+        if std.sys.Env.var_non_empty(key) is .Some(v) {
+            env.push("$key=$v")
+        }
+    }
+    for item in extra {
+        env.push(item.clone())
+    }
+    env
+}
+
+priv fn node_pkg_run(program: str, args: Vec<str>, cwd: str, env: Vec<str>)
+        -> std.sys.BytesOutput needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let cmd = std.sys.command(program)
+    cmd.cwd = cwd.clone()
+    cmd.args = args.clone()
+    cmd.env = .Some(env.clone())
+    bridge_build.run(cmd)?
+}
+
+priv fn node_pkg_assert_ok(label: str, out: std.sys.BytesOutput) {
+    let ok = out.status is .Code { code } && code == 0
+    if !ok {
+        dbg(out.status)
+        let stderr = std.text.from_utf8(out.stderr) ?? "<non-utf8 stderr>"
+        let stdout = std.text.from_utf8(out.stdout) ?? "<non-utf8 stdout>"
+        dbg("$label failed\nstdout: $stdout\nstderr: $stderr")
+    }
+    assert ok
+}
+
+priv fn node_pkg_output_text(out: std.sys.BytesOutput) -> str {
+    let stdout = std.text.from_utf8(out.stdout) ?? ""
+    let stderr = std.text.from_utf8(out.stderr) ?? ""
+    "$stdout\n$stderr"
+}
+
+priv fn node_pkg_find_tgz(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return .None }
+    for entry in entries {
+        if entry.name.ends_with(".tgz") {
+            return .Some(std.path.join(dir, entry.name))
+        }
+    }
+    .None
+}
+
+priv fn node_pkg_find_addon(pkg_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let native_dir = std.path.join(pkg_dir, "native")
+    let entries = std.sys.Fs.list(native_dir) catch { std.sys.IoError { .. } => return .None }
+    for entry in entries {
+        let candidate = std.path.join(std.path.join(native_dir, entry.name), "addon.node")
+        if (try std.sys.Fs.stat(candidate)) is .Ok(st) && st.kind is .File {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+priv fn node_pkg_build_and_publish(root: str, out_subdir: str)
+        -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let req = bridge_build.CliRequest { action: .Generate, project_dir: root.clone() }
+    let project = bridge_build.open_project(req)?
+    defer project.close()
+
+    let info = bridge_langs.target_info(.Node)
+    let config = project.config().target_config(.Node)
+    let full = project.description()
+    let sel = bridge_langs.validate_target(.Node, full, config)?
+    let selected = bridge_core.select(full, sel)?
+    let built = bridge_build.build_library(project, selected, info.library_kind)?
+    let gen = bridge_langs.pack_target(.Node, project, full, config, built)?
+    let out_dir = std.path.join(root, out_subdir)
+    let published = bridge_build.publish_output(out_dir, move gen)?
+    published.root
+}
+
+priv fn node_pkg_mutated_cases_json() -> str {
+    let cases = shared_cases()
+    let mutated: Vec<SharedCase> = []
+    for c in cases {
+        if c.id == "make_user_record" {
+            mutated.push(SharedCase {
+                id: c.id.clone(),
+                operation: c.operation.clone(),
+                input: c.input.clone(),
+                expected: .Ok(.User(SharedUser {
+                    id: 9007199254740995,
+                    name: "Ada Lovelace",
+                    email: .None,
+                    age: 36,
+                    active: true,
+                    roles: ["admin", "dev", "WRONG_ROLE"],
+                })),
+            })
+        } else if c.id == "safe_div_negative" {
+            mutated.push(SharedCase {
+                id: c.id.clone(),
+                operation: c.operation.clone(),
+                input: c.input.clone(),
+                expected: .Err(.NegativeInput { value: -9007199254740994 }),
+            })
+        } else {
+            mutated.push(c.clone())
+        }
+    }
+    shared_cases_json_for(mutated)
+}
+
+priv const NODE_PKG_VERIFY_SCRIPT: str = r#"
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+
+for (const dir of (process.env.PATH || "").split(":").filter(Boolean)) {
+  assert.equal(fs.existsSync(path.join(dir, "blood")), false, "blood must not be on consumer PATH");
+}
+
+const pkgName = process.env.BRIDGE_NODE_PKG;
+const errorMode = process.env.BRIDGE_NODE_ERROR_MODE;
+const casesPath = process.env.BRIDGE_CASES_JSON;
+const runExtras = process.env.BRIDGE_RUN_EXTRAS === "1";
+
+const sdk = await import(pkgName);
+const cases = JSON.parse(fs.readFileSync(casesPath, "utf8"));
+
+function pushDiff(diffs, c, mode, field, expected, actual) {
+  diffs.push({
+    caseId: c.id,
+    operation: c.operation,
+    mode,
+    field,
+    expected: String(expected),
+    actual: String(actual),
+  });
+}
+
+function compareUser(diffs, c, mode, exp, act) {
+  const expId = BigInt(exp.id);
+  if (typeof act.id !== "bigint" || act.id !== expId) {
+    pushDiff(diffs, c, mode, "value.id", expId, act.id);
+  }
+  if (act.name !== exp.name) {
+    pushDiff(diffs, c, mode, "value.name", exp.name, act.name);
+  }
+  const expEmail = exp.email === null ? undefined : exp.email;
+  if (act.email !== expEmail) {
+    pushDiff(diffs, c, mode, "value.email", expEmail, act.email);
+  }
+  if (act.age !== exp.age) {
+    pushDiff(diffs, c, mode, "value.age", exp.age, act.age);
+  }
+  if (act.active !== exp.active) {
+    pushDiff(diffs, c, mode, "value.active", exp.active, act.active);
+  }
+  if (!Array.isArray(act.roles) || act.roles.length !== exp.roles.length) {
+    pushDiff(diffs, c, mode, "value.roles.len", exp.roles.length, act.roles?.length);
+    return;
+  }
+  for (let i = 0; i < exp.roles.length; i++) {
+    if (act.roles[i] !== exp.roles[i]) {
+      pushDiff(diffs, c, mode, `value.roles[${i}]`, exp.roles[i], act.roles[i]);
+    }
+  }
+}
+
+function compareError(diffs, c, mode, expErr, actErr) {
+  if (!(actErr instanceof sdk.CalcError)) {
+    pushDiff(diffs, c, mode, "error.type", "CalcError", actErr?.constructor?.name ?? typeof actErr);
+    return;
+  }
+  const expClass = `Calc${expErr.variant}Error`;
+  if (actErr.constructor.name !== expClass || actErr.name !== expClass) {
+    pushDiff(diffs, c, mode, "error.variant", expClass, actErr.constructor.name);
+    return;
+  }
+  if (expErr.variant === "NegativeInput") {
+    const expVal = BigInt(expErr.value);
+    if (typeof actErr.value !== "bigint" || actErr.value !== expVal) {
+      pushDiff(diffs, c, mode, "error.value", expVal, actErr.value);
+    }
+  }
+}
+
+function compareOutcome(diffs, c, mode, actual) {
+  const exp = c.expected;
+  if (exp.status !== actual.status) {
+    pushDiff(diffs, c, mode, "outcome", exp.status, actual.status);
+    return;
+  }
+  if (exp.status === "err") {
+    compareError(diffs, c, mode, exp.error, actual.error);
+    return;
+  }
+  if (exp.kind === "i64") {
+    const expVal = BigInt(exp.value);
+    if (typeof actual.value !== "bigint" || actual.value !== expVal) {
+      pushDiff(diffs, c, mode, "value", expVal, actual.value);
+    }
+  } else if (exp.kind === "str") {
+    if (actual.value !== exp.value) {
+      pushDiff(diffs, c, mode, "value", exp.value, actual.value);
+    }
+  } else if (exp.kind === "user") {
+    compareUser(diffs, c, mode, exp.value, actual.value);
+  }
+}
+
+async function invokeCase(c, isAsync) {
+  const inp = c.input;
+  if (c.operation === "add") {
+    const fn = isAsync ? sdk.add : sdk.addSync;
+    const val = await fn(BigInt(inp.a), BigInt(inp.b));
+    return { status: "ok", value: val };
+  }
+  if (c.operation === "repeat_text") {
+    const fn = isAsync ? sdk.repeatText : sdk.repeatTextSync;
+    const val = await fn(inp.text, inp.count);
+    return { status: "ok", value: val };
+  }
+  if (c.operation === "make_user") {
+    const fn = isAsync ? sdk.makeUser : sdk.makeUserSync;
+    const val = await fn(BigInt(inp.id), inp.name, inp.age, inp.roles);
+    return { status: "ok", value: val };
+  }
+  if (c.operation === "safe_div") {
+    const fn = isAsync ? sdk.safeDiv : sdk.safeDivSync;
+    if (errorMode === "result") {
+      const res = await fn(BigInt(inp.a), BigInt(inp.b));
+      assert.equal(typeof res, "object", "result mode must return an object");
+      assert.equal(typeof res.ok, "boolean", "result mode must include boolean ok");
+      return res.ok ? { status: "ok", value: res.value } : { status: "err", error: res.error };
+    }
+    try {
+      const val = await fn(BigInt(inp.a), BigInt(inp.b));
+      return { status: "ok", value: val };
+    } catch (err) {
+      return { status: "err", error: err };
+    }
+  }
+  throw new Error(`Unknown operation: ${c.operation}`);
+}
+
+const diffs = [];
+for (const mode of ["sync", "async"]) {
+  const isAsync = mode === "async";
+  for (const c of cases) {
+    const actual = await invokeCase(c, isAsync);
+    compareOutcome(diffs, c, mode, actual);
+  }
+}
+
+if (diffs.length > 0) {
+  for (const d of diffs) {
+    console.error(
+      `MISMATCH mode=${d.mode} case=${d.caseId} op=${d.operation} field=${d.field} expected=${d.expected} actual=${d.actual}`
+    );
+  }
+  process.exit(1);
+}
+
+if (runExtras) {
+  // F01: Unicode boundary around 512-byte stack buffer, embedded NULs, U+FFFD, lone surrogates
+  for (let n = 507; n <= 513; n++) {
+    for (const ch of ["é", "€", "🤗"]) {
+      for (const suffix of ["tail", ""]) {
+        const input = "x".repeat(n) + ch + suffix;
+        const syncOut = sdk.repeatTextSync(input, 1);
+        const asyncOut = await sdk.repeatText(input, 1);
+        assert.equal(syncOut, input, `F01 sync mismatch n=${n} ch=${ch}`);
+        assert.equal(asyncOut, input, `F01 async mismatch n=${n} ch=${ch}`);
+      }
+    }
+  }
+  for (const nulInput of [
+    "a\0b\0c",
+    "a\0" + "x".repeat(505) + "\0é\0tail",
+    "a\0" + "x".repeat(506) + "\0€\0tail",
+    "a\0" + "x".repeat(505) + "\0🤗\0tail",
+    "a\0" + "x".repeat(510) + "\0🤗\0tail",
+  ]) {
+    assert.equal(sdk.repeatTextSync(nulInput, 1), nulInput);
+    assert.equal(await sdk.repeatText(nulInput, 1), nulInput);
+  }
+  const validReplacement = "x".repeat(509) + "\ufffdtail";
+  assert.equal(sdk.repeatTextSync(validReplacement, 1), validReplacement);
+  assert.equal(await sdk.repeatText(validReplacement, 1), validReplacement);
+  for (const badStr of ["\ud800", "\udfff", "x".repeat(509) + "\ud800tail", "x".repeat(512) + "\udc00"]) {
+    assert.throws(
+      () => sdk.repeatTextSync(badStr, 1),
+      (err) => err instanceof sdk.ArgumentError && err.code === "argument_error",
+    );
+    await assert.rejects(
+      () => sdk.repeatText(badStr, 1),
+      (err) => err instanceof sdk.ArgumentError && err.code === "argument_error",
+    );
+  }
+
+  // README usage snippet executed from the installed package via public package name
+  const { out } = await import("./readme_snippet.mjs");
+  assert.equal(out, 2n, `unexpected README usage output: ${String(out)}`);
+}
+"#
+
+priv const NODE_PKG_MISSING_ADDON_SCRIPT: str = r#"
+const pkgName = process.env.BRIDGE_NODE_PKG;
+const sdk = await import(pkgName);
+try {
+  sdk.addSync(1n, 2n);
+  console.error("UNEXPECTED_SUCCESS");
+  process.exit(0);
+} catch (err) {
+  console.error(`ADDON_ERR name=${err?.name} code=${err?.code} msg=${err?.message}`);
+  process.exit(2);
+}
+"#
+
+priv fn node_pkg_pack_and_install(
+    npm_bin: str,
+    sdk_dir: str,
+    tarball_dir: str,
+    consumer_dir: str,
+    cache_dir: str,
+    pkg_name: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    std.sys.Fs.make_dir_all(tarball_dir) catch { _ => { assert false; return } }
+    std.sys.Fs.make_dir_all(consumer_dir) catch { _ => { assert false; return } }
+    std.sys.Fs.make_dir_all(cache_dir) catch { _ => { assert false; return } }
+
+    let npm_env = node_pkg_env_without_blood(["npm_config_cache=$cache_dir"])
+    let pack = node_pkg_run(
+        npm_bin,
+        ["pack", "--pack-destination", tarball_dir.clone()],
+        sdk_dir,
+        npm_env,
+    ) catch {
+        e => {
+            dbg("npm pack failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    node_pkg_assert_ok("npm pack", pack)
+
+    let .Some(tgz_path) = node_pkg_find_tgz(tarball_dir) else {
+        dbg("no .tgz tarball found in $tarball_dir")
+        assert false
+        return
+    }
+
+    let pkg_json = "{\"name\":\"node-pkg-consumer\",\"private\":true,\"type\":\"module\"}\n"
+    std.sys.write_text(std.path.join(consumer_dir, "package.json"), pkg_json) catch {
+        _ => { assert false; return }
+    }
+
+    let install = node_pkg_run(
+        npm_bin,
+        ["install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund", tgz_path],
+        consumer_dir,
+        npm_env,
+    ) catch {
+        e => {
+            dbg("npm install failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    node_pkg_assert_ok("npm offline install --ignore-scripts", install)
+
+    let installed_pkg = std.path.join(std.path.join(consumer_dir, "node_modules"), pkg_name)
+    assert (try std.sys.Fs.stat(std.path.join(installed_pkg, "package.json"))) is .Ok(_)
+    assert node_pkg_find_addon(installed_pkg).is_some()
+}
+
+priv fn node_pkg_verify_consumer(
+    node_bin: str,
+    consumer_dir: str,
+    pkg_name: str,
+    error_mode: str,
+    readme_snippet: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let snippet_path = std.path.join(consumer_dir, "readme_snippet.mjs")
+    std.sys.write_text(snippet_path, "$readme_snippet\nexport { out };\n") catch {
+        _ => { assert false; return }
+    }
+    let cases_path = std.path.join(consumer_dir, "shared_cases.json")
+    std.sys.write_text(cases_path, shared_cases_json()) catch {
+        _ => { assert false; return }
+    }
+    let mutated_path = std.path.join(consumer_dir, "mutated_cases.json")
+    std.sys.write_text(mutated_path, node_pkg_mutated_cases_json()) catch {
+        _ => { assert false; return }
+    }
+
+    // 1. Passing run: T01 shared cases (sync & async) + F01 Unicode + README example
+    let pass_env = node_pkg_env_without_blood([
+        "BRIDGE_NODE_PKG=$pkg_name",
+        "BRIDGE_NODE_ERROR_MODE=$error_mode",
+        "BRIDGE_CASES_JSON=$cases_path",
+        "BRIDGE_RUN_EXTRAS=1",
+    ])
+    let pass_run = node_pkg_run(
+        node_bin,
+        ["--input-type=module", "-e", NODE_PKG_VERIFY_SCRIPT],
+        consumer_dir,
+        pass_env,
+    ) catch {
+        e => {
+            dbg("node pkg verify ($error_mode) failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    node_pkg_assert_ok("node package verify ($error_mode)", pass_run)
+
+    // 2. Mutated expected values must fail and identify case ID and field name
+    let mut_env = node_pkg_env_without_blood([
+        "BRIDGE_NODE_PKG=$pkg_name",
+        "BRIDGE_NODE_ERROR_MODE=$error_mode",
+        "BRIDGE_CASES_JSON=$mutated_path",
+        "BRIDGE_RUN_EXTRAS=0",
+    ])
+    let mut_run = node_pkg_run(
+        node_bin,
+        ["--input-type=module", "-e", NODE_PKG_VERIFY_SCRIPT],
+        consumer_dir,
+        mut_env,
+    ) catch {
+        e => {
+            dbg("node pkg mutation check ($error_mode) failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    let mut_failed = mut_run.status is .Code { code } && code != 0
+    let mut_text = node_pkg_output_text(mut_run)
+    assert mut_failed
+    assert mut_text.contains("case=make_user_record")
+    assert mut_text.contains("field=value.roles[2]")
+    assert mut_text.contains("case=safe_div_negative")
+    assert mut_text.contains("field=error.value")
+
+    // 3. Missing native addon must fail the smoke test clearly with WrongLibraryError
+    let installed_pkg = std.path.join(std.path.join(consumer_dir, "node_modules"), pkg_name)
+    let .Some(addon_path) = node_pkg_find_addon(installed_pkg) else {
+        dbg("expected installed addon.node under $installed_pkg")
+        assert false
+        return
+    }
+    std.sys.Fs.remove(addon_path) catch { _ => { assert false; return } }
+
+    let missing_env = node_pkg_env_without_blood(["BRIDGE_NODE_PKG=$pkg_name"])
+    let missing_run = node_pkg_run(
+        node_bin,
+        ["--input-type=module", "-e", NODE_PKG_MISSING_ADDON_SCRIPT],
+        consumer_dir,
+        missing_env,
+    ) catch {
+        e => {
+            dbg("node pkg missing addon check ($error_mode) failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    let missing_failed = missing_run.status is .Code { code } && code != 0
+    let missing_text = node_pkg_output_text(missing_run)
+    assert missing_failed
+    assert missing_text.contains("name=WrongLibraryError")
+    assert missing_text.contains("code=wrong_library")
+    assert missing_text.contains("Missing native addon")
+}
+
+priv fn run_node_pkg_e2e(error_mode: str, pkg_name: str)
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(node_bin) = node_pkg_resolve_tool("node") else {
+        dbg("node not found on PATH")
+        assert false
+        return
+    }
+    let .Some(npm_bin) = node_pkg_resolve_tool("npm") else {
+        dbg("npm not found on PATH")
+        assert false
+        return
+    }
+    let root = create_temp_workspace(
+        "bridge-e2e-node-pkg-$error_mode",
+        "calc",
+        [WorkspaceFile { path: "calc.blood", content: NODE_PKG_CALC_SOURCE }],
+        node_pkg_bridge_toml(pkg_name, error_mode),
+    ) catch {
+        e => {
+            dbg("create_temp_workspace failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer remove_temp_workspace(root)
+
+    let sdk_dir = node_pkg_build_and_publish(root, "out/node") catch {
+        e => {
+            dbg("node build_and_publish ($error_mode) failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    let readme_path = std.path.join(sdk_dir, "README.md")
+    let readme = std.sys.Fs.read_text(readme_path) catch {
+        _ => {
+            dbg("failed to read generated README.md at $readme_path")
+            assert false
+            return
+        }
+    }
+    let .Some(snippet) = extract_readme_usage_block(readme, "ts") else {
+        dbg("missing ts Usage code block in README.md:\n$readme")
+        assert false
+        return
+    }
+    assert !snippet.trim().is_empty()
+    assert snippet.contains("from \"$pkg_name\"")
+
+    let tarball_dir = std.path.join(root, "tarballs")
+    let consumer_dir = std.path.join(root, "consumer")
+    let cache_dir = std.path.join(root, "npm-cache")
+    node_pkg_pack_and_install(npm_bin, sdk_dir, tarball_dir, consumer_dir, cache_dir, pkg_name)
+    node_pkg_verify_consumer(node_bin, consumer_dir, pkg_name, error_mode, snippet)
+}
+
+test "e2e node package offline tarball install (throw mode) passes T01, F01, README, mutation, and missing addon" {
+    provide { std.sys.Host } {
+        run_node_pkg_e2e("throw", "calc-sdk")
+    }
+}
+
+test "e2e node package offline tarball install (result mode) passes T01, F01, README, mutation, and missing addon" {
+    provide { std.sys.Host } {
+        run_node_pkg_e2e("result", "calc-result-sdk")
+    }
+}

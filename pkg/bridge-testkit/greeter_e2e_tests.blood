@@ -1,0 +1,401 @@
+namespace bridge_testkit
+
+// ---------------------------------------------------------------------------
+// Host README-snippet E2E tests for the README Quickstart greeter fixture
+// ---------------------------------------------------------------------------
+
+priv fn greeter_resolve_tool(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path_env) = std.sys.Env.var_non_empty("PATH") else { return .None }
+    for dir in path_env.split(":") {
+        if dir.is_empty() { continue }
+        let candidate = std.path.join(dir, name)
+        if (try std.sys.Fs.resolve(candidate)) is .Ok(resolved) {
+            if (try std.sys.Fs.stat(resolved)) is .Ok(st) && st.kind is .File {
+                return .Some(resolved)
+            }
+        }
+    }
+    .None
+}
+
+priv fn greeter_env_without_blood(extra: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let kept: Vec<str> = []
+    if std.sys.Env.var_non_empty("PATH") is .Some(path_env) {
+        for dir in path_env.split(":") {
+            if dir.is_empty() { continue }
+            let blood_bin = std.path.join(dir, "blood")
+            if (try std.sys.Fs.stat(blood_bin)) is .Ok(_) { continue }
+            kept.push(dir.clone())
+        }
+    }
+    let env: Vec<str> = [
+        "LC_ALL=C",
+        "PATH=${std.text.join(kept, ":")}",
+    ]
+    for key in ["HOME", "TMPDIR"] {
+        if std.sys.Env.var_non_empty(key) is .Some(v) {
+            env.push("$key=$v")
+        }
+    }
+    for item in extra {
+        env.push(item.clone())
+    }
+    env
+}
+
+priv fn greeter_run_cmd(program: str, args: Vec<str>, cwd: str, env: Vec<str>)
+        -> std.sys.BytesOutput needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let cmd = std.sys.command(program)
+    cmd.cwd = cwd.clone()
+    cmd.args = args.clone()
+    cmd.env = .Some(env.clone())
+    bridge_build.run(cmd)?
+}
+
+priv fn greeter_assert_ok(label: str, out: std.sys.BytesOutput) {
+    let ok = out.status is .Code { code } && code == 0
+    if !ok {
+        dbg(out.status)
+        let stderr = std.text.from_utf8(out.stderr) ?? "<non-utf8 stderr>"
+        let stdout = std.text.from_utf8(out.stdout) ?? "<non-utf8 stdout>"
+        dbg("$label failed\nstdout: $stdout\nstderr: $stderr")
+    }
+    assert ok
+}
+
+priv fn greeter_build_and_publish(
+    root: str,
+    tid: bridge_core.TargetId,
+    out_subdir: str,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let req = bridge_build.CliRequest { action: .Generate, project_dir: root.clone() }
+    let project = bridge_build.open_project(req)?
+    defer project.close()
+
+    let info = bridge_langs.target_info(tid)
+    let config = project.config().target_config(tid)
+    let full = project.description()
+    let sel = bridge_langs.validate_target(tid, full, config)?
+    let selected = bridge_core.select(full, sel)?
+    let built = bridge_build.build_library(project, selected, info.library_kind)?
+    let gen = bridge_langs.pack_target(tid, project, full, config, built)?
+    let out_dir = std.path.join(root, out_subdir)
+    let published = bridge_build.publish_output(out_dir, move gen)?
+    published.root
+}
+
+priv fn greeter_find_wheel(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return .None }
+    for entry in entries {
+        if entry.name.ends_with(".whl") {
+            return .Some(std.path.join(dir, entry.name))
+        }
+    }
+    .None
+}
+
+priv const PYTHON_GREETER_HARNESS: str = r#"
+import os
+import shutil
+
+assert shutil.which("blood") is None, "blood must not be on consumer PATH"
+
+snippet_path = os.environ["BRIDGE_README_SNIPPET"]
+with open(snippet_path, "r", encoding="utf-8") as fh:
+    snippet = fh.read()
+
+ns: dict[str, object] = {}
+exec(compile(snippet, "README.md", "exec"), ns, ns)
+assert "out" in ns, f"README snippet did not assign 'out': {snippet!r}"
+assert ns["out"] == "Hello, Ada (#1)!", f"unexpected greeting: {ns['out']!r}"
+"#
+
+priv fn run_python_greeter_readme_e2e()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(python_bin) = greeter_resolve_tool("python3") else {
+        dbg("python3 not found on PATH")
+        assert false
+        return
+    }
+    let root = create_greeter_workspace("bridge-e2e-greeter-py") catch {
+        e => {
+            dbg("create_greeter_workspace failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer remove_temp_workspace(root)
+
+    let out_dir = greeter_build_and_publish(root, .Python, "out/python") catch {
+        e => {
+            dbg("python greeter build failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    let readme_path = std.path.join(out_dir, "README.md")
+    let readme = std.sys.Fs.read_text(readme_path) catch {
+        _ => {
+            dbg("failed to read generated README.md at $readme_path")
+            assert false
+            return
+        }
+    }
+    let .Some(snippet) = extract_readme_usage_block(readme, "python") else {
+        dbg("missing python Usage code block in README.md:\n$readme")
+        assert false
+        return
+    }
+    assert !snippet.trim().is_empty()
+    assert snippet.contains("greeter.User(")
+    assert snippet.contains("id=")
+    assert snippet.contains("name=")
+    assert snippet.contains("roles=")
+
+    let .Some(whl_path) = greeter_find_wheel(out_dir) else {
+        dbg("no wheel file found in $out_dir")
+        assert false
+        return
+    }
+
+    let site_dir = std.path.join(root, "py-site")
+    let consumer_dir = std.path.join(root, "py-consumer")
+    std.sys.Fs.make_dir_all(site_dir) catch { _ => { assert false; return } }
+    std.sys.Fs.make_dir_all(consumer_dir) catch { _ => { assert false; return } }
+
+    let snippet_path = std.path.join(consumer_dir, "readme_snippet.py")
+    std.sys.write_text(snippet_path, snippet) catch { _ => { assert false; return } }
+
+    let env = greeter_env_without_blood([
+        "PYTHONPATH=$site_dir",
+        "PYTHONDONTWRITEBYTECODE=1",
+        "BRIDGE_README_SNIPPET=$snippet_path",
+    ])
+
+    let unpack = greeter_run_cmd(python_bin, ["-m", "zipfile", "-e", whl_path, site_dir], consumer_dir, env) catch {
+        e => {
+            dbg("wheel unpack failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    greeter_assert_ok("python greeter wheel unpack", unpack)
+
+    let exec = greeter_run_cmd(python_bin, ["-c", PYTHON_GREETER_HARNESS], consumer_dir, env) catch {
+        e => {
+            dbg("python greeter readme execution failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    greeter_assert_ok("python greeter readme execution", exec)
+}
+
+test "e2e greeter Python README usage snippet executes in isolated Python 3 without blood" {
+    provide { std.sys.Host } {
+        run_python_greeter_readme_e2e()
+    }
+}
+
+priv const NODE_GREETER_HARNESS: str = r#"
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+
+for (const dir of (process.env.PATH || "").split(":").filter(Boolean)) {
+  assert.equal(fs.existsSync(path.join(dir, "blood")), false, "blood must not be on consumer PATH");
+}
+
+const { out } = await import("./readme_snippet.mjs");
+assert.equal(out, "Hello, Ada (#1)!", `unexpected greeting: ${String(out)}`);
+
+const { greet, ArgumentError } = await import("greeter-sdk");
+await assert.rejects(
+  () => greet({}),
+  (err) => err instanceof ArgumentError && err.code === "argument_error",
+);
+"#
+
+priv fn greeter_build_and_publish_with_examples(
+    root: str,
+    tid: bridge_core.TargetId,
+    out_subdir: str,
+) -> (str, Vec<bridge_core.Example>)
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let req = bridge_build.CliRequest { action: .Generate, project_dir: root.clone() }
+    let project = bridge_build.open_project(req)?
+    defer project.close()
+
+    let info = bridge_langs.target_info(tid)
+    let config = project.config().target_config(tid)
+    let full = project.description()
+    let sel = bridge_langs.validate_target(tid, full, config)?
+    let selected = bridge_core.select(full, sel)?
+    let built = bridge_build.build_library(project, selected, info.library_kind)?
+    let preview = bridge_langs.render_target(tid, full, config, built.interface)?
+    let gen = bridge_langs.pack_target(tid, project, full, config, built)?
+    let out_dir = std.path.join(root, out_subdir)
+    let published = bridge_build.publish_output(out_dir, move gen)?
+    (published.root, preview.examples)
+}
+
+priv fn run_node_greeter_readme_e2e()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(node_bin) = greeter_resolve_tool("node") else {
+        dbg("node not found on PATH")
+        assert false
+        return
+    }
+    let root = create_greeter_workspace("bridge-e2e-greeter-node") catch {
+        e => {
+            dbg("create_greeter_workspace failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer remove_temp_workspace(root)
+
+    let consumer_dir = std.path.join(root, "node-consumer")
+    let nm_dir = std.path.join(consumer_dir, "node_modules")
+    std.sys.Fs.make_dir_all(nm_dir) catch { _ => { assert false; return } }
+
+    let (out_dir, preview_examples) = greeter_build_and_publish_with_examples(
+        root,
+        .Node,
+        "node-consumer/node_modules/greeter-sdk",
+    ) catch {
+        e => {
+            dbg("node greeter build failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+
+    let readme_path = std.path.join(out_dir, "README.md")
+    let readme = std.sys.Fs.read_text(readme_path) catch {
+        _ => {
+            dbg("failed to read generated README.md at $readme_path")
+            assert false
+            return
+        }
+    }
+    let .Some(snippet) = extract_readme_usage_block(readme, "ts") else {
+        dbg("missing ts Usage code block in README.md:\n$readme")
+        assert false
+        return
+    }
+    assert !snippet.trim().is_empty()
+    assert preview_examples.len() == 1
+    assert preview_examples[0].code == snippet
+    assert snippet.contains("from \"greeter-sdk\"")
+    assert snippet.contains("id: 1n")
+    assert snippet.contains("name: \"Ada\"")
+    assert snippet.contains("roles: []")
+
+    let pkg_json_path = std.path.join(consumer_dir, "package.json")
+    std.sys.write_text(pkg_json_path, "{\"type\":\"module\"}\n") catch { _ => { assert false; return } }
+
+    let snippet_path = std.path.join(consumer_dir, "readme_snippet.mjs")
+    std.sys.write_text(snippet_path, "$snippet\nexport { out };\n") catch { _ => { assert false; return } }
+
+    let env = greeter_env_without_blood([])
+    let exec = greeter_run_cmd(node_bin, ["--input-type=module", "-e", NODE_GREETER_HARNESS], consumer_dir, env) catch {
+        e => {
+            dbg("node greeter readme execution failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    greeter_assert_ok("node greeter readme execution", exec)
+}
+
+test "e2e greeter Node README usage snippet executes in isolated Node without blood" {
+    provide { std.sys.Host } {
+        run_node_greeter_readme_e2e()
+    }
+}
+
+priv fn run_go_greeter_readme_e2e()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(go_bin) = greeter_resolve_tool("go") else {
+        dbg("go not found on PATH")
+        assert false
+        return
+    }
+    let root = create_greeter_workspace("bridge-e2e-greeter-go") catch {
+        e => {
+            dbg("create_greeter_workspace failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer remove_temp_workspace(root)
+
+    let (out_dir, preview_examples) = greeter_build_and_publish_with_examples(
+        root,
+        .Go,
+        "out/go",
+    ) catch {
+        e => {
+            dbg("go greeter build failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+
+    let readme_path = std.path.join(out_dir, "README.md")
+    let readme = std.sys.Fs.read_text(readme_path) catch {
+        _ => {
+            dbg("failed to read generated README.md at $readme_path")
+            assert false
+            return
+        }
+    }
+    let .Some(snippet) = extract_readme_usage_block(readme, "go") else {
+        dbg("missing go Usage code block in README.md:\n$readme")
+        assert false
+        return
+    }
+    assert !snippet.trim().is_empty()
+    assert preview_examples.len() == 1
+    assert preview_examples[0].code == snippet
+    assert snippet.contains("\"example.com/greeter\"")
+    assert snippet.contains("greeter.User{")
+    assert snippet.contains("greeter.Greet(")
+
+    let consumer_dir = std.path.join(root, "go-consumer")
+    std.sys.Fs.make_dir_all(consumer_dir) catch { _ => { assert false; return } }
+
+    let go_mod = "module example.com/greeter-consumer\n\ngo 1.26\n\nrequire example.com/greeter v0.0.0\n\nreplace example.com/greeter => ../out/go\n"
+    let go_mod_path = std.path.join(consumer_dir, "go.mod")
+    std.sys.write_text(go_mod_path, go_mod) catch { _ => { assert false; return } }
+
+    let main_go_path = std.path.join(consumer_dir, "main.go")
+    std.sys.write_text(main_go_path, "$snippet\n") catch { _ => { assert false; return } }
+
+    let env = greeter_env_without_blood([
+        "CGO_ENABLED=1",
+        "GOPROXY=off",
+        "GOSUMDB=off",
+    ])
+    let exec = greeter_run_cmd(go_bin, ["run", "."], consumer_dir, env) catch {
+        e => {
+            dbg("go greeter readme execution failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    greeter_assert_ok("go greeter readme execution", exec)
+
+    let stdout = std.text.from_utf8(exec.stdout) ?? ""
+    if stdout.trim() != "Hello, Ada (#1)!" {
+        dbg("unexpected go greeter stdout: $stdout")
+    }
+    assert stdout.trim() == "Hello, Ada (#1)!"
+}
+
+test "e2e greeter Go README usage snippet executes in isolated Go consumer without blood" {
+    provide { std.sys.Host } {
+        run_go_greeter_readme_e2e()
+    }
+}

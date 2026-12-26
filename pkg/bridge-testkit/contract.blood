@@ -1,0 +1,335 @@
+namespace bridge_testkit
+
+// ---------------------------------------------------------------------------
+// Reusable cross-language contract assertions shared across all Bridge targets
+// ---------------------------------------------------------------------------
+
+/// Look up a rendered UTF-8 source file by its relative path.
+pub fn find_rendered_file(r: bridge_core.Rendered, path: str) -> Option<str> {
+    for f in r.files {
+        if f.path == path {
+            if (try std.text.from_utf8(f.bytes)) is .Ok(text) {
+                return .Some(text)
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn default_target_config(id: bridge_core.TargetId, d: bridge_core.Description,
+        models: bridge_core.ModelStyle) -> bridge_build.TargetConfig {
+    let arrow = bridge_core.uses_arrow(d)
+    let tc = bridge_build.TargetConfig {
+        target: id,
+        configured: true,
+        common: bridge_core.CommonSettings {
+            models,
+            formatter: .None,
+            arrow,
+        },
+    }
+    if id == .Go {
+        tc.module_path = "example.com/${d.package}"
+    }
+    tc
+}
+
+priv fn combined_rendered_text(r: bridge_core.Rendered) -> str {
+    let out = ""
+    for f in r.files {
+        if (try std.text.from_utf8(f.bytes)) is .Ok(text) {
+            out.push("\n--- ${f.path} ---\n")
+            out.push(text)
+        }
+    }
+    out
+}
+
+priv fn assert_valid_relative_paths(r: bridge_core.Rendered) {
+    let seen: Vec<str> = []
+    for f in r.files {
+        assert !f.path.is_empty()
+        assert !f.path.starts_with("/")
+        assert !f.path.contains("..")
+        assert !f.path.contains("\\")
+        assert !seen.contains(f.path)
+        seen.push(f.path.clone())
+    }
+}
+
+priv fn assert_expected_target_files(id: bridge_core.TargetId, r: bridge_core.Rendered) {
+    assert find_rendered_file(r, "README.md").is_some()
+    match id {
+        .Python => assert find_rendered_file(r, "pyproject.toml").is_some()
+        .Node => {
+            assert find_rendered_file(r, "package.json").is_some()
+            assert find_rendered_file(r, "dist/index.d.ts").is_some()
+            assert find_rendered_file(r, "dist/index.js").is_some()
+        }
+        .Go => {
+            assert find_rendered_file(r, "go.mod").is_some()
+            assert find_rendered_file(r, "internal/bridgeabi/abi.go").is_some()
+        }
+    }
+}
+
+/// Assert that `id` validates and renders `d` cleanly with valid files,
+/// non-empty signatures, and target-required manifest/entrypoint files.
+pub fn assert_target_renders(
+    id: bridge_core.TargetId,
+    d: bridge_core.Description,
+    config: bridge_build.TargetConfig,
+    abi: bridge_core.Interface,
+) {
+    let sel = bridge_langs.validate_target(id, d, config) catch {
+        e => {
+            dbg("validate_target(${bridge_core.TargetId.as_str(id)}) failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    let _ = bridge_core.select(d, sel) catch {
+        e => {
+            dbg("select(${bridge_core.TargetId.as_str(id)}) failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    let rendered = bridge_langs.render_target(id, d, config, abi) catch {
+        e => {
+            dbg("render_target(${bridge_core.TargetId.as_str(id)}) failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert !rendered.files.is_empty()
+    assert !rendered.signatures.is_empty()
+    assert !rendered.preview.is_empty()
+    assert_valid_relative_paths(rendered)
+    assert_expected_target_files(id, rendered)
+}
+
+/// Assert that rendering `id` twice with identical inputs yields byte-for-byte
+/// identical `bridge_core.Rendered` outputs.
+pub fn assert_target_deterministic(
+    id: bridge_core.TargetId,
+    d: bridge_core.Description,
+    config: bridge_build.TargetConfig,
+    abi: bridge_core.Interface,
+) {
+    let first = bridge_langs.render_target(id, d, config, abi) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    let second = bridge_langs.render_target(id, d, config, abi) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    assert first == second
+    assert std.json.encode(first) == std.json.encode(second)
+}
+
+/// Assert that EVERY registered target in `bridge_langs.available_targets()`
+/// renders `d` cleanly and deterministically in default native model mode.
+pub fn assert_all_targets_render(d: bridge_core.Description) {
+    let abi = sample_interface(d)
+    let targets = bridge_langs.available_targets()
+    assert !targets.is_empty()
+    for info in targets {
+        let cfg = default_target_config(info.id, d, .Native)
+        assert_target_renders(info.id, d, cfg, abi)
+        assert_target_deterministic(info.id, d, cfg, abi)
+    }
+}
+
+priv fn assert_validated_target_output(id: bridge_core.TargetId, r: bridge_core.Rendered) {
+    let all = combined_rendered_text(r)
+    assert !r.deferred.is_empty()
+    let readme = find_rendered_file(r, "README.md") ?? ""
+    assert readme.contains("Deferred Validation Rules")
+
+    match id {
+        .Python => {
+            let pyproj = find_rendered_file(r, "pyproject.toml") ?? ""
+            assert pyproj.contains("pydantic")
+            assert all.contains("BaseModel")
+            assert all.contains("Field(")
+            assert all.contains("ge=18")
+            assert all.contains("le=120")
+            assert all.contains("min_length=5")
+            assert all.contains("max_length=120")
+        }
+        .Node => {
+            let pkg = find_rendered_file(r, "package.json") ?? ""
+            let js = find_rendered_file(r, "dist/index.js") ?? ""
+            assert pkg.contains("\"zod\"")
+            assert js.contains("from \"zod\"")
+            assert js.contains(".min(18)")
+            assert js.contains(".max(120)")
+            assert js.contains(".startsWith(\"user_\")")
+            assert js.contains(".endsWith(\".com\")")
+        }
+        .Go => {
+            let go_mod = find_rendered_file(r, "go.mod") ?? ""
+            assert !go_mod.contains("require ")
+            assert all.contains("validate:\"")
+            assert all.contains("min=18,max=120")
+            assert all.contains("startswith=user_")
+            assert all.contains("endswith=.com")
+            assert all.contains("Validate() error")
+        }
+    }
+}
+
+/// Assert that validated model mode enforces Shape constraints, narrowed
+/// primitive integer bounds, and deferred rule reporting across Python
+/// (Pydantic), Node (Zod), and Go (`validate` tags + `Validate()`).
+pub fn assert_shape_models_all_targets(d: bridge_core.Description) {
+    let abi = sample_interface(d)
+    for info in bridge_langs.available_targets() {
+        let cfg = default_target_config(info.id, d, .Validated)
+        assert_target_renders(info.id, d, cfg, abi)
+        assert_target_deterministic(info.id, d, cfg, abi)
+        let rendered = bridge_langs.render_target(info.id, d, cfg, abi) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert_validated_target_output(info.id, rendered)
+    }
+}
+
+priv fn assert_no_arrow_markers(id: bridge_core.TargetId, r: bridge_core.Rendered) {
+    let all = combined_rendered_text(r)
+    assert !all.contains("ArrowBatch")
+    assert !all.contains("ArrowSchema")
+    assert !all.contains("ArrowArray")
+    assert !all.contains("CMD_ARROW_TAKE")
+    assert !all.contains("arrowTake")
+    assert !all.contains("arrow_take")
+    let _ = id
+}
+
+priv fn assert_has_arrow_markers(id: bridge_core.TargetId, r: bridge_core.Rendered) {
+    let all = combined_rendered_text(r)
+    assert all.contains("ArrowBatch")
+    match id {
+        .Python => assert all.contains("arrow_take") || all.contains("ARROW_TAKE")
+        .Node => assert all.contains("arrowTake") || all.contains("ArrowSchema")
+        .Go => assert all.contains("CMD_ARROW_TAKE") && all.contains("TakeCData")
+    }
+}
+
+/// Assert strict Apache Arrow isolation across every registered target:
+/// Arrow glue is 100% absent when unused and present when `ArrowBatch` is used.
+pub fn assert_arrow_isolation_all_targets(
+    plain_d: bridge_core.Description,
+    arrow_d: bridge_core.Description,
+) {
+    let plain_abi = sample_interface(plain_d)
+    let arrow_abi = sample_interface(arrow_d)
+    assert !bridge_core.uses_arrow(plain_d)
+    assert bridge_core.uses_arrow(arrow_d)
+
+    for info in bridge_langs.available_targets() {
+        let plain_cfg = default_target_config(info.id, plain_d, .Native)
+        let plain_rendered = bridge_langs.render_target(info.id, plain_d, plain_cfg, plain_abi) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert_no_arrow_markers(info.id, plain_rendered)
+
+        let arrow_cfg = default_target_config(info.id, arrow_d, .Native)
+        assert_target_renders(info.id, arrow_d, arrow_cfg, arrow_abi)
+        let arrow_rendered = bridge_langs.render_target(info.id, arrow_d, arrow_cfg, arrow_abi) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert_has_arrow_markers(info.id, arrow_rendered)
+    }
+}
+
+priv fn target_rename_spelling(id: bridge_core.TargetId) -> str {
+    match id {
+        .Python => "renamed_entry_fn"
+        .Node => "renamedEntryFn"
+        .Go => "RenamedEntryFn"
+    }
+}
+
+priv fn has_signature_origin(sigs: Vec<bridge_core.Signature>, origin: str) -> bool {
+    for s in sigs {
+        if s.origin == origin { return true }
+    }
+    false
+}
+
+priv fn signature_host_name(sigs: Vec<bridge_core.Signature>, origin: str) -> Option<str> {
+    for s in sigs {
+        if s.origin == origin { return .Some(s.name.clone()) }
+    }
+    .None
+}
+
+/// Assert that target exclusions prune origins from rendered signatures,
+/// renames apply cleanly to host signatures, and dangling renames are rejected
+/// across every registered target.
+pub fn assert_renames_and_excludes_all_targets(d: bridge_core.Description) {
+    assert d.entries.len() >= 2
+    assert !d.entries[0].operations.is_empty()
+    let keep_origin = d.entries[0].operations[0].origin.clone()
+    let drop_origin = d.entries[1].origin.clone()
+
+    for info in bridge_langs.available_targets() {
+        let new_name = target_rename_spelling(info.id)
+        let cfg = default_target_config(info.id, d, .Native)
+        cfg.common.exclude = [drop_origin.clone()]
+        cfg.common.renames = [bridge_core.Rename {
+            origin: keep_origin.clone(),
+            name: new_name.clone(),
+            location: "bridge.toml:1:1",
+        }]
+
+        let sel = bridge_langs.validate_target(info.id, d, cfg) catch {
+            e => {
+                dbg("validate rename/exclude failed for ${bridge_core.TargetId.as_str(info.id)}: ${e.diagnostics[0].message}")
+                assert false
+                return
+            }
+        }
+        let selected = bridge_core.select(d, sel) catch { _ => { assert false; return } }
+        let abi = sample_interface(selected)
+        let rendered = bridge_langs.render_target(info.id, d, cfg, abi) catch {
+            e => {
+                dbg("render rename/exclude failed for ${bridge_core.TargetId.as_str(info.id)}: ${e.diagnostics[0].message}")
+                assert false
+                return
+            }
+        }
+
+        assert !has_signature_origin(rendered.signatures, drop_origin)
+        let actual_name = signature_host_name(rendered.signatures, keep_origin) ?? ""
+        assert actual_name == new_name || actual_name.ends_with(".$new_name")
+
+        // Dangling rename targeting the excluded origin must fail validation.
+        let bad_cfg = default_target_config(info.id, d, .Native)
+        bad_cfg.common.exclude = [drop_origin.clone()]
+        bad_cfg.common.renames = [bridge_core.Rename {
+            origin: drop_origin.clone(),
+            name: new_name,
+            location: "bridge.toml:2:1",
+        }]
+        let bad_res = try bridge_langs.validate_target(info.id, d, bad_cfg)
+        assert bad_res is .Err(_)
+    }
+}

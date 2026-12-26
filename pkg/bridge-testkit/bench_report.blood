@@ -1,0 +1,1070 @@
+namespace bridge_testkit
+
+// ---------------------------------------------------------------------------
+// Reproducible Local Call Benchmark Harness (M01)
+// - Measures scalar (`add`), Unicode (`repeat_text`), record (`make_user`),
+//   and overflow (>4096B string reply) calls across available host runtimes.
+// - Separately labels `sync`, `async`, `accelerator` (`abi3` / `napi-fast`),
+//   and `fallback` (`ctypes`).
+// - Verifies every return value against the T01 direct Blood reference before
+//   accepting timings.
+// - Explicitly records unavailable runtimes (e.g. Go when absent locally) and
+//   blocks misleading comparisons when answers are wrong or runtimes are missing.
+// ---------------------------------------------------------------------------
+
+priv const BENCH_HASH_MOD: u64 = 2_147_483_647
+
+/// Configurable benchmark run parameters.
+@derive(std.Json, std.Eq)
+pub struct BenchConfig {
+    pub warmup: u64 = 100
+    pub samples: u64 = 500
+    pub build_mode: str = "release"
+}
+
+/// Host hardware, OS, build mode, and runtime version metadata.
+@derive(std.Json, std.Eq)
+pub struct BenchHostInfo {
+    pub os: str
+    pub arch: str
+    pub cpu: str
+    pub build_mode: str
+    pub blood: str
+    pub python: str
+    pub node: str
+    pub go: str
+}
+
+/// Explicit availability status of one target runtime on the benchmark host.
+@derive(std.Json, std.Eq)
+pub struct RuntimeStatus {
+    pub runtime: str
+    pub available: bool
+    pub version: str
+    pub reason: str
+}
+
+/// One measured call path (runtime x call_mode x binding x case).
+@derive(std.Json, std.Eq)
+pub struct BenchEntry {
+    pub runtime: str
+    pub call_mode: str
+    pub binding: str
+    pub binding_detail: str
+    pub case_id: str
+    pub operation: str
+    pub warmup: u64
+    pub samples: u64
+    pub median_ns: u64
+    pub p95_ns: u64
+    pub verified: bool
+    pub expected_digest: str
+    pub actual_digest: str
+}
+
+/// Full reproducible call benchmark report.
+@derive(std.Json, std.Eq)
+pub struct BenchReport {
+    pub host: BenchHostInfo
+    pub config: BenchConfig
+    pub runtimes: Vec<RuntimeStatus>
+    pub entries: Vec<BenchEntry>
+}
+
+/// One validation issue preventing a trustworthy performance comparison.
+@derive(std.Json, std.Eq)
+pub struct BenchValidationIssue {
+    pub code: str
+    pub runtime: str
+    pub case_id: str
+    pub message: str
+}
+
+/// Result of validating a benchmark report for correctness and completeness.
+@derive(std.Json, std.Eq)
+pub struct BenchValidation {
+    pub comparable: bool
+    pub issues: Vec<BenchValidationIssue>
+}
+
+/// Latency delta between a baseline and candidate entry for the same call path.
+@derive(std.Json, std.Eq)
+pub struct BenchDelta {
+    pub runtime: str
+    pub call_mode: str
+    pub binding: str
+    pub binding_detail: str
+    pub case_id: str
+    pub baseline_median_ns: u64
+    pub candidate_median_ns: u64
+    pub baseline_p95_ns: u64
+    pub candidate_p95_ns: u64
+}
+
+/// Result of comparing two benchmark reports.
+/// When `comparable` is `false`, `deltas` is empty and `issues` explains why.
+@derive(std.Json, std.Eq)
+pub struct BenchComparison {
+    pub comparable: bool
+    pub issues: Vec<BenchValidationIssue>
+    pub deltas: Vec<BenchDelta>
+}
+
+// ---------------------------------------------------------------------------
+// Canonical T01-aligned benchmark cases & deterministic answer digests
+// ---------------------------------------------------------------------------
+
+priv const BENCH_CALC_SOURCE: str = r#"
+namespace calc
+
+pub struct User {
+    pub id: u64
+    pub name: str
+    pub email: Option<str>
+    pub age: u8
+    pub active: bool
+    pub roles: Vec<str>
+}
+
+pub fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+pub fn make_user(id: u64, name: str, age: u8, roles: Vec<str>) -> User {
+    User {
+        id,
+        name: name.clone(),
+        email: .None,
+        age,
+        active: true,
+        roles: roles.clone(),
+    }
+}
+
+pub fn repeat_text(s: str, count: u32) -> str {
+    let out = ""
+    for _ in 0..count.to_u64() {
+        out.push(s)
+    }
+    out
+}
+"#
+
+priv const BENCH_BRIDGE_TOML: str = r#"
+exports = ["calc.*"]
+
+[targets.python]
+package = "calc"
+models = "native"
+formatter = "none"
+
+[targets.node]
+package = "calc-sdk"
+models = "native"
+errors = "throw"
+formatter = "none"
+"#
+
+priv fn bench_rolling_hash(text: str) -> u64 {
+    let bytes = std.bytes.of_str(text)
+    let h: u64 = 0
+    for b in bytes {
+        h = (h * 131 + b.to_u64() + 1) % BENCH_HASH_MOD
+    }
+    h
+}
+
+priv fn bench_find_shared_case(cases: Vec<SharedCase>, id: str, bench_id: str) -> SharedCase {
+    for c in cases {
+        if c.id == id {
+            return SharedCase {
+                id: bench_id.clone(),
+                operation: c.operation.clone(),
+                input: c.input.clone(),
+                expected: c.expected.clone(),
+            }
+        }
+    }
+    SharedCase {
+        id: bench_id.clone(),
+        operation: "add",
+        input: .Add { a: 19, b: 23 },
+        expected: .Ok(.I64(42)),
+    }
+}
+
+/// Canonical T01-derived benchmark cases: scalar, unicode, record, overflow (>4096B).
+pub fn bench_cases() -> Vec<SharedCase> {
+    let base = shared_cases()
+    let overflow_text = shared_calc_repeat_text("abcd1234", 1024)
+    [
+        bench_find_shared_case(base, "add_basic", "scalar"),
+        bench_find_shared_case(base, "repeat_text_unicode", "unicode"),
+        bench_find_shared_case(base, "make_user_record", "record"),
+        SharedCase {
+            id: "overflow",
+            operation: "repeat_text",
+            input: .RepeatText { text: "abcd1234", count: 1024 },
+            expected: .Ok(.Text(overflow_text)),
+        },
+    ]
+}
+
+priv fn bench_outcome_digest(case_id: str, outcome: SharedOutcome) -> str {
+    match outcome {
+        .Ok(val) => {
+            match val {
+                .I64(n) => "i64:$n"
+                .Text(s) => {
+                    if case_id == "overflow" {
+                        let n = s.len()
+                        let h = bench_rolling_hash(s)
+                        "str_overflow:len=$n:hash=$h"
+                    } else {
+                        "str:$s"
+                    }
+                }
+                .User(u) => {
+                    let email_s = match u.email {
+                        .Some(e) => e.clone()
+                        .None => "none"
+                    }
+                    let roles_s = std.text.join(u.roles, ",")
+                    "user:${u.id}:${u.name}:$email_s:${u.age}:${u.active}:[$roles_s]"
+                }
+            }
+        }
+        .Err(err) => {
+            match err {
+                .DivideByZero => "err:DivideByZero"
+                .NegativeInput { value } => "err:NegativeInput:$value"
+            }
+        }
+    }
+}
+
+/// Compute the expected canonical digest for `case_id` directly in Blood using T01.
+pub fn bench_expected_digest(case_id: str) -> Option<str> {
+    for c in bench_cases() {
+        if c.id == case_id {
+            let direct = eval_shared_case_direct(c)
+            let diffs = compare_shared_case(c, direct)
+            if !diffs.is_empty() { return .None }
+            return .Some(bench_outcome_digest(c.id, direct))
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Host, CPU & runtime probing
+// ---------------------------------------------------------------------------
+
+priv fn bench_problem(location: str, message: str) -> bridge_core.Problem {
+    bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: "bench_report",
+        location: location.clone(),
+        message: message.clone(),
+        fix: "Check benchmark configuration, host runtimes, and temporary workspace permissions.",
+    })
+}
+
+priv fn bench_resolve_tool(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    resolve_path_tool(name)
+}
+
+priv fn bench_env_without_blood(extra: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    env_without_blood(extra)
+}
+
+priv fn bench_detect_cpu(arch: str) -> str
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let brand = probe_version_line("sysctl", ["-n", "machdep.cpu.brand_string"])
+    if !brand.is_empty() && brand != "unavailable" && brand != "unknown" {
+        return brand
+    }
+    let proc = probe_version_line("uname", ["-p"])
+    if !proc.is_empty() && proc != "unavailable" && proc != "unknown" {
+        return proc
+    }
+    arch.clone()
+}
+
+/// Detect host OS, architecture, CPU model, build mode, and runtime versions.
+pub fn detect_bench_host(build_mode: str) -> BenchHostInfo
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let os = probe_version_line("uname", ["-s"])
+    let arch = probe_version_line("uname", ["-m"])
+    let cpu = bench_detect_cpu(arch)
+    BenchHostInfo {
+        os,
+        arch,
+        cpu,
+        build_mode: build_mode.clone(),
+        blood: probe_version_line("blood", ["--version"]),
+        python: probe_version_line("python3", ["--version"]),
+        node: probe_version_line("node", ["--version"]),
+        go: probe_version_line("go", ["version"]),
+    }
+}
+
+priv fn bench_runtime_status(runtime: str, bin_name: str, version: str) -> RuntimeStatus {
+    if version == "unavailable" || version.is_empty() {
+        RuntimeStatus {
+            runtime: runtime.clone(),
+            available: false,
+            version: "unavailable",
+            reason: "$bin_name binary not found on PATH",
+        }
+    } else {
+        RuntimeStatus {
+            runtime: runtime.clone(),
+            available: true,
+            version: version.clone(),
+            reason: "",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host benchmark runner scripts (Python & Node)
+// ---------------------------------------------------------------------------
+
+priv const PYTHON_BENCH_SCRIPT: str = r#"
+import asyncio
+import json
+import os
+import shutil
+import time
+import calc
+from calc import _runtime
+
+assert shutil.which("blood") is None, "blood must not be on consumer PATH"
+assert _runtime._accel is not None, "_bridge_accel abi3 extension must be loaded"
+
+WARMUP = int(os.environ["BENCH_WARMUP"])
+SAMPLES = int(os.environ["BENCH_SAMPLES"])
+EXPECTED = json.loads(os.environ["BENCH_EXPECTED_JSON"])
+HASH_MOD = 2147483647
+
+def rolling_hash(text: str) -> int:
+    h = 0
+    for b in text.encode("utf-8"):
+        h = (h * 131 + b + 1) % HASH_MOD
+    return h
+
+def digest_for(case_id: str, value) -> str:
+    if case_id == "scalar":
+        return f"i64:{value}"
+    if case_id == "unicode":
+        return f"str:{value}"
+    if case_id == "overflow":
+        return f"str_overflow:len={len(value.encode('utf-8'))}:hash={rolling_hash(value)}"
+    if case_id == "record":
+        email = "none" if value.email is None else str(value.email)
+        roles = ",".join(value.roles)
+        active = "true" if value.active else "false"
+        return f"user:{value.id}:{value.name}:{email}:{value.age}:{active}:[{roles}]"
+    raise ValueError(f"unknown case {case_id}")
+
+SYNC_CASES = [
+    ("scalar", "add", lambda: calc.add(19, 23)),
+    ("unicode", "repeat_text", lambda: calc.repeat_text("café-🚀-世界", 3)),
+    ("record", "make_user", lambda: calc.make_user(9007199254740995, "Ada Lovelace", 36, ["admin", "dev", "日本語"])),
+    ("overflow", "repeat_text", lambda: calc.repeat_text("abcd1234", 1024)),
+]
+
+ASYNC_CASES = [
+    ("scalar", "add", lambda: calc.add_async(19, 23)),
+    ("unicode", "repeat_text", lambda: calc.repeat_text_async("café-🚀-世界", 3)),
+    ("record", "make_user", lambda: calc.make_user_async(9007199254740995, "Ada Lovelace", 36, ["admin", "dev", "日本語"])),
+    ("overflow", "repeat_text", lambda: calc.repeat_text_async("abcd1234", 1024)),
+]
+
+def summarize(durs):
+    durs.sort()
+    n = len(durs)
+    med = durs[n // 2]
+    p95 = durs[min(n - 1, (n * 95 - 1) // 100)]
+    return med, p95
+
+def bench_sync(binding: str, detail: str):
+    out = []
+    for case_id, op, fn in SYNC_CASES:
+        exp = EXPECTED[case_id]
+        actual = digest_for(case_id, fn())
+        if actual != exp:
+            out.append({
+                "runtime": "python",
+                "call_mode": "sync",
+                "binding": binding,
+                "binding_detail": detail,
+                "case_id": case_id,
+                "operation": op,
+                "warmup": WARMUP,
+                "samples": SAMPLES,
+                "median_ns": 0,
+                "p95_ns": 0,
+                "verified": False,
+                "expected_digest": exp,
+                "actual_digest": actual,
+            })
+            continue
+        for _ in range(WARMUP):
+            fn()
+        durs = []
+        for _ in range(SAMPLES):
+            t0 = time.perf_counter_ns()
+            fn()
+            t1 = time.perf_counter_ns()
+            durs.append(t1 - t0)
+        med, p95 = summarize(durs)
+        out.append({
+            "runtime": "python",
+            "call_mode": "sync",
+            "binding": binding,
+            "binding_detail": detail,
+            "case_id": case_id,
+            "operation": op,
+            "warmup": WARMUP,
+            "samples": SAMPLES,
+            "median_ns": med,
+            "p95_ns": p95,
+            "verified": True,
+            "expected_digest": exp,
+            "actual_digest": actual,
+        })
+    return out
+
+async def bench_async(binding: str, detail: str):
+    out = []
+    for case_id, op, fn in ASYNC_CASES:
+        exp = EXPECTED[case_id]
+        actual = digest_for(case_id, await fn())
+        if actual != exp:
+            out.append({
+                "runtime": "python",
+                "call_mode": "async",
+                "binding": binding,
+                "binding_detail": detail,
+                "case_id": case_id,
+                "operation": op,
+                "warmup": WARMUP,
+                "samples": SAMPLES,
+                "median_ns": 0,
+                "p95_ns": 0,
+                "verified": False,
+                "expected_digest": exp,
+                "actual_digest": actual,
+            })
+            continue
+        for _ in range(WARMUP):
+            await fn()
+        durs = []
+        for _ in range(SAMPLES):
+            t0 = time.perf_counter_ns()
+            await fn()
+            t1 = time.perf_counter_ns()
+            durs.append(t1 - t0)
+        med, p95 = summarize(durs)
+        out.append({
+            "runtime": "python",
+            "call_mode": "async",
+            "binding": binding,
+            "binding_detail": detail,
+            "case_id": case_id,
+            "operation": op,
+            "warmup": WARMUP,
+            "samples": SAMPLES,
+            "median_ns": med,
+            "p95_ns": p95,
+            "verified": True,
+            "expected_digest": exp,
+            "actual_digest": actual,
+        })
+    return out
+
+entries = []
+entries.extend(bench_sync("accelerator", "abi3"))
+entries.extend(asyncio.run(bench_async("accelerator", "abi3")))
+
+saved_accel = _runtime._accel
+_runtime._accel = None
+try:
+    entries.extend(bench_sync("fallback", "ctypes"))
+    entries.extend(asyncio.run(bench_async("fallback", "ctypes")))
+finally:
+    _runtime._accel = saved_accel
+
+print("BENCH_JSON:" + json.dumps(entries))
+"#
+
+priv const NODE_BENCH_SCRIPT: str = r#"
+import fs from "node:fs";
+import path from "node:path";
+
+for (const dir of (process.env.PATH || "").split(":").filter(Boolean)) {
+  if (fs.existsSync(path.join(dir, "blood"))) {
+    throw new Error("blood must not be on consumer PATH");
+  }
+}
+
+const WARMUP = Number(process.env.BENCH_WARMUP);
+const SAMPLES = Number(process.env.BENCH_SAMPLES);
+const EXPECTED = JSON.parse(process.env.BENCH_EXPECTED_JSON);
+const HASH_MOD = 2147483647;
+
+const sdk = await import(process.env.BRIDGE_NODE_SDK);
+
+function rollingHash(text) {
+  const bytes = Buffer.from(text, "utf8");
+  let h = 0;
+  for (let i = 0; i < bytes.length; i++) {
+    h = (h * 131 + bytes[i] + 1) % HASH_MOD;
+  }
+  return h;
+}
+
+function digestFor(caseId, value) {
+  if (caseId === "scalar") return `i64:${value.toString()}`;
+  if (caseId === "unicode") return `str:${value}`;
+  if (caseId === "overflow") {
+    const byteLen = Buffer.byteLength(value, "utf8");
+    return `str_overflow:len=${byteLen}:hash=${rollingHash(value)}`;
+  }
+  if (caseId === "record") {
+    const email = value.email === undefined || value.email === null ? "none" : String(value.email);
+    const roles = value.roles.join(",");
+    const active = value.active ? "true" : "false";
+    return `user:${value.id.toString()}:${value.name}:${email}:${value.age}:${active}:[${roles}]`;
+  }
+  throw new Error(`unknown case ${caseId}`);
+}
+
+function summarize(durs) {
+  durs.sort((a, b) => a - b);
+  const n = durs.length;
+  const med = durs[Math.floor(n / 2)];
+  const p95 = durs[Math.min(n - 1, Math.floor((n * 95 - 1) / 100))];
+  return [med, p95];
+}
+
+const SYNC_CASES = [
+  ["scalar", "add", () => sdk.addSync(19n, 23n)],
+  ["unicode", "repeat_text", () => sdk.repeatTextSync("café-🚀-世界", 3)],
+  ["record", "make_user", () => sdk.makeUserSync(9007199254740995n, "Ada Lovelace", 36, ["admin", "dev", "日本語"])],
+  ["overflow", "repeat_text", () => sdk.repeatTextSync("abcd1234", 1024)],
+];
+
+const ASYNC_CASES = [
+  ["scalar", "add", () => sdk.add(19n, 23n)],
+  ["unicode", "repeat_text", () => sdk.repeatText("café-🚀-世界", 3)],
+  ["record", "make_user", () => sdk.makeUser(9007199254740995n, "Ada Lovelace", 36, ["admin", "dev", "日本語"])],
+  ["overflow", "repeat_text", () => sdk.repeatText("abcd1234", 1024)],
+];
+
+const entries = [];
+
+for (const [caseId, op, fn] of SYNC_CASES) {
+  const exp = EXPECTED[caseId];
+  const actual = digestFor(caseId, fn());
+  if (actual !== exp) {
+    entries.push({
+      runtime: "node",
+      call_mode: "sync",
+      binding: "accelerator",
+      binding_detail: "napi-fast",
+      case_id: caseId,
+      operation: op,
+      warmup: WARMUP,
+      samples: SAMPLES,
+      median_ns: 0,
+      p95_ns: 0,
+      verified: false,
+      expected_digest: exp,
+      actual_digest: actual,
+    });
+    continue;
+  }
+  for (let i = 0; i < WARMUP; i++) fn();
+  const durs = [];
+  for (let i = 0; i < SAMPLES; i++) {
+    const t0 = process.hrtime.bigint();
+    fn();
+    const t1 = process.hrtime.bigint();
+    durs.push(Number(t1 - t0));
+  }
+  const [med, p95] = summarize(durs);
+  entries.push({
+    runtime: "node",
+    call_mode: "sync",
+    binding: "accelerator",
+    binding_detail: "napi-fast",
+    case_id: caseId,
+    operation: op,
+    warmup: WARMUP,
+    samples: SAMPLES,
+    median_ns: med,
+    p95_ns: p95,
+    verified: true,
+    expected_digest: exp,
+    actual_digest: actual,
+  });
+}
+
+for (const [caseId, op, fn] of ASYNC_CASES) {
+  const exp = EXPECTED[caseId];
+  const actual = digestFor(caseId, await fn());
+  if (actual !== exp) {
+    entries.push({
+      runtime: "node",
+      call_mode: "async",
+      binding: "accelerator",
+      binding_detail: "napi-fast",
+      case_id: caseId,
+      operation: op,
+      warmup: WARMUP,
+      samples: SAMPLES,
+      median_ns: 0,
+      p95_ns: 0,
+      verified: false,
+      expected_digest: exp,
+      actual_digest: actual,
+    });
+    continue;
+  }
+  for (let i = 0; i < WARMUP; i++) await fn();
+  const durs = [];
+  for (let i = 0; i < SAMPLES; i++) {
+    const t0 = process.hrtime.bigint();
+    await fn();
+    const t1 = process.hrtime.bigint();
+    durs.push(Number(t1 - t0));
+  }
+  const [med, p95] = summarize(durs);
+  entries.push({
+    runtime: "node",
+    call_mode: "async",
+    binding: "accelerator",
+    binding_detail: "napi-fast",
+    case_id: caseId,
+    operation: op,
+    warmup: WARMUP,
+    samples: SAMPLES,
+    median_ns: med,
+    p95_ns: p95,
+    verified: true,
+    expected_digest: exp,
+    actual_digest: actual,
+  });
+}
+
+console.log("BENCH_JSON:" + JSON.stringify(entries));
+"#
+
+// ---------------------------------------------------------------------------
+// Workspace build & benchmark execution
+// ---------------------------------------------------------------------------
+
+priv fn bench_build_target(
+    root: str,
+    tid: bridge_core.TargetId,
+    out_subdir: str,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let req = bridge_build.CliRequest { action: .Generate, project_dir: root.clone() }
+    let project = bridge_build.open_project(req)?
+    defer project.close()
+
+    let info = bridge_langs.target_info(tid)
+    let config = project.config().target_config(tid)
+    let full = project.description()
+    let sel = bridge_langs.validate_target(tid, full, config)?
+    let selected = bridge_core.select(full, sel)?
+    let built = bridge_build.build_library(project, selected, info.library_kind)?
+    let gen = bridge_langs.pack_target(tid, project, full, config, built)?
+    let out_dir = std.path.join(root, out_subdir)
+    let published = bridge_build.publish_output(out_dir, move gen)?
+    published.root
+}
+
+priv fn bench_expected_map_json() -> str fails { bridge_core.Problem } {
+    let items: Vec<str> = []
+    for c in bench_cases() {
+        let .Some(digest) = bench_expected_digest(c.id) else {
+            fail bench_problem(c.id, "Direct Blood T01 verification failed for benchmark case.")
+        }
+        items.push("${std.json.encode(c.id)}:${std.json.encode(digest)}")
+    }
+    "{${std.text.join(items, ",")}}"
+}
+
+priv fn bench_parse_runner_entries(label: str, out: std.sys.BytesOutput)
+        -> Vec<BenchEntry> fails { bridge_core.Problem } {
+    let ok = out.status is .Code { code } && code == 0
+    let stdout = std.text.from_utf8(out.stdout) ?? ""
+    let stderr = std.text.from_utf8(out.stderr) ?? ""
+    if !ok {
+        fail bench_problem(label, "$label benchmark runner failed:\nstdout: $stdout\nstderr: $stderr")
+    }
+    for line in stdout.lines() {
+        if line.starts_with("BENCH_JSON:") {
+            let payload = line[11..]
+            let entries = std.json.decode<Vec<BenchEntry>>(payload) catch {
+                std.json.Bad { .. } => {
+                    fail bench_problem(label, "Could not decode BENCH_JSON payload from $label.")
+                }
+            }
+            return entries
+        }
+    }
+    fail bench_problem(label, "Missing BENCH_JSON output line from $label.")
+}
+
+priv fn bench_run_python(
+    root: str,
+    config: BenchConfig,
+    expected_json: str,
+) -> Vec<BenchEntry> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let .Some(python_bin) = bench_resolve_tool("python3") else {
+        return []
+    }
+    let out_dir = bench_build_target(root, .Python, "out/python")?
+    let .Some(whl_path) = find_first_with_suffix(out_dir, ".whl") else {
+        fail bench_problem(out_dir, "No Python wheel produced for benchmark workspace.")
+    }
+    let site_dir = std.path.join(root, "py-site")
+    std.sys.Fs.make_dir_all(site_dir) catch {
+        std.sys.IoError { .. } => fail bench_problem(site_dir, "Could not create py-site dir.")
+    }
+    let env = bench_env_without_blood([
+        "PYTHONPATH=$site_dir",
+        "PYTHONDONTWRITEBYTECODE=1",
+        "BENCH_WARMUP=${config.warmup}",
+        "BENCH_SAMPLES=${config.samples}",
+        "BENCH_EXPECTED_JSON=$expected_json",
+    ])
+    let unpack = run_bounded(
+        python_bin,
+        ["-m", "zipfile", "-e", whl_path.clone(), site_dir],
+        root,
+        .Some(env.clone()),
+    )?
+    if !(unpack.status is .Code { code } && code == 0) {
+        fail bench_problem(whl_path, "Could not unpack Python benchmark wheel.")
+    }
+    let exec = run_bounded(python_bin, ["-c", PYTHON_BENCH_SCRIPT], root, .Some(env))?
+    bench_parse_runner_entries("python", exec)?
+}
+
+priv fn bench_run_node(
+    root: str,
+    config: BenchConfig,
+    expected_json: str,
+) -> Vec<BenchEntry> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let .Some(node_bin) = bench_resolve_tool("node") else {
+        return []
+    }
+    let out_dir = bench_build_target(root, .Node, "out/node")?
+    let sdk_entry = std.path.join(std.path.join(out_dir, "dist"), "index.js")
+    let env = bench_env_without_blood([
+        "BRIDGE_NODE_SDK=$sdk_entry",
+        "BENCH_WARMUP=${config.warmup}",
+        "BENCH_SAMPLES=${config.samples}",
+        "BENCH_EXPECTED_JSON=$expected_json",
+    ])
+    let exec = run_bounded(node_bin, ["--input-type=module", "-e", NODE_BENCH_SCRIPT], root, .Some(env))?
+    bench_parse_runner_entries("node", exec)?
+}
+
+/// Run the reproducible local call benchmark across all available runtimes.
+/// Unavailable runtimes (e.g. Go when absent) are explicitly marked unavailable.
+pub fn run_call_benchmark(config: BenchConfig) -> BenchReport
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    if config.samples == 0 {
+        fail bench_problem("BenchConfig.samples", "Benchmark sample count must be > 0.")
+    }
+    let expected_json = bench_expected_map_json()?
+    let host = detect_bench_host(config.build_mode)
+    let py_status = bench_runtime_status("python", "python3", host.python)
+    let node_status = bench_runtime_status("node", "node", host.node)
+    let go_status = bench_runtime_status("go", "go", host.go)
+    let runtimes: Vec<RuntimeStatus> = [py_status.clone(), node_status.clone(), go_status.clone()]
+
+    let root = create_temp_workspace(
+        "bridge-call-bench",
+        "calc",
+        [WorkspaceFile { path: "calc.blood", content: BENCH_CALC_SOURCE }],
+        BENCH_BRIDGE_TOML,
+    )?
+    defer remove_temp_workspace(root)
+
+    let entries: Vec<BenchEntry> = []
+    if py_status.available {
+        for e in bench_run_python(root, config, expected_json)? {
+            entries.push(e.clone())
+        }
+    }
+    if node_status.available {
+        for e in bench_run_node(root, config, expected_json)? {
+            entries.push(e.clone())
+        }
+    }
+
+    BenchReport {
+        host,
+        config: config.clone(),
+        runtimes,
+        entries,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Results file I/O, validation, and guarded comparison
+// ---------------------------------------------------------------------------
+
+/// Save a `BenchReport` as formatted JSON to `path`.
+pub fn save_bench_report_file(path: str, report: BenchReport)
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let raw = std.json.encode(report)
+    let pretty = std.json.format_pretty(raw) catch {
+        std.json.Bad { .. } => raw
+    }
+    std.sys.write_text(path, pretty) catch {
+        std.sys.IoError { .. } => fail bench_problem(path, "Failed to write benchmark report file.")
+    }
+}
+
+/// Load a `BenchReport` from a JSON results file at `path`.
+pub fn load_bench_report_file(path: str) -> BenchReport
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail bench_problem(path, "Failed to read benchmark report file.")
+        std.Malformed { .. } => fail bench_problem(path, "Benchmark report file is not valid UTF-8.")
+    }
+    std.json.decode<BenchReport>(raw) catch {
+        std.json.Bad { .. } => fail bench_problem(path, "Benchmark report file is not valid BenchReport JSON.")
+    }
+}
+
+priv fn bench_find_runtime_status(runtimes: Vec<RuntimeStatus>, name: str) -> Option<RuntimeStatus> {
+    for r in runtimes {
+        if r.runtime == name {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+priv fn bench_count_runtime_entries(entries: Vec<BenchEntry>, runtime: str) -> u64 {
+    let count: u64 = 0
+    for e in entries {
+        if e.runtime == runtime {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn bench_validate_entry(entry: BenchEntry, mut issues: Vec<BenchValidationIssue>) {
+    let .Some(t01_digest) = bench_expected_digest(entry.case_id) else {
+        issues.push(BenchValidationIssue {
+            code: "unknown_case",
+            runtime: entry.runtime.clone(),
+            case_id: entry.case_id.clone(),
+            message: "Unknown benchmark case '${entry.case_id}' has no T01 reference.",
+        })
+        return
+    }
+    if !entry.verified || entry.expected_digest != t01_digest || entry.actual_digest != t01_digest {
+        issues.push(BenchValidationIssue {
+            code: "incorrect_answer",
+            runtime: entry.runtime.clone(),
+            case_id: entry.case_id.clone(),
+            message: "Expected T01 digest '$t01_digest', got expected='${entry.expected_digest}' actual='${entry.actual_digest}' verified=${entry.verified}.",
+        })
+    }
+    if entry.samples == 0 {
+        issues.push(BenchValidationIssue {
+            code: "invalid_samples",
+            runtime: entry.runtime.clone(),
+            case_id: entry.case_id.clone(),
+            message: "Sample count must be > 0.",
+        })
+    }
+}
+
+/// Validate a `BenchReport` against T01 expected answers and required runtimes.
+/// If `required_runtimes` is empty, defaults to `["python", "node", "go"]`.
+pub fn validate_bench_report(report: BenchReport, required_runtimes: Vec<str>) -> BenchValidation {
+    let issues: Vec<BenchValidationIssue> = []
+    let reqs: Vec<str> = if required_runtimes.is_empty() {
+        ["python", "node", "go"]
+    } else {
+        required_runtimes.clone()
+    }
+
+    for rt in reqs {
+        match bench_find_runtime_status(report.runtimes, rt) {
+            .None => {
+                issues.push(BenchValidationIssue {
+                    code: "missing_runtime",
+                    runtime: rt.clone(),
+                    case_id: "",
+                    message: "Required runtime '$rt' is missing from report.runtimes.",
+                })
+            }
+            .Some(st) => {
+                if !st.available {
+                    let detail = if st.reason.is_empty() { "unavailable" } else { st.reason.clone() }
+                    issues.push(BenchValidationIssue {
+                        code: "missing_runtime",
+                        runtime: rt.clone(),
+                        case_id: "",
+                        message: "Required runtime '$rt' is unavailable ($detail).",
+                    })
+                } else if bench_count_runtime_entries(report.entries, rt) == 0 {
+                    issues.push(BenchValidationIssue {
+                        code: "missing_runtime",
+                        runtime: rt.clone(),
+                        case_id: "",
+                        message: "Required runtime '$rt' has zero benchmark measurements.",
+                    })
+                }
+            }
+        }
+    }
+
+    for entry in report.entries {
+        bench_validate_entry(entry, mut issues)
+    }
+
+    BenchValidation {
+        comparable: issues.is_empty(),
+        issues,
+    }
+}
+
+/// Load a results file from disk and validate it against T01 and `required_runtimes`.
+pub fn validate_bench_report_file(path: str, required_runtimes: Vec<str>)
+        -> BenchValidation needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let report = load_bench_report_file(path)?
+    validate_bench_report(report, required_runtimes)
+}
+
+priv fn bench_find_matching_entry(entries: Vec<BenchEntry>, target: BenchEntry) -> Option<BenchEntry> {
+    for e in entries {
+        if e.runtime == target.runtime
+            && e.call_mode == target.call_mode
+            && e.binding == target.binding
+            && e.binding_detail == target.binding_detail
+            && e.case_id == target.case_id
+        {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+/// Compare two benchmark reports only if BOTH pass T01 answer and runtime validation.
+pub fn compare_bench_reports(
+    baseline: BenchReport,
+    candidate: BenchReport,
+    required_runtimes: Vec<str>,
+) -> BenchComparison {
+    let issues: Vec<BenchValidationIssue> = []
+    let base_val = validate_bench_report(baseline, required_runtimes)
+    for iss in base_val.issues {
+        issues.push(BenchValidationIssue {
+            code: iss.code.clone(),
+            runtime: iss.runtime.clone(),
+            case_id: iss.case_id.clone(),
+            message: "baseline: ${iss.message}",
+        })
+    }
+    let cand_val = validate_bench_report(candidate, required_runtimes)
+    for iss in cand_val.issues {
+        issues.push(BenchValidationIssue {
+            code: iss.code.clone(),
+            runtime: iss.runtime.clone(),
+            case_id: iss.case_id.clone(),
+            message: "candidate: ${iss.message}",
+        })
+    }
+    if !issues.is_empty() {
+        return BenchComparison {
+            comparable: false,
+            issues,
+            deltas: [],
+        }
+    }
+
+    let deltas: Vec<BenchDelta> = []
+    for b in baseline.entries {
+        if bench_find_matching_entry(candidate.entries, b) is .Some(c) {
+            deltas.push(BenchDelta {
+                runtime: b.runtime.clone(),
+                call_mode: b.call_mode.clone(),
+                binding: b.binding.clone(),
+                binding_detail: b.binding_detail.clone(),
+                case_id: b.case_id.clone(),
+                baseline_median_ns: b.median_ns,
+                candidate_median_ns: c.median_ns,
+                baseline_p95_ns: b.p95_ns,
+                candidate_p95_ns: c.p95_ns,
+            })
+        }
+    }
+    BenchComparison {
+        comparable: true,
+        issues: [],
+        deltas,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Human-readable Markdown report formatting
+// ---------------------------------------------------------------------------
+
+priv fn bench_format_us(ns: u64) -> str {
+    let whole = ns / 1000
+    let frac = (ns % 1000) / 10
+    let frac_s = if frac < 10 { "0$frac" } else { "$frac" }
+    "$whole.$frac_s us ($ns ns)"
+}
+
+/// Format a `BenchReport` as a reproducible Markdown table with host metadata,
+/// explicit runtime availability, and per-path median/p95 latencies.
+pub fn format_bench_report(report: BenchReport) -> str {
+    let lines: Vec<str> = [
+        "# Bridge Call Benchmark Report",
+        "",
+        "- Host: ${report.host.os} ${report.host.arch}",
+        "- CPU: ${report.host.cpu}",
+        "- Build mode: ${report.host.build_mode}",
+        "- Blood: ${report.host.blood}",
+        "- Python: ${report.host.python}",
+        "- Node: ${report.host.node}",
+        "- Go: ${report.host.go}",
+        "- Warmup: ${report.config.warmup} | Samples: ${report.config.samples}",
+        "",
+        "## Runtimes",
+    ]
+    for rt in report.runtimes {
+        if rt.available {
+            lines.push("- ${rt.runtime}: available (${rt.version})")
+        } else {
+            lines.push("- ${rt.runtime}: unavailable (${rt.reason})")
+        }
+    }
+    lines.push("")
+    lines.push("| Runtime | Mode | Path | Case | Op | Verified | Median | p95 |")
+    lines.push("| --- | --- | --- | --- | --- | --- | ---: | ---: |")
+    for e in report.entries {
+        let path_label = "${e.binding} (${e.binding_detail})"
+        let ver_label = if e.verified { "ok" } else { "FAILED" }
+        lines.push(
+            "| ${e.runtime} | ${e.call_mode} | $path_label | ${e.case_id} | ${e.operation} | $ver_label | ${bench_format_us(e.median_ns)} | ${bench_format_us(e.p95_ns)} |",
+        )
+    }
+    std.text.join(lines, "\n")
+}

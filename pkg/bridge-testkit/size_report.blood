@@ -1,0 +1,947 @@
+namespace bridge_testkit
+
+// ---------------------------------------------------------------------------
+// Repeatable SDK Size & Cold-Import Measurement Report (R01)
+// - Measures scalar-only, greeter, and full-feature generated SDKs across
+//   Python, Node, and Go.
+// - Reports host/toolchain info, source bytes, native bytes, packaged size
+//   (.whl / .tgz), and cold import time in ms where supported (without
+//   asserting universal timing thresholds).
+// - Explicitly distinguishes a missing artifact from an existing 0-byte file.
+// ---------------------------------------------------------------------------
+
+priv const SIZE_REPORT_TIMEOUT_NS: u64 = 30_000_000_000
+
+/// Size status of a generated or packaged artifact on disk.
+/// Distinguishes a missing artifact from an existing 0-byte empty file.
+@derive(std.Json, std.Eq)
+pub enum ArtifactSize {
+    /// File exists on disk with `bytes` length (`0` means an existing empty file).
+    Present { bytes: u64 }
+    /// Expected artifact does not exist on disk.
+    Missing { expected: str }
+    /// Metric does not apply to this target (e.g. `.whl`/`.tgz` for Go).
+    NotApplicable
+}
+
+pub fn ArtifactSize.is_missing(s: ArtifactSize) -> bool {
+    s is .Missing { .. }
+}
+
+pub fn ArtifactSize.is_empty_file(s: ArtifactSize) -> bool {
+    s is .Present { bytes } && bytes == 0
+}
+
+pub fn ArtifactSize.bytes_opt(s: ArtifactSize) -> Option<u64> {
+    match s {
+        .Present { bytes } => .Some(bytes)
+        .Missing { .. } | .NotApplicable => .None
+    }
+}
+
+pub fn ArtifactSize.format(s: ArtifactSize) -> str {
+    match s {
+        .Present { bytes } => {
+            if bytes == 0 { "0 B (empty)" } else { "$bytes B" }
+        }
+        .Missing { expected } => "MISSING ($expected)"
+        .NotApplicable => "n/a"
+    }
+}
+
+/// Measured status of one expected file in a generated SDK directory.
+@derive(std.Json, std.Eq)
+pub struct ArtifactEntry {
+    pub path: str
+    pub role: str
+    pub size: ArtifactSize
+}
+
+/// Cold import timing in milliseconds, when supported by the target runtime.
+@derive(std.Json, std.Eq)
+pub enum ColdImport {
+    Measured { ms: f64 }
+    NotApplicable
+    Unavailable { reason: str }
+}
+
+priv fn format_ms_two_decimals(ms: f64) -> str {
+    if ms < 0.0 { return "0.00 ms" }
+    let hundredths = (ms * 100.0 + 0.5).to_u64()
+    let whole = hundredths / 100
+    let frac = hundredths % 100
+    let frac_str = if frac < 10 { "0$frac" } else { "$frac" }
+    "$whole.$frac_str ms"
+}
+
+pub fn ColdImport.format(c: ColdImport) -> str {
+    match c {
+        .Measured { ms } => format_ms_two_decimals(ms)
+        .NotApplicable => "n/a"
+        .Unavailable { reason } => "unavailable ($reason)"
+    }
+}
+
+/// Host OS/arch and detected toolchain versions for a measurement run.
+@derive(std.Json, std.Eq)
+pub struct HostToolchain {
+    pub os: str
+    pub arch: str
+    pub blood: str
+    pub python: str
+    pub node: str
+    pub npm: str
+    pub go: str
+}
+
+/// Size and cold-import measurements for one generated SDK (project x target).
+@derive(std.Json, std.Eq)
+pub struct SdkMeasurement {
+    pub project: str
+    pub target: str
+    pub package_name: str
+    pub source_bytes: ArtifactSize
+    pub native_bytes: ArtifactSize
+    pub packaged_bytes: ArtifactSize
+    pub cold_import: ColdImport
+    pub files: Vec<ArtifactEntry>
+    pub missing_artifacts: Vec<str>
+    pub empty_files: Vec<str>
+}
+
+/// Full repeatable measurement report across projects and targets.
+@derive(std.Json, std.Eq)
+pub struct SizeReport {
+    pub host: HostToolchain
+    pub entries: Vec<SdkMeasurement>
+}
+
+/// Standard benchmark project shapes measured before and after runtime trims.
+@derive(Copy, std.Eq)
+pub enum SizeProject {
+    Scalar
+    Greeter
+    Full
+}
+
+pub fn SizeProject.label(p: SizeProject) -> str {
+    match p {
+        .Scalar => "scalar"
+        .Greeter => "greeter"
+        .Full => "full"
+    }
+}
+
+priv fn target_label(tid: bridge_core.TargetId) -> str {
+    match tid {
+        .Python => "python"
+        .Node => "node"
+        .Go => "go"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Standard Blood project fixtures (scalar, greeter, full-feature)
+// ---------------------------------------------------------------------------
+
+priv const SCALAR_SOURCE: str = r#"
+namespace scalar
+
+pub fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+pub fn is_positive(x: i64) -> bool {
+    x > 0
+}
+"#
+
+priv const SCALAR_BRIDGE_TOML: str = r#"
+exports = ["scalar.*"]
+
+[targets.python]
+package = "scalar"
+models = "native"
+formatter = "none"
+
+[targets.node]
+package = "scalar-sdk"
+models = "native"
+errors = "throw"
+formatter = "none"
+
+[targets.go]
+module = "example.com/scalar"
+package = "scalar"
+models = "native"
+formatter = "none"
+"#
+
+priv const FULL_SOURCE: str = r#"
+namespace fullsdk
+
+pub struct Entry {
+    pub seq: u64
+    pub label: str
+}
+
+pub struct EntryPage {
+    pub items: Vec<Entry>
+    pub next: Option<u64>
+}
+
+pub struct Snapshot {
+    pub label: str
+    pub total: i64
+}
+
+pub enum FullError {
+    InvalidInput { reason: str }
+    ProducerFailed { code: i64 }
+}
+
+pub struct StoreState {
+    pub label: str
+    pub total: std.sync.Atomic<i64>
+}
+
+pub fn open_store(label: str, initial: i64) -> StoreState {
+    StoreState {
+        label: label.clone(),
+        total: std.sync.Atomic.new<i64>(initial),
+    }
+}
+
+pub fn close_store(move state: StoreState) {
+    let _ = state
+}
+
+pub fn StoreState.add_total(s: StoreState, delta: i64) -> i64 {
+    s.total.fetch_add(delta, .SeqCst) + delta
+}
+
+pub fn StoreState.get_total(s: StoreState) -> i64 {
+    s.total.load(.SeqCst)
+}
+
+pub fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+pub service EntrySink {
+    fn emit(item: Entry) -> () fails { bridge_core.StreamStopped }
+}
+
+@derive(bridge_core.Api)
+@bridge_core.Api(callback: true)
+pub service Hooks {
+    fn on_delta(label: str, delta: i64) -> i64 fails { bridge_core.HostError }
+}
+
+@derive(bridge_core.Api)
+@bridge_core.Api(
+    open: "fullsdk.open_store",
+    layer: "fullsdk.StoreLayer",
+    close: "fullsdk.close_store",
+    callbacks: "fullsdk.Hooks"
+)
+pub service Store {
+    fn apply(delta: i64) -> i64 fails { FullError, bridge_core.HostError }
+
+    fn snapshot() -> Snapshot
+
+    @bridge_core.Pages(after: "cursor", limit: "limit", size: 2)
+    fn list_entries(prefix: str, cursor: Option<u64>, limit: u32) -> EntryPage
+
+    @bridge_core.Stream(sink: "fullsdk.EntrySink")
+    fn watch(prefix: str, count: u32) -> () fails { FullError, bridge_core.StreamStopped }
+}
+
+pub layer StoreLayer(state: view StoreState): Store needs { Hooks, EntrySink } {
+    fn apply(delta: i64) -> i64 fails { FullError, bridge_core.HostError } {
+        if delta == 0 {
+            fail FullError.InvalidInput { reason: "delta must be non-zero" }
+        }
+        let adjusted = Hooks.on_delta(state.label, delta)?
+        state.add_total(adjusted)
+    }
+
+    fn snapshot() -> Snapshot {
+        Snapshot {
+            label: state.label.clone(),
+            total: state.get_total(),
+        }
+    }
+
+    fn list_entries(prefix: str, cursor: Option<u64>, limit: u32) -> EntryPage {
+        let _ = limit
+        match cursor {
+            .None => EntryPage {
+                items: [
+                    Entry { seq: 1, label: "$prefix:one" },
+                    Entry { seq: 2, label: "$prefix:two" },
+                ],
+                next: .Some(2),
+            }
+            .Some(_) => EntryPage { items: [], next: .None }
+        }
+    }
+
+    fn watch(prefix: str, count: u32) -> () fails { FullError, bridge_core.StreamStopped } {
+        for i in 0..count.to_u64() {
+            let seq = i + 1
+            EntrySink.emit(Entry { seq, label: "$prefix:$seq" }) catch {
+                bridge_core.StreamStopped { .. } => fail bridge_core.StreamStopped {}
+            }
+        }
+    }
+}
+"#
+
+priv const FULL_BRIDGE_TOML: str = r#"
+exports = ["fullsdk.add"]
+
+[targets.python]
+package = "fullsdk"
+models = "native"
+formatter = "none"
+
+[targets.node]
+package = "fullsdk-sdk"
+models = "native"
+errors = "throw"
+formatter = "none"
+
+[targets.go]
+module = "example.com/fullsdk"
+package = "fullsdk"
+models = "native"
+formatter = "none"
+"#
+
+priv fn size_report_problem(location: str, message: str) -> bridge_core.Problem {
+    bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: "size_report",
+        location: location.clone(),
+        message: message.clone(),
+        fix: "Verify toolchain availability and temporary directory permissions.",
+    })
+}
+
+priv fn copy_bridge_core_sources(dst_dir: str)
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let src_dir = "pkg/bridge-core"
+    let entries = std.sys.Fs.list(src_dir) catch {
+        std.sys.IoError { .. } => fail size_report_problem(src_dir, "Could not list pkg/bridge-core.")
+    }
+    std.sys.Fs.make_dir_all(dst_dir) catch {
+        std.sys.IoError { .. } => fail size_report_problem(dst_dir, "Could not create bridge-core dir.")
+    }
+    for entry in entries {
+        if !(entry.kind is .File) { continue }
+        if !entry.name.ends_with(".blood") || entry.name.ends_with("_tests.blood") { continue }
+        let src = std.path.join(src_dir, entry.name)
+        let dst = std.path.join(dst_dir, entry.name)
+        let bytes = std.sys.Fs.read(src) catch {
+            std.sys.IoError { .. } => fail size_report_problem(src, "Could not read bridge-core source.")
+        }
+        std.sys.Fs.write(dst, bytes) catch {
+            std.sys.IoError { .. } => fail size_report_problem(dst, "Could not write bridge-core source.")
+        }
+    }
+}
+
+/// Materialize one of the standard measurement workspaces on disk.
+/// Returns `(cleanup_root, project_dir)`.
+pub fn create_size_project_workspace(project: SizeProject, prefix: str) -> (str, str)
+        needs { std.sys.Fs, std.sys.Clock } fails { bridge_core.Problem } {
+    match project {
+        .Scalar => {
+            let root = create_temp_workspace(
+                prefix,
+                "scalar",
+                [WorkspaceFile { path: "scalar.blood", content: SCALAR_SOURCE }],
+                SCALAR_BRIDGE_TOML,
+            )?
+            (root.clone(), root)
+        }
+        .Greeter => {
+            let root = create_greeter_workspace(prefix)?
+            (root.clone(), root)
+        }
+        .Full => {
+            let root = create_temp_workspace(
+                prefix,
+                "fullsdk_ws_unused",
+                [
+                    WorkspaceFile {
+                        path: "workspace.blood",
+                        content: "Workspace {\n    members: [\"pkg/bridge-core\", \"pkg/fullsdk\"]\n}\n",
+                    },
+                    WorkspaceFile {
+                        path: "pkg/fullsdk/package.blood",
+                        content: "Package {\n    name: \"fullsdk\"\n    deps: [Dep { name: \"bridge_core\" }]\n}\n",
+                    },
+                    WorkspaceFile { path: "pkg/fullsdk/fullsdk.blood", content: FULL_SOURCE },
+                    WorkspaceFile { path: "pkg/fullsdk/bridge.toml", content: FULL_BRIDGE_TOML },
+                ],
+                "",
+            )?
+            errdefer remove_temp_workspace(root)
+            let placeholder = std.path.join(root, "package.blood")
+            std.sys.Fs.remove(placeholder) catch {
+                std.sys.IoError { .. } => fail size_report_problem(placeholder, "Could not remove placeholder package.blood.")
+            }
+            copy_bridge_core_sources(std.path.join(root, "pkg/bridge-core"))?
+            (root.clone(), std.path.join(root, "pkg/fullsdk"))
+        }
+    }
+}
+
+priv fn project_python_module(project: SizeProject) -> str {
+    match project {
+        .Scalar => "scalar"
+        .Greeter => "greeter"
+        .Full => "fullsdk"
+    }
+}
+
+priv fn project_package_name(project: SizeProject, tid: bridge_core.TargetId) -> str {
+    match tid {
+        .Python => project_python_module(project)
+        .Node => {
+            match project {
+                .Scalar => "scalar-sdk"
+                .Greeter => "greeter-sdk"
+                .Full => "fullsdk-sdk"
+            }
+        }
+        .Go => {
+            match project {
+                .Scalar => "example.com/scalar"
+                .Greeter => "example.com/greeter"
+                .Full => "example.com/fullsdk"
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host & toolchain detection
+// ---------------------------------------------------------------------------
+
+priv fn resolve_path_tool(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path_env) = std.sys.Env.var_non_empty("PATH") else { return .None }
+    for dir in path_env.split(":") {
+        if dir.is_empty() { continue }
+        let candidate = std.path.join(dir, name)
+        if (try std.sys.Fs.resolve(candidate)) is .Ok(resolved) {
+            if (try std.sys.Fs.stat(resolved)) is .Ok(st) && st.kind is .File {
+                return .Some(resolved)
+            }
+        }
+    }
+    .None
+}
+
+priv fn env_without_blood(extra: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let kept: Vec<str> = []
+    if std.sys.Env.var_non_empty("PATH") is .Some(path_env) {
+        for dir in path_env.split(":") {
+            if dir.is_empty() { continue }
+            let blood_bin = std.path.join(dir, "blood")
+            if (try std.sys.Fs.stat(blood_bin)) is .Ok(_) { continue }
+            kept.push(dir.clone())
+        }
+    }
+    let env: Vec<str> = [
+        "LC_ALL=C",
+        "PATH=${std.text.join(kept, ":")}",
+    ]
+    for key in ["HOME", "TMPDIR"] {
+        if std.sys.Env.var_non_empty(key) is .Some(v) {
+            env.push("$key=$v")
+        }
+    }
+    for item in extra {
+        env.push(item.clone())
+    }
+    env
+}
+
+priv fn run_bounded(program: str, args: Vec<str>, cwd: str, env: Option<Vec<str>>)
+        -> std.sys.BytesOutput needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let cmd = std.sys.command(program)
+    cmd.cwd = cwd.clone()
+    cmd.args = args.clone()
+    cmd.env = env.clone()
+    cmd.timeout_ns = SIZE_REPORT_TIMEOUT_NS
+    bridge_build.run(cmd)?
+}
+
+priv fn probe_version_line(program: str, args: Vec<str>) -> str
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(bin) = resolve_path_tool(program) else { return "unavailable" }
+    let out = run_bounded(bin, args, ".", .None) catch {
+        bridge_core.Problem { .. } => return "unavailable"
+    }
+    if !(out.status is .Code { code } && code == 0) { return "unavailable" }
+    let text = (std.text.from_utf8(out.stdout) ?? "").trim()
+    let chosen = if text.is_empty() {
+        (std.text.from_utf8(out.stderr) ?? "").trim()
+    } else {
+        text
+    }
+    let lines = chosen.lines()
+    if lines.is_empty() { "unknown" } else { lines[0].trim() }
+}
+
+/// Detect host OS/arch and versions of Blood, Python, Node, npm, and Go.
+pub fn detect_host_toolchain() -> HostToolchain
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    HostToolchain {
+        os: probe_version_line("uname", ["-s"]),
+        arch: probe_version_line("uname", ["-m"]),
+        blood: probe_version_line("blood", ["--version"]),
+        python: probe_version_line("python3", ["--version"]),
+        node: probe_version_line("node", ["--version"]),
+        npm: probe_version_line("npm", ["--version"]),
+        go: probe_version_line("go", ["version"]),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// On-disk artifact classification & measurement
+// ---------------------------------------------------------------------------
+
+/// Classify a relative SDK file path into `"package"`, `"native"`, or `"source"`.
+pub fn classify_artifact_role(rel_path: str) -> str {
+    if rel_path.ends_with(".whl") || rel_path.ends_with(".tgz") {
+        return "package"
+    }
+    if rel_path.ends_with(".so")
+        || rel_path.ends_with(".dylib")
+        || rel_path.ends_with(".node")
+        || rel_path.ends_with(".a")
+        || rel_path.ends_with(".dll")
+        || rel_path.ends_with(".pyd")
+    {
+        return "native"
+    }
+    "source"
+}
+
+priv fn stat_artifact(full_path: str, label: str) -> ArtifactSize needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(full_path) {
+        .Ok(st) => {
+            if st.kind is .File {
+                .Present { bytes: st.len }
+            } else {
+                .Missing { expected: label.clone() }
+            }
+        }
+        .Err(_) => .Missing { expected: label.clone() }
+    }
+}
+
+priv fn summarize_role(entries: Vec<ArtifactEntry>, role: str) -> ArtifactSize {
+    let found_any = false
+    let total: u64 = 0
+    let missing: Vec<str> = []
+    for e in entries {
+        if e.role != role { continue }
+        found_any = true
+        match e.size {
+            .Present { bytes } => { total += bytes }
+            .Missing { expected } => missing.push(expected.clone())
+            .NotApplicable => {}
+        }
+    }
+    if !found_any { return .NotApplicable }
+    if !missing.is_empty() {
+        return .Missing { expected: std.text.join(missing, ", ") }
+    }
+    .Present { bytes: total }
+}
+
+/// Identifies the generated SDK directory being measured on disk.
+@derive(std.Json, std.Eq)
+pub struct MeasureSubject {
+    pub project: str
+    pub target: str
+    pub package_name: str
+    pub out_dir: str
+}
+
+/// Measure an already-generated SDK directory on disk against `expected_files`
+/// (relative to `subject.out_dir`) plus any `extra_files` (absolute paths such
+/// as a Node `.tgz` tarball or native libraries unpacked from a Python `.whl`).
+///
+/// Missing files produce `.Missing { expected }`, whereas existing 0-byte files
+/// produce `.Present { bytes: 0 }` and are listed in `empty_files`.
+pub fn measure_published_sdk(
+    subject: MeasureSubject,
+    expected_files: Vec<str>,
+    extra_files: Vec<str>,
+    cold_import: ColdImport,
+) -> SdkMeasurement needs { std.sys.Fs } {
+    let files: Vec<ArtifactEntry> = []
+    let missing_artifacts: Vec<str> = []
+    let empty_files: Vec<str> = []
+
+    for rel in expected_files {
+        let full = std.path.join(subject.out_dir, rel)
+        let role = classify_artifact_role(rel)
+        let sz = stat_artifact(full, rel)
+        if sz.is_missing() {
+            missing_artifacts.push(rel.clone())
+        } else if sz.is_empty_file() {
+            empty_files.push(rel.clone())
+        }
+        files.push(ArtifactEntry { path: rel.clone(), role, size: sz })
+    }
+
+    for extra_path in extra_files {
+        let label = std.path.file_name(extra_path) ?? extra_path.clone()
+        let role = classify_artifact_role(label)
+        let sz = stat_artifact(extra_path, label)
+        if sz.is_missing() {
+            missing_artifacts.push(label.clone())
+        } else if sz.is_empty_file() {
+            empty_files.push(label.clone())
+        }
+        files.push(ArtifactEntry { path: label, role, size: sz })
+    }
+
+    SdkMeasurement {
+        project: subject.project.clone(),
+        target: subject.target.clone(),
+        package_name: subject.package_name.clone(),
+        source_bytes: summarize_role(files, "source"),
+        native_bytes: summarize_role(files, "native"),
+        packaged_bytes: summarize_role(files, "package"),
+        cold_import: cold_import.clone(),
+        files,
+        missing_artifacts,
+        empty_files,
+    }
+}
+
+priv fn collect_native_files_recursive(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    for entry in entries {
+        let full = std.path.join(dir, entry.name)
+        if entry.kind is .Dir {
+            collect_native_files_recursive(full, mut out)
+        } else if entry.kind is .File && classify_artifact_role(entry.name) == "native" {
+            out.push(full)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Packaging (Node .tgz) & cold import timing helpers
+// ---------------------------------------------------------------------------
+
+priv fn find_first_with_suffix(dir: str, suffix: str) -> Option<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return .None }
+    for entry in entries {
+        if entry.name.ends_with(suffix) {
+            return .Some(std.path.join(dir, entry.name))
+        }
+    }
+    .None
+}
+
+priv fn pack_node_tarball(sdk_dir: str, work_root: str) -> Option<str>
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(npm_bin) = resolve_path_tool("npm") else { return .None }
+    let tarball_dir = std.path.join(work_root, "tarball")
+    let cache_dir = std.path.join(work_root, "npm-cache")
+    if (try std.sys.Fs.make_dir_all(tarball_dir)) is .Err(_) { return .None }
+    if (try std.sys.Fs.make_dir_all(cache_dir)) is .Err(_) { return .None }
+    let env = env_without_blood(["npm_config_cache=$cache_dir"])
+    let out = run_bounded(
+        npm_bin,
+        ["pack", "--pack-destination", tarball_dir.clone()],
+        sdk_dir,
+        .Some(env),
+    ) catch { bridge_core.Problem { .. } => return .None }
+    if !(out.status is .Code { code } && code == 0) { return .None }
+    find_first_with_suffix(tarball_dir, ".tgz")
+}
+
+priv fn parse_cold_import_ms(out: std.sys.BytesOutput, label: str) -> ColdImport {
+    if !(out.status is .Code { code } && code == 0) {
+        return .Unavailable { reason: "$label exited non-zero" }
+    }
+    let text = (std.text.from_utf8(out.stdout) ?? "").trim()
+    let lines = text.lines()
+    if lines.is_empty() {
+        return .Unavailable { reason: "$label produced no timing output" }
+    }
+    let last = lines[lines.len() - 1].trim()
+    let parsed = std.num.parse_f64(last) catch {
+        std.Malformed { .. } => return .Unavailable { reason: "could not parse ms from `$last`" }
+    }
+    .Measured { ms: parsed }
+}
+
+priv const PY_COLD_IMPORT_SCRIPT: str = r#"
+import importlib
+import os
+import time
+pkg = os.environ["BRIDGE_PY_PKG"]
+t0 = time.perf_counter_ns()
+importlib.import_module(pkg)
+t1 = time.perf_counter_ns()
+print((t1 - t0) / 1_000_000.0)
+"#
+
+priv fn unpack_python_wheel_and_measure_import(
+    out_dir: str,
+    work_root: str,
+    module_name: str,
+) -> (Vec<str>, ColdImport)
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(python_bin) = resolve_path_tool("python3") else {
+        return ([], .Unavailable { reason: "python3 not on PATH" })
+    }
+    let .Some(whl_path) = find_first_with_suffix(out_dir, ".whl") else {
+        return ([], .Unavailable { reason: "wheel missing" })
+    }
+    let site_dir = std.path.join(work_root, "py-site")
+    if (try std.sys.Fs.make_dir_all(site_dir)) is .Err(_) {
+        return ([], .Unavailable { reason: "could not create site dir" })
+    }
+    let env = env_without_blood([
+        "PYTHONPATH=$site_dir",
+        "PYTHONDONTWRITEBYTECODE=1",
+        "BRIDGE_PY_PKG=$module_name",
+    ])
+    let unpack = run_bounded(
+        python_bin,
+        ["-m", "zipfile", "-e", whl_path, site_dir.clone()],
+        work_root,
+        .Some(env.clone()),
+    ) catch { bridge_core.Problem { .. } => return ([], .Unavailable { reason: "wheel unpack failed" }) }
+    if !(unpack.status is .Code { code } && code == 0) {
+        return ([], .Unavailable { reason: "wheel unpack exited non-zero" })
+    }
+    let native_files: Vec<str> = []
+    collect_native_files_recursive(site_dir, mut native_files)
+    let run_out = run_bounded(
+        python_bin,
+        ["-c", PY_COLD_IMPORT_SCRIPT],
+        work_root,
+        .Some(env),
+    ) catch { bridge_core.Problem { .. } => return (native_files, .Unavailable { reason: "python import spawn failed" }) }
+    (native_files, parse_cold_import_ms(run_out, "python3"))
+}
+
+priv const NODE_COLD_IMPORT_SCRIPT: str = r#"
+const t0 = process.hrtime.bigint();
+await import(process.env.BRIDGE_NODE_SDK);
+const t1 = process.hrtime.bigint();
+console.log(Number(t1 - t0) / 1e6);
+"#
+
+priv fn measure_node_cold_import(out_dir: str, work_root: str) -> ColdImport
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(node_bin) = resolve_path_tool("node") else {
+        return .Unavailable { reason: "node not on PATH" }
+    }
+    let sdk_entry = std.path.join(std.path.join(out_dir, "dist"), "index.js")
+    let env = env_without_blood(["BRIDGE_NODE_SDK=$sdk_entry"])
+    let run_out = run_bounded(
+        node_bin,
+        ["--input-type=module", "-e", NODE_COLD_IMPORT_SCRIPT],
+        work_root,
+        .Some(env),
+    ) catch { bridge_core.Problem { .. } => return .Unavailable { reason: "node import spawn failed" } }
+    parse_cold_import_ms(run_out, "node")
+}
+
+// ---------------------------------------------------------------------------
+// End-to-end build + publish + measure for (SizeProject, TargetId)
+// ---------------------------------------------------------------------------
+
+priv fn publish_target_with_project(
+    project: bridge_build.Project,
+    project_dir: str,
+    tid: bridge_core.TargetId,
+    out_subdir: str,
+) -> (str, Vec<str>)
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let full = project.description()
+    let config = project.config().target_config(tid)
+    let info = bridge_langs.target_info(tid)
+    let sel = bridge_langs.validate_target(tid, full, config)?
+    let selected = bridge_core.select(full, sel)?
+    let built = bridge_build.build_library(project, selected, info.library_kind)?
+    let gen = bridge_langs.pack_target(tid, project, full, config, built)?
+    let published = bridge_build.publish_output(std.path.join(project_dir, out_subdir), move gen)?
+
+    let paths: Vec<str> = []
+    for rec in published.inventory.files {
+        paths.push(rec.path.clone())
+    }
+    (published.root, paths)
+}
+
+/// Build and publish one target SDK for `project_dir`, returning `(out_dir, inventory_paths)`.
+pub fn build_published_for_measurement(
+    project_dir: str,
+    tid: bridge_core.TargetId,
+    out_subdir: str,
+) -> (str, Vec<str>)
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let req = bridge_build.CliRequest { action: .Generate, project_dir: project_dir.clone() }
+    let project = bridge_build.open_project(req)?
+    defer project.close()
+    publish_target_with_project(project, project_dir, tid, out_subdir)?
+}
+
+priv fn measure_one_target_in_project(
+    project_kind: SizeProject,
+    project: bridge_build.Project,
+    project_dir: str,
+    cleanup_root: str,
+    tid: bridge_core.TargetId,
+) -> SdkMeasurement
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let label = project_kind.label()
+    let t_label = target_label(tid)
+    let (out_dir, expected_files) = publish_target_with_project(
+        project,
+        project_dir,
+        tid,
+        "out/$t_label",
+    )?
+
+    let extra_files: Vec<str> = []
+    let cold: ColdImport = match tid {
+        .Python => {
+            let (py_natives, py_cold) = unpack_python_wheel_and_measure_import(
+                out_dir,
+                cleanup_root,
+                project_python_module(project_kind),
+            )
+            for p in py_natives {
+                extra_files.push(p.clone())
+            }
+            py_cold
+        }
+        .Node => {
+            if pack_node_tarball(out_dir, cleanup_root) is .Some(tgz_path) {
+                extra_files.push(tgz_path)
+            }
+            measure_node_cold_import(out_dir, cleanup_root)
+        }
+        .Go => .NotApplicable
+    }
+
+    measure_published_sdk(
+        MeasureSubject {
+            project: label,
+            target: t_label,
+            package_name: project_package_name(project_kind, tid),
+            out_dir,
+        },
+        expected_files,
+        extra_files,
+        cold,
+    )
+}
+
+/// Build, package (where applicable), and measure `targets` for one `project_kind`,
+/// reusing a single workspace and `bridge_build.Project` across targets.
+pub fn measure_project_targets(
+    project_kind: SizeProject,
+    targets: Vec<bridge_core.TargetId>,
+) -> Vec<SdkMeasurement>
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let label = project_kind.label()
+    let (cleanup_root, project_dir) = create_size_project_workspace(
+        project_kind,
+        "bridge-size-$label",
+    )?
+    defer remove_temp_workspace(cleanup_root)
+
+    let req = bridge_build.CliRequest { action: .Generate, project_dir: project_dir.clone() }
+    let project = bridge_build.open_project(req)?
+    defer project.close()
+
+    let entries: Vec<SdkMeasurement> = []
+    for tid in targets {
+        entries.push(measure_one_target_in_project(
+            project_kind,
+            project,
+            project_dir,
+            cleanup_root,
+            tid,
+        )?)
+    }
+    entries
+}
+
+/// Build, package (where applicable), and measure one `(project, target)` pair.
+pub fn measure_project_target(project: SizeProject, tid: bridge_core.TargetId) -> SdkMeasurement
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let results = measure_project_targets(project, [tid])?
+    results[0].clone()
+}
+
+/// Run a full repeatable measurement sweep across `projects` and `targets`.
+pub fn measure_baseline_report(
+    projects: Vec<SizeProject>,
+    targets: Vec<bridge_core.TargetId>,
+) -> SizeReport
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let host = detect_host_toolchain()
+    let entries: Vec<SdkMeasurement> = []
+    for project in projects {
+        let measured = measure_project_targets(project, targets)?
+        for item in measured {
+            entries.push(item.clone())
+        }
+    }
+    SizeReport { host, entries }
+}
+
+// ---------------------------------------------------------------------------
+// Human-readable Markdown report formatter
+// ---------------------------------------------------------------------------
+
+/// Format a `SizeReport` as a repeatable Markdown table with host & toolchain info.
+pub fn format_size_report(report: SizeReport) -> str {
+    let h = report.host
+    let lines: Vec<str> = [
+        "# Bridge SDK Size & Cold-Import Report",
+        "",
+        "- Host: `${h.os} ${h.arch}`",
+        "- Blood: `${h.blood}`",
+        "- Python: `${h.python}`",
+        "- Node: `${h.node}` (npm `${h.npm}`)",
+        "- Go: `${h.go}`",
+        "",
+        "| Project | Target | Package | Source | Native | Packaged | Cold Import | Empty Files | Missing |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for e in report.entries {
+        let empty_col = if e.empty_files.is_empty() {
+            "none"
+        } else {
+            std.text.join(e.empty_files, ", ")
+        }
+        let missing_col = if e.missing_artifacts.is_empty() {
+            "none"
+        } else {
+            std.text.join(e.missing_artifacts, ", ")
+        }
+        lines.push(
+            "| ${e.project} | ${e.target} | ${e.package_name} | ${e.source_bytes.format()} | ${e.native_bytes.format()} | ${e.packaged_bytes.format()} | ${e.cold_import.format()} | $empty_col | $missing_col |",
+        )
+    }
+    std.text.join(lines, "\n")
+}
