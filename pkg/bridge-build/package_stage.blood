@@ -80,6 +80,11 @@ pub fn render_package_inventory_json(inv: PackageInventory) -> str {
     std.json.encode(normalized)
 }
 
+/// Compute the deterministic lowercase hexadecimal SHA-256 digest of a `PackageInventory`.
+pub fn package_inventory_digest(inv: PackageInventory) -> str {
+    sha256_hex(std.bytes.of_str(render_package_inventory_json(inv)).view_of())
+}
+
 /// Decode a `PackageInventory` from JSON text.
 pub fn parse_package_inventory_json(text: str) -> PackageInventory fails { bridge_core.Problem } {
     std.json.decode<PackageInventory>(text) catch {
@@ -831,155 +836,6 @@ priv fn collect_node_artifacts(reader: Reader, host: Target, stage_dir: str, for
     [make_staged_bytes(inv, host, "artifacts/$tgz_name", move tgz_bytes)?]
 }
 
-priv fn extract_major_version(ver: str) -> Option<u64> {
-    let trimmed = ver.trim()
-    let end: u64 = 0
-    while end < trimmed.len() {
-        let b = trimmed.byte(end)
-        if b < 48 || b > 57 { break }
-        end += 1
-    }
-    if end == 0 { return .None }
-    let parsed: Option<u64> = try std.num.parse_u64(trimmed[..end])
-    parsed
-}
-
-priv fn extract_go_mod_major_suffix(module_path: str) -> Option<u64> {
-    let parts = module_path.split("/")
-    if parts.is_empty() { return .None }
-    let last = parts[parts.len() - 1]
-    if last.len() < 2 || !last.starts_with("v") { return .None }
-    let num_part = last[1..]
-    if num_part.starts_with("0") { return .None }
-    let parsed: Option<u64> = try std.num.parse_u64(num_part)
-    match parsed {
-        .Some(n) if n >= 2 => .Some(n)
-        _ => .None
-    }
-}
-
-priv fn valid_go_toolchain_ver(s: str) -> bool {
-    if s.is_empty() || s.starts_with(".") || s.ends_with(".") || !s.contains(".") { return false }
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if !((b >= 48 && b <= 57) || b == 46) { return false }
-    }
-    true
-}
-
-priv fn verify_go_mod(text: str, expected_version: str) fails { bridge_core.Problem } {
-    let module_path = ""
-    let go_ver = ""
-    for raw_line in text.lines() {
-        let line = match (try raw_line.find("//")) {
-            .Ok(idx) => raw_line[..idx].trim()
-            .Err(_) => raw_line.trim()
-        }
-        if line.is_empty() { continue }
-        if line.starts_with("module ") {
-            module_path = line[7..].trim()
-        } else if line.starts_with("go ") {
-            go_ver = line[3..].trim()
-        }
-    }
-    if module_path.is_empty() || module_path.contains(" ") || module_path.contains("\t")
-            || module_path.starts_with("/") || module_path.ends_with("/") || module_path.contains("..") {
-        fail bridge_core.Problem.one(bridge_core.Diagnostic {
-            code: "invalid_go_mod",
-            location: "go.mod",
-            message: "go.mod is missing a valid `module` path directive.",
-            fix: "Regenerate the Go SDK with a valid module path in bridge.toml.",
-        })
-    }
-    if !valid_go_toolchain_ver(go_ver) {
-        fail bridge_core.Problem.one(bridge_core.Diagnostic {
-            code: "invalid_go_mod",
-            location: "go.mod",
-            message: "go.mod is missing a valid `go <version>` directive.",
-            fix: "Regenerate the Go SDK so go.mod specifies a valid Go version (e.g. `go 1.26`).",
-        })
-    }
-    if extract_major_version(expected_version) is .Some(maj) {
-        let mod_maj = extract_go_mod_major_suffix(module_path)
-        if maj >= 2 {
-            if !(mod_maj is .Some(n) && n == maj) {
-                fail bridge_core.Problem.one(bridge_core.Diagnostic {
-                    code: "version_mismatch",
-                    location: "go.mod",
-                    message: "go.mod module path '$module_path' must end with '/v$maj' for version '$expected_version'.",
-                    fix: "Align the Go module path major suffix with package version '$expected_version'.",
-                })
-            }
-        } else if mod_maj is .Some(n) {
-            fail bridge_core.Problem.one(bridge_core.Diagnostic {
-                code: "version_mismatch",
-                location: "go.mod",
-                message: "go.mod module path '$module_path' declares '/v$n' which disagrees with version '$expected_version'.",
-                fix: "Remove the '/v$n' suffix or bump the package version to $n.0.0.",
-            })
-        }
-    }
-}
-
-priv fn collect_go_artifacts(reader: Reader, host: Target, forbidden: Vec<str>) -> Vec<StagedBytes>
-        needs { std.sys.Fs } fails { bridge_core.Problem } {
-    let inv = reader.inventory
-    let platform = "${host.os}-${host.arch}"
-    let staged: Vec<StagedBytes> = []
-    let has_go_mod = false
-    let has_go_source = false
-    let has_static_lib = false
-
-    for f in inv.files {
-        if !f.target.is_empty() && f.target != platform { continue }
-        let missing_code = if f.path == "go.mod" { "missing_go_mod" } else { "missing_native_file" }
-        let bytes = read_verified_sdk_file(reader, f, missing_code)?
-        check_no_producer_paths(f.path, bytes.view_of(), forbidden)?
-        if f.path == "go.mod" {
-            let text = std.text.from_utf8_slice(bytes.view_of()) catch {
-                _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
-                    code: "invalid_go_mod",
-                    location: "go.mod",
-                    message: "go.mod is not valid UTF-8.",
-                    fix: "Regenerate the Go SDK and retry staging.",
-                })
-            }
-            verify_go_mod(text, inv.description.version)?
-            has_go_mod = true
-        }
-        if f.path.ends_with(".go") { has_go_source = true }
-        if f.target == platform && (f.path == "libbridge.a" || f.path.ends_with("/libbridge.a")) {
-            has_static_lib = true
-        }
-        staged.push(make_staged_bytes(inv, host, "artifacts/${f.path}", move bytes)?)
-    }
-    if !has_go_mod {
-        fail bridge_core.Problem.one(bridge_core.Diagnostic {
-            code: "missing_go_mod",
-            location: "go.mod",
-            message: "Go module SDK is missing required go.mod file.",
-            fix: "Regenerate the Go SDK before staging.",
-        })
-    }
-    if !has_go_source {
-        fail bridge_core.Problem.one(bridge_core.Diagnostic {
-            code: "invalid_go_module",
-            location: platform,
-            message: "Go module SDK does not contain any .go source files.",
-            fix: "Regenerate the Go SDK before staging.",
-        })
-    }
-    if !has_static_lib {
-        fail bridge_core.Problem.one(bridge_core.Diagnostic {
-            code: "missing_native_file",
-            location: platform,
-            message: "Go module SDK is missing static archive libbridge.a for '$platform'.",
-            fix: "Compile static libbridge.a on '$platform' and regenerate the Go SDK.",
-        })
-    }
-    staged
-}
-
 priv fn collect_python_artifacts(reader: Reader, host: Target, forbidden: Vec<str>) -> Vec<StagedBytes>
         needs { std.sys.Fs } fails { bridge_core.Problem } {
     let inv = reader.inventory
@@ -1014,11 +870,14 @@ priv fn collect_target_artifacts(reader: Reader, host: Target, stage_dir: str, f
         needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
     let inv = reader.inventory
     let platform = "${host.os}-${host.arch}"
-    let staged = match inv.language {
-        "python" => collect_python_artifacts(reader, host, forbidden)?
-        "node" => collect_node_artifacts(reader, host, stage_dir, forbidden)?
-        "go" => collect_go_artifacts(reader, host, forbidden)?
-        _ => collect_generic_target_artifacts(reader, host, forbidden)?
+    let staged = match bridge_core.TargetId.from_str(inv.language) {
+        .Some(id) => match id {
+            .Python => collect_python_artifacts(reader, host, forbidden)?
+            .Node => collect_node_artifacts(reader, host, stage_dir, forbidden)?
+            .Go => collect_module_artifacts(reader, host, forbidden, .Go)?
+            .Rust => collect_module_artifacts(reader, host, forbidden, .Cargo)?
+        }
+        .None => collect_generic_target_artifacts(reader, host, forbidden)?
     }
     if staged.is_empty() {
         fail bridge_core.Problem.one(bridge_core.Diagnostic {
@@ -1053,6 +912,116 @@ priv fn write_atomic_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { b
     }
 }
 
+priv fn unsafe_stage(stage_dir: str, message: str) -> bridge_core.Problem {
+    bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: "unsafe_stage_dir",
+        location: stage_dir.clone(),
+        message: message.clone(),
+        fix: "Choose an empty or Bridge-managed staging directory, or remove unrelated files first.",
+    })
+}
+
+priv fn build_stage_ownership(stage_dir: str, inv: PackageInventory) -> (Set<str>, Set<str>)
+        fails { bridge_core.Problem } {
+    let owned_files = Set.new<str>()
+    let owned_dirs = Set.new<str>()
+    let _ = owned_dirs.insert("artifacts")
+    for item in inv.artifacts {
+        if (try checked_rel_path(item.relative_path)) is .Err(_)
+                || !item.relative_path.starts_with("artifacts/") {
+            fail unsafe_stage(
+                stage_dir,
+                "Refusing to overwrite '$stage_dir': inventory records invalid artifact path '${item.relative_path}'.",
+            )
+        }
+        let _ = owned_files.insert(item.relative_path.clone())
+        let parts = item.relative_path.split("/")
+        let cur = parts[0].clone()
+        for i in 1..(parts.len() - 1) {
+            cur = "$cur/${parts[i]}"
+            let _ = owned_dirs.insert(cur.clone())
+        }
+    }
+    (owned_files, owned_dirs)
+}
+
+priv fn walk_stage_artifacts_owned(
+    stage_dir: str,
+    rel_dir: str,
+    owned_files: Set<str>,
+    owned_dirs: Set<str>,
+) needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let dir = std.path.join(stage_dir, rel_dir)
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => fail stage_io(dir, "Could not list existing staging directory '$dir'.")
+    }
+    entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    for entry in entries {
+        let rel = "$rel_dir/${entry.name}"
+        let full = std.path.join(stage_dir, rel)
+        let st = std.sys.Fs.lstat(full) catch {
+            std.sys.IoError { .. } => fail stage_io(full, "Could not inspect staging entry '$rel'.")
+        }
+        if st.kind is .File {
+            if !owned_files.contains(rel) {
+                fail unsafe_stage(stage_dir, "Refusing to overwrite '$stage_dir': contains unrelated file '$rel'.")
+            }
+        } else if st.kind is .Dir {
+            if !owned_dirs.contains(rel) {
+                fail unsafe_stage(stage_dir, "Refusing to overwrite '$stage_dir': contains unrelated directory '$rel'.")
+            }
+            walk_stage_artifacts_owned(stage_dir, rel, owned_files, owned_dirs)?
+        } else {
+            fail unsafe_stage(stage_dir, "Refusing to overwrite '$stage_dir': contains non-regular entry '$rel'.")
+        }
+    }
+}
+
+priv fn verify_existing_stage_dir_owned(stage_dir: str)
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let entries = std.sys.Fs.list(stage_dir) catch {
+        std.sys.IoError { .. } => fail stage_io(stage_dir, "Could not list existing staging directory '$stage_dir'.")
+    }
+    if entries.is_empty() { return }
+    let has_inventory = false
+    let has_artifacts = false
+    for entry in entries {
+        let full = std.path.join(stage_dir, entry.name)
+        let st = std.sys.Fs.lstat(full) catch {
+            std.sys.IoError { .. } => fail stage_io(full, "Could not inspect staging entry '${entry.name}'.")
+        }
+        if entry.name == PACKAGE_INVENTORY_FILE && st.kind is .File {
+            has_inventory = true
+        } else if entry.name == "consumer-verification.json" && st.kind is .File {
+            // Allowed Bridge verification sidecar.
+        } else if entry.name == "artifacts" && st.kind is .Dir {
+            has_artifacts = true
+        } else {
+            fail unsafe_stage(stage_dir, "Refusing to overwrite '$stage_dir': contains unrelated or invalid entry '${entry.name}'.")
+        }
+    }
+    if !has_inventory {
+        fail unsafe_stage(stage_dir, "Refusing to overwrite non-empty '$stage_dir': missing '$PACKAGE_INVENTORY_FILE'.")
+    }
+    let inv_path = std.path.join(stage_dir, PACKAGE_INVENTORY_FILE)
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(inv_path, PACKAGE_INVENTORY_LIMIT) catch {
+        std.sys.IoError { .. } => fail unsafe_stage(stage_dir, "Refusing to overwrite '$stage_dir': '$PACKAGE_INVENTORY_FILE' is not a readable regular file.")
+    }
+    let text = raw.to_str() catch {
+        _ => fail unsafe_stage(stage_dir, "Refusing to overwrite '$stage_dir': '$PACKAGE_INVENTORY_FILE' is not valid UTF-8.")
+    }
+    let inv = parse_package_inventory_json(text) catch {
+        _ => fail unsafe_stage(stage_dir, "Refusing to overwrite '$stage_dir': '$PACKAGE_INVENTORY_FILE' is not a valid Bridge package inventory.")
+    }
+    if inv.schema_version != 1 || inv.artifacts.is_empty() {
+        fail unsafe_stage(stage_dir, "Refusing to overwrite '$stage_dir': unsupported or empty package inventory.")
+    }
+    let (owned_files, owned_dirs) = build_stage_ownership(stage_dir, inv)?
+    if has_artifacts {
+        walk_stage_artifacts_owned(stage_dir, "artifacts", owned_files, owned_dirs)?
+    }
+}
+
 priv fn replace_stage_dir_atomic(tmp_stage: str, stage_dir: str)
         needs { std.sys.Fs } fails { bridge_core.Problem } {
     let exists = match (try std.sys.Fs.lstat(stage_dir)) {
@@ -1076,6 +1045,7 @@ priv fn replace_stage_dir_atomic(tmp_stage: str, stage_dir: str)
         }
         return
     }
+    verify_existing_stage_dir_owned(stage_dir)?
     let parent = std.path.parent(stage_dir) ?? "."
     let (pid, nonce) = std.sys.Fs.temp_seed(parent)
     let backup = std.path.join(parent, ".bridge-stage-old-$pid-$nonce")
@@ -1264,9 +1234,21 @@ priv fn validate_staged_artifact(stage_dir: str, inv: PackageInventory, item: St
     }
 }
 
-/// Verify a staged directory's `package-inventory.json` and every artifact's
-/// byte size and SHA-256 checksum on disk.
-pub fn verify_staged_package(stage_dir: str) -> PackageInventory
+priv fn invalid_inventory_header(inv: PackageInventory) -> bool {
+    inv.schema_version != 1 || inv.target.is_empty() || inv.package.is_empty()
+        || inv.version.is_empty() || inv.platform.is_empty()
+        || inv.os.is_empty() || inv.arch.is_empty()
+        || inv.platform != "${inv.os}-${inv.arch}"
+        || inv.identity.target != inv.platform
+        || !valid_hex64(inv.identity.api)
+        || !valid_hex64(inv.identity.implementation)
+        || !valid_hex64(inv.identity.build)
+        || inv.artifacts.is_empty()
+}
+
+/// Read and validate a staged directory's `package-inventory.json` metadata
+/// without hashing artifact files on disk.
+pub fn read_staged_package_inventory(stage_dir: str) -> PackageInventory
         needs { std.sys.Fs } fails { bridge_core.Problem } {
     let inv_path = std.path.join(stage_dir, PACKAGE_INVENTORY_FILE)
     let raw = std.sys.Fs.read_regular_bounded_nofollow(inv_path, PACKAGE_INVENTORY_LIMIT) catch {
@@ -1286,16 +1268,11 @@ pub fn verify_staged_package(stage_dir: str) -> PackageInventory
         })
     }
     let inv = parse_package_inventory_json(text)?
-    if inv.schema_version != 1 || inv.target.is_empty() || inv.package.is_empty()
-            || inv.version.is_empty() || inv.platform.is_empty()
-            || inv.os.is_empty() || inv.arch.is_empty()
-            || inv.platform != "${inv.os}-${inv.arch}"
-            || inv.identity.target != inv.platform
-            || inv.artifacts.is_empty() {
+    if invalid_inventory_header(inv) {
         fail bridge_core.Problem.one(bridge_core.Diagnostic {
             code: "invalid_package_inventory",
             location: inv_path,
-            message: "Package inventory has missing or inconsistent header fields or artifacts.",
+            message: "Package inventory has missing or inconsistent header fields, identity hashes, or artifacts.",
             fix: "Rerun package staging.",
         })
     }
@@ -1309,9 +1286,6 @@ pub fn verify_staged_package(stage_dir: str) -> PackageInventory
                 fix: "Rerun package staging to regenerate package-inventory.json.",
             })
         }
-    }
-    for item in inv.artifacts {
-        validate_staged_artifact(stage_dir, inv, item)?
     }
     inv
 }

@@ -1057,6 +1057,13 @@ priv fn run_package_stage_security_tests()
         os: "darwin", arch: "arm64", cpu: "apple-m1", abi: "mach-o",
         minimum_os: "15.0", runtime: "libSystem", minimum_runtime: "", backend: "Apple clang 16.0",
     }
+    let stage_swap = std.path.join(tmp.path(), "stage-swap")
+    let .Some(s2) = run_package_stage_wheel_security_cases(tmp.path(), host, stage_swap) else { return }
+    run_package_stage_verify_and_tar_cases(tmp.path(), host, stage_swap, s2)
+}
+
+priv fn run_package_stage_wheel_security_cases(root: str, host: Target, stage_swap: str) -> Option<StagedPackage>
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     let tag = test_wheel_tag(host)
     let whl_name = "demo-0.1.0-py3-none-$tag.whl"
 
@@ -1068,13 +1075,13 @@ priv fn run_package_stage_security_tests()
         ("demo-0.1.0.dist-info/RECORD", std.bytes.of_str("demo-0.1.0.dist-info/RECORD,,\n"), 0o100644 << 16),
         ("demo/_native/libdemo.dylib", std.bytes.of_str("MOCK"), 0o100644 << 16),
     ])
-    let sdk_sym = std.path.join(tmp.path(), "sdk-whl-sym")
+    let sdk_sym = std.path.join(root, "sdk-whl-sym")
     assert (try publish_output(sdk_sym, test_stage_generation(host, "0.1.0", [
         bridge_core.File { path: whl_name.clone(), bytes: sym_zip },
     ]))) is .Ok(_)
     match (try stage_package(PackageStageRequest {
         sdk_dir: sdk_sym,
-        stage_dir: std.path.join(tmp.path(), "stage-whl-sym"),
+        stage_dir: std.path.join(root, "stage-whl-sym"),
         host_override: .Some(host.clone()),
     })) {
         .Err(p) => assert p.diagnostics[0].code == "invalid_wheel"
@@ -1089,13 +1096,13 @@ priv fn run_package_stage_security_tests()
         ("demo-0.1.0.dist-info/RECORD", std.bytes.of_str("demo-0.1.0.dist-info/RECORD,,\n"), 0o100644 << 16),
         ("demo/_native/libdemo.dylib", std.bytes.of_str("MOCK"), 0o100644 << 16),
     ])
-    let sdk_trav = std.path.join(tmp.path(), "sdk-whl-trav")
+    let sdk_trav = std.path.join(root, "sdk-whl-trav")
     assert (try publish_output(sdk_trav, test_stage_generation(host, "0.1.0", [
         bridge_core.File { path: whl_name.clone(), bytes: trav_zip },
     ]))) is .Ok(_)
     match (try stage_package(PackageStageRequest {
         sdk_dir: sdk_trav,
-        stage_dir: std.path.join(tmp.path(), "stage-whl-trav"),
+        stage_dir: std.path.join(root, "stage-whl-trav"),
         host_override: .Some(host.clone()),
     })) {
         .Err(p) => assert p.diagnostics[0].code == "invalid_wheel"
@@ -1103,7 +1110,7 @@ priv fn run_package_stage_security_tests()
     }
 
     // 3. Reject wheel containing producer path leakage.
-    let leak_dir = std.path.join(tmp.path(), "py-producer-leak")
+    let leak_dir = std.path.join(root, "py-producer-leak")
     let leak_zip = test_build_zip_with_modes([
         ("demo/__init__.py", std.bytes.of_str("# $leak_dir\n"), 0o100644 << 16),
         ("demo-0.1.0.dist-info/METADATA", std.bytes.of_str("Name: demo\n"), 0o100644 << 16),
@@ -1117,7 +1124,7 @@ priv fn run_package_stage_security_tests()
     ]))) is .Ok(_)
     match (try stage_package(PackageStageRequest {
         sdk_dir: sdk_py_leak,
-        stage_dir: std.path.join(tmp.path(), "stage-whl-leak"),
+        stage_dir: std.path.join(root, "stage-whl-leak"),
         host_override: .Some(host.clone()),
         forbidden_paths: [leak_dir],
     })) {
@@ -1126,16 +1133,15 @@ priv fn run_package_stage_security_tests()
     }
 
     // 4. Atomic staging replaces old versioned artifacts cleanly.
-    let stage_swap = std.path.join(tmp.path(), "stage-swap")
-    let sdk_v1 = std.path.join(tmp.path(), "sdk-v1")
-    let sdk_v2 = std.path.join(tmp.path(), "sdk-v2")
+    let sdk_v1 = std.path.join(root, "sdk-v1")
+    let sdk_v2 = std.path.join(root, "sdk-v2")
     assert (try publish_output(sdk_v1, test_stage_generation(host, "0.1.0", [test_build_wheel("demo", "0.1.0", host, true)]))) is .Ok(_)
     assert (try publish_output(sdk_v2, test_stage_generation(host, "0.2.0", [test_build_wheel("demo", "0.2.0", host, true)]))) is .Ok(_)
     let s1 = stage_package(PackageStageRequest {
         sdk_dir: sdk_v1,
         stage_dir: stage_swap.clone(),
         host_override: .Some(host.clone()),
-    }) catch { _ => { assert false; return } }
+    }) catch { _ => { assert false; return .None } }
     let old_art = std.path.join(stage_swap, s1.inventory.artifacts[0].relative_path)
     assert (try std.sys.Fs.lstat(old_art)) is .Ok(_)
 
@@ -1144,13 +1150,17 @@ priv fn run_package_stage_security_tests()
         stage_dir: stage_swap.clone(),
         host_override: .Some(host.clone()),
         forbidden_paths: ["out"],
-    }) catch { _ => { assert false; return } }
+    }) catch { _ => { assert false; return .None } }
     assert s2.inventory.version == "0.2.0"
     assert (try std.sys.Fs.lstat(old_art)) is .Err(_)
+    .Some(s2)
+}
 
+priv fn run_package_stage_verify_and_tar_cases(root: str, host: Target, stage_swap: str, s2: StagedPackage)
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     // 5. Reject symlinked artifact or symlinked parent directory during verify_staged_package.
     let art_full = std.path.join(stage_swap, s2.inventory.artifacts[0].relative_path)
-    let target_copy = std.path.join(tmp.path(), "outside.whl")
+    let target_copy = std.path.join(root, "outside.whl")
     assert (try std.sys.Fs.copy_file(art_full, target_copy)) is .Ok(_)
     assert (try std.sys.Fs.remove(art_full)) is .Ok(_)
     assert (try std.sys.Fs.symlink(target_copy, art_full)) is .Ok(_)
@@ -1160,7 +1170,7 @@ priv fn run_package_stage_security_tests()
     }
 
     // 6. Reject inventory with inconsistent platform/os/arch or duplicate relative_path.
-    let bad_inv_dir = std.path.join(tmp.path(), "stage-bad-inv")
+    let bad_inv_dir = std.path.join(root, "stage-bad-inv")
     assert (try std.sys.Fs.make_dir_all(bad_inv_dir)) is .Ok(_)
     let bad_inv = s2.inventory.clone()
     bad_inv.platform = "linux-arm64"
@@ -1179,7 +1189,7 @@ priv fn run_package_stage_security_tests()
 
     // 7. Short relative forbidden path like "out" does not trigger false positives.
     let platform = "${host.os}-${host.arch}"
-    let go_sdk = std.path.join(tmp.path(), "sdk-go-short-forbid")
+    let go_sdk = std.path.join(root, "sdk-go-short-forbid")
     let go_gen = test_make_generation(
         "go", .Static, host, "0.2.0",
         test_go_rendered_files("example.com/demo", "// helper output comment\n"),
@@ -1188,24 +1198,24 @@ priv fn run_package_stage_security_tests()
     assert (try publish_output(go_sdk, move go_gen)) is .Ok(_)
     assert (try stage_package(PackageStageRequest {
         sdk_dir: go_sdk,
-        stage_dir: std.path.join(tmp.path(), "stage-go-short-forbid"),
+        stage_dir: std.path.join(root, "stage-go-short-forbid"),
         host_override: .Some(host.clone()),
         forbidden_paths: ["out"],
     })) is .Ok(_)
 
     // 8. Reject Node tarball containing a symlink entry before extraction.
-    let tar_src = std.path.join(tmp.path(), "bad-tar-src")
+    let tar_src = std.path.join(root, "bad-tar-src")
     let tar_pkg = std.path.join(tar_src, "package")
     assert (try std.sys.Fs.make_dir_all(tar_pkg)) is .Ok(_)
     assert (try std.sys.write_text(std.path.join(tar_pkg, "package.json"), "{\"name\":\"demo\",\"version\":\"0.2.0\"}\n")) is .Ok(_)
     assert (try std.sys.Fs.symlink("/etc/hosts", std.path.join(tar_pkg, "evil_link"))) is .Ok(_)
-    let bad_tgz = std.path.join(tmp.path(), "bad-node.tgz")
-    let tar_res = run_tool("tar", ["-czf", bad_tgz.clone(), "-C", tar_src, "package"], tmp.path(), []) catch {
+    let bad_tgz = std.path.join(root, "bad-node.tgz")
+    let tar_res = run_tool("tar", ["-czf", bad_tgz.clone(), "-C", tar_src, "package"], root, []) catch {
         _ => { assert false; return }
     }
     assert tar_res.status is .Code { code } && code == 0
     let bad_tgz_bytes = std.sys.Fs.read(bad_tgz) catch { _ => { assert false; return } }
-    let node_sdk = std.path.join(tmp.path(), "sdk-node-bad-tgz")
+    let node_sdk = std.path.join(root, "sdk-node-bad-tgz")
     let node_gen = test_make_generation(
         "node", .Static, host, "0.2.0",
         test_node_rendered_files("0.2.0", platform, ""),
@@ -1214,10 +1224,260 @@ priv fn run_package_stage_security_tests()
     assert (try publish_output(node_sdk, move node_gen)) is .Ok(_)
     match (try stage_package(PackageStageRequest {
         sdk_dir: node_sdk,
-        stage_dir: std.path.join(tmp.path(), "stage-node-bad-tgz"),
-        host_override: .Some(host),
+        stage_dir: std.path.join(root, "stage-node-bad-tgz"),
+        host_override: .Some(host.clone()),
     })) {
         .Err(p) => assert p.diagnostics[0].code == "invalid_node_tarball"
         .Ok(_) => { dbg("expected invalid_node_tarball for symlink in tgz"); assert false }
+    }
+}
+
+test "package_stage refuses to overwrite non-bridge staging dir and preserves unrelated files" {
+    provide { std.sys.Host } {
+        run_package_stage_preserve_unrelated_files_test()
+    }
+}
+
+priv fn run_package_stage_preserve_unrelated_files_test()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-stage-preserve-") catch {
+        _ => { dbg("tempdir failed"); assert false; return }
+    }
+    defer { let _ = try tmp.close() }
+
+    let host = Target {
+        os: "darwin", arch: "arm64", cpu: "apple-m1", abi: "mach-o",
+        minimum_os: "15.0", runtime: "libSystem", minimum_runtime: "", backend: "Apple clang 16.0",
+    }
+    let wheel = test_build_wheel("demo", "0.2.0", host, true)
+    let sdk_dir = std.path.join(tmp.path(), "sdk")
+    let gen = test_stage_generation(host, "0.2.0", [wheel])
+    assert (try publish_output(sdk_dir, move gen)) is .Ok(_)
+
+    // 1. Existing directory containing only an unrelated file must fail and preserve the file.
+    let user_dir = std.path.join(tmp.path(), "user-dir")
+    let notes_path = std.path.join(user_dir, "notes.txt")
+    assert (try std.sys.Fs.make_dir_all(user_dir)) is .Ok(_)
+    assert (try std.sys.write_text(notes_path, "important user notes\n")) is .Ok(_)
+    match (try stage_package(PackageStageRequest {
+        sdk_dir: sdk_dir.clone(),
+        stage_dir: user_dir.clone(),
+        host_override: .Some(host.clone()),
+    })) {
+        .Err(p) => assert p.diagnostics[0].code == "unsafe_stage_dir"
+        .Ok(_) => { dbg("expected unsafe_stage_dir for unrelated user dir"); assert false }
+    }
+    let preserved = std.sys.Fs.read_text(notes_path) catch { _ => { assert false; return } }
+    assert preserved == "important user notes\n"
+
+    // 2. Existing empty directory is allowed and replaced atomically.
+    let empty_dir = std.path.join(tmp.path(), "empty-stage")
+    assert (try std.sys.Fs.make_dir_all(empty_dir)) is .Ok(_)
+    let staged = stage_package(PackageStageRequest {
+        sdk_dir: sdk_dir.clone(),
+        stage_dir: empty_dir.clone(),
+        host_override: .Some(host.clone()),
+    }) catch {
+        e => { dbg("stage into empty dir failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    assert (try verify_staged_package(staged.stage_dir)) is .Ok(_)
+
+    // 3. Re-staging into an existing valid Bridge staging dir still succeeds atomically.
+    assert (try stage_package(PackageStageRequest {
+        sdk_dir: sdk_dir.clone(),
+        stage_dir: empty_dir.clone(),
+        host_override: .Some(host.clone()),
+    })) is .Ok(_)
+
+    // 4. Existing valid Bridge staging dir PLUS an unrelated file must fail and preserve the file.
+    let extra_notes = std.path.join(empty_dir, "notes.txt")
+    assert (try std.sys.write_text(extra_notes, "do not delete me\n")) is .Ok(_)
+    match (try stage_package(PackageStageRequest {
+        sdk_dir,
+        stage_dir: empty_dir.clone(),
+        host_override: .Some(host),
+    })) {
+        .Err(p) => assert p.diagnostics[0].code == "unsafe_stage_dir"
+        .Ok(_) => { dbg("expected unsafe_stage_dir for mixed bridge+user dir"); assert false }
+    }
+    let still_there = std.sys.Fs.read_text(extra_notes) catch { _ => { assert false; return } }
+    assert still_there == "do not delete me\n"
+    assert (try verify_staged_package(empty_dir)) is .Ok(_)
+}
+
+test "package_stage rejects unrelated files, dirs, and symlinks inside artifacts/ and preserves contents" {
+    provide { std.sys.Host } {
+        run_package_stage_nested_ownership_test()
+    }
+}
+
+priv fn run_package_stage_nested_ownership_test()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-stage-nested-") catch {
+        _ => { dbg("tempdir failed"); assert false; return }
+    }
+    defer { let _ = try tmp.close() }
+
+    let host = Target {
+        os: "darwin", arch: "arm64", cpu: "apple-m1", abi: "mach-o",
+        minimum_os: "15.0", runtime: "libSystem", minimum_runtime: "", backend: "Apple clang 16.0",
+    }
+    let wheel = test_build_wheel("demo", "0.2.0", host, true)
+    let sdk_dir = std.path.join(tmp.path(), "sdk")
+    assert (try publish_output(sdk_dir, test_stage_generation(host, "0.2.0", [wheel]))) is .Ok(_)
+
+    let stage_dir = std.path.join(tmp.path(), "stage")
+    let staged = stage_package(PackageStageRequest {
+        sdk_dir: sdk_dir.clone(),
+        stage_dir: stage_dir.clone(),
+        host_override: .Some(host.clone()),
+    }) catch {
+        e => { dbg("initial stage failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let orig_inv = staged.inventory.clone()
+
+    // 1. Unrelated file directly inside artifacts/ fails and preserves both file and staged SDK.
+    let art_notes = std.path.join(stage_dir, "artifacts/notes.txt")
+    assert (try std.sys.write_text(art_notes, "keep nested notes\n")) is .Ok(_)
+    match (try stage_package(PackageStageRequest {
+        sdk_dir: sdk_dir.clone(),
+        stage_dir: stage_dir.clone(),
+        host_override: .Some(host.clone()),
+    })) {
+        .Err(p) => assert p.diagnostics[0].code == "unsafe_stage_dir"
+        .Ok(_) => { dbg("expected unsafe_stage_dir for artifacts/notes.txt"); assert false }
+    }
+    let notes_txt = std.sys.Fs.read_text(art_notes) catch { _ => { assert false; return } }
+    assert notes_txt == "keep nested notes\n"
+    match (try verify_staged_package(stage_dir)) {
+        .Err(p) => assert p.diagnostics[0].code == "unlisted_artifact"
+        .Ok(_) => { dbg("expected unlisted_artifact for artifacts/notes.txt"); assert false }
+    }
+    assert (try std.sys.Fs.remove(art_notes)) is .Ok(_)
+    assert (try verify_staged_package(stage_dir)) == .Ok(orig_inv.clone())
+
+    // 2. Unrelated nested directory/file inside artifacts/extra/file.txt fails and preserves contents.
+    let extra_dir = std.path.join(stage_dir, "artifacts/extra")
+    let extra_file = std.path.join(extra_dir, "file.txt")
+    assert (try std.sys.Fs.make_dir_all(extra_dir)) is .Ok(_)
+    assert (try std.sys.write_text(extra_file, "keep deep file\n")) is .Ok(_)
+    match (try stage_package(PackageStageRequest {
+        sdk_dir: sdk_dir.clone(),
+        stage_dir: stage_dir.clone(),
+        host_override: .Some(host.clone()),
+    })) {
+        .Err(p) => assert p.diagnostics[0].code == "unsafe_stage_dir"
+        .Ok(_) => { dbg("expected unsafe_stage_dir for artifacts/extra/file.txt"); assert false }
+    }
+    let deep_txt = std.sys.Fs.read_text(extra_file) catch { _ => { assert false; return } }
+    assert deep_txt == "keep deep file\n"
+    match (try verify_staged_package(stage_dir)) {
+        .Err(p) => assert p.diagnostics[0].code == "unlisted_artifact"
+        .Ok(_) => { dbg("expected unlisted_artifact for artifacts/extra"); assert false }
+    }
+    assert (try std.sys.Fs.remove_tree(extra_dir)) is .Ok(_)
+    assert (try verify_staged_package(stage_dir)) == .Ok(orig_inv.clone())
+
+    // 3. Symlink inside artifacts/ fails and preserves both symlink and staged SDK.
+    let outside = std.path.join(tmp.path(), "outside.txt")
+    assert (try std.sys.write_text(outside, "outside\n")) is .Ok(_)
+    let art_link = std.path.join(stage_dir, "artifacts/link.txt")
+    assert (try std.sys.Fs.symlink(outside, art_link)) is .Ok(_)
+    match (try stage_package(PackageStageRequest {
+        sdk_dir: sdk_dir.clone(),
+        stage_dir: stage_dir.clone(),
+        host_override: .Some(host.clone()),
+    })) {
+        .Err(p) => assert p.diagnostics[0].code == "unsafe_stage_dir"
+        .Ok(_) => { dbg("expected unsafe_stage_dir for symlink in artifacts/"); assert false }
+    }
+    assert (try std.sys.Fs.lstat(art_link)) is .Ok(_)
+    match (try verify_staged_package(stage_dir)) {
+        .Err(p) => assert p.diagnostics[0].code == "unlisted_artifact"
+        .Ok(_) => { dbg("expected unlisted_artifact for symlink in artifacts/"); assert false }
+    }
+    assert (try std.sys.Fs.remove(art_link)) is .Ok(_)
+    assert (try verify_staged_package(stage_dir)) == .Ok(orig_inv.clone())
+
+    // 4. Symlinked top-level consumer-verification.json fails unsafe_stage_dir.
+    let cv_link = std.path.join(stage_dir, "consumer-verification.json")
+    assert (try std.sys.Fs.symlink(outside, cv_link)) is .Ok(_)
+    match (try stage_package(PackageStageRequest {
+        sdk_dir: sdk_dir.clone(),
+        stage_dir: stage_dir.clone(),
+        host_override: .Some(host.clone()),
+    })) {
+        .Err(p) => assert p.diagnostics[0].code == "unsafe_stage_dir"
+        .Ok(_) => { dbg("expected unsafe_stage_dir for symlinked consumer-verification.json"); assert false }
+    }
+    assert (try std.sys.Fs.remove(cv_link)) is .Ok(_)
+
+    // 5. Clean repeat re-staging succeeds as a positive control.
+    let repeat = stage_package(PackageStageRequest {
+        sdk_dir,
+        stage_dir: stage_dir.clone(),
+        host_override: .Some(host),
+    }) catch {
+        e => { dbg("clean repeat stage failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    assert repeat.inventory == orig_inv
+
+    // 6. Verify package_inventory_digest determinism and read_staged_package_inventory validation.
+    let digest = package_inventory_digest(orig_inv)
+    assert digest.len() == 64
+    assert digest == package_inventory_digest(repeat.inventory)
+    let hdr = read_staged_package_inventory(stage_dir) catch {
+        e => { dbg("read_staged_package_inventory failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    assert hdr == orig_inv
+
+    // Corrupting the artifact fails verify_staged_package but header-only read still succeeds.
+    let art_full = std.path.join(stage_dir, orig_inv.artifacts[0].relative_path)
+    assert (try std.sys.write_text(art_full, "CORRUPT")) is .Ok(_)
+    assert (try read_staged_package_inventory(stage_dir)) == .Ok(orig_inv.clone())
+    match (try verify_staged_package(stage_dir)) {
+        .Err(p) => assert p.diagnostics[0].code == "checksum_mismatch"
+        .Ok(_) => { dbg("expected checksum_mismatch after artifact corruption"); assert false }
+    }
+
+    // Malformed identity hash is rejected by read_staged_package_inventory.
+    let bad_id = orig_inv.clone()
+    bad_id.identity.implementation = "not-a-64-hex-hash"
+    assert (try std.sys.write_text(
+        std.path.join(stage_dir, PACKAGE_INVENTORY_FILE),
+        render_package_inventory_json(bad_id),
+    )) is .Ok(_)
+    match (try read_staged_package_inventory(stage_dir)) {
+        .Err(p) => assert p.diagnostics[0].code == "invalid_package_inventory"
+        .Ok(_) => { dbg("expected invalid_package_inventory for malformed identity hash"); assert false }
+    }
+}
+
+test "catalog staging checks registered artifact types and keeps unknown inventories generic" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bridge-catalog-stage-")?
+        defer { let _ = try tmp.close() }
+        let host = host_target(tmp.path())?
+        let python = bridge_core.TargetId.as_str(.Python)
+        for name in [python.clone(), "typescript", "custom"] {
+            let sdk = std.path.join(tmp.path(), "sdk-$name")
+            let blob = bridge_core.File { path: "demo.bin", bytes: std.bytes.of_str("native") }
+            let gen = test_stage_generation(host, "0.2.0", [blob])
+            gen.language = name.clone()
+            let _ = publish_output(sdk, move gen)?
+            let request = PackageStageRequest {
+                sdk_dir: sdk,
+                stage_dir: std.path.join(tmp.path(), "stage-$name"),
+                host_override: .Some(host.clone()),
+            }
+            if name == python {
+                let .Err(p) = try stage_package(request) else { assert false; return }
+                assert p.diagnostics[0].code == "missing_artifact"
+            } else {
+                let staged = stage_package(request)?
+                assert staged.inventory.target == name
+                assert staged.inventory.artifacts[0].relative_path == "artifacts/demo.bin"
+            }
+        }
     }
 }

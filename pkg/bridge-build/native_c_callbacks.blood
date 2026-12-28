@@ -854,6 +854,10 @@ static uint32_t execute_call(bridge_call *call, const uint8_t *in_ptr, uint32_t 
     uint64_t call_box = 0;
     int cancel_box_consumed = 0;
     int entered = 0;
+#if HAS_ARROW
+    arrow_borrow_frame abf = { NULL, NULL, 0, 0, NULL, 0, 0 };
+    int abf_active = 0;
+#endif
 
     if (rt_enter() != 0) {
         status = PROTOCOL_ERROR;
@@ -900,11 +904,19 @@ static uint32_t execute_call(bridge_call *call, const uint8_t *in_ptr, uint32_t 
             goto drop_cancel;
         }
         cancel_box_consumed = 1;
+#if HAS_ARROW
+        arrow_frame_push(&abf);
+        abf_active = 1;
+#endif
         status = RUN_CLIENT(op->dispatch, call->id, call_box, call_cancel_box, (uintptr_t)&cch, in_ptr, in_size);
         trap = LAST_TRAP();
     } else if (op->kind == OP_OPEN) {
         open_channel_t och = { { NULL, inline_dst, inline_cap, 0, 0 }, 0 };
         cancel_box_consumed = 1;
+#if HAS_ARROW
+        arrow_frame_push(&abf);
+        abf_active = 1;
+#endif
         status = OPEN_CLIENT(op->dispatch, call_cancel_box, (uintptr_t)&och, in_ptr, in_size);
         trap = LAST_TRAP();
         cch.sink = och.sink;
@@ -915,11 +927,19 @@ static uint32_t execute_call(bridge_call *call, const uint8_t *in_ptr, uint32_t 
 #if HAS_TASKS
         if (op->uses_tasks) {
             cancel_box_consumed = 1;
+#if HAS_ARROW
+            arrow_frame_push(&abf);
+            abf_active = 1;
+#endif
             status = RUN_TASKS(op->dispatch, call_cancel_box, (uintptr_t)&cch.sink, in_ptr, in_size);
             trap = LAST_TRAP();
         } else
 #endif
         {
+#if HAS_ARROW
+            arrow_frame_push(&abf);
+            abf_active = 1;
+#endif
             status = RUN(DISPATCH, op->dispatch, (uintptr_t)&cch.sink, in_ptr, in_size);
             trap = LAST_TRAP();
         }
@@ -950,6 +970,9 @@ drop_cancel:
 #endif
     if (trap > 0) rt_detach_after_trap();
     if (entered) rt_leave();
+#if HAS_ARROW
+    if (abf_active) arrow_frame_unborrow(&abf);
+#endif
 
 drain:
     free_snapshot(call);
@@ -958,9 +981,11 @@ drain:
     uint64_t stop_boxes[64];
     bridge_callback *stop_cbs[64];
     uint64_t drop_fids[16];
+    frame *drop_frames[16];
     size_t stop_count = 0;
     size_t stop_cb_count = 0;
     size_t drop_count = 0;
+    size_t drop_frames_count = 0;
     uint64_t unclaimed_box = 0;
     int already_resolved = 0;
     uint32_t final_outcome = status;
@@ -982,7 +1007,8 @@ drain:
         size_t sn = stop_client_streams_locked(client, NULL, CRASHED,
                                                stop_targets + cn, stop_boxes + cn, 64 - cn,
                                                stop_cbs + stop_cb_count, 64 - stop_cb_count, &scb,
-                                               drop_fids, 16, &drop_count);
+                                               drop_fids, 16, &drop_count,
+                                               drop_frames, 16, &drop_frames_count);
         stop_count = cn + sn;
         stop_cb_count += scb;
     }
@@ -1016,12 +1042,16 @@ drain:
     }
     if (client) {
         if (client->active_calls > 0) client->active_calls--;
-        if (client->active_calls == 0) pthread_cond_broadcast(&client->drain_cond);
+        if (client->active_calls == 0) {
+            pthread_cond_broadcast(&client->drain_cond);
+            retire_closed_client_locked(client);
+        }
     }
     expire_call_host_errors_locked(call->id);
     destroy_call_locked(call);
     pthread_mutex_unlock(&sched_lock);
 
+    for (size_t i = 0; i < drop_frames_count; i++) free_frame(drop_frames[i], 1);
     for (size_t i = 0; i < drop_count; i++) discard_frame_by_id(drop_fids[i]);
     if (stop_cb_count) {
         finish_cb_cancels(stop_cbs, stop_cb_count);
@@ -1034,28 +1064,49 @@ drain:
     (void)unclaimed_box;
 #endif
 
-    if (already_resolved) return final_outcome;
+    if (already_resolved) {
+#if HAS_ARROW
+        if (abf_active) arrow_frame_finish_reg(&abf, 1);
+#endif
+        return final_outcome;
+    }
 
 #if HAS_CLIENTS
     if (op->kind == OP_OPEN && status == SUCCESS && !trap && published) {
+#if HAS_ARROW
+        if (abf_active) arrow_frame_finish_reg(&abf, 0);
+#endif
         r->kind = KIND_CLIENT;
         r->owner = OWNER;
         r->handle = published->id;
         return SUCCESS;
     }
     if (op->kind == OP_OPEN && final_outcome == ALLOCATION_FAILED) {
+#if HAS_ARROW
+        if (abf_active) arrow_frame_finish_reg(&abf, 1);
+#endif
         return ALLOCATION_FAILED;
     }
 #endif
     if (status == HOST_ERROR && !trap && cch.host_err_token && !cch.sink.written) {
+#if HAS_ARROW
+        if (abf_active) arrow_frame_finish_reg(&abf, 1);
+#endif
         r->kind = KIND_HOST_ERROR;
         r->owner = OWNER;
         r->handle = cch.host_err_token;
         return HOST_ERROR;
     }
     if ((status == SUCCESS || status == DECLARED_FAILURE || status == VALIDATION_FAILURE) && !trap && cch.sink.written) {
-        return finish_sink(&cch.sink, status, r);
+        uint32_t out_st = finish_sink(&cch.sink, status, r);
+#if HAS_ARROW
+        if (abf_active) arrow_frame_finish_reg(&abf, out_st != status);
+#endif
+        return out_st;
     }
+#if HAS_ARROW
+    if (abf_active) arrow_frame_finish_reg(&abf, 1);
+#endif
     if (cch.sink.written) {
         free_sink(&cch.sink);
         return PROTOCOL_ERROR;
@@ -1098,7 +1149,7 @@ static uint32_t handle_admit(const bridge_request_v1 *q, bridge_reply_v1 *r) {
     if (q->input_size > FRAME_LIMIT) return TOO_LARGE;
     if (!q->input && q->input_size) return ARGUMENT_ERROR;
     const op_info_t *op = find_op(q->operation);
-    if (!op || op->kind == OP_QUICK || op->kind == OP_STREAM) return UNSUPPORTED;
+    if (!op || op->kind == OP_QUICK || op->kind == OP_STREAM || op->kind == OP_PLAIN_STREAM) return UNSUPPORTED;
     uint32_t cb_chk = check_op_callback(op, q->callback);
     if (cb_chk != SUCCESS) return cb_chk;
     int is_client_op = (op->kind == OP_METHOD || op->kind == OP_PAGE);

@@ -590,7 +590,7 @@ priv fn parse_service_sig(name: str, signature: str, code: str) -> ServiceSig fa
     let services = take_effect_row(scope, mut sig, "needs")
     let .Ok(open_p) = try sig.find("(") else { fail bad_service_sig(code, name) }
     let .Some(close_p) = find_matching_paren(sig, open_p) else { fail bad_service_sig(code, name) }
-    let tail = sig[close_p + 1..].trim()
+    let tail = strip_contract_clauses(sig[close_p + 1..].trim())
     let result = if code == "client_provider" && tail.starts_with(": ") {
         tail[2..].clone()
     } else if tail.is_empty() {
@@ -715,27 +715,105 @@ priv fn service_facts(t: Tools, member: str, parts: Vec<bridge_core.Fragment>, c
             else { state_needs_cleanup(t, member, info.name, client.state)? }
         info.clients.push(client)
         for op in part.entry.operations {
-            if op.delivery is .Stream { sink, .. } && !seen.contains(sink) {
+            if op.delivery is .Stream { sink, .. } && !sink.is_empty() && !seen.contains(sink) {
                 info.sinks.push(read_sink(t, catalog, sink)?)
                 seen.push(sink.clone())
             }
         }
     }
-    let queue: Vec<str> = []
-    for part in parts {
-        for op in part.entry.operations {
-            for svc in op.services { push_unique_str(mut queue, svc) }
-        }
-    }
-    for client in info.clients {
-        for svc in client.services { push_unique_str(mut queue, svc) }
-        for svc in client.open.services { push_unique_str(mut queue, svc) }
-        if client.close is .Some(cl) {
-            for svc in cl.services { push_unique_str(mut queue, svc) }
-        }
-    }
-    provider_facts_for_services(t, queue, catalog, mut info)?
     helper_values(t, member, mut info)?
+}
+
+priv fn extract_service_method_name(line: str, origin: str) -> str fails { bridge_core.Problem } {
+    let s = strip_vis_prefix(line)
+    if !s.starts_with("fn ") {
+        fail parse_fn_err(origin, "Expected method signature starting with 'fn' in service $origin.")
+    }
+    let .Ok(open_p) = try s.find("(") else {
+        fail parse_fn_err(origin, "Missing '(' in service method signature on $origin.")
+    }
+    let name = s[3..open_p].trim().replace("r#", "")
+    if name.is_empty() || name.contains("<") {
+        fail parse_fn_err(origin, "Unsupported method '$name' on service $origin.")
+    }
+    name
+}
+
+priv fn canonicalize_client_helper_types(scope: str, mut op: bridge_core.Operation,
+        include_params: bool, mut values: Vec<bridge_core.Value>, mut type_queue: Vec<str>)
+        fails { bridge_core.Problem } {
+    if include_params {
+        for p in mut op.params {
+            p.ty = canonicalize_type(scope, p.ty, "${op.origin}.${p.name}", mut values, mut type_queue)?
+        }
+    }
+    let canon_fails: Vec<str> = []
+    for f in op.failures {
+        canon_fails.push(canonicalize_type(scope, f, op.origin, mut values, mut type_queue)?)
+    }
+    op.failures = canon_fails
+}
+
+priv fn discover_toml_clients(t: Tools, m: Member, config: Config, catalog: Vec<Symbol>,
+        mut existing: Vec<str>, mut parts: Vec<bridge_core.Fragment>,
+        mut info: bridge_core.PackageInfo, mut doc_origins: Vec<str>, mut type_queue: Vec<str>)
+        needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    for cc in config.clients {
+        if existing.contains(cc.origin) { continue }
+        let _ = find_pub_symbol_sig(catalog, cc.origin, "service", "missing_export")?
+        let shown = show_symbol_text(t, cc.origin, true, "missing_export")?
+        let scope = symbol_namespace(cc.origin)
+        let ops: Vec<bridge_core.Operation> = []
+        let values: Vec<bridge_core.Value> = []
+        for raw_line in shown.lines() {
+            let line = raw_line.trim()
+            if line.is_empty() || line == "}" { continue }
+            let clean = strip_vis_prefix(line)
+            if clean.starts_with("service ") || clean.starts_with("shareable service ") { continue }
+            let mname = extract_service_method_name(line, cc.origin)?
+            let parsed = parse_fn_signature_in_scope(scope, "${cc.origin}.$mname", line)?
+            for v in parsed.values { push_unique_value(mut values, v.clone()) }
+            for ct in parsed.custom_types { push_unique_str(mut type_queue, ct) }
+            ops.push(parsed.operation)
+        }
+        if ops.is_empty() {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "empty_service",
+                location: cc.origin.clone(),
+                message: "Service ${cc.origin} has no methods to export.",
+                fix: "Add at least one method to ${cc.origin} or remove [clients.\"${cc.origin}\"].",
+            })
+        }
+        let binding = bridge_core.Binding {
+            open: cc.open.clone(),
+            layer: cc.layer.clone(),
+            close: cc.close.clone(),
+        }
+        let decl = bridge_core.Declaration {
+            origin: cc.origin.clone(),
+            kind: .Client,
+            operations: ops,
+            client: .Some(binding.clone()),
+        }
+        let client = client_binding(decl, binding, catalog)?
+        canonicalize_client_helper_types(symbol_namespace(cc.open), mut client.open, true,
+            mut values, mut type_queue)?
+        if client.close.clone() is .Some(cl) {
+            let cl_copy = cl.clone()
+            canonicalize_client_helper_types(symbol_namespace(cc.close), mut cl_copy, false,
+                mut values, mut type_queue)?
+            client.close = .Some(cl_copy)
+        }
+        client.needs_cleanup = state_needs_cleanup(t, m.path, info.name, client.state)?
+        info.clients.push(client)
+        existing.push(cc.origin.clone())
+        doc_origins.push(cc.origin.clone())
+        parts.push(bridge_core.Fragment {
+            versions: bridge_core.versions(),
+            entry: decl,
+            values,
+        })
+    }
 }
 
 priv fn dependency_callbacks(t: Tools, m: Member, catalog: Vec<Symbol>, mut parts: Vec<bridge_core.Fragment>)
@@ -789,78 +867,6 @@ priv fn callback_declarations(t: Tools, catalog: Vec<Symbol>, roots: Vec<Marker>
         let _ = scan_declarations(source, input.package, roots, 0, false, mut written, mut candidates)?
     }
     written
-}
-
-priv fn provider_layer(s: Symbol) -> Vec<bridge_core.Provider> {
-    if s.kind != "layer" || s.visibility != "pub" { return [] }
-    let sig = strip_vis_prefix(s.sig)
-    if !sig.starts_with("layer ") { return [] }
-    let .Ok(colon) = try sig.find(": ") else { return [] }
-    if sig[..colon].contains("(") { return [] }
-    let scope = symbol_namespace(s.name)
-    let rest = sig[colon + 2..].clone()
-    if !take_effect_row(scope, mut rest, "fails").is_empty() { return [] }
-    let services = take_effect_row(scope, mut rest, "needs")
-    let out: Vec<bridge_core.Provider> = []
-    for raw in rest.split(",") {
-        let svc = qualify_in_scope(scope, raw.trim().replace("r#", ""))
-        if !svc.is_empty() {
-            out.push(bridge_core.Provider { service: svc, layer: s.name.clone(), services: services.clone() })
-        }
-    }
-    out
-}
-
-priv fn default_provider_layer(service: str, catalog: Vec<Symbol>) -> str {
-    if service == "std.tasks.Tasks" { return "std.tasks.PoolTasks" }
-    for s in catalog {
-        if s.kind != "service" || s.name != service { continue }
-        if s.sig.contains("extern service ") && (service.starts_with("std.") || s.visibility == "pub") {
-            return service.clone()
-        }
-        let parts = s.sig.split(" default ")
-        if parts.len() == 2 { return qualify_in_scope(symbol_namespace(service), parts[1].trim()) }
-    }
-    ""
-}
-
-priv fn provider_facts_for_services(t: Tools, initial: Vec<str>, catalog: Vec<Symbol>,
-        mut info: bridge_core.PackageInfo)
-        needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
-    if initial.is_empty() { return }
-    let queue = initial.clone()
-    let candidates: Vec<bridge_core.Provider> = []
-    for s in catalog {
-        for p in provider_layer(s) { candidates.push(p.clone()) }
-    }
-    let standard: Vec<Symbol> = []
-    let i: u64 = 0
-    while i < queue.len() {
-        let service = queue[i].clone()
-        i += 1
-        let already = for prev in info.providers {
-            if prev.service == service { break true }
-        } else { false }
-        if already { continue }
-        let live = service.starts_with("std.")
-        if live && standard.is_empty() {
-            standard = symbols(t, ["std.sys.*", "std.tasks.PoolTasks", "std.Log", "std.os.*"])?
-            for s in standard {
-                for p in provider_layer(s) { candidates.push(p.clone()) }
-            }
-        }
-        let chosen = if live { default_provider_layer(service, standard) } else { default_provider_layer(service, catalog) }
-        if live && chosen.is_empty() { continue }
-        if !chosen.is_empty() && chosen == service {
-            info.providers.push(bridge_core.Provider { service: service.clone(), layer: chosen })
-            continue
-        }
-        for p in candidates {
-            if p.service != service || (!chosen.is_empty() && p.layer != chosen) { continue }
-            info.providers.push(p.clone())
-            for child in p.services { push_unique_str(mut queue, child) }
-        }
-    }
 }
 
 @derive(std.Json)

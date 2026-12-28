@@ -1,0 +1,46 @@
+namespace bridge_build
+
+test "rust staging includes source and host library and checks Cargo version and layout" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bridge-crate-")?
+        defer { let _ = try tmp.close() }
+        let host = host_target(tmp.path())?
+        for mode in ["valid", "wrong_version", "missing_build", "wrong_library"] {
+            let sdk = std.path.join(tmp.path(), "sdk-$mode")
+            let library = if mode == "wrong_library" { "other.a" } else { "libbridge.a" }
+            let ver = if mode == "wrong_version" { "0.1.0" } else { "0.2.0" }
+            let blob = bridge_core.File { path: library, bytes: std.bytes.of_str("native") }
+            let gen = test_stage_generation(host, "0.2.0", [blob])
+            gen.language = "rust"
+            gen.artifact.library = .Static
+            gen.rendered.files = []
+            let manifest = "[package]\nname = \"demo\"\nversion = \"$ver\"\n"
+            gen.rendered.files.push(bridge_core.File { path: "Cargo.toml", bytes: std.bytes.of_str(manifest) })
+            for path in ["build.rs", "src/lib.rs", "src/runtime.rs"] {
+                if mode == "missing_build" && path == "build.rs" { continue }
+                gen.rendered.files.push(bridge_core.File { path: path.clone(), bytes: std.bytes.of_str("// source") })
+            }
+            let _ = publish_output(sdk, move gen)?
+            let req = PackageStageRequest {
+                sdk_dir: sdk,
+                stage_dir: std.path.join(tmp.path(), "stage-$mode"),
+                host_override: .Some(host.clone()),
+            }
+            if mode == "valid" {
+                let staged = stage_package(req)?
+                let inv = verify_staged_package(staged.stage_dir)?
+                assert inv.target == "rust"
+                assert inv.artifacts.len() == 5
+                assert inv.artifacts[0].relative_path == "artifacts/Cargo.toml"
+            } else {
+                let .Err(p) = try stage_package(req) else { assert false; return }
+                let code = match mode {
+                    "wrong_version" => "version_mismatch"
+                    "missing_build" => "invalid_rust_crate"
+                    _ => "missing_native_file"
+                }
+                assert p.diagnostics[0].code == code
+            }
+        }
+    }
+}

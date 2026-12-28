@@ -99,3 +99,344 @@ pub fn abs_val(x: i32) -> i32 needs { NativeMath } {
     assert shared.kind == .Shared
     assert !shared.bytes.is_empty()
 }
+
+// ---------------------------------------------------------------------------
+// Component-level [bindings."<origin>"] & [defaults] provider precedence tests
+// ---------------------------------------------------------------------------
+
+priv fn write_profiles_fixture(root: str, toml: str) needs { std.sys.Fs } {
+    let pkg_blood = "Package { name: \"profiles\" }\n"
+    let src_blood = """
+namespace profiles
+
+pub service Users {
+    fn label(id: u32) -> str
+}
+
+pub layer LocalUsers: Users {
+    fn label(id: u32) -> str { "local:$$id" }
+}
+
+pub layer RemoteUsers: Users {
+    fn label(id: u32) -> str { "remote:$$id" }
+}
+
+pub layer DefaultUsers: Users {
+    fn label(id: u32) -> str { "default:$$id" }
+}
+
+pub fn display_local(id: u32) -> str needs { Users } {
+    Users.label(id)
+}
+
+pub fn display_remote(id: u32) -> str needs { Users } {
+    Users.label(id)
+}
+
+pub fn display_default(id: u32) -> str needs { Users } {
+    Users.label(id)
+}
+
+pub fn stream_labels(count: u32, emit: (str) -> bool) -> () needs { Users } {
+    for i in 0..count {
+        if !emit(Users.label(i)) { return }
+    }
+}
+"""
+    std.sys.write_text(std.path.join(root, "package.blood"), pkg_blood) catch { _ => assert false }
+    std.sys.write_text(std.path.join(root, "profiles.blood"), src_blood) catch { _ => assert false }
+    std.sys.write_text(std.path.join(root, "bridge.toml"), toml) catch { _ => assert false }
+}
+
+test "inspect per-binding providers and defaults resolve precedence and compile native library" {
+    provide { std.sys.Host } {
+        run_per_binding_providers_inspect_and_compile()
+    }
+}
+
+priv fn run_per_binding_providers_inspect_and_compile()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-binding-providers") catch { _ => { assert false; return } }
+    defer { let _ = try tmp.close() }
+    let root = tmp.path()
+
+    // 1. Ambiguous providers without TOML selection fails with actionable fix hint.
+    write_profiles_fixture(root, "exports = [\"profiles.display_local\"]\n")
+    match (try open_project(CliRequest { action: .Preview, project_dir: root.clone() })) {
+        .Err(p) => {
+            let d = p.diagnostics[0]
+            assert d.code == "duplicate_provider"
+            assert d.location == "profiles.display_local"
+            assert d.message.contains("profiles.DefaultUsers")
+            assert d.message.contains("profiles.LocalUsers")
+            assert d.message.contains("profiles.RemoteUsers")
+            assert d.fix.contains("[bindings.\"profiles.display_local\"]")
+            assert d.fix.contains("providers = [")
+        }
+        .Ok(proj) => { proj.close(); assert false }
+    }
+
+    // 2. [defaults] + per-binding [bindings."..."] overrides + stream/batch without duplicating exports.
+    let toml = """
+exports = ["profiles.display_default"]
+
+[defaults]
+providers = ["profiles.DefaultUsers"]
+
+[bindings."profiles.display_local"]
+providers = ["profiles.LocalUsers"]
+
+[bindings."profiles.display_remote"]
+providers = ["profiles.RemoteUsers"]
+
+[bindings."profiles.stream_labels"]
+providers = ["profiles.LocalUsers"]
+stream = true
+batch = 16
+"""
+    write_profiles_fixture(root, toml)
+    let project = open_project(CliRequest { action: .Generate, project_dir: root.clone() }) catch {
+        e => {
+            dbg("open_project failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer project.close()
+
+    let desc = project.description()
+    assert desc.entries.len() == 4
+    assert desc.providers.len() == 1
+    assert desc.providers[0].layer == "profiles.DefaultUsers"
+
+    let entry_code = native_exports(desc, "b0_", "binding") catch {
+        e => {
+            dbg("native_exports failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert entry_code.contains("provide { r#profiles.r#DefaultUsers }")
+    assert entry_code.contains("provide { r#profiles.r#LocalUsers }")
+    assert entry_code.contains("provide { r#profiles.r#RemoteUsers }")
+
+    // Verify stream_labels got batch = 16 from [bindings."profiles.stream_labels"].
+    let saw_stream = false
+    for entry in desc.entries {
+        if entry.origin == "profiles.stream_labels" {
+            assert entry.operations[0].delivery is .Stream { demand: 16, .. }
+            saw_stream = true
+        }
+    }
+    assert saw_stream
+
+    let shared = build_library(project, desc, .Shared) catch {
+        e => {
+            dbg("build_library failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert !shared.bytes.is_empty()
+
+    // 3. Error cases: unknown_provider, unused_provider, and stream = true on non-stream.
+    write_profiles_fixture(root, "[bindings.\"profiles.display_local\"]\nproviders = [\"profiles.NoSuchLayer\"]\n")
+    match (try open_project(CliRequest { action: .Preview, project_dir: root.clone() })) {
+        .Err(p) => assert p.diagnostics[0].code == "unknown_provider"
+        .Ok(proj) => { proj.close(); assert false }
+    }
+
+    write_profiles_fixture(root, "[bindings.\"profiles.display_local\"]\nproviders = [\"profiles.LocalUsers\"]\nstream = true\n")
+    match (try open_project(CliRequest { action: .Preview, project_dir: root.clone() })) {
+        .Err(p) => assert p.diagnostics[0].code == "invalid_setting"
+        .Ok(proj) => { proj.close(); assert false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Regression: binding-specific provider on sole Tasks-using operation (Issue #9)
+// ---------------------------------------------------------------------------
+
+test "inspect binding-specific provider on sole Tasks operation compiles native library" {
+    provide { std.sys.Host } {
+        run_binding_provider_with_tasks_compile()
+    }
+}
+
+priv fn run_binding_provider_with_tasks_compile()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-tasks-override") catch { _ => { assert false; return } }
+    defer { let _ = try tmp.close() }
+    let root = tmp.path()
+
+    let pkg_blood = "Package { name: \"tasks_demo\", caps: [.Scheduler] }\n"
+    let src_blood = """
+namespace tasks_demo
+
+pub service Bonus {
+    fn extra(v: i64) -> i64
+}
+
+pub layer Base: Bonus {
+    fn extra(v: i64) -> i64 { v + 1 }
+}
+
+pub layer Boost: Bonus {
+    fn extra(v: i64) -> i64 { v + 100 }
+}
+
+pub fn promo(v: i64) -> i64 needs { Bonus, std.tasks.Tasks } {
+    scope {
+        let t = fork { Bonus.extra(v) }
+        match std.tasks.Task.join(move t) {
+            .Ok(x) => x
+            .Err(_) => 0
+        }
+    }
+}
+"""
+    let toml = """
+exports = ["tasks_demo.promo"]
+
+[defaults]
+providers = ["tasks_demo.Base"]
+
+[bindings."tasks_demo.promo"]
+providers = ["tasks_demo.Boost"]
+"""
+    std.sys.write_text(std.path.join(root, "package.blood"), pkg_blood) catch { _ => { assert false; return } }
+    std.sys.write_text(std.path.join(root, "tasks_demo.blood"), src_blood) catch { _ => { assert false; return } }
+    std.sys.write_text(std.path.join(root, "bridge.toml"), toml) catch { _ => { assert false; return } }
+
+    let project = open_project(CliRequest { action: .Generate, project_dir: root.clone() }) catch {
+        e => {
+            dbg("open_project failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer project.close()
+
+    let desc = project.description()
+    let entry_code = native_exports(desc, "b0_", "binding") catch {
+        e => {
+            dbg("native_exports failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert entry_code.contains("provide { r#tasks_demo.r#Boost }")
+    assert entry_code.contains("provide { r#std.r#tasks.r#PoolTasks }")
+
+    let shared = build_library(project, desc, .Shared) catch {
+        e => {
+            dbg("build_library failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert shared.kind == .Shared
+    assert !shared.bytes.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// Regression: misspelled client method binding fails with error (Issue #12)
+// ---------------------------------------------------------------------------
+
+test "inspect rejects misspelled client method binding instead of silently dropping it" {
+    provide { std.sys.Host } {
+        run_misspelled_client_binding_test()
+    }
+}
+
+priv fn run_misspelled_client_binding_test()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-client-binding") catch { _ => { assert false; return } }
+    defer { let _ = try tmp.close() }
+    let root = tmp.path()
+
+    let pkg_blood = "Package { name: \"ledger\" }\n"
+    let src_blood = """
+namespace ledger
+
+pub struct LedgerState {
+    pub initial: i64
+}
+
+pub service Ledger {
+    fn balance() -> i64
+    fn watch(count: u32, emit: (i64) -> bool) -> ()
+}
+
+pub fn open_ledger(initial: i64) -> LedgerState {
+    LedgerState { initial }
+}
+
+pub layer LiveLedger(state: view LedgerState): Ledger {
+    fn balance() -> i64 { state.initial }
+    fn watch(count: u32, emit: (i64) -> bool) -> () {
+        for i in 0..count {
+            if !emit(state.initial + i.to_i64()) { return }
+        }
+    }
+}
+"""
+    let bad_toml = """
+[clients."ledger.Ledger"]
+open = "ledger.open_ledger"
+layer = "ledger.LiveLedger"
+
+[bindings."ledger.Ledger.whatch"]
+stream = true
+batch = 4
+"""
+    std.sys.write_text(std.path.join(root, "package.blood"), pkg_blood) catch { _ => { assert false; return } }
+    std.sys.write_text(std.path.join(root, "ledger.blood"), src_blood) catch { _ => { assert false; return } }
+    std.sys.write_text(std.path.join(root, "bridge.toml"), bad_toml) catch { _ => { assert false; return } }
+
+    match (try open_project(CliRequest { action: .Preview, project_dir: root.clone() })) {
+        .Err(p) => {
+            let d = p.diagnostics[0]
+            assert d.code == "unknown_binding"
+            assert d.location.contains("bridge.toml")
+            assert d.message.contains("ledger.Ledger.whatch")
+        }
+        .Ok(proj) => {
+            proj.close()
+            dbg("expected unknown_binding error for misspelled client method")
+            assert false
+        }
+    }
+
+    // Correcting the spelling to ledger.Ledger.watch succeeds and applies batch = 4.
+    let good_toml = """
+[clients."ledger.Ledger"]
+open = "ledger.open_ledger"
+layer = "ledger.LiveLedger"
+
+[bindings."ledger.Ledger.watch"]
+stream = true
+batch = 4
+"""
+    std.sys.write_text(std.path.join(root, "bridge.toml"), good_toml) catch { _ => { assert false; return } }
+    let project = open_project(CliRequest { action: .Preview, project_dir: root.clone() }) catch {
+        e => {
+            dbg("open_project failed with valid client binding: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer project.close()
+    let saw_batched = false
+    for entry in project.description().entries {
+        if entry.origin == "ledger.Ledger" {
+            for op in entry.operations {
+                if op.origin == "ledger.Ledger.watch" {
+                    assert op.delivery is .Stream { demand: 4, .. }
+                    saw_batched = true
+                }
+            }
+        }
+    }
+    assert saw_batched
+}

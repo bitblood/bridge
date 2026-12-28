@@ -25,12 +25,13 @@ pub struct ConsumerVerification {
     pub command: str
     pub passed: bool
     pub summary: str
+    pub inventory_sha256: str = ""
 }
 
-/// One host's staged package directory paired with its native consumer verification.
+/// One host's staged package directory paired with its optional native consumer verification.
 pub struct HostSubmission {
     pub stage_dir: str
-    pub consumer: ConsumerVerification
+    pub consumer: Option<ConsumerVerification> = .None
 }
 
 /// Parameters for rehearsing a multi-host distribution locally (dry-run only; never publishes).
@@ -38,6 +39,7 @@ pub struct RehearsalRequest {
     pub package: str = ""
     pub version: str = ""
     pub required_platforms: Vec<str> = []
+    pub required_targets: Vec<str> = []
     pub strict_platforms: bool = false
     pub submissions: Vec<HostSubmission>
 }
@@ -135,6 +137,27 @@ priv fn resolve_required_platforms(requested: Vec<str>) -> Vec<str> fails { brid
     out
 }
 
+priv fn resolve_required_targets(requested: Vec<str>) -> Vec<str> fails { bridge_core.Problem } {
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    for raw in requested {
+        let .Some(tid) = bridge_core.TargetId.from_str(raw.trim()) else {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "unknown_target",
+                location: raw.clone(),
+                message: "Target '$raw' is not a supported Bridge distribution target.",
+                fix: "Use ${target_choices(false, "or")}.",
+            })
+        }
+        let canonical = bridge_core.TargetId.as_str(tid)
+        if seen.insert(canonical.clone()) {
+            out.push(canonical)
+        }
+    }
+    out.sort_by { a, b => std.text.cmp(a, b) }
+    out
+}
+
 priv fn validate_consumer(inv: PackageInventory, consumer: ConsumerVerification)
         fails { bridge_core.Problem } {
     if consumer.target != inv.target || consumer.platform != inv.platform
@@ -155,6 +178,31 @@ priv fn validate_consumer(inv: PackageInventory, consumer: ConsumerVerification)
             fix: "Record the native host runtime, command, and result summary from the consumer check.",
         })
     }
+    if consumer.runtime.trim() == "staged-inventory" {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_consumer_verification",
+            location: "${inv.target}/${inv.platform}",
+            message: "Consumer verification for '${inv.target}' on '${inv.platform}' cannot use placeholder runtime 'staged-inventory'.",
+            fix: "Run an actual native consumer test on '${inv.platform}' and record its runtime and command.",
+        })
+    }
+    if consumer.inventory_sha256.trim().is_empty() || !valid_hex64(consumer.inventory_sha256) {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_consumer_verification",
+            location: "${inv.target}/${inv.platform}",
+            message: "Consumer verification for '${inv.target}' on '${inv.platform}' is missing or has a malformed inventory_sha256 digest.",
+            fix: "Regenerate consumer-verification.json for this staged package via `bridge package --verify`.",
+        })
+    }
+    let expected_digest = package_inventory_digest(inv)
+    if consumer.inventory_sha256 != expected_digest {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "consumer_inventory_mismatch",
+            location: "${inv.target}/${inv.platform}",
+            message: "Consumer verification for '${inv.target}' on '${inv.platform}' belongs to a different staged build/inventory (expected $expected_digest, got ${consumer.inventory_sha256}).",
+            fix: "Regenerate consumer-verification.json for the current staged build via `bridge package --verify`.",
+        })
+    }
     if !consumer.passed {
         fail bridge_core.Problem.one(bridge_core.Diagnostic {
             code: "consumer_verification_failed",
@@ -165,7 +213,7 @@ priv fn validate_consumer(inv: PackageInventory, consumer: ConsumerVerification)
     }
 }
 
-priv fn verify_submission(sub: HostSubmission) -> VerifiedHostEntry
+priv fn verify_submission(sub: HostSubmission) -> (PackageInventory, Option<ConsumerVerification>)
         needs { std.sys.Fs } fails { bridge_core.Problem } {
     let inv = verify_staged_package(sub.stage_dir)?
     if !is_supported_platform(inv.platform) {
@@ -176,24 +224,22 @@ priv fn verify_submission(sub: HostSubmission) -> VerifiedHostEntry
             fix: "Stage packages on darwin-arm64, linux-arm64, or linux-x86_64.",
         })
     }
-    validate_consumer(inv, sub.consumer)?
     inv.artifacts.sort_by { a, b => std.text.cmp(a.relative_path, b.relative_path) }
-    VerifiedHostEntry {
-        target: inv.target.clone(),
-        platform: inv.platform.clone(),
-        inventory: inv,
-        consumer: sub.consumer.clone(),
+    if sub.consumer is .Some(consumer) {
+        validate_consumer(inv, consumer)?
+        return (inv, .Some(consumer.clone()))
     }
+    (inv, .None)
 }
 
 priv fn check_submission_consistency(
-    entry: VerifiedHostEntry,
+    inv: PackageInventory,
     mut expected_pkg: str,
     mut expected_ver: str,
     mut seen_identities: Set<str>,
     mut seen_target_apis: Map<str, str>,
+    mut seen_target_impls: Map<str, str>,
 ) fails { bridge_core.Problem } {
-    let inv = entry.inventory
     if expected_pkg.is_empty() {
         expected_pkg = inv.package.clone()
     } else if inv.package != expected_pkg {
@@ -226,6 +272,18 @@ priv fn check_submission_consistency(
     } else {
         seen_target_apis.insert(inv.target.clone(), inv.identity.api.clone())
     }
+    if seen_target_impls.lookup(inv.target) is .Some(expected_impl) {
+        if inv.identity.implementation != expected_impl {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "implementation_mismatch",
+                location: "${inv.target}/${inv.platform}",
+                message: "Staged implementation hash '${inv.identity.implementation}' for '${inv.target}' on '${inv.platform}' disagrees with '$expected_impl'.",
+                fix: "Rebuild and restage all platforms for '${inv.target}' from the same implementation.",
+            })
+        }
+    } else {
+        seen_target_impls.insert(inv.target.clone(), inv.identity.implementation.clone())
+    }
     let identity_key = "${inv.target}:${inv.platform}"
     if !seen_identities.insert(identity_key) {
         fail bridge_core.Problem.one(bridge_core.Diagnostic {
@@ -251,6 +309,7 @@ priv fn build_platform_status(
     targets: Vec<str>,
     required_platforms: Vec<str>,
     entries: Vec<VerifiedHostEntry>,
+    staged_unverified: Map<str, PackageInventory>,
 ) -> (Vec<UnverifiedPlatform>, Vec<PlatformStatus>) {
     let unverified: Vec<UnverifiedPlatform> = []
     let matrix: Vec<PlatformStatus> = []
@@ -259,7 +318,7 @@ priv fn build_platform_status(
     for target in targets {
         for plat in required_platforms {
             let key = "$target:$plat"
-            let _ = covered.insert(key)
+            let _ = covered.insert(key.clone())
             if find_entry(entries, target, plat) is .Some(found) {
                 matrix.push(PlatformStatus {
                     target: target.clone(),
@@ -267,6 +326,20 @@ priv fn build_platform_status(
                     status: "verified",
                     artifact_count: found.inventory.artifacts.len(),
                     consumer_verified: true,
+                })
+            } else if staged_unverified.lookup(key) is .Some(staged_inv) {
+                unverified.push(UnverifiedPlatform {
+                    target: target.clone(),
+                    platform: plat.clone(),
+                    status: "unverified",
+                    reason: "Staged package inventory is present, but native consumer verification (consumer-verification.json) is missing for $target on $plat.",
+                })
+                matrix.push(PlatformStatus {
+                    target: target.clone(),
+                    platform: plat.clone(),
+                    status: "unverified",
+                    artifact_count: staged_inv.artifacts.len(),
+                    consumer_verified: false,
                 })
             } else {
                 unverified.push(UnverifiedPlatform {
@@ -299,6 +372,26 @@ priv fn build_platform_status(
         }
     }
 
+    for key in staged_unverified.keys_view() {
+        if !covered.contains(key) {
+            if staged_unverified.lookup(key) is .Some(staged_inv) {
+                unverified.push(UnverifiedPlatform {
+                    target: staged_inv.target.clone(),
+                    platform: staged_inv.platform.clone(),
+                    status: "unverified",
+                    reason: "Staged package inventory is present, but native consumer verification (consumer-verification.json) is missing for ${staged_inv.target} on ${staged_inv.platform}.",
+                })
+                matrix.push(PlatformStatus {
+                    target: staged_inv.target.clone(),
+                    platform: staged_inv.platform.clone(),
+                    status: "unverified",
+                    artifact_count: staged_inv.artifacts.len(),
+                    consumer_verified: false,
+                })
+            }
+        }
+    }
+
     unverified.sort_by { a, b => compare_unverified(a, b) }
     matrix.sort_by { a, b => compare_platform_status(a, b) }
     (unverified, matrix)
@@ -318,25 +411,38 @@ priv fn fail_missing_platforms(unverified: Vec<UnverifiedPlatform>) fails { brid
     })
 }
 
-priv fn empty_rehearsal_report(req: RehearsalRequest, required_platforms: Vec<str>)
-        -> DistributionReport fails { bridge_core.Problem } {
+priv fn empty_rehearsal_report(
+    req: RehearsalRequest,
+    required_platforms: Vec<str>,
+    required_targets: Vec<str>,
+) -> DistributionReport fails { bridge_core.Problem } {
+    let target_labels: Vec<str> = if required_targets.is_empty() { ["*"] } else { required_targets.clone() }
     let unverified: Vec<UnverifiedPlatform> = []
     let matrix: Vec<PlatformStatus> = []
-    for plat in required_platforms {
-        unverified.push(UnverifiedPlatform {
-            target: "*",
-            platform: plat.clone(),
-            status: "unverified",
-            reason: "No verified staged inventory and native consumer result provided for $plat.",
-        })
-        matrix.push(PlatformStatus {
-            target: "*",
-            platform: plat.clone(),
-            status: "unverified",
-            artifact_count: 0,
-            consumer_verified: false,
-        })
+    for target in target_labels {
+        for plat in required_platforms {
+            let reason = if target == "*" {
+                "No verified staged inventory and native consumer result provided for $plat."
+            } else {
+                "No verified staged inventory and native consumer result provided for $target on $plat."
+            }
+            unverified.push(UnverifiedPlatform {
+                target: target.clone(),
+                platform: plat.clone(),
+                status: "unverified",
+                reason,
+            })
+            matrix.push(PlatformStatus {
+                target: target.clone(),
+                platform: plat.clone(),
+                status: "unverified",
+                artifact_count: 0,
+                consumer_verified: false,
+            })
+        }
     }
+    unverified.sort_by { a, b => compare_unverified(a, b) }
+    matrix.sort_by { a, b => compare_platform_status(a, b) }
     if req.strict_platforms {
         fail_missing_platforms(unverified)?
     }
@@ -356,7 +462,7 @@ priv fn empty_rehearsal_report(req: RehearsalRequest, required_platforms: Vec<st
         version: req.version.clone(),
         complete: false,
         required_platforms: required_platforms.clone(),
-        targets: [],
+        targets: required_targets.clone(),
         entries: [],
         unverified_platforms: unverified,
         platform_matrix: matrix,
@@ -370,36 +476,67 @@ priv fn empty_rehearsal_report(req: RehearsalRequest, required_platforms: Vec<st
 pub fn rehearse_distribution(req: RehearsalRequest) -> DistributionReport
         needs { std.sys.Fs } fails { bridge_core.Problem } {
     let required_platforms = resolve_required_platforms(req.required_platforms)?
+    let required_targets = resolve_required_targets(req.required_targets)?
     if req.submissions.is_empty() {
-        return empty_rehearsal_report(req, required_platforms)?
+        return empty_rehearsal_report(req, required_platforms, required_targets)?
     }
 
     let expected_pkg = req.package.clone()
     let expected_ver = req.version.clone()
     let seen_identities = Set.new<str>()
     let seen_target_apis: Map<str, str> = Map.new()
+    let seen_target_impls: Map<str, str> = Map.new()
+    let required_target_set = Set.new<str>()
     let target_set = Set.new<str>()
     let targets: Vec<str> = []
+    for t in required_targets {
+        let _ = required_target_set.insert(t.clone())
+        if target_set.insert(t.clone()) {
+            targets.push(t.clone())
+        }
+    }
     let entries: Vec<VerifiedHostEntry> = []
+    let staged_unverified: Map<str, PackageInventory> = Map.new()
+    let matched_submissions: u64 = 0
 
     for sub in req.submissions {
-        let entry = verify_submission(sub)?
+        if !required_targets.is_empty() {
+            let header = read_staged_package_inventory(sub.stage_dir)?
+            if !required_target_set.contains(header.target) { continue }
+        }
+        let (inv, maybe_consumer) = verify_submission(sub)?
         check_submission_consistency(
-            entry,
+            inv,
             mut expected_pkg,
             mut expected_ver,
             mut seen_identities,
             mut seen_target_apis,
+            mut seen_target_impls,
         )?
-        if target_set.insert(entry.target.clone()) {
-            targets.push(entry.target.clone())
+        matched_submissions += 1
+        if target_set.insert(inv.target.clone()) {
+            targets.push(inv.target.clone())
         }
-        entries.push(entry)
+        if maybe_consumer is .Some(consumer) {
+            entries.push(VerifiedHostEntry {
+                target: inv.target.clone(),
+                platform: inv.platform.clone(),
+                inventory: inv,
+                consumer,
+            })
+        } else {
+            let key = "${inv.target}:${inv.platform}"
+            staged_unverified.insert(key, inv)
+        }
+    }
+
+    if matched_submissions == 0 {
+        return empty_rehearsal_report(req, required_platforms, required_targets)?
     }
 
     targets.sort_by { a, b => std.text.cmp(a, b) }
     entries.sort_by { a, b => compare_entries(a, b) }
-    let (unverified, matrix) = build_platform_status(targets, required_platforms, entries)
+    let (unverified, matrix) = build_platform_status(targets, required_platforms, entries, staged_unverified)
     if req.strict_platforms && !unverified.is_empty() {
         fail_missing_platforms(unverified)?
     }

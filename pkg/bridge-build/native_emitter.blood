@@ -20,6 +20,10 @@ priv fn qualify_path(origin: str) -> str {
     std.text.join(["r#$part" for part in origin.split(".")], ".")
 }
 
+priv fn raw_ident(name: str) -> str {
+    if name.starts_with("r#") { name.clone() } else { "r#$name" }
+}
+
 priv fn scalar_width(ty: str) -> Option<u32> {
     match ty {
         "()" => .Some(0)
@@ -260,10 +264,11 @@ priv fn emit_construct_branch(mut out: str, indent: str, ctor: str,
         let items: Vec<str> = []
         for i in 0..fields.len() {
             let f = fields[i]
+            let rname = raw_ident(f.name)
             if f.fallback is .Required {
-                items.push("${f.name}: move f_$i")
+                items.push("$rname: move f_$i")
             } else if chosen.contains(i) {
-                items.push("${f.name}: move s_$i")
+                items.push("$rname: move s_$i")
             }
         }
         out.push("$indent$ctor { ${std.text.join(items, ", ")} }\n")
@@ -331,28 +336,30 @@ priv fn emit_construct_with_defaults(mut out: str, indent: str, ctor: str,
         fail native_unsupported(ctor)
     }
     if is_record {
-        if computed_ids.len() > 6 { fail native_unsupported(ctor) }
         out.push("${indent}let built = ")
-        if computed_ids.is_empty() {
-            let items: Vec<str> = [
-                "${fields[i].name}: move f_$i" for i in 0..fields.len()
-                if fields[i].fallback is .Required
-            ]
-            out.push("$ctor { ${std.text.join(items, ", ")} }\n")
-        } else {
-            out.push("{\n")
-            emit_construct_branch(mut out, "$indent    ", ctor, fields, computed_ids, 0, [], false)
-            out.push("$indent}\n")
-        }
-        for i in literal_ids {
-            out.push("${indent}if f_$i is .Some(v_$i) { built.${fields[i].name} = move v_$i }\n")
+        let items: Vec<str> = [
+            "${raw_ident(fields[i].name)}: move f_$i" for i in 0..fields.len()
+            if fields[i].fallback is .Required
+        ]
+        out.push("$ctor { ${std.text.join(items, ", ")} }\n")
+        for i in 0..fields.len() {
+            if !(fields[i].fallback is .Required) {
+                out.push("${indent}if f_$i is .Some(v_$i) { built.${raw_ident(fields[i].name)} = move v_$i }\n")
+            }
         }
         return
     }
     let all_def: Vec<u64> = []
     for i in computed_ids { all_def.push(i) }
     for i in literal_ids { all_def.push(i) }
-    if all_def.len() > 6 { fail native_unsupported(ctor) }
+    if all_def.len() > 6 {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "too_many_variant_defaults",
+            location: ctor.clone(),
+            message: "Enum variant $ctor has ${all_def.len()} defaulted fields; the native emitter supports at most 6 defaulted fields per enum variant.",
+            fix: "Move the defaulted fields into a struct payload or reduce the number of defaulted fields on $ctor.",
+        })
+    }
     out.push("${indent}let built = ")
     if all_def.is_empty() {
         if fields.is_empty() {
@@ -361,7 +368,7 @@ priv fn emit_construct_with_defaults(mut out: str, indent: str, ctor: str,
             let args: Vec<str> = ["move f_$i" for i in 0..fields.len()]
             out.push("$ctor(${std.text.join(args, ", ")})\n")
         } else {
-            let items: Vec<str> = ["${fields[i].name}: move f_$i" for i in 0..fields.len()]
+            let items: Vec<str> = ["${raw_ident(fields[i].name)}: move f_$i" for i in 0..fields.len()]
             out.push("$ctor { ${std.text.join(items, ", ")} }\n")
         }
     } else {
@@ -532,6 +539,7 @@ priv fn emit_decoder(mut out: str, d: bridge_core.Description, idx: u64, models:
     if v.kind is .ArrowBatch {
         out.push("priv fn dec_$idx(mut w: WireIn, depth: u64) -> $bty$arrow_needs fails { WireErr } {\n")
         out.push("    let id = w.read_u64(depth)?\n")
+        out.push("    if Arrow.borrow(id) == 0 { fail WireErr { code: 4 } }\n")
         out.push("    $bty { schema_ptr: Arrow.schema_ptr(id), array_ptr: Arrow.array_ptr(id) }\n")
         out.push("}\n\n")
         return
@@ -608,7 +616,7 @@ priv fn emit_encoder_enum(mut out: str, d: bridge_core.Description,
             let names: Vec<str> = ["f_$i" for i in 0..vr.fields.len()]
             ".${vr.name}(${std.text.join(names, ", ")})"
         } else {
-            let binds: Vec<str> = ["${vr.fields[i].name}: f_$i" for i in 0..vr.fields.len()]
+            let binds: Vec<str> = ["${raw_ident(vr.fields[i].name)}: f_$i" for i in 0..vr.fields.len()]
             ".${vr.name} { ${std.text.join(binds, ", ")} }"
         }
         out.push("        $pat => {\n")
@@ -695,7 +703,7 @@ priv fn emit_encoder(mut out: str, d: bridge_core.Description, idx: u64,
         .Record => {
             out.push("    w.node(depth)?\n")
             for f in v.fields {
-                out.push("    ${encode_stmt(d, f.ty, "val.${f.name}", "depth + 1")?}\n")
+                out.push("    ${encode_stmt(d, f.ty, "val.${raw_ident(f.name)}", "depth + 1")?}\n")
             }
         }
         .Enum => emit_encoder_enum(mut out, d, v.variants)?
@@ -717,7 +725,7 @@ priv fn emit_failure_catch_arms(mut out: str, d: bridge_core.Description,
         let q = qualify_path(v.origin)
         match v.kind {
             .Record => {
-                let binds: Vec<str> = ["${v.fields[i].name}: ef_$i" for i in 0..v.fields.len()]
+                let binds: Vec<str> = ["${raw_ident(v.fields[i].name)}: ef_$i" for i in 0..v.fields.len()]
                 out.push("$indent$q { ${std.text.join(binds, ", ")} } => {\n")
                 out.push("$indent    failed = true\n")
                 let bi = if wrap_try {
@@ -744,7 +752,7 @@ priv fn emit_failure_catch_arms(mut out: str, d: bridge_core.Description,
                         let names: Vec<str> = ["ef_$i" for i in 0..vr.fields.len()]
                         "$q.${vr.name}(${std.text.join(names, ", ")})"
                     } else {
-                        let binds: Vec<str> = ["${vr.fields[i].name}: ef_$i" for i in 0..vr.fields.len()]
+                        let binds: Vec<str> = ["${raw_ident(vr.fields[i].name)}: ef_$i" for i in 0..vr.fields.len()]
                         "$q.${vr.name} { ${std.text.join(binds, ", ")} }"
                     }
                     out.push("$indent$pat => {\n")
@@ -777,7 +785,7 @@ priv fn emit_invoke_and_encode(mut out: str, d: bridge_core.Description,
     if op.failures.is_empty() {
         let result = if op.result == "()" { "_" } else { "result" }
         out.push("    let $result = $call_expr\n")
-        if is_builtin(op.result) {
+        if is_fast_type(op.result) {
             out.push("    ${encode_fast_result(op)?}\n")
             return
         }
@@ -793,7 +801,7 @@ priv fn emit_invoke_and_encode(mut out: str, d: bridge_core.Description,
         out.push("    match outcome {\n")
         out.push("        .Ok(result) => {\n")
         if op.result == "()" { out.push("            let _ = result\n") }
-        if is_builtin(op.result) {
+        if is_fast_type(op.result) {
             out.push("            ${encode_fast_result(op)?}\n")
         } else {
             out.push("            let w = WireOut.new()\n")
@@ -815,25 +823,27 @@ priv fn emit_invoke_and_encode(mut out: str, d: bridge_core.Description,
     }
     out.push("    let w = WireOut.new()\n")
     out.push("    let failed = false\n")
-    if is_builtin(op.result) {
+    if is_fast_type(op.result) {
         out.push("    let ok_send: u32 = 1\n")
     }
     out.push("    let enc = try {\n")
     out.push("        try {\n")
     let result = if op.result == "()" { "_" } else { "result" }
     out.push("            let $result = $call_expr?\n")
-    if is_builtin(op.result) {
+    if is_fast_type(op.result) {
         out.push("            ok_send = ${encode_fast_result(op)?}\n")
     } else {
         out.push("            ${encode_stmt(d, op.result, "result", "1")?}\n")
     }
     out.push("        } catch {\n")
     emit_failure_catch_arms(mut out, d, op.failures, "            ", true, false)?
-    out.push("            WireErr { code } => fail WireErr { code }\n")
+    if !is_fast_type(op.result) {
+        out.push("            WireErr { code } => fail WireErr { code }\n")
+    }
     out.push("        }\n")
     out.push("    }\n")
     out.push("    if enc is .Err(e) { return e.code }\n")
-    if is_builtin(op.result) {
+    if is_fast_type(op.result) {
         out.push("    if !failed { return ok_send }\n")
     }
     out.push("    let send = Return.frame(channel, w.buf.view_of())\n")
@@ -845,14 +855,18 @@ priv fn emit_invoke_and_encode(mut out: str, d: bridge_core.Description,
 // Fast & general standalone function dispatch emitters
 // ---------------------------------------------------------------------------
 
+priv fn is_fast_type(ty: str) -> bool {
+    is_builtin(ty) || ty == "std.Vec<u8>"
+}
+
 priv fn is_fast_operation(op: bridge_core.Operation) -> bool {
     if !op.failures.is_empty() || !op.services.is_empty() || !op.callbacks.is_empty()
             || !(op.delivery is .Single) {
         return false
     }
-    if !is_builtin(op.result) { return false }
+    if !is_fast_type(op.result) { return false }
     for f in op.params {
-        if !(f.fallback is .Required) || !f.refinement.is_empty() || !is_builtin(f.ty) {
+        if !(f.fallback is .Required) || !f.refinement.is_empty() || !is_fast_type(f.ty) {
             return false
         }
     }
@@ -866,6 +880,12 @@ priv fn decode_fast_argument(mut out: str, origin: str, field: bridge_core.Field
         out.push("    let .Some(n_$name) = cursor.u32_le() else { return 4 }\n")
         out.push("    let .Some(raw_$name) = cursor.take(n_$name.to_u64()) else { return 4 }\n")
         out.push("    let $name = std.text.from_utf8_slice(raw_$name) catch { std.Malformed { .. } => return 4 }\n")
+        return
+    }
+    if ty == "std.Vec<u8>" {
+        out.push("    let .Some(n_$name) = cursor.u32_le() else { return 4 }\n")
+        out.push("    let .Some(raw_$name) = cursor.take(n_$name.to_u64()) else { return 4 }\n")
+        out.push("    let $name = raw_$name.to_vec()\n")
         return
     }
     let .Some(width) = scalar_width(ty) else { fail native_unsupported(origin) }
@@ -885,6 +905,7 @@ priv fn decode_fast_argument(mut out: str, origin: str, field: bridge_core.Field
 priv fn encode_fast_result(op: bridge_core.Operation) -> str fails { bridge_core.Problem } {
     let ty = op.result
     if ty == "str" { return "Return.text(channel, result)" }
+    if ty == "std.Vec<u8>" { return "Return.text(channel, result.view_of())" }
     let .Some(width) = scalar_width(ty) else { fail native_unsupported(op.origin) }
     let bits = match ty {
         "()" => "0"
@@ -942,23 +963,22 @@ priv fn native_general_call(d: bridge_core.Description, op: bridge_core.Operatio
 // Top-level Blood binding source generator (`entry.blood`)
 // ---------------------------------------------------------------------------
 
-priv fn emit_extern_services(mut out: str, prefix: str, clients_flag: bool, tasks_flag: bool,
-        callbacks_flag: bool, streams_flag: bool, arrow_flag: bool) {
+priv fn emit_extern_services(mut out: str, prefix: str, features: NativeFeatures) {
     out.push("extern service Return {\n")
     out.push("    fn scalar(channel: u64, bits: u64, width: u32) -> u32 = \"${prefix}scalar\"\n")
     out.push("    fn text(channel: u64, bytes: [u8]) -> u32 = \"${prefix}text\"\n")
     out.push("    fn frame(channel: u64, bytes: [u8]) -> u32 = \"${prefix}frame\"\n")
-    if clients_flag {
+    if features.clients {
         out.push("    fn client(channel: u64, box_id: u64) -> u32 = \"${prefix}client\"\n")
     }
-    if tasks_flag {
+    if features.tasks {
         out.push("    fn pair(channel: u64, a: u64, b: u64) -> u32 = \"${prefix}pair\"\n")
     }
-    if callbacks_flag {
+    if features.callbacks {
         out.push("    fn host_error(channel: u64, call_id: u64, token: u64) -> u32 = \"${prefix}host_error\"\n")
     }
     out.push("}\n\n")
-    if callbacks_flag {
+    if features.callbacks {
         out.push("shareable extern service Callback {\n")
         out.push("    fn invoke(call_id: u64, op: u32, is_per_call: u32, optional: u32, req: [u8]) -> u64 = \"${prefix}cb_invoke\"\n")
         out.push("    fn status(cb_id: u64) -> u32 = \"${prefix}cb_status\"\n")
@@ -970,17 +990,21 @@ priv fn emit_extern_services(mut out: str, prefix: str, clients_flag: bool, task
         out.push("    fn protocol_error(call_id: u64) -> u64 = \"${prefix}cb_proto_err\"\n")
         out.push("}\n\n")
     }
-    if streams_flag {
+    if features.streams {
+        out.push("priv struct BridgeStreamStopped {}\n\n")
         out.push("shareable extern service Stream {\n")
         out.push("    fn emit(stream_id: u64, bytes: [u8]) -> u32 = \"${prefix}stream_emit\"\n")
         out.push("    fn emit_fail(stream_id: u64, code: u32) = \"${prefix}stream_emit_fail\"\n")
         out.push("}\n\n")
     }
-    if arrow_flag {
+    if features.arrow {
         out.push("shareable extern service Arrow {\n")
         out.push("    fn register(schema_ptr: u64, array_ptr: u64) -> u64 = \"${prefix}arrow_register\"\n")
+        out.push("    fn borrow(handle_id: u64) -> u32 = \"${prefix}arrow_borrow\"\n")
         out.push("    fn schema_ptr(handle_id: u64) -> u64 = \"${prefix}arrow_schema_ptr\"\n")
         out.push("    fn array_ptr(handle_id: u64) -> u64 = \"${prefix}arrow_array_ptr\"\n")
+        out.push("    fn reg_len() -> u64 = \"${prefix}arrow_reg_len\"\n")
+        out.push("    fn set_drain_limit(limit: u64) -> () = \"${prefix}arrow_set_drain_limit\"\n")
         out.push("}\n\n")
     }
 }
@@ -991,11 +1015,10 @@ priv struct CodecPlan {
     enc_types: Vec<str> = []
 }
 
-priv fn collect_codec_plan(d: bridge_core.Description, clients_flag: bool, tasks_flag: bool,
-        callbacks_flag: bool, streams_flag: bool, arrow_flag: bool)
+priv fn collect_codec_plan(d: bridge_core.Description, features: NativeFeatures)
         -> CodecPlan fails { bridge_core.Problem } {
     let plan = CodecPlan {
-        any_general: clients_flag || tasks_flag || callbacks_flag || streams_flag || arrow_flag,
+        any_general: features.clients || features.tasks || features.callbacks || features.streams || features.arrow,
     }
     for entry in d.entries {
         if entry.kind != .Function && entry.kind != .Quick && entry.kind != .Client {
@@ -1038,38 +1061,41 @@ priv fn collect_codec_plan(d: bridge_core.Description, clients_flag: bool, tasks
 /// Generate the complete zero-`std.Unsafe` Blood binding source (`entry.blood`).
 pub fn native_exports(d: bridge_core.Description, prefix: str, package: str)
         -> str fails { bridge_core.Problem } {
-    let clients_flag = has_clients(d)
-    let tasks_flag = has_tasks(d)
-    let callbacks_flag = has_callbacks(d)
-    let streams_flag = has_streams(d)
-    let arrow_flag = bridge_core.uses_arrow(d)
+    native_exports_with_limits(d, prefix, package, bridge_core.protocol().limits)?
+}
+
+priv fn native_exports_with_limits(d: bridge_core.Description, prefix: str, package: str,
+        limits: bridge_core.Limits) -> str fails { bridge_core.Problem } {
+    let features = native_features(d)
     let sinks = stream_sinks(d)
     let out = "namespace $package\n\n"
-    emit_extern_services(mut out, prefix, clients_flag, tasks_flag, callbacks_flag, streams_flag, arrow_flag)
-    let plan = collect_codec_plan(d, clients_flag, tasks_flag, callbacks_flag, streams_flag, arrow_flag)?
+    emit_extern_services(mut out, prefix, features)
+    let plan = collect_codec_plan(d, features)?
     let models = shape_models_of(d)
     if plan.any_general {
-        out.push(WIRE_RUNTIME)
+        out.push(wire_runtime(limits))
         out.push("\n")
+        if has_batched_streams(d) {
+            out.push(stream_batcher_blood(features.arrow))
+        }
         if uses_shape(d) {
             out.push(SHAPE_VALIDATION_RUNTIME)
             out.push("\n")
         }
         for ty in plan.dec_types {
-            emit_decoder(mut out, d, type_index(d, ty)?, models, arrow_flag)?
+            emit_decoder(mut out, d, type_index(d, ty)?, models, features.arrow)?
         }
         for ty in plan.enc_types {
-            emit_encoder(mut out, d, type_index(d, ty)?, arrow_flag)?
+            emit_encoder(mut out, d, type_index(d, ty)?, features.arrow)?
         }
     }
-    if tasks_flag { emit_cancel_runtime(mut out, prefix) }
+    if features.tasks { emit_cancel_runtime(mut out, prefix) }
     for cbi in 0..d.callbacks.len() {
-        emit_callback_layer(mut out, d, cbi, d.callbacks[cbi], models, arrow_flag)?
+        emit_callback_layer(mut out, d, cbi, d.callbacks[cbi], models, features.arrow)?
     }
     for si in 0..sinks.len() {
-        emit_sink_layer(mut out, d, si, sinks[si], arrow_flag)?
+        emit_sink_layer(mut out, d, si, sinks[si], features.arrow)?
     }
-    emit_all_entry_dispatchers(mut out, d, prefix, sinks, models, clients_flag, tasks_flag,
-        callbacks_flag, streams_flag, arrow_flag)?
+    emit_all_entry_dispatchers(mut out, d, prefix, sinks, models, features)?
     out
 }

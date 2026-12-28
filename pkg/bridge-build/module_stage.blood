@@ -1,0 +1,210 @@
+namespace bridge_build
+
+priv fn extract_major_version(ver: str) -> Option<u64> {
+    let trimmed = ver.trim()
+    let end: u64 = 0
+    while end < trimmed.len() {
+        let b = trimmed.byte(end)
+        if b < 48 || b > 57 { break }
+        end += 1
+    }
+    if end == 0 { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(trimmed[..end])
+    parsed
+}
+
+priv fn extract_go_mod_major_suffix(module_path: str) -> Option<u64> {
+    let parts = module_path.split("/")
+    if parts.is_empty() { return .None }
+    let last = parts[parts.len() - 1]
+    if last.len() < 2 || !last.starts_with("v") { return .None }
+    let num_part = last[1..]
+    if num_part.starts_with("0") { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(num_part)
+    match parsed {
+        .Some(n) if n >= 2 => .Some(n)
+        _ => .None
+    }
+}
+
+priv fn valid_go_toolchain_ver(s: str) -> bool {
+    if s.is_empty() || s.starts_with(".") || s.ends_with(".") || !s.contains(".") { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !((b >= 48 && b <= 57) || b == 46) { return false }
+    }
+    true
+}
+
+priv fn verify_go_mod(text: str, expected_version: str) fails { bridge_core.Problem } {
+    let module_path = ""
+    let go_ver = ""
+    for raw_line in text.lines() {
+        let line = match (try raw_line.find("//")) {
+            .Ok(idx) => raw_line[..idx].trim()
+            .Err(_) => raw_line.trim()
+        }
+        if line.is_empty() { continue }
+        if line.starts_with("module ") {
+            module_path = line[7..].trim()
+        } else if line.starts_with("go ") {
+            go_ver = line[3..].trim()
+        }
+    }
+    if module_path.is_empty() || module_path.contains(" ") || module_path.contains("\t")
+            || module_path.starts_with("/") || module_path.ends_with("/") || module_path.contains("..") {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_go_mod",
+            location: "go.mod",
+            message: "go.mod is missing a valid `module` path directive.",
+            fix: "Regenerate the Go SDK with a valid module path in bridge.toml.",
+        })
+    }
+    if !valid_go_toolchain_ver(go_ver) {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_go_mod",
+            location: "go.mod",
+            message: "go.mod is missing a valid `go <version>` directive.",
+            fix: "Regenerate the Go SDK so go.mod specifies a valid Go version (e.g. `go 1.26`).",
+        })
+    }
+    if extract_major_version(expected_version) is .Some(maj) {
+        let mod_maj = extract_go_mod_major_suffix(module_path)
+        if maj >= 2 {
+            if !(mod_maj is .Some(n) && n == maj) {
+                fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                    code: "version_mismatch",
+                    location: "go.mod",
+                    message: "go.mod module path '$module_path' must end with '/v$maj' for version '$expected_version'.",
+                    fix: "Align the Go module path major suffix with package version '$expected_version'.",
+                })
+            }
+        } else if mod_maj is .Some(n) {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "version_mismatch",
+                location: "go.mod",
+                message: "go.mod module path '$module_path' declares '/v$n' which disagrees with version '$expected_version'.",
+                fix: "Remove the '/v$n' suffix or bump the package version to $n.0.0.",
+            })
+        }
+    }
+}
+
+@derive(Copy)
+priv enum ModuleFormat {
+    Go
+    Cargo
+}
+
+// Source modules ship the common files and exactly the host's native archive.
+// Keep verification and path handling identical for both module formats.
+priv fn collect_module_artifacts(reader: Reader, host: Target, forbidden: Vec<str>, format: ModuleFormat)
+        -> Vec<StagedBytes>
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let inv = reader.inventory
+    let platform = "${host.os}-${host.arch}"
+    let staged: Vec<StagedBytes> = []
+    let sources = Set.new<str>()
+    let has_go_source = false
+    let has_static_lib = false
+
+    for f in inv.files {
+        if !f.target.is_empty() && f.target != platform { continue }
+        let missing_code = if f.path == "go.mod" { "missing_go_mod" } else { "missing_native_file" }
+        let bytes = read_verified_sdk_file(reader, f, missing_code)?
+        check_no_producer_paths(f.path, bytes.view_of(), forbidden)?
+        if f.target.is_empty() { sources.insert(f.path.clone()) }
+        if f.path == "Cargo.toml" && format is .Cargo {
+            verify_cargo_manifest(bytes.view_of(), inv.description.version)?
+        }
+        if f.path == "go.mod" && format is .Go {
+            let text = std.text.from_utf8_slice(bytes.view_of()) catch {
+                _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                    code: "invalid_go_mod",
+                    location: "go.mod",
+                    message: "go.mod is not valid UTF-8.",
+                    fix: "Regenerate the Go SDK and retry staging.",
+                })
+            }
+            verify_go_mod(text, inv.description.version)?
+        }
+        if f.path.ends_with(".go") { has_go_source = true }
+        if f.target == platform && (f.path == "libbridge.a" || (format is .Go && f.path.ends_with("/libbridge.a"))) {
+            has_static_lib = true
+        }
+        staged.push(make_staged_bytes(inv, host, "artifacts/${f.path}", move bytes)?)
+    }
+    if format is .Cargo {
+        for name in ["Cargo.toml", "build.rs", "src/lib.rs", "src/runtime.rs"] {
+            if !sources.contains(name) { fail invalid_crate(name, "Missing Rust source file '$name'.") }
+        }
+    } else {
+        verify_go_sources(sources.contains("go.mod"), has_go_source, platform)?
+    }
+    if !has_static_lib {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "missing_native_file",
+            location: platform.clone(),
+            message: "SDK is missing static archive libbridge.a for '$platform'.",
+            fix: "Compile static libbridge.a on '$platform' and regenerate the SDK.",
+        })
+    }
+    staged
+}
+
+priv fn verify_go_sources(has_go_mod: bool, has_go_source: bool, platform: str) fails { bridge_core.Problem } {
+    if !has_go_mod {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "missing_go_mod",
+            location: "go.mod",
+            message: "Go module SDK is missing required go.mod file.",
+            fix: "Regenerate the Go SDK before staging.",
+        })
+    }
+    if !has_go_source {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_go_module",
+            location: platform.clone(),
+            message: "Go module SDK does not contain any .go source files.",
+            fix: "Regenerate the Go SDK before staging.",
+        })
+    }
+}
+
+priv fn invalid_crate(path: str, message: str) -> bridge_core.Problem {
+    bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: "invalid_rust_crate",
+        location: path.clone(),
+        message: message.clone(),
+        fix: "Regenerate the Rust SDK before staging.",
+    })
+}
+
+priv fn verify_cargo_manifest(data: [u8], version: str) fails { bridge_core.Problem } {
+    let path = "Cargo.toml"
+    let text = std.text.from_utf8_slice(data) catch {
+        _ => fail invalid_crate(path, "Cargo.toml is not valid UTF-8.")
+    }
+    let doc = parse_toml_named(path, text)?
+    let name = ""
+    let actual = ""
+    for entry in doc.root.entries {
+        if entry.key != "package" { continue }
+        let pkg = expect_table(entry.value, path, entry.key)?
+        for item in pkg.entries {
+            if item.key == "name" { name = expect_non_empty_str(item.value, path, item.key)? }
+            if item.key == "version" { actual = expect_non_empty_str(item.value, path, item.key)? }
+        }
+    }
+    if name.is_empty() || actual.is_empty() {
+        fail invalid_crate(path, "Cargo.toml must declare package.name and package.version.")
+    }
+    if actual != version {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "version_mismatch",
+            location: path,
+            message: "Cargo version '$actual' disagrees with inventory version '$version'.",
+            fix: "Regenerate the Rust SDK with the current package version.",
+        })
+    }
+}

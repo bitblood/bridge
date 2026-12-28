@@ -1,0 +1,100 @@
+namespace bridge_build
+
+// ---------------------------------------------------------------------------
+// Staged package directory verification (unlisted-file guard & entry point)
+// ---------------------------------------------------------------------------
+
+priv fn check_no_unlisted_artifacts(stage_dir: str, inv: PackageInventory)
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let expected = Set.new<str>()
+    let expected_dirs = Set.new<str>()
+    for item in inv.artifacts {
+        expected.insert(item.relative_path.clone())
+        let parts = item.relative_path.split("/")
+        let prefix = ""
+        for i in 0..(parts.len() - 1) {
+            prefix = if prefix.is_empty() { parts[i].clone() } else { "$prefix/${parts[i]}" }
+            expected_dirs.insert(prefix.clone())
+        }
+    }
+    let art_root = std.path.join(stage_dir, "artifacts")
+    let st = std.sys.Fs.lstat(art_root) catch {
+        std.sys.IoError { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "missing_artifact",
+            location: art_root,
+            message: "Staged artifacts directory is missing or unreadable.",
+            fix: "Rerun package staging.",
+        })
+    }
+    if !(st.kind is .Dir) {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "unlisted_artifact",
+            location: art_root,
+            message: "Staged 'artifacts' entry is not a regular directory.",
+            fix: "Rerun package staging in a clean directory.",
+        })
+    }
+    let pending: Vec<str> = ["artifacts"]
+    while !pending.is_empty() {
+        let rel = pending.pop() ?? ""
+        let full_dir = std.path.join(stage_dir, rel)
+        let listing = std.sys.Fs.list_lossless(full_dir) catch {
+            std.sys.IoError { .. } => fail stage_io(full_dir, "Could not list staged artifacts directory '$full_dir'.")
+        }
+        if !listing.invalid.is_empty() {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "unlisted_artifact",
+                location: full_dir,
+                message: "Staged artifacts directory contains an entry with an invalid filename.",
+                fix: "Remove unlisted files from '$full_dir' and rerun verification.",
+            })
+        }
+        for entry in listing.entries {
+            let entry_rel = "$rel/${entry.name}"
+            let entry_full = std.path.join(stage_dir, entry_rel)
+            match entry.kind {
+                .Dir => {
+                    if !expected_dirs.contains(entry_rel) {
+                        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                            code: "unlisted_artifact",
+                            location: entry_full,
+                            message: "Staged artifacts directory contains an unlisted directory: $entry_rel.",
+                            fix: "Remove '$entry_rel' from the staged directory or rerun package staging.",
+                        })
+                    }
+                    pending.push(entry_rel)
+                }
+                .File => {
+                    if !expected.contains(entry_rel) {
+                        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                            code: "unlisted_artifact",
+                            location: entry_full,
+                            message: "Staged artifacts directory contains an unlisted file: $entry_rel.",
+                            fix: "Remove '$entry_rel' from the staged directory or rerun package staging.",
+                        })
+                    }
+                }
+                .Symlink | .Other => {
+                    fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                        code: "unlisted_artifact",
+                        location: entry_full,
+                        message: "Staged artifacts directory contains a symlink or special entry: $entry_rel.",
+                        fix: "Remove '$entry_rel' from the staged directory or rerun package staging.",
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// Verify a staged directory's `package-inventory.json` and every artifact's
+/// byte size and SHA-256 checksum on disk, rejecting any unlisted files in `artifacts/`.
+pub fn verify_staged_package(stage_dir: str) -> PackageInventory
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let inv = read_staged_package_inventory(stage_dir)?
+    for item in inv.artifacts {
+        validate_staged_artifact(stage_dir, inv, item)?
+    }
+    check_no_unlisted_artifacts(stage_dir, inv)?
+    inv
+}

@@ -50,6 +50,17 @@ priv fn after_raw(b: [u8], start: u64) -> u64 {
 
 priv fn after_quoted(b: [u8], start: u64) -> u64 {
     let quote = b[start]
+    if quote == 34 && start + 2 < b.len() && b[start + 1] == 34 && b[start + 2] == 34 {
+        let j = start + 3
+        while j < b.len() {
+            if b[j] == 92 && j + 1 < b.len() { j += 2; continue }
+            if j + 2 < b.len() && b[j] == 34 && b[j + 1] == 34 && b[j + 2] == 34 {
+                return j + 3
+            }
+            j += 1
+        }
+        return b.len()
+    }
     let i = start + 1
     let depths: Vec<u64> = []
     let depth: u64 = 0
@@ -318,37 +329,74 @@ priv fn normalize_container_base(name: str) -> Option<str> {
 
 priv fn normalize_builtin_named(name: str) -> Option<(str, bridge_core.ValueKind)> {
     match name {
-        "std.time.Timestamp" | "Timestamp" => .Some(("std.time.Timestamp", .Timestamp))
-        "std.time.Duration" | "Duration" => .Some(("std.time.Duration", .Duration))
-        "bridge_core.ArrowBatch" | "ArrowBatch" => .Some(("bridge_core.ArrowBatch", .ArrowBatch))
+        "std.time.Timestamp" => .Some(("std.time.Timestamp", .Timestamp))
+        "std.time.Duration" => .Some(("std.time.Duration", .Duration))
+        "bridge_core.ArrowBatch" => .Some(("bridge_core.ArrowBatch", .ArrowBatch))
         _ => .None
     }
 }
 
+@derive(Copy)
+priv struct DelimDepth {
+    angle: u64 = 0
+    paren: u64 = 0
+    bracket: u64 = 0
+    brace: u64 = 0
+}
+
+priv fn DelimDepth.is_zero(d: DelimDepth) -> bool {
+    d.angle == 0 && d.paren == 0 && d.bracket == 0 && d.brace == 0
+}
+
+priv fn DelimDepth.step(mut d: DelimDepth, b: u8) -> bool {
+    if b == 60 { d.angle += 1; return true }
+    if b == 62 && d.angle > 0 { d.angle -= 1; return true }
+    if b == 40 { d.paren += 1; return true }
+    if b == 41 && d.paren > 0 { d.paren -= 1; return true }
+    if b == 91 { d.bracket += 1; return true }
+    if b == 93 && d.bracket > 0 { d.bracket -= 1; return true }
+    if b == 123 { d.brace += 1; return true }
+    if b == 125 && d.brace > 0 { d.brace -= 1; return true }
+    false
+}
+
+/// If `bs[i]` begins a comment (`//`, `/*`), raw string (`r#"..."#`), or
+/// quoted literal (`"..."`, `'...'`, `"""..."""`), return the index past it;
+/// otherwise return `i`.
+priv fn skip_lexical_atom(bs: [u8], i: u64) -> u64 {
+    let b = bs[i]
+    if b == 47 && i + 1 < bs.len() && (bs[i + 1] == 47 || bs[i + 1] == 42) {
+        return after_comment(bs, i)
+    }
+    if b == 114 {
+        let raw_end = after_raw(bs, i)
+        if raw_end > i { return raw_end }
+    }
+    if b == 34 || b == 39 {
+        return after_quoted(bs, i)
+    }
+    i
+}
+
 priv fn split_top_level(text: str, sep: u8) -> Vec<str> {
     let out: Vec<str> = []
-    let angle: u64 = 0
-    let paren: u64 = 0
-    let bracket: u64 = 0
-    let brace: u64 = 0
+    let bs: [u8] = text
+    let d = DelimDepth {}
     let start: u64 = 0
-    for i in 0..=text.len() {
-        if i < text.len() {
-            let b = text.byte(i)
-            if b == 60 { angle += 1 }
-            else if b == 62 && angle > 0 { angle -= 1 }
-            else if b == 40 { paren += 1 }
-            else if b == 41 && paren > 0 { paren -= 1 }
-            else if b == 91 { bracket += 1 }
-            else if b == 93 && bracket > 0 { bracket -= 1 }
-            else if b == 123 { brace += 1 }
-            else if b == 125 && brace > 0 { brace -= 1 }
-            if b != sep || angle > 0 || paren > 0 || bracket > 0 || brace > 0 { continue }
+    let i: u64 = 0
+    while i < bs.len() {
+        let next = skip_lexical_atom(bs, i)
+        if next > i { i = next; continue }
+        let b = bs[i]
+        if !d.step(b) && b == sep && d.is_zero() {
+            let part = text[start..i].trim()
+            if !part.is_empty() { out.push(part) }
+            start = i + 1
         }
-        let part = text[start..i].trim()
-        if !part.is_empty() { out.push(part) }
-        start = i + 1
+        i += 1
     }
+    let tail = text[start..bs.len()].trim()
+    if !tail.is_empty() { out.push(tail) }
     out
 }
 
@@ -382,6 +430,12 @@ priv fn canonicalize_type(scope: str, raw: str, location: str,
         return "std.Vec<u8>"
     }
     if is_primitive_type(ty) { return ty.clone() }
+    if ty.starts_with("(") && ty.ends_with(")") {
+        fail parse_type_err(location, "Tuple type '$ty' is not supported in exported signatures.")
+    }
+    if ty.contains(" -> ") || ty.starts_with("fn(") || ty.starts_with("fn (") || ty.starts_with("|") {
+        fail parse_type_err(location, "Function type '$ty' is not supported in exported signatures.")
+    }
     if (try ty.find("<")) is .Ok(lt) {
         if !ty.ends_with(">") {
             fail parse_type_err(location, "Malformed generic type '$ty'.")
@@ -396,12 +450,23 @@ priv fn canonicalize_type(scope: str, raw: str, location: str,
         return pair.0
     }
     let clean = ty.replace("r#", "")
+    if clean.is_empty() || !is_valid_type_path(clean) {
+        fail parse_type_err(location, "Unsupported type '$ty' in exported signature.")
+    }
     let qualified = qualify_in_scope(scope, clean)
     if qualified.starts_with("std.ffi.") {
         fail parse_type_err(location, "Expose a supported concrete value instead of $qualified.")
     }
     push_unique_str(mut custom_types, qualified)
     qualified
+}
+
+priv fn is_valid_type_path(path: str) -> bool {
+    if path.is_empty() { return false }
+    for seg in path.split(".") {
+        if !valid_ident_segment(seg) { return false }
+    }
+    true
 }
 
 priv fn canonicalize_generic(scope: str, raw_base: str, raw_args: Vec<str>, location: str,
@@ -455,23 +520,99 @@ priv fn strip_vis_prefix(sig: str) -> str {
 priv fn take_effect_row(scope: str, mut sig: str, keyword: str) -> Vec<str> {
     let marker = " $keyword { "
     let .Ok(at) = try sig.find(marker) else { return [] }
-    let body = sig[at + marker.len()..].trim()
-    sig = sig[..at].clone()
-    let clean = body.replace("}", "")
+    let open_brace = at + keyword.len() + 2
+    let .Some(close_brace) = find_matching_delim(sig, open_brace, 123, 125) else {
+        let body = sig[at + marker.len()..].trim()
+        sig = sig[..at].clone()
+        return parse_effect_list(scope, body.replace("}", ""))
+    }
+    let body = sig[open_brace + 1..close_brace].trim()
+    let after = sig[close_brace + 1..].trim()
+    sig = if after.is_empty() { sig[..at].clone() } else { "${sig[..at]} $after" }
+    parse_effect_list(scope, body)
+}
+
+priv fn parse_effect_list(scope: str, body: str) -> Vec<str> {
     let out: Vec<str> = []
-    for part in clean.split(",") {
+    for part in body.split(",") {
         let t = part.trim()
         if !t.is_empty() { out.push(qualify_in_scope(scope, t.replace("r#", ""))) }
     }
     out
 }
 
+priv fn strip_contract_clauses(tail: str) -> str {
+    let bs: [u8] = tail
+    let d = DelimDepth {}
+    let i: u64 = 0
+    while i < bs.len() {
+        let next = skip_lexical_atom(bs, i)
+        if next > i { i = next; continue }
+        if !d.step(bs[i]) && d.is_zero() {
+            let rest = tail[i..]
+            if rest.starts_with(" requires ") || rest.starts_with(" ensures ")
+                || rest == " requires" || rest == " ensures" {
+                return tail[..i].trim()
+            }
+        }
+        i += 1
+    }
+    let trimmed = tail.trim()
+    if trimmed.starts_with("requires ") || trimmed.starts_with("ensures ")
+        || trimmed == "requires" || trimmed == "ensures" {
+        return ""
+    }
+    trimmed
+}
+
+priv fn take_bare_fails_e(mut sig: str) -> bool {
+    let trimmed = sig.trim()
+    if trimmed.ends_with(" fails E") {
+        sig = trimmed[..trimmed.len() - 8].trim()
+        return true
+    }
+    false
+}
+
+priv fn parse_stream_closure_ty(scope: str, raw_ty: str, location: str,
+        mut values: Vec<bridge_core.Value>, mut custom_types: Vec<str>)
+        -> Option<(str, str)> fails { bridge_core.Problem } {
+    let t = raw_ty.trim()
+    let (lhs, after) = if t.starts_with("(") {
+        let .Some(close_p) = find_matching_paren(t, 0) else { return .None }
+        (t[1..close_p].trim(), t[close_p + 1..].trim())
+    } else if (try t.find(" -> ")) is .Ok(arrow) {
+        (t[..arrow].trim(), t[arrow..].trim())
+    } else {
+        return .None
+    }
+    let stop_mode = if after == "-> () fails E" {
+        "closure:fails"
+    } else if after == "-> bool" {
+        "closure:bool"
+    } else {
+        return .None
+    }
+    let parts = split_top_level(lhs, 44)
+    if parts.len() != 1 { return .None }
+    let item_raw = parts[0].trim()
+    if item_raw.starts_with("mut ") { return .None }
+    let item_clean = if item_raw.starts_with("move ") { item_raw[5..].trim() } else { item_raw }
+    let item_ty = canonicalize_type(scope, item_clean, location, mut values, mut custom_types)?
+    .Some((item_ty, stop_mode))
+}
+
 /// Parse a Blood function signature string (as emitted by `blood map --sig` or
 /// `blood show --sig`) into a `bridge_core.Operation` plus container values and
 /// referenced custom type names.
 pub fn parse_fn_signature(origin: str, signature: str) -> ParsedFnSig fails { bridge_core.Problem } {
-    let scope = symbol_namespace(origin)
+    parse_fn_signature_in_scope(symbol_namespace(origin), origin, signature)?
+}
+
+priv fn parse_fn_signature_in_scope(scope: str, origin: str, signature: str)
+        -> ParsedFnSig fails { bridge_core.Problem } {
     let sig = strip_vis_prefix(signature)
+    let forwards_e = take_bare_fails_e(mut sig)
     let raw_fails = take_effect_row(scope, mut sig, "fails")
     let services = take_effect_row(scope, mut sig, "needs")
     if !sig.starts_with("fn ") {
@@ -480,13 +621,17 @@ pub fn parse_fn_signature(origin: str, signature: str) -> ParsedFnSig fails { br
     let .Ok(open_p) = try sig.find("(") else {
         fail parse_fn_err(origin, "Missing '(' in function signature.")
     }
+    let fn_head = sig[3..open_p].trim()
+    if fn_head.contains("<") {
+        fail parse_fn_err(origin, "Generic function '$origin' cannot be exported across Bridge.")
+    }
     let .Some(close_p) = find_matching_paren(sig, open_p) else {
         fail parse_fn_err(origin, "Missing matching ')' in function signature.")
     }
     let values: Vec<bridge_core.Value> = []
     let custom_types: Vec<str> = []
-    let params = parse_fn_params(scope, origin, sig[open_p + 1..close_p], mut values, mut custom_types)?
-    let tail = sig[close_p + 1..].trim()
+    let (params, closure_emit) = parse_fn_params(scope, origin, sig[open_p + 1..close_p], mut values, mut custom_types)?
+    let tail = strip_contract_clauses(sig[close_p + 1..].trim())
     let result = if tail.is_empty() {
         "()"
     } else if tail.starts_with("-> ") {
@@ -497,12 +642,24 @@ pub fn parse_fn_signature(origin: str, signature: str) -> ParsedFnSig fails { br
     let failures: Vec<str> = []
     let host_error = false
     for f in raw_fails {
-        if f == "bridge_core.HostError" {
+        if f == "E" || f == "$scope.E" {
+            forwards_e = true
+        } else if f == "bridge_core.HostError" {
             host_error = true
         } else if f != "bridge_core.StreamStopped" {
             let fkey = canonicalize_type(scope, f, origin, mut values, mut custom_types)?
             failures.push(fkey)
         }
+    }
+    let delivery: bridge_core.Delivery = .Single
+    if closure_emit is .Some((item_ty, stop_mode)) {
+        if result != "()" {
+            fail parse_fn_err(origin, "Closure-based streaming function '$origin' must return unit '()'.")
+        }
+        if stop_mode == "closure:fails" && !forwards_e {
+            fail parse_fn_err(origin, "Streaming function '$origin' with 'fails E' emitter must forward 'fails E'.")
+        }
+        delivery = .Stream { sink: "", item: item_ty, stop: stop_mode, demand: 1 }
     }
     let op = bridge_core.Operation {
         origin: origin.clone(),
@@ -511,29 +668,42 @@ pub fn parse_fn_signature(origin: str, signature: str) -> ParsedFnSig fails { br
         failures,
         services,
         host_error,
+        delivery,
     }
     ParsedFnSig { operation: op, values, custom_types }
 }
 
-priv fn find_matching_paren(s: str, open_idx: u64) -> Option<u64> {
+priv fn find_matching_delim(s: str, open_idx: u64, open_b: u8, close_b: u8) -> Option<u64> {
+    let bs: [u8] = s
     let depth: u64 = 0
-    for i in open_idx..s.len() {
-        let b = s.byte(i)
-        if b == 40 { depth += 1 }
-        else if b == 41 {
+    let i = open_idx
+    while i < bs.len() {
+        let next = skip_lexical_atom(bs, i)
+        if next > i { i = next; continue }
+        let b = bs[i]
+        if b == open_b { depth += 1 }
+        else if b == close_b {
             depth -= 1
             if depth == 0 { return .Some(i) }
         }
+        i += 1
     }
     .None
 }
 
+priv fn find_matching_paren(s: str, open_idx: u64) -> Option<u64> {
+    find_matching_delim(s, open_idx, 40, 41)
+}
+
 priv fn parse_fn_params(scope: str, origin: str, param_list: str,
         mut values: Vec<bridge_core.Value>, mut custom_types: Vec<str>)
-        -> Vec<bridge_core.Field> fails { bridge_core.Problem } {
+        -> (Vec<bridge_core.Field>, Option<(str, str)>) fails { bridge_core.Problem } {
     let out: Vec<bridge_core.Field> = []
-    if param_list.trim().is_empty() { return out }
-    for raw_param in split_top_level(param_list, 44) {
+    let closure_emit: Option<(str, str)> = .None
+    if param_list.trim().is_empty() { return (out, closure_emit) }
+    let raw_params = split_top_level(param_list, 44)
+    for idx in 0..raw_params.len() {
+        let raw_param = raw_params[idx]
         let .Ok(colon) = try raw_param.find(":") else {
             fail parse_fn_err(origin, "Invalid parameter '$raw_param'.")
         }
@@ -545,6 +715,12 @@ priv fn parse_fn_params(scope: str, origin: str, param_list: str,
         let is_move = lhs.starts_with("move ")
         let name = if is_move { lhs[5..].trim().replace("r#", "") } else { lhs.replace("r#", "") }
         let (ty_raw, fallback) = split_default_expr(rhs)
+        if idx + 1 == raw_params.len() && fallback is .Required && !is_move {
+            if parse_stream_closure_ty(scope, ty_raw, "$origin.$name", mut values, mut custom_types)? is .Some(pair) {
+                closure_emit = .Some(pair)
+                continue
+            }
+        }
         let ty = canonicalize_type(scope, ty_raw, "$origin.$name", mut values, mut custom_types)?
         out.push(bridge_core.Field {
             name,
@@ -553,7 +729,7 @@ priv fn parse_fn_params(scope: str, origin: str, param_list: str,
             fallback,
         })
     }
-    out
+    (out, closure_emit)
 }
 
 priv fn parse_fn_err(location: str, msg: str) -> bridge_core.Problem {
@@ -641,342 +817,54 @@ priv fn is_float_literal(s: str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// `blood show <Type>` struct & enum source parser
-// ---------------------------------------------------------------------------
-
-/// Parse the source text returned by `blood --json show <Type>` into a
-/// `bridge_core.Value`, container values, referenced custom types, and docs.
-priv fn skip_balanced_parens(s: str, open_at: u64) -> u64 {
-    let b: [u8] = s
-    let i = open_at + 1
-    let depth: u64 = 1
-    let quote: u8 = 0
-    while i < b.len() && depth > 0 {
-        let ch = b[i]
-        i += 1
-        if quote != 0 {
-            if ch == 92 && i < b.len() { i += 1 }
-            else if ch == quote { quote = 0 }
-            continue
-        }
-        if ch == 34 || ch == 39 { quote = ch }
-        else if ch == 40 { depth += 1 }
-        else if ch == 41 { depth -= 1 }
-    }
-    i
-}
-
-/// Strip zero or more leading `@attr` / `@ns.Attr(...)` annotations from a
-/// declaration line (handles both standalone attribute lines and Blood's
-/// canonical `--frozen show` single-line `@shape.Str(min_len: 2) name: str`).
-priv fn strip_leading_attributes(raw: str) -> str {
-    let rest = raw.trim()
-    while rest.starts_with("@") {
-        let b: [u8] = rest
-        let i: u64 = 1
-        while i < b.len() {
-            let c = b[i]
-            if identifier_byte(c) || c == 46 || c == 35 { i += 1 } else { break }
-        }
-        if i < b.len() && b[i] == 40 {
-            i = skip_balanced_parens(rest, i)
-        }
-        rest = rest[i..].trim()
-    }
-    rest
-}
-
-pub fn parse_shown_type(origin: str, shown_text: str, plain_enums: Vec<str>)
-        -> ParsedTypeDef fails { bridge_core.Problem } {
-    let scope = symbol_namespace(origin)
-    let lines = shown_text.lines()
-    let doc_lines: Vec<str> = []
-    let plain_attr = plain_enums.contains(origin)
-    let header_idx: u64 = 0
-    let is_enum = false
-    let found_header = for i in 0..lines.len() {
-        let raw_trimmed = lines[i].trim()
-        if raw_trimmed.starts_with("namespace ") || raw_trimmed.is_empty() { continue }
-        if raw_trimmed.starts_with("///") {
-            let offset: u64 = if raw_trimmed.starts_with("/// ") { 4 } else { 3 }
-            doc_lines.push(raw_trimmed[offset..].clone())
-            continue
-        }
-        if raw_trimmed.starts_with("@") && raw_trimmed.contains("plain: true") {
-            plain_attr = true
-        }
-        let trimmed = strip_leading_attributes(raw_trimmed)
-        if trimmed.is_empty() { continue }
-        if trimmed.contains("linear ") {
-            fail parse_type_err(origin, "Keep linear type $origin in a client rather than a plain value.")
-        }
-        if trimmed.starts_with("pub struct ") || trimmed.starts_with("struct ") {
-            header_idx = i
-            is_enum = false
-            break true
-        }
-        if trimmed.starts_with("pub enum ") || trimmed.starts_with("enum ") {
-            header_idx = i
-            is_enum = true
-            break true
-        }
-    } else { false }
-    if !found_header {
-        fail parse_type_err(origin, "Could not parse struct or enum definition for $origin.")
-    }
-    let body = extract_type_body(lines, header_idx)
-    let doc = std.text.join(doc_lines, "\n")
-    let sources: Vec<bridge_core.Source> = []
-    if !doc.is_empty() {
-        sources.push(bridge_core.Source { origin: origin.clone(), doc: doc.clone() })
-    }
-    let extra_values: Vec<bridge_core.Value> = []
-    let custom_types: Vec<str> = []
-    if !is_enum {
-        let fields = parse_struct_body(scope, origin, body, mut extra_values, mut custom_types, mut sources)?
-        let val = bridge_core.Value {
-            origin: origin.clone(),
-            kind: .Record,
-            fields,
-            doc,
-        }
-        return ParsedTypeDef { value: val, extra_values, custom_types, sources }
-    }
-    let variants = parse_enum_body(scope, origin, body, mut extra_values, mut custom_types, mut sources)?
-    if plain_attr {
-        validate_toml_plain_enum(origin, variants, extra_values)?
-    }
-    let val = bridge_core.Value {
-        origin: origin.clone(),
-        kind: .Enum,
-        variants,
-        plain: plain_attr,
-        doc,
-    }
-    ParsedTypeDef { value: val, extra_values, custom_types, sources }
-}
-
-priv fn extract_type_body(lines: Vec<str>, header_idx: u64) -> Vec<str> {
-    let body: Vec<str> = []
-    let head = lines[header_idx]
-    if (try head.find("{")) is .Ok(open_b) {
-        let after = head[open_b + 1..].trim()
-        if after.ends_with("}") {
-            let inner = after[..after.len() - 1].trim()
-            if !inner.is_empty() { body.push(inner) }
-            return body
-        }
-        if !after.is_empty() { body.push(after) }
-    }
-    let depth: u64 = 1
-    for i in header_idx + 1..lines.len() {
-        let line = lines[i]
-        let trimmed = line.trim()
-        if trimmed == "}" && depth == 1 { break }
-        for ci in 0..trimmed.len() {
-            let ch = trimmed.byte(ci)
-            if ch == 123 { depth += 1 }
-            else if ch == 125 && depth > 0 { depth -= 1 }
-        }
-        if depth == 0 {
-            let before = trimmed[..trimmed.len() - 1].trim()
-            if !before.is_empty() { body.push(before) }
-            break
-        }
-        body.push(line.clone())
-    }
-    body
-}
-
-priv struct TypeContext {
-    scope: str
-    owner: str
-}
-
-priv fn parse_body_line(raw: str, mut pending_docs: Vec<str>) -> str {
-    let trimmed = raw.trim()
-    if trimmed.is_empty() { return "" }
-    if trimmed.starts_with("///") {
-        let offset: u64 = if trimmed.starts_with("/// ") { 4 } else { 3 }
-        pending_docs.push(trimmed[offset..].clone())
-        return ""
-    }
-    if trimmed.starts_with("//") { return "" }
-    strip_leading_attributes(trimmed)
-}
-
-priv fn parse_struct_body(scope: str, origin: str, body: Vec<str>,
-        mut values: Vec<bridge_core.Value>, mut custom_types: Vec<str>,
-        mut sources: Vec<bridge_core.Source>) -> Vec<bridge_core.Field> fails { bridge_core.Problem } {
-    let ctx = TypeContext { scope: scope.clone(), owner: origin.clone() }
-    let fields: Vec<bridge_core.Field> = []
-    let pending_docs: Vec<str> = []
-    for raw_line in body {
-        let stripped = parse_body_line(raw_line, mut pending_docs)
-        if stripped.is_empty() { continue }
-        let clean = if stripped.ends_with(",") { stripped[..stripped.len() - 1].trim() } else { stripped }
-        for item in split_top_level(clean, 44) {
-            let field_doc = std.text.join(pending_docs, "\n")
-            pending_docs.clear()
-            let f = parse_struct_field(ctx, item, field_doc, mut values, mut custom_types)?
-            if !f.doc.is_empty() {
-                sources.push(bridge_core.Source { origin: "$origin.${f.name}", doc: f.doc.clone() })
-            }
-            fields.push(f)
-        }
-    }
-    fields
-}
-
-priv fn parse_struct_field(ctx: TypeContext, raw: str, doc: str,
-        mut values: Vec<bridge_core.Value>, mut custom_types: Vec<str>)
-        -> bridge_core.Field fails { bridge_core.Problem } {
-    let item = strip_leading_attributes(raw)
-    if item.starts_with("priv ") {
-        fail bridge_core.Problem.one(bridge_core.Diagnostic {
-            code: "private_field",
-            location: ctx.owner.clone(),
-            message: "Exported struct ${ctx.owner} has a private field.",
-            fix: "Make every field on exported struct ${ctx.owner} public with `pub`.",
-        })
-    }
-    let body = if item.starts_with("pub ") { item[4..].trim() } else { item }
-    let .Ok(colon) = try body.find(":") else {
-        fail parse_type_err(ctx.owner, "Could not parse field '$raw' in ${ctx.owner}.")
-    }
-    let name = body[..colon].trim().replace("r#", "")
-    let rhs = body[colon + 1..].trim()
-    let (ty_raw, fallback) = split_default_expr(rhs)
-    let ty = canonicalize_type(ctx.scope, ty_raw, "${ctx.owner}.$name", mut values, mut custom_types)?
-    bridge_core.Field { name, ty, fallback, doc: doc.clone() }
-}
-
-priv fn parse_enum_body(scope: str, origin: str, body: Vec<str>,
-        mut values: Vec<bridge_core.Value>, mut custom_types: Vec<str>,
-        mut sources: Vec<bridge_core.Source>) -> Vec<bridge_core.Variant> fails { bridge_core.Problem } {
-    let ctx = TypeContext { scope: scope.clone(), owner: origin.clone() }
-    let variants: Vec<bridge_core.Variant> = []
-    let pending_docs: Vec<str> = []
-    let i: u64 = 0
-    while i < body.len() {
-        let line = parse_body_line(body[i], mut pending_docs)
-        i += 1
-        if line.is_empty() { continue }
-        // Reassemble multi-line struct variant `{ ... }` if not closed on this line.
-        if line.contains("{") && !line.contains("}") {
-            while i < body.len() {
-                let next = body[i].trim()
-                i += 1
-                line.push(" ")
-                line.push(next)
-                if next.contains("}") { break }
-            }
-        }
-        let vdoc = std.text.join(pending_docs, "\n")
-        pending_docs.clear()
-        let variant = parse_enum_variant(ctx, line, vdoc, mut values, mut custom_types, mut sources)?
-        variants.push(variant)
-    }
-    variants
-}
-
-priv fn parse_enum_variant(ctx: TypeContext, raw: str, doc: str,
-        mut values: Vec<bridge_core.Value>, mut custom_types: Vec<str>,
-        mut sources: Vec<bridge_core.Source>) -> bridge_core.Variant fails { bridge_core.Problem } {
-    let line = if raw.ends_with(",") { raw[..raw.len() - 1].trim() } else { raw.trim() }
-    if line.starts_with("priv ") {
-        fail parse_type_err(ctx.owner, "Exported enum ${ctx.owner} has a private variant.")
-    }
-    let clean = if line.starts_with("pub ") { line[4..].trim() } else { line }
-    if (try clean.find("{")) is .Ok(open_b) {
-        let name = clean[..open_b].trim().replace("r#", "")
-        let close_b = clean.len() - 1
-        let inner = if close_b > open_b { clean[open_b + 1..close_b].trim() } else { "" }
-        let fields: Vec<bridge_core.Field> = []
-        let sub_ctx = TypeContext { scope: ctx.scope.clone(), owner: "${ctx.owner}.$name" }
-        for item in split_top_level(inner, 44) {
-            let f = parse_struct_field(sub_ctx, item, "", mut values, mut custom_types)?
-            fields.push(f)
-        }
-        if !doc.is_empty() {
-            sources.push(bridge_core.Source { origin: "${ctx.owner}.$name", doc: doc.clone() })
-        }
-        return bridge_core.Variant { name, fields, positional: false, doc: doc.clone() }
-    }
-    if (try clean.find("(")) is .Ok(open_p) {
-        let name = clean[..open_p].trim().replace("r#", "")
-        let close_p = clean.len() - 1
-        let inner = if close_p > open_p { clean[open_p + 1..close_p].trim() } else { "" }
-        let fields: Vec<bridge_core.Field> = []
-        let idx: u64 = 0
-        for item in split_top_level(inner, 44) {
-            let ty = canonicalize_type(ctx.scope, item, "${ctx.owner}.$name.$idx", mut values, mut custom_types)?
-            fields.push(bridge_core.Field { name: "$idx", ty })
-            idx += 1
-        }
-        if !doc.is_empty() {
-            sources.push(bridge_core.Source { origin: "${ctx.owner}.$name", doc: doc.clone() })
-        }
-        return bridge_core.Variant { name, fields, positional: true, doc: doc.clone() }
-    }
-    let name = clean.replace("r#", "")
-    if !doc.is_empty() {
-        sources.push(bridge_core.Source { origin: "${ctx.owner}.$name", doc: doc.clone() })
-    }
-    bridge_core.Variant { name, fields: [], positional: false, doc: doc.clone() }
-}
-
-priv fn validate_toml_plain_enum(origin: str, variants: Vec<bridge_core.Variant>,
-        values: Vec<bridge_core.Value>) fails { bridge_core.Problem } {
-    if variants.is_empty() {
-        fail parse_type_err(origin, "plain_enums entry $origin must have at least one variant.")
-    }
-    let seen = Map.new<str, str>()
-    for vr in variants {
-        if vr.fields.len() != 1 {
-            fail parse_type_err("$origin.${vr.name}",
-                "plain_enums entry $origin requires every variant to have exactly one payload field.")
-        }
-        let fty = vr.fields[0].ty
-        let kind = match fty {
-            "str" => "text"
-            "bool" => "bool"
-            "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" | "f32" | "f64" => "number"
-            _ => {
-                let is_bytes = for v in values {
-                    if v.origin == fty && v.kind is .Bytes { break true }
-                } else { false }
-                if is_bytes { "bytes" } else {
-                    fail parse_type_err("$origin.${vr.name}",
-                        "plain_enums entry $origin does not support field type $fty.")
-                }
-            }
-        }
-        if seen.contains(kind) {
-            fail parse_type_err(origin, "plain_enums entry $origin has duplicate $kind variants.")
-        }
-        seen.insert(kind, vr.name.clone())
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Dual discovery orchestration (Path A TOML exports + Path B @derive)
 // ---------------------------------------------------------------------------
 
-priv fn discover_project_api(t: Tools, m: Member, config: Config, inputs: Vec<Input>,
+/// Validate that every entry listed in `plain_enums` exists in `values` and refers to an enum.
+pub fn validate_plain_enum_entries(plain_enums: Vec<str>, values: Vec<bridge_core.Value>)
+        fails { bridge_core.Problem } {
+    for entry in plain_enums {
+        let found: Option<bridge_core.Value> = .None
+        for v in values {
+            if v.origin == entry {
+                found = .Some(v.clone())
+                break
+            }
+        }
+        let .Some(val) = found else {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "invalid_plain_enum",
+                location: "bridge.toml",
+                message: "plain_enums entry '$entry' was not found in the exported API.",
+                fix: "Remove '$entry' from plain_enums or export a function that uses it.",
+            })
+        }
+        if !(val.kind is .Enum) {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "invalid_plain_enum",
+                location: "bridge.toml",
+                message: "plain_enums entry '$entry' is not an enum.",
+                fix: "Only list enum types in plain_enums in bridge.toml.",
+            })
+        }
+    }
+}
+
+priv fn discover_project_api(t: Tools, m: Member, mut config: Config,
+        requested_targets: Vec<bridge_core.TargetId>, inputs: Vec<Input>,
         catalog: Vec<Symbol>, mut info: bridge_core.PackageInfo)
         -> bridge_core.Description
         needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
     let member_files = [input.path.clone() for input in inputs if input.package == m.name]
     let roots = marked_api_roots(catalog, member_files)
-    let has_exports = !config.exports.is_empty()
+    let has_exports = !config.exports.is_empty() || !config.bindings.is_empty() || !config.clients.is_empty()
     let has_markers = !roots.is_empty()
     if !has_exports && !has_markers {
         fail bridge_core.Problem.one(bridge_core.Diagnostic {
             code: "no_entries",
             location: m.name.clone(),
             message: "No exported API was found.",
-            fix: "List public functions in bridge.toml with `exports = [\"pkg.fn\"]` or mark functions/services with `@derive(bridge_core.Api)`.",
+            fix: "List public functions in bridge.toml with `exports = [\"pkg.fn\"]`, add `[bindings.\"pkg.fn\"]` or `[clients.\"pkg.Service\"]`, or mark functions/services with `@derive(bridge_core.Api)`.",
         })
     }
     let written = source_facts(t, m, inputs, roots, mut info)?
@@ -988,14 +876,16 @@ priv fn discover_project_api(t: Tools, m: Member, config: Config, inputs: Vec<In
         service_facts(t, m.path, parts, catalog, mut info)?
     }
     if has_exports {
-        discover_toml_exports(t, config, catalog, mut parts, mut info)?
+        discover_toml_exports(t, m, mut config, requested_targets, catalog, mut parts, mut info)?
     }
+    resolve_project_providers(t, config, mut parts, catalog, mut info)?
     info.public_origins = collect_public_origins(t, parts, info.values, catalog)?
     dependency_sources(t, catalog, mut info)?
     shape_facts(t, m.path, parts, catalog, mut info)?
     let all_sources = info.sources.clone()
     info.sources = written
     let resolved = bridge_core.resolve(parts, info)?
+    validate_plain_enum_entries(config.plain_enums, resolved.values)?
     resolved.sources = all_sources
     resolved.sources.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
     let description = bridge_core.select(resolved, bridge_core.Selection {})?
@@ -1003,19 +893,60 @@ priv fn discover_project_api(t: Tools, m: Member, config: Config, inputs: Vec<In
     description
 }
 
-priv fn discover_toml_exports(t: Tools, config: Config, catalog: Vec<Symbol>,
+priv struct MatchedExport {
+    sym: Symbol
+    from_glob: bool
+}
+
+priv fn is_excluded_for_active_targets(config: Config, requested: Vec<bridge_core.TargetId>,
+        origin: str) -> bool {
+    let active = if !requested.is_empty() { requested.clone() } else { config.configured_targets() }
+    if active.is_empty() { return false }
+    for tid in active {
+        if !config.target_config(tid).common.exclude.contains(origin) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn strip_skipped_exclude(mut config: Config, origin: str) {
+    for tc in mut config.targets {
+        tc.common.exclude.retain { ex => ex != origin }
+    }
+}
+
+priv fn is_client_method_origin(config: Config, origin: str) -> bool {
+    for cc in config.clients {
+        if origin.starts_with("${cc.origin}.") { return true }
+    }
+    false
+}
+
+priv fn discover_toml_exports(t: Tools, m: Member, mut config: Config,
+        requested_targets: Vec<bridge_core.TargetId>, catalog: Vec<Symbol>,
         mut parts: Vec<bridge_core.Fragment>, mut info: bridge_core.PackageInfo)
-        needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+        needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
     let existing: Vec<str> = [p.entry.origin.clone() for p in parts]
-    let matched = resolve_export_symbols(config.exports, catalog)?
+    let export_list = config.exports.clone()
+    for b in config.bindings {
+        if !existing.contains(b.origin) && !is_client_method_origin(config, b.origin)
+                && !export_list.contains(b.origin) {
+            export_list.push(b.origin.clone())
+        }
+    }
+    let matched = resolve_export_symbols(export_list, catalog)?
     let doc_origins: Vec<str> = []
     let type_queue: Vec<str> = []
-    let need_services: Vec<str> = []
-    for sym in matched {
+    for item in matched {
+        let sym = item.sym
         if existing.contains(sym.name) { continue }
+        if item.from_glob && is_excluded_for_active_targets(config, requested_targets, sym.name) {
+            strip_skipped_exclude(mut config, sym.name)
+            continue
+        }
         existing.push(sym.name.clone())
         let parsed = parse_fn_signature(sym.name, sym.sig)?
-        for svc in parsed.operation.services { push_unique_str(mut need_services, svc) }
         for ct in parsed.custom_types { push_unique_str(mut type_queue, ct) }
         doc_origins.push(sym.name.clone())
         let decl = bridge_core.Declaration {
@@ -1029,18 +960,19 @@ priv fn discover_toml_exports(t: Tools, config: Config, catalog: Vec<Symbol>,
             values: parsed.values,
         })
     }
+    if !config.clients.is_empty() {
+        discover_toml_clients(t, m, config, catalog, mut existing, mut parts, mut info,
+            mut doc_origins, mut type_queue)?
+    }
     if !doc_origins.is_empty() {
         compiler_docs(t, doc_origins, mut info.sources)?
     }
     walk_custom_types(t, config.plain_enums, catalog, mut type_queue, mut info)?
-    if !need_services.is_empty() {
-        provider_facts_for_services(t, need_services, catalog, mut info)?
-    }
 }
 
 priv fn resolve_export_symbols(exports: Vec<str>, catalog: Vec<Symbol>)
-        -> Vec<Symbol> fails { bridge_core.Problem } {
-    let out: Vec<Symbol> = []
+        -> Vec<MatchedExport> fails { bridge_core.Problem } {
+    let out: Vec<MatchedExport> = []
     let seen: Vec<str> = []
     for entry in exports {
         if entry.ends_with(".*") {
@@ -1052,7 +984,7 @@ priv fn resolve_export_symbols(exports: Vec<str>, catalog: Vec<Symbol>)
                     let rest = s.name[prefix.len()..]
                     if !rest.contains(".") && !seen.contains(s.name) {
                         seen.push(s.name.clone())
-                        out.push(s.clone())
+                        out.push(MatchedExport { sym: s.clone(), from_glob: true })
                         count += 1
                     }
                 }
@@ -1071,7 +1003,7 @@ priv fn resolve_export_symbols(exports: Vec<str>, catalog: Vec<Symbol>)
             if s.name == entry && s.kind == "fn" && s.visibility == "pub" {
                 if !seen.contains(s.name) {
                     seen.push(s.name.clone())
-                    out.push(s.clone())
+                    out.push(MatchedExport { sym: s.clone(), from_glob: false })
                 }
                 break true
             }
@@ -1085,7 +1017,7 @@ priv fn resolve_export_symbols(exports: Vec<str>, catalog: Vec<Symbol>)
             })
         }
     }
-    out.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    out.sort_by { a, b => std.text.cmp(a.sym.name, b.sym.name) }
     out
 }
 

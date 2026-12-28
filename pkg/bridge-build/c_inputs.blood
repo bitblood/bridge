@@ -1,0 +1,395 @@
+namespace bridge_build
+
+// ---------------------------------------------------------------------------
+// Manifest-driven C source & transitive local #include discovery / staging
+// ---------------------------------------------------------------------------
+
+priv struct FfiCConfig {
+    c_sources: Vec<str> = []
+    include_dirs: Vec<str> = []
+}
+
+priv fn project_file_problem(location: str) -> bridge_core.Problem {
+    bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: "project_file",
+        location: location.clone(),
+        message: "Expected a regular file in the project.",
+        fix: "Use a regular file in the package or restore the pinned dependency with blood pkg fetch.",
+    })
+}
+
+priv fn push_unique_c_path(mut list: Vec<str>, item: str) {
+    if !item.is_empty() && !list.contains(item) {
+        list.push(item.clone())
+    }
+}
+
+priv fn collect_manifest_str_array(
+    words: Vec<Word>,
+    start: u64,
+    path: str,
+    mut out: Vec<str>,
+) -> u64 fails { bridge_core.Problem } {
+    let i = start
+    while i < words.len() {
+        let tok = words[i].text
+        i += 1
+        if tok == "]" { return i }
+        if tok == "," { continue }
+        let val = manifest_literal(words[i - 1], path)?
+        push_unique_c_path(mut out, val)
+    }
+    i
+}
+
+priv fn parse_ffi_c_config(manifest: str, path: str) -> FfiCConfig fails { bridge_core.Problem } {
+    let words = tokenize_blood(manifest)
+    let .Some(ffi_start) = manifest_field(words, "ffi") else { return FfiCConfig {} }
+    let i = ffi_start
+    while i < words.len() && words[i].text != "{" {
+        if words[i].text == "," || words[i].text == "}" { return FfiCConfig {} }
+        i += 1
+    }
+    if i >= words.len() { return FfiCConfig {} }
+    i += 1
+    let depth: u64 = 1
+    let cfg = FfiCConfig {}
+    while i < words.len() && depth > 0 {
+        let tok = words[i].text
+        if (depth == 1 || depth == 2) && i + 2 < words.len()
+                && words[i + 1].text == ":" && words[i + 2].text == "[" {
+            if tok == "c_sources" {
+                i = collect_manifest_str_array(words, i + 3, path, mut cfg.c_sources)?
+                continue
+            }
+            if tok == "include_dirs" {
+                i = collect_manifest_str_array(words, i + 3, path, mut cfg.include_dirs)?
+                continue
+            }
+        }
+        if tok == "{" || tok == "[" { depth += 1 }
+        else if tok == "}" || tok == "]" { depth -= 1 }
+        i += 1
+    }
+    cfg
+}
+
+// ---------------------------------------------------------------------------
+// C quoted #include "..." scanner (ignores <...>, comments, and literals)
+// ---------------------------------------------------------------------------
+
+priv fn is_c_ident_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+}
+
+priv fn skip_c_line_comment(bytes: [u8], start: u64) -> u64 {
+    let i = start
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 92 {
+            if i + 1 < bytes.len() && bytes[i + 1] == 10 { i += 2; continue }
+            if i + 2 < bytes.len() && bytes[i + 1] == 13 && bytes[i + 2] == 10 { i += 3; continue }
+        }
+        if b == 10 { return i }
+        i += 1
+    }
+    i
+}
+
+priv fn skip_c_block_comment(bytes: [u8], start: u64) -> (u64, bool) {
+    let i = start
+    let saw_nl = false
+    while i < bytes.len() {
+        if bytes[i] == 10 { saw_nl = true }
+        if bytes[i] == 42 && i + 1 < bytes.len() && bytes[i + 1] == 47 {
+            return (i + 2, saw_nl)
+        }
+        i += 1
+    }
+    (i, saw_nl)
+}
+
+priv fn skip_c_quoted(bytes: [u8], start: u64) -> u64 {
+    let quote = bytes[start]
+    let i = start + 1
+    while i < bytes.len() {
+        let b = bytes[i]
+        i += 1
+        if b == 92 && i < bytes.len() {
+            if bytes[i] == 13 && i + 1 < bytes.len() && bytes[i + 1] == 10 { i += 2 }
+            else { i += 1 }
+        } else if b == quote {
+            return i
+        } else if b == 10 {
+            return i - 1
+        }
+    }
+    i
+}
+
+priv fn skip_c_pp_ws(bytes: [u8], start: u64) -> u64 {
+    let i = start
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 32 || b == 9 {
+            i += 1
+        } else if b == 92 && i + 1 < bytes.len() && bytes[i + 1] == 10 {
+            i += 2
+        } else if b == 92 && i + 2 < bytes.len() && bytes[i + 1] == 13 && bytes[i + 2] == 10 {
+            i += 3
+        } else if b == 47 && i + 1 < bytes.len() && bytes[i + 1] == 42 {
+            let (after, _) = skip_c_block_comment(bytes, i + 2)
+            i = after
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn parse_c_include_directive_delim(bytes: [u8], start: u64, open_ch: u8, close_ch: u8)
+        -> (u64, Option<str>) {
+    let i = skip_c_pp_ws(bytes, start)
+    let id_start = i
+    while i < bytes.len() && is_c_ident_byte(bytes[i]) { i += 1 }
+    let .Ok(ident) = try std.text.from_utf8_slice(bytes[id_start..i]) else { return (i, .None) }
+    if ident != "include" { return (i, .None) }
+    i = skip_c_pp_ws(bytes, i)
+    if i >= bytes.len() || bytes[i] != open_ch { return (i, .None) }
+    let p_start = i + 1
+    let p_end = p_start
+    while p_end < bytes.len() {
+        let b = bytes[p_end]
+        if b == close_ch || b == 10 || b == 13 { break }
+        p_end += 1
+    }
+    if p_end < bytes.len() && bytes[p_end] == close_ch && p_end > p_start {
+        let decoded = std.text.from_utf8_slice(bytes[p_start..p_end]) catch {
+            std.Malformed { .. } => return (p_end + 1, .None)
+        }
+        return (p_end + 1, .Some(decoded))
+    }
+    (p_end, .None)
+}
+
+priv fn scan_c_includes_delim(bytes: [u8], open_ch: u8, close_ch: u8) -> Vec<str> {
+    let includes: Vec<str> = []
+    let i: u64 = 0
+    let line_start = true
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 10 { i += 1; line_start = true; continue }
+        if b == 13 || b == 32 || b == 9 { i += 1; continue }
+        if b == 92 {
+            if i + 1 < bytes.len() && bytes[i + 1] == 10 { i += 2; continue }
+            if i + 2 < bytes.len() && bytes[i + 1] == 13 && bytes[i + 2] == 10 { i += 3; continue }
+        }
+        if b == 47 && i + 1 < bytes.len() && bytes[i + 1] == 47 {
+            i = skip_c_line_comment(bytes, i + 2)
+            continue
+        }
+        if b == 47 && i + 1 < bytes.len() && bytes[i + 1] == 42 {
+            let (after, saw_nl) = skip_c_block_comment(bytes, i + 2)
+            i = after
+            if saw_nl { line_start = true }
+            continue
+        }
+        if line_start && b == 35 {
+            let (after, inc) = parse_c_include_directive_delim(bytes, i + 1, open_ch, close_ch)
+            if inc is .Some(target) { push_unique_c_path(mut includes, target) }
+            i = after
+            line_start = false
+            continue
+        }
+        if b == 34 || b == 39 {
+            i = skip_c_quoted(bytes, i)
+            line_start = false
+            continue
+        }
+        i += 1
+        line_start = false
+    }
+    includes
+}
+
+priv fn scan_c_local_includes(bytes: [u8]) -> Vec<str> {
+    scan_c_includes_delim(bytes, 34, 34)
+}
+
+priv fn scan_c_angle_includes(bytes: [u8]) -> Vec<str> {
+    scan_c_includes_delim(bytes, 60, 62)
+}
+
+// ---------------------------------------------------------------------------
+// Safe path resolution, symlink checking, staging & fingerprinting
+// ---------------------------------------------------------------------------
+
+priv fn path_is_inside_root(norm_root: str, candidate: str) -> bool {
+    let norm_cand = std.path.normalize(candidate)
+    if norm_cand == norm_root { return true }
+    if !std.path.is_under_in(std.path.host_flavor(), norm_cand, norm_root) { return false }
+    let rel = std.path.relative(norm_root, norm_cand)
+    !rel.is_empty() && !std.path.is_abs(rel) && !rel.starts_with("..")
+}
+
+priv fn stat_regular_under_root(norm_root: str, rel: str) -> Option<std.sys.FileKind>
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let clean = std.path.normalize(rel)
+    if clean.is_empty() || clean == "." || std.path.is_abs(clean) || clean.starts_with("..") {
+        return .None
+    }
+    let parts = clean.split("/")
+    let cur = norm_root.clone()
+    for idx in 0..parts.len() {
+        let seg = parts[idx]
+        if seg.is_empty() || seg == "." { continue }
+        cur = std.path.join(cur, seg)
+        let st = std.sys.Fs.stat(cur) catch {
+            err => {
+                if err.kind is .NotFound || err.kind is .NotDir { return .None }
+                fail file_problem(cur)
+            }
+        }
+        if st.kind is .Symlink || st.kind is .Other {
+            fail project_file_problem(cur)
+        }
+        if idx + 1 == parts.len() {
+            return .Some(st.kind)
+        }
+        if !(st.kind is .Dir) {
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn resolve_include_candidate(
+    norm_root: str,
+    search_dirs: Vec<str>,
+    inc: str,
+) -> Option<str> needs { std.sys.Fs } fails { bridge_core.Problem } {
+    if inc.is_empty() || std.path.is_abs(inc) { return .None }
+    for base in search_dirs {
+        let cand_abs = std.path.normalize(std.path.join(base, inc))
+        if !path_is_inside_root(norm_root, cand_abs) { continue }
+        let rel = std.path.normalize(std.path.relative(norm_root, cand_abs))
+        let kind = stat_regular_under_root(norm_root, rel)?
+        if kind is .Some(.File) { return .Some(rel) }
+    }
+    .None
+}
+
+priv fn resolve_member_include_dirs(norm_root: str, pkg_dir: str, raw_dirs: Vec<str>) -> Vec<str> {
+    let dirs: Vec<str> = []
+    for raw in raw_dirs {
+        if raw.is_empty() || std.path.is_abs(raw) { continue }
+        let abs = std.path.normalize(std.path.join(pkg_dir, raw))
+        if path_is_inside_root(norm_root, abs) {
+            push_unique_c_path(mut dirs, abs)
+        }
+    }
+    dirs
+}
+
+priv fn seed_c_sources(
+    norm_root: str,
+    pkg_dir: str,
+    c_sources: Vec<str>,
+    mut queue: Vec<str>,
+) needs { std.sys.Fs } fails { bridge_core.Problem } {
+    for raw in c_sources {
+        if raw.is_empty() || std.path.is_abs(raw) {
+            fail project_file_problem(raw)
+        }
+        let abs = std.path.normalize(std.path.join(pkg_dir, raw))
+        if !path_is_inside_root(norm_root, abs) {
+            fail project_file_problem(raw)
+        }
+        let rel = std.path.normalize(std.path.relative(norm_root, abs))
+        let kind = stat_regular_under_root(norm_root, rel)?
+        match kind {
+            .Some(.File) => push_unique_c_path(mut queue, rel)
+            .Some(_) => fail project_file_problem(abs)
+            .None => ()
+        }
+    }
+}
+
+/// Discover all manifest-declared `c_sources` and their transitively included
+/// local quoted `#include "..."` files for a single member package.
+/// Returns sorted workspace-root-relative paths.
+priv fn discover_member_c_inputs(root: str, member_rel: str) -> Vec<str>
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let norm_root = std.path.normalize(root)
+    let pkg_dir = std.path.normalize(std.path.join(norm_root, member_rel))
+    let manifest_path = std.path.join(pkg_dir, "package.blood")
+    if !file_exists(manifest_path)? { return [] }
+    let cfg = parse_ffi_c_config(read_text(manifest_path)?, manifest_path)?
+    if cfg.c_sources.is_empty() { return [] }
+
+    let include_dirs = resolve_member_include_dirs(norm_root, pkg_dir, cfg.include_dirs)
+    let queue: Vec<str> = []
+    seed_c_sources(norm_root, pkg_dir, cfg.c_sources, mut queue)?
+
+    let idx: u64 = 0
+    while idx < queue.len() {
+        let rel = queue[idx].clone()
+        idx += 1
+        let abs = std.path.join(norm_root, rel)
+        let bytes = std.sys.Fs.read(abs) catch { _ => fail file_problem(rel) }
+        let includes = scan_c_local_includes(bytes.view_of())
+        let angle_includes = scan_c_angle_includes(bytes.view_of())
+        let file_dir = std.path.parent(abs) ?? pkg_dir.clone()
+        let search_dirs: Vec<str> = [file_dir]
+        for inc_dir in include_dirs { push_unique_c_path(mut search_dirs, inc_dir) }
+        for inc in includes {
+            if resolve_include_candidate(norm_root, search_dirs, inc)? is .Some(found_rel) {
+                push_unique_c_path(mut queue, found_rel)
+            }
+        }
+        if !include_dirs.is_empty() {
+            for inc in angle_includes {
+                if resolve_include_candidate(norm_root, include_dirs, inc)? is .Some(found_rel) {
+                    push_unique_c_path(mut queue, found_rel)
+                }
+            }
+        }
+    }
+
+    queue.sort()
+    queue
+}
+
+/// Stage all manifest-declared C sources and transitive local includes for a
+/// member package into the private build workspace `work`.
+priv fn stage_member_c_inputs(root: str, work: str, member_rel: str)
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let norm_root = std.path.normalize(root)
+    let norm_work = std.path.normalize(work)
+    let files = discover_member_c_inputs(norm_root, member_rel)?
+    for rel in files {
+        let src = std.path.join(norm_root, rel)
+        let dest = std.path.join(norm_work, rel)
+        if (try std.path.parent(dest)) is .Ok(parent) {
+            make_dirs(parent)?
+        }
+        if !file_exists(dest)? {
+            copy_one(src, dest)?
+        }
+    }
+}
+
+/// Fingerprint the exact same manifest-declared C sources and transitive local
+/// includes for a member package into `inputs`.
+priv fn gather_member_c_inputs(root: str, package: str, member_rel: str, mut inputs: Vec<Input>)
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let files = discover_member_c_inputs(root, member_rel)?
+    for rel in files {
+        let dup = for existing in inputs {
+            if existing.package == package && existing.path == rel { break true }
+        } else { false }
+        if !dup {
+            inputs.push(input_file(root, package, rel)?)
+        }
+    }
+}

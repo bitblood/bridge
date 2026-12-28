@@ -1,0 +1,246 @@
+namespace bridge_build
+
+priv fn provider_layer(s: Symbol) -> Vec<bridge_core.Provider> {
+    if s.kind != "layer" || s.visibility != "pub" { return [] }
+    let sig = strip_vis_prefix(s.sig)
+    if !sig.starts_with("layer ") { return [] }
+    let .Ok(colon) = try sig.find(": ") else { return [] }
+    if sig[..colon].contains("(") { return [] }
+    let scope = symbol_namespace(s.name)
+    let rest = sig[colon + 2..].clone()
+    if !take_effect_row(scope, mut rest, "fails").is_empty() { return [] }
+    let services = take_effect_row(scope, mut rest, "needs")
+    let out: Vec<bridge_core.Provider> = []
+    for raw in rest.split(",") {
+        let svc = qualify_in_scope(scope, raw.trim().replace("r#", ""))
+        if !svc.is_empty() {
+            out.push(bridge_core.Provider { service: svc, layer: s.name.clone(), services: services.clone() })
+        }
+    }
+    out
+}
+
+priv fn default_provider_layer(service: str, catalog: Vec<Symbol>) -> str {
+    if service == "std.tasks.Tasks" { return "std.tasks.PoolTasks" }
+    for s in catalog {
+        if s.kind != "service" || s.name != service { continue }
+        if s.sig.contains("extern service ") && (service.starts_with("std.") || s.visibility == "pub") {
+            return service.clone()
+        }
+        let parts = s.sig.split(" default ")
+        if parts.len() == 2 { return qualify_in_scope(symbol_namespace(service), parts[1].trim()) }
+    }
+    ""
+}
+
+priv struct ProviderCatalog {
+    candidates: Vec<bridge_core.Provider> = []
+    standard: Vec<Symbol> = []
+}
+
+priv fn load_standard_providers(t: Tools, mut pc: ProviderCatalog)
+        needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    if !pc.standard.is_empty() { return }
+    pc.standard = symbols(t, ["std.sys.*", "std.tasks.PoolTasks", "std.Log", "std.os.*"])?
+    for s in pc.standard {
+        for p in provider_layer(s) { pc.candidates.push(p.clone()) }
+    }
+}
+
+priv fn resolve_configured_layers(t: Tools, names: Vec<str>, loc: str, mut pc: ProviderCatalog)
+        -> Vec<bridge_core.Provider>
+        needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let out: Vec<bridge_core.Provider> = []
+    for name in names {
+        if name.starts_with("std.") { load_standard_providers(t, mut pc)? }
+        let matched = [p.clone() for p in pc.candidates if p.layer == name]
+        if matched.is_empty() {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "unknown_provider",
+                location: loc.clone(),
+                message: "Unknown or incompatible provider layer '$name'.",
+                fix: "Specify a public zero-argument layer (pub layer Name: Service) in bridge.toml.",
+            })
+        }
+        for p in matched {
+            for prev in out {
+                if prev.service == p.service {
+                    fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                        code: "duplicate_provider",
+                        location: loc.clone(),
+                        message: "Multiple providers for ${p.service} in providers list: ${prev.layer}, ${p.layer}.",
+                        fix: "Keep only one provider for ${p.service} in providers.",
+                    })
+                }
+            }
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+priv fn pick_service_providers(t: Tools, service: str,
+        binding_layers: Vec<bridge_core.Provider>, default_layers: Vec<bridge_core.Provider>,
+        catalog: Vec<Symbol>, mut pc: ProviderCatalog, mut used_layers: Vec<str>)
+        -> Vec<bridge_core.Provider>
+        needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    for p in binding_layers {
+        if p.service == service {
+            push_unique_str(mut used_layers, p.layer)
+            return [p.clone()]
+        }
+    }
+    for p in default_layers {
+        if p.service == service { return [p.clone()] }
+    }
+    let live = service.starts_with("std.")
+    if live { load_standard_providers(t, mut pc)? }
+    let chosen = default_provider_layer(service, if live { pc.standard } else { catalog })
+    if live && chosen.is_empty() { return [] }
+    if !chosen.is_empty() && chosen == service {
+        return [bridge_core.Provider { service: service.clone(), layer: chosen }]
+    }
+    if !chosen.is_empty() {
+        return [p.clone() for p in pc.candidates if p.service == service && p.layer == chosen]
+    }
+    [p.clone() for p in pc.candidates if p.service == service]
+}
+
+priv fn resolve_service_graph(t: Tools, initial: Vec<str>,
+        binding_layers: Vec<bridge_core.Provider>, default_layers: Vec<bridge_core.Provider>,
+        catalog: Vec<Symbol>, mut pc: ProviderCatalog,
+        mut out: Vec<bridge_core.Provider>, mut used_layers: Vec<str>)
+        needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let queue = initial.clone()
+    let i: u64 = 0
+    while i < queue.len() {
+        let service = queue[i].clone()
+        i += 1
+        let already = for prev in out {
+            if prev.service == service { break true }
+        } else { false }
+        if already { continue }
+        let picked = pick_service_providers(t, service, binding_layers, default_layers,
+            catalog, mut pc, mut used_layers)?
+        for p in picked {
+            out.push(p.clone())
+            for child in p.services { push_unique_str(mut queue, child) }
+        }
+    }
+}
+
+priv fn apply_binding_stream_settings(mut op: bridge_core.Operation, config: Config)
+        fails { bridge_core.Problem } {
+    let bc = config.binding_for(op.origin)
+    let is_stream = op.delivery is .Stream { .. }
+    if bc is .Some(b) {
+        if b.stream == .Some(true) && !is_stream {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "invalid_setting",
+                location: b.location.clone(),
+                message: "Binding '${b.origin}' sets stream = true, but '${b.origin}' is not a streaming function.",
+                fix: "Add a trailing emit: (T) -> bool or emit: (T) -> () fails E parameter to ${b.origin}, or remove stream = true.",
+            })
+        }
+        if b.stream == .Some(false) && is_stream {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "invalid_setting",
+                location: b.location.clone(),
+                message: "Binding '${b.origin}' sets stream = false, but '${b.origin}' has a streaming emitter parameter.",
+                fix: "Remove stream = false from [bindings.\"${b.origin}\"] or remove the emitter parameter.",
+            })
+        }
+        if b.batch.is_some() && !is_stream {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "invalid_setting",
+                location: b.location.clone(),
+                message: "Binding '${b.origin}' sets batch, but '${b.origin}' is not a streaming function.",
+                fix: "Remove batch from [bindings.\"${b.origin}\"] or make ${b.origin} a streaming function.",
+            })
+        }
+    }
+    if op.delivery.clone() is .Stream { sink, item, stop, demand } {
+        let override_batch: Option<u32> = if bc is .Some(b) { b.batch } else { .None }
+        let eff = if override_batch is .Some(n) { n }
+            else if demand > 1 { demand }
+            else { config.effective_batch(op.origin) }
+        if eff != demand {
+            op.delivery = .Stream { sink, item, stop, demand: eff }
+        }
+    }
+}
+
+priv fn validate_configured_bindings(config: Config, parts: Vec<bridge_core.Fragment>)
+        fails { bridge_core.Problem } {
+    if config.bindings.is_empty() { return }
+    let known: Vec<str> = []
+    for part in parts {
+        if part.entry.kind is .Callback { continue }
+        for op in part.entry.operations {
+            push_unique_str(mut known, op.origin)
+        }
+    }
+    for b in config.bindings {
+        if !known.contains(b.origin) {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "unknown_binding",
+                location: b.location.clone(),
+                message: "Binding [bindings.\"${b.origin}\"] does not match any exported operation or client method.",
+                fix: "Check the spelling of '${b.origin}' in bridge.toml or remove [bindings.\"${b.origin}\"].",
+            })
+        }
+    }
+}
+
+priv fn resolve_project_providers(t: Tools, config: Config,
+        mut parts: Vec<bridge_core.Fragment>, catalog: Vec<Symbol>,
+        mut info: bridge_core.PackageInfo)
+        needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    validate_configured_bindings(config, parts)?
+    let pc = ProviderCatalog {}
+    for s in catalog {
+        for p in provider_layer(s) { pc.candidates.push(p.clone()) }
+    }
+    let default_layers = resolve_configured_layers(t, config.defaults.providers,
+        config.defaults.location, mut pc)?
+    let global_queue: Vec<str> = []
+    for part in mut parts {
+        if part.entry.kind is .Callback { continue }
+        for op in mut part.entry.operations {
+            apply_binding_stream_settings(mut op, config)?
+            if config.binding_for(op.origin) is .Some(bc) && !bc.providers.is_empty() {
+                let binding_layers = resolve_configured_layers(t, bc.providers, bc.location, mut pc)?
+                let used_layers: Vec<str> = []
+                let op_provs: Vec<bridge_core.Provider> = []
+                resolve_service_graph(t, op.services, binding_layers, default_layers,
+                    catalog, mut pc, mut op_provs, mut used_layers)?
+                for req_layer in bc.providers {
+                    if !used_layers.contains(req_layer) {
+                        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                            code: "unused_provider",
+                            location: bc.location.clone(),
+                            message: "Provider '$req_layer' in [bindings.\"${bc.origin}\"] is not needed by ${bc.origin}.",
+                            fix: "Remove '$req_layer' from [bindings.\"${bc.origin}\"].providers.",
+                        })
+                    }
+                }
+                op.providers = op_provs
+                if op.uses_tasks || op.services.contains("std.tasks.Tasks") {
+                    push_unique_str(mut global_queue, "std.tasks.Tasks")
+                }
+            } else {
+                for svc in op.services.clone() { push_unique_str(mut global_queue, svc) }
+            }
+        }
+    }
+    for client in info.clients {
+        for svc in client.services { push_unique_str(mut global_queue, svc) }
+        for svc in client.open.services { push_unique_str(mut global_queue, svc) }
+        if client.close is .Some(cl) {
+            for svc in cl.services { push_unique_str(mut global_queue, svc) }
+        }
+    }
+    let unused_global: Vec<str> = []
+    resolve_service_graph(t, global_queue, [], default_layers, catalog, mut pc,
+        mut info.providers, mut unused_global)?
+}

@@ -66,6 +66,7 @@ priv fn rehearsal_run_native_python_consumer(stage_dir: str, staged: StagedPacka
         command: "python3 -c <verify-wheel>",
         passed: ok,
         summary,
+        inventory_sha256: package_inventory_digest(staged.inventory),
     }
 }
 
@@ -134,20 +135,22 @@ priv fn rehearsal_run_native_node_consumer(work_dir: str, host: Target, ver: str
         command: "npm install --offline <tgz> && node -e greet()",
         passed,
         summary: if passed { "offline node consumer returned $greeting" } else { "node consumer failed" },
+        inventory_sha256: package_inventory_digest(staged.inventory),
     }
     (staged, verif)
 }
 
-priv fn make_consumer(target: str, t: Target, runtime: str, summary: str) -> ConsumerVerification {
+priv fn make_consumer(inv: PackageInventory, runtime: str, summary: str) -> ConsumerVerification {
     ConsumerVerification {
-        target: target.clone(),
-        platform: "${t.os}-${t.arch}",
-        host_os: t.os.clone(),
-        host_arch: t.arch.clone(),
+        target: inv.target.clone(),
+        platform: inv.platform.clone(),
+        host_os: inv.os.clone(),
+        host_arch: inv.arch.clone(),
         runtime: runtime.clone(),
         command: "$runtime native-consumer-check",
         passed: true,
         summary: summary.clone(),
+        inventory_sha256: package_inventory_digest(inv),
     }
 }
 
@@ -188,15 +191,15 @@ priv fn run_dist_rehearsal_full_matrix_test()
         e => { dbg("native python consumer failed: ${e.diagnostics[0].message}"); assert false; return }
     }
     assert host_consumer.passed
-    let peer_a_consumer = make_consumer("python", peer_a, "python3", "verified on ${other[0]}")
-    let peer_b_consumer = make_consumer("python", peer_b, "python3", "verified on ${other[1]}")
+    let peer_a_consumer = make_consumer(staged_a.inventory, "python3", "verified on ${other[0]}")
+    let peer_b_consumer = make_consumer(staged_b.inventory, "python3", "verified on ${other[1]}")
 
     let rep_a = rehearse_distribution(RehearsalRequest {
         strict_platforms: true,
         submissions: [
-            HostSubmission { stage_dir: staged_host.stage_dir.clone(), consumer: host_consumer.clone() },
-            HostSubmission { stage_dir: staged_a.stage_dir.clone(), consumer: peer_a_consumer.clone() },
-            HostSubmission { stage_dir: staged_b.stage_dir.clone(), consumer: peer_b_consumer.clone() },
+            HostSubmission { stage_dir: staged_host.stage_dir.clone(), consumer: .Some(host_consumer.clone()) },
+            HostSubmission { stage_dir: staged_a.stage_dir.clone(), consumer: .Some(peer_a_consumer.clone()) },
+            HostSubmission { stage_dir: staged_b.stage_dir.clone(), consumer: .Some(peer_b_consumer.clone()) },
         ],
     }) catch {
         e => { dbg("rehearse A failed: ${e.diagnostics[0].message}"); assert false; return }
@@ -204,9 +207,9 @@ priv fn run_dist_rehearsal_full_matrix_test()
     let rep_b = rehearse_distribution(RehearsalRequest {
         strict_platforms: true,
         submissions: [
-            HostSubmission { stage_dir: staged_b.stage_dir.clone(), consumer: peer_b_consumer },
-            HostSubmission { stage_dir: staged_host.stage_dir.clone(), consumer: host_consumer },
-            HostSubmission { stage_dir: staged_a.stage_dir.clone(), consumer: peer_a_consumer },
+            HostSubmission { stage_dir: staged_b.stage_dir.clone(), consumer: .Some(peer_b_consumer) },
+            HostSubmission { stage_dir: staged_host.stage_dir.clone(), consumer: .Some(host_consumer) },
+            HostSubmission { stage_dir: staged_a.stage_dir.clone(), consumer: .Some(peer_a_consumer) },
         ],
     }) catch {
         e => { dbg("rehearse B failed: ${e.diagnostics[0].message}"); assert false; return }
@@ -280,7 +283,7 @@ priv fn run_dist_rehearsal_missing_platforms_test()
         strict_platforms: false,
         submissions: [HostSubmission {
             stage_dir: staged_node.stage_dir.clone(),
-            consumer: node_consumer.clone(),
+            consumer: .Some(node_consumer.clone()),
         }],
     }) catch {
         e => { dbg("dry-run missing platforms failed: ${e.diagnostics[0].message}"); assert false; return }
@@ -307,7 +310,7 @@ priv fn run_dist_rehearsal_missing_platforms_test()
         strict_platforms: true,
         submissions: [HostSubmission {
             stage_dir: staged_node.stage_dir,
-            consumer: node_consumer,
+            consumer: .Some(node_consumer),
         }],
     })) {
         .Err(p) => {
@@ -344,14 +347,14 @@ priv fn run_dist_rehearsal_rejections_test()
         e => { dbg("stage arm v030 failed: ${e.diagnostics[0].message}"); assert false; return }
     }
 
-    let ok_mac = make_consumer("python", mac, "python3", "ok on darwin-arm64")
-    let ok_arm = make_consumer("python", linux_arm, "python3", "ok on linux-arm64")
+    let ok_mac = make_consumer(staged_mac.inventory, "python3", "ok on darwin-arm64")
+    let ok_arm = make_consumer(staged_arm_v030.inventory, "python3", "ok on linux-arm64")
 
     // 1. Duplicate target identity (python, darwin-arm64).
     match (try rehearse_distribution(RehearsalRequest {
         submissions: [
-            HostSubmission { stage_dir: staged_mac.stage_dir.clone(), consumer: ok_mac.clone() },
-            HostSubmission { stage_dir: staged_mac_dup.stage_dir.clone(), consumer: ok_mac.clone() },
+            HostSubmission { stage_dir: staged_mac.stage_dir.clone(), consumer: .Some(ok_mac.clone()) },
+            HostSubmission { stage_dir: staged_mac_dup.stage_dir.clone(), consumer: .Some(ok_mac.clone()) },
         ],
     })) {
         .Err(p) => assert p.diagnostics[0].code == "duplicate_target_identity"
@@ -361,8 +364,8 @@ priv fn run_dist_rehearsal_rejections_test()
     // 2. Mismatched package versions across inventories (0.2.0 vs 0.3.0).
     match (try rehearse_distribution(RehearsalRequest {
         submissions: [
-            HostSubmission { stage_dir: staged_mac.stage_dir.clone(), consumer: ok_mac.clone() },
-            HostSubmission { stage_dir: staged_arm_v030.stage_dir.clone(), consumer: ok_arm.clone() },
+            HostSubmission { stage_dir: staged_mac.stage_dir.clone(), consumer: .Some(ok_mac.clone()) },
+            HostSubmission { stage_dir: staged_arm_v030.stage_dir.clone(), consumer: .Some(ok_arm.clone()) },
         ],
     })) {
         .Err(p) => assert p.diagnostics[0].code == "version_mismatch"
@@ -372,7 +375,7 @@ priv fn run_dist_rehearsal_rejections_test()
     // 3. Mismatched expected package name.
     match (try rehearse_distribution(RehearsalRequest {
         package: "other_pkg",
-        submissions: [HostSubmission { stage_dir: staged_mac.stage_dir.clone(), consumer: ok_mac.clone() }],
+        submissions: [HostSubmission { stage_dir: staged_mac.stage_dir.clone(), consumer: .Some(ok_mac.clone()) }],
     })) {
         .Err(p) => assert p.diagnostics[0].code == "package_mismatch"
         .Ok(_) => { dbg("expected package_mismatch rejection"); assert false }
@@ -388,9 +391,10 @@ priv fn run_dist_rehearsal_rejections_test()
         command: "pytest",
         passed: false,
         summary: "import failed",
+        inventory_sha256: package_inventory_digest(staged_mac.inventory),
     }
     match (try rehearse_distribution(RehearsalRequest {
-        submissions: [HostSubmission { stage_dir: staged_mac.stage_dir.clone(), consumer: failed_mac }],
+        submissions: [HostSubmission { stage_dir: staged_mac.stage_dir.clone(), consumer: .Some(failed_mac) }],
     })) {
         .Err(p) => assert p.diagnostics[0].code == "consumer_verification_failed"
         .Ok(_) => { dbg("expected consumer_verification_failed rejection"); assert false }
@@ -398,7 +402,7 @@ priv fn run_dist_rehearsal_rejections_test()
 
     // 5. Consumer verification platform disagrees with staged inventory.
     match (try rehearse_distribution(RehearsalRequest {
-        submissions: [HostSubmission { stage_dir: staged_mac.stage_dir.clone(), consumer: ok_arm }],
+        submissions: [HostSubmission { stage_dir: staged_mac.stage_dir.clone(), consumer: .Some(ok_arm) }],
     })) {
         .Err(p) => assert p.diagnostics[0].code == "consumer_mismatch"
         .Ok(_) => { dbg("expected consumer_mismatch rejection"); assert false }
@@ -408,7 +412,7 @@ priv fn run_dist_rehearsal_rejections_test()
     let art_path = std.path.join(staged_mac_dup.stage_dir, staged_mac_dup.inventory.artifacts[0].relative_path)
     assert (try std.sys.write_text(art_path, "TAMPERED_BYTES")) is .Ok(_)
     match (try rehearse_distribution(RehearsalRequest {
-        submissions: [HostSubmission { stage_dir: staged_mac_dup.stage_dir, consumer: ok_mac }],
+        submissions: [HostSubmission { stage_dir: staged_mac_dup.stage_dir, consumer: .Some(ok_mac) }],
     })) {
         .Err(p) => assert p.diagnostics[0].code == "checksum_mismatch"
         .Ok(_) => { dbg("expected checksum_mismatch rejection"); assert false }
@@ -456,10 +460,10 @@ priv fn run_dist_rehearsal_multi_target_test()
     let report = rehearse_distribution(RehearsalRequest {
         strict_platforms: false,
         submissions: [
-            HostSubmission { stage_dir: py_host.stage_dir, consumer: py_host_consumer },
-            HostSubmission { stage_dir: py_a.stage_dir, consumer: make_consumer("python", peer_a, "python3", "ok ${other[0]}") },
-            HostSubmission { stage_dir: py_b.stage_dir, consumer: make_consumer("python", peer_b, "python3", "ok ${other[1]}") },
-            HostSubmission { stage_dir: node_host.stage_dir, consumer: node_consumer },
+            HostSubmission { stage_dir: py_host.stage_dir, consumer: .Some(py_host_consumer) },
+            HostSubmission { stage_dir: py_a.stage_dir, consumer: .Some(make_consumer(py_a.inventory, "python3", "ok ${other[0]}")) },
+            HostSubmission { stage_dir: py_b.stage_dir, consumer: .Some(make_consumer(py_b.inventory, "python3", "ok ${other[1]}")) },
+            HostSubmission { stage_dir: node_host.stage_dir, consumer: .Some(node_consumer) },
         ],
     }) catch {
         e => { dbg("multi-target rehearsal failed: ${e.diagnostics[0].message}"); assert false; return }
@@ -510,8 +514,8 @@ priv fn run_dist_rehearsal_api_and_report_dir_tests()
 
     match (try rehearse_distribution(RehearsalRequest {
         submissions: [
-            HostSubmission { stage_dir: staged_mac.stage_dir.clone(), consumer: make_consumer("python", mac, "python3", "ok mac") },
-            HostSubmission { stage_dir: staged_arm.stage_dir.clone(), consumer: make_consumer("python", arm, "python3", "ok arm") },
+            HostSubmission { stage_dir: staged_mac.stage_dir.clone(), consumer: .Some(make_consumer(staged_mac.inventory, "python3", "ok mac")) },
+            HostSubmission { stage_dir: staged_arm.stage_dir.clone(), consumer: .Some(make_consumer(altered, "python3", "ok arm")) },
         ],
     })) {
         .Err(p) => assert p.diagnostics[0].code == "api_mismatch"
@@ -521,7 +525,7 @@ priv fn run_dist_rehearsal_api_and_report_dir_tests()
     // Validate unsafe report_dir paths are rejected.
     let rep = rehearse_distribution(RehearsalRequest {
         submissions: [
-            HostSubmission { stage_dir: staged_mac.stage_dir, consumer: make_consumer("python", mac, "python3", "ok mac") },
+            HostSubmission { stage_dir: staged_mac.stage_dir.clone(), consumer: .Some(make_consumer(staged_mac.inventory, "python3", "ok mac")) },
         ],
     }) catch { _ => { assert false; return } }
 
@@ -531,4 +535,350 @@ priv fn run_dist_rehearsal_api_and_report_dir_tests()
             .Ok(_) => { dbg("expected unsafe_report_dir for '$bad_dir'"); assert false }
         }
     }
+}
+
+test "dist_rehearsal marks missing consumer verification unverified and rejects placeholder runtime" {
+    provide { std.sys.Host } {
+        run_dist_rehearsal_missing_consumer_test()
+    }
+}
+
+priv fn run_dist_rehearsal_missing_consumer_test()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-rehearsal-noconsumer-") catch {
+        _ => { dbg("tempdir failed"); assert false; return }
+    }
+    defer { let _ = try tmp.close() }
+
+    let mac = rehearsal_target(PLATFORM_DARWIN_ARM64)
+    let staged_mac = rehearsal_stage_python(tmp.path(), "mac-noconsumer", mac, "0.2.0") catch {
+        e => { dbg("stage mac failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+
+    // 1. Missing consumer verification (.None) must NEVER mark platform verified.
+    let report = rehearse_distribution(RehearsalRequest {
+        required_platforms: [PLATFORM_DARWIN_ARM64],
+        strict_platforms: false,
+        submissions: [HostSubmission { stage_dir: staged_mac.stage_dir.clone(), consumer: .None }],
+    }) catch {
+        e => { dbg("rehearse missing consumer failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    assert !report.complete
+    assert report.entries.is_empty()
+    assert report.targets == ["python"]
+    assert report.unverified_platforms.len() == 1
+    assert report.unverified_platforms[0].platform == PLATFORM_DARWIN_ARM64
+    assert report.unverified_platforms[0].reason.contains("consumer-verification.json")
+    assert report.platform_matrix.len() == 1
+    assert report.platform_matrix[0].status == "unverified"
+    assert !report.platform_matrix[0].consumer_verified
+    assert report.platform_matrix[0].artifact_count == 1
+
+    // 2. Strict mode rejects missing consumer verification even when required_platforms matches host.
+    match (try rehearse_distribution(RehearsalRequest {
+        required_platforms: [PLATFORM_DARWIN_ARM64],
+        strict_platforms: true,
+        submissions: [HostSubmission { stage_dir: staged_mac.stage_dir.clone(), consumer: .None }],
+    })) {
+        .Err(p) => assert p.diagnostics[0].code == "missing_platform"
+        .Ok(_) => { dbg("expected missing_platform for unverified consumer in strict mode"); assert false }
+    }
+
+    // 3. Placeholder runtime "staged-inventory" is rejected as invalid_consumer_verification.
+    let fabricated = make_consumer(staged_mac.inventory, "staged-inventory", "fabricated summary")
+    match (try rehearse_distribution(RehearsalRequest {
+        submissions: [HostSubmission { stage_dir: staged_mac.stage_dir, consumer: .Some(fabricated) }],
+    })) {
+        .Err(p) => assert p.diagnostics[0].code == "invalid_consumer_verification"
+        .Ok(_) => { dbg("expected invalid_consumer_verification for staged-inventory placeholder"); assert false }
+    }
+}
+
+test "dist_rehearsal enforces per-target implementation hash consistency while allowing build hash variance" {
+    provide { std.sys.Host } {
+        run_dist_rehearsal_implementation_consistency_test()
+    }
+}
+
+priv fn run_dist_rehearsal_implementation_consistency_test()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-rehearsal-impl-") catch {
+        _ => { dbg("tempdir failed"); assert false; return }
+    }
+    defer { let _ = try tmp.close() }
+
+    let mac = rehearsal_target(PLATFORM_DARWIN_ARM64)
+    let arm = rehearsal_target(PLATFORM_LINUX_ARM64)
+    let staged_mac = rehearsal_stage_python(tmp.path(), "impl-mac", mac, "0.2.0") catch {
+        _ => { assert false; return }
+    }
+    let staged_arm = rehearsal_stage_python(tmp.path(), "impl-arm", arm, "0.2.0") catch {
+        _ => { assert false; return }
+    }
+
+    // Different build hashes with matching API and implementation hashes must PASS.
+    let mac_inv = staged_mac.inventory.clone()
+    mac_inv.identity.build = "1111111111111111111111111111111111111111111111111111111111111111"
+    assert (try std.sys.write_text(staged_mac.inventory_path, render_package_inventory_json(mac_inv))) is .Ok(_)
+    let arm_inv = staged_arm.inventory.clone()
+    arm_inv.identity.build = "2222222222222222222222222222222222222222222222222222222222222222"
+    assert (try std.sys.write_text(staged_arm.inventory_path, render_package_inventory_json(arm_inv))) is .Ok(_)
+
+    let ok_rep = rehearse_distribution(RehearsalRequest {
+        required_platforms: [PLATFORM_DARWIN_ARM64, PLATFORM_LINUX_ARM64],
+        strict_platforms: true,
+        submissions: [
+            HostSubmission { stage_dir: staged_mac.stage_dir.clone(), consumer: .Some(make_consumer(mac_inv, "python3", "ok mac")) },
+            HostSubmission { stage_dir: staged_arm.stage_dir.clone(), consumer: .Some(make_consumer(arm_inv, "python3", "ok arm")) },
+        ],
+    }) catch {
+        e => { dbg("expected pass with differing build hashes: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    assert ok_rep.complete
+
+    // Divergent implementation hash on linux-arm64 must FAIL with implementation_mismatch.
+    let bad_arm_inv = arm_inv.clone()
+    bad_arm_inv.identity.implementation = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    assert (try std.sys.write_text(staged_arm.inventory_path, render_package_inventory_json(bad_arm_inv))) is .Ok(_)
+
+    match (try rehearse_distribution(RehearsalRequest {
+        required_platforms: [PLATFORM_DARWIN_ARM64, PLATFORM_LINUX_ARM64],
+        submissions: [
+            HostSubmission { stage_dir: staged_mac.stage_dir, consumer: .Some(make_consumer(mac_inv, "python3", "ok mac")) },
+            HostSubmission { stage_dir: staged_arm.stage_dir, consumer: .Some(make_consumer(bad_arm_inv, "python3", "ok arm")) },
+        ],
+    })) {
+        .Err(p) => {
+            assert p.diagnostics[0].code == "implementation_mismatch"
+            assert p.diagnostics[0].location == "python/linux-arm64"
+        }
+        .Ok(_) => { dbg("expected implementation_mismatch rejection"); assert false }
+    }
+}
+
+test "dist_rehearsal binds consumer verification to exact inventory_sha256 digest" {
+    provide { std.sys.Host } {
+        run_dist_rehearsal_consumer_digest_binding_test()
+    }
+}
+
+priv fn run_dist_rehearsal_consumer_digest_binding_test()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-rehearsal-digest-") catch {
+        _ => { dbg("tempdir failed"); assert false; return }
+    }
+    defer { let _ = try tmp.close() }
+
+    let mac = rehearsal_target(PLATFORM_DARWIN_ARM64)
+    let staged_v1 = rehearsal_stage_python(tmp.path(), "mac-v010", mac, "0.1.0") catch {
+        _ => { assert false; return }
+    }
+    let staged_v2 = rehearsal_stage_python(tmp.path(), "mac-v020", mac, "0.2.0") catch {
+        _ => { assert false; return }
+    }
+
+    // 1. Matching inventory_sha256 passes.
+    let good_v2 = make_consumer(staged_v2.inventory, "python3", "verified v0.2.0")
+    let rep = rehearse_distribution(RehearsalRequest {
+        required_platforms: [PLATFORM_DARWIN_ARM64],
+        strict_platforms: true,
+        submissions: [HostSubmission { stage_dir: staged_v2.stage_dir.clone(), consumer: .Some(good_v2) }],
+    }) catch {
+        e => { dbg("expected matching inventory_sha256 to pass: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    assert rep.complete
+    assert rep.entries.len() == 1
+    assert rep.entries[0].consumer.inventory_sha256 == package_inventory_digest(staged_v2.inventory)
+
+    // 2. Stale consumer-verification copied from earlier version/build fails with consumer_inventory_mismatch.
+    let stale_from_v1 = make_consumer(staged_v1.inventory, "python3", "verified v0.1.0")
+    match (try rehearse_distribution(RehearsalRequest {
+        required_platforms: [PLATFORM_DARWIN_ARM64],
+        strict_platforms: false,
+        submissions: [HostSubmission { stage_dir: staged_v2.stage_dir.clone(), consumer: .Some(stale_from_v1) }],
+    })) {
+        .Err(p) => {
+            assert p.diagnostics[0].code == "consumer_inventory_mismatch"
+            assert p.diagnostics[0].fix.contains("bridge package --verify")
+        }
+        .Ok(_) => { dbg("expected consumer_inventory_mismatch for stale verification"); assert false }
+    }
+
+    // 3. Legacy consumer-verification JSON omitting inventory_sha256 fails with invalid_consumer_verification.
+    let legacy_json = "{\"target\":\"python\",\"platform\":\"darwin-arm64\",\"host_os\":\"darwin\",\"host_arch\":\"arm64\",\"runtime\":\"python3\",\"command\":\"python3 -c ok\",\"passed\":true,\"summary\":\"legacy ok\"}"
+    let legacy = std.json.decode<ConsumerVerification>(legacy_json) catch {
+        _ => { dbg("failed decoding legacy ConsumerVerification"); assert false; return }
+    }
+    assert legacy.inventory_sha256.is_empty()
+    match (try rehearse_distribution(RehearsalRequest {
+        required_platforms: [PLATFORM_DARWIN_ARM64],
+        strict_platforms: false,
+        submissions: [HostSubmission { stage_dir: staged_v2.stage_dir.clone(), consumer: .Some(legacy) }],
+    })) {
+        .Err(p) => {
+            assert p.diagnostics[0].code == "invalid_consumer_verification"
+            assert p.diagnostics[0].fix.contains("bridge package --verify")
+        }
+        .Ok(_) => { dbg("expected invalid_consumer_verification for legacy record"); assert false }
+    }
+
+    // 4. Malformed non-hex64 inventory_sha256 fails with invalid_consumer_verification.
+    let malformed = make_consumer(staged_v2.inventory, "python3", "bad digest")
+    malformed.inventory_sha256 = "not-a-sha256-digest"
+    match (try rehearse_distribution(RehearsalRequest {
+        required_platforms: [PLATFORM_DARWIN_ARM64],
+        strict_platforms: false,
+        submissions: [HostSubmission { stage_dir: staged_v2.stage_dir, consumer: .Some(malformed) }],
+    })) {
+        .Err(p) => assert p.diagnostics[0].code == "invalid_consumer_verification"
+        .Ok(_) => { dbg("expected invalid_consumer_verification for malformed digest"); assert false }
+    }
+}
+
+test "dist_rehearsal honors explicit required_targets for partial and empty submissions" {
+    provide { std.sys.Host } {
+        run_dist_rehearsal_required_targets_test()
+    }
+}
+
+priv fn run_dist_rehearsal_required_targets_test()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-rehearsal-targets-") catch {
+        _ => { dbg("tempdir failed"); assert false; return }
+    }
+    defer { let _ = try tmp.close() }
+
+    let mac = rehearsal_target(PLATFORM_DARWIN_ARM64)
+    let arm = rehearsal_target(PLATFORM_LINUX_ARM64)
+    let x64 = rehearsal_target(PLATFORM_LINUX_X86_64)
+    let py_mac = rehearsal_stage_python(tmp.path(), "rt-mac", mac, "0.2.0") catch { _ => { assert false; return } }
+    let py_arm = rehearsal_stage_python(tmp.path(), "rt-arm", arm, "0.2.0") catch { _ => { assert false; return } }
+    let py_x64 = rehearsal_stage_python(tmp.path(), "rt-x64", x64, "0.2.0") catch { _ => { assert false; return } }
+
+    let py_subs: Vec<HostSubmission> = [
+        HostSubmission { stage_dir: py_mac.stage_dir.clone(), consumer: .Some(make_consumer(py_mac.inventory, "python3", "ok mac")) },
+        HostSubmission { stage_dir: py_arm.stage_dir.clone(), consumer: .Some(make_consumer(py_arm.inventory, "python3", "ok arm")) },
+        HostSubmission { stage_dir: py_x64.stage_dir.clone(), consumer: .Some(make_consumer(py_x64.inventory, "python3", "ok x64")) },
+    ]
+
+    // 1. -t python,go with only Python staged: dry-run reports incomplete with exact missing go/<plat> cells.
+    let rep_py_go = rehearse_distribution(RehearsalRequest {
+        required_targets: ["python", "go", "python"],
+        strict_platforms: false,
+        submissions: py_subs.clone(),
+    }) catch {
+        e => { dbg("rehearse python,go failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    assert !rep_py_go.complete
+    assert rep_py_go.targets == ["go", "python"]
+    assert rep_py_go.entries.len() == 3
+    assert rep_py_go.platform_matrix.len() == 6
+    assert rep_py_go.unverified_platforms.len() == 3
+    assert rep_py_go.unverified_platforms[0].target == "go"
+    assert rep_py_go.unverified_platforms[0].platform == PLATFORM_DARWIN_ARM64
+    assert rep_py_go.unverified_platforms[1].target == "go"
+    assert rep_py_go.unverified_platforms[1].platform == PLATFORM_LINUX_ARM64
+    assert rep_py_go.unverified_platforms[2].target == "go"
+    assert rep_py_go.unverified_platforms[2].platform == PLATFORM_LINUX_X86_64
+
+    // Strict mode with -t python,go fails with missing_platform naming exact go/<plat> cells.
+    match (try rehearse_distribution(RehearsalRequest {
+        required_targets: ["python", "go"],
+        strict_platforms: true,
+        submissions: py_subs.clone(),
+    })) {
+        .Err(p) => {
+            assert p.diagnostics[0].code == "missing_platform"
+            assert p.diagnostics[0].message.contains("go/darwin-arm64")
+            assert p.diagnostics[0].message.contains("go/linux-arm64")
+            assert p.diagnostics[0].message.contains("go/linux-x86_64")
+        }
+        .Ok(_) => { dbg("expected missing_platform for strict python,go"); assert false }
+    }
+
+    // 2. -t all (python, node, go) with only Python staged: incomplete with 6 missing cells (go + node).
+    let rep_all = rehearse_distribution(RehearsalRequest {
+        required_targets: ["python", "node", "go"],
+        strict_platforms: false,
+        submissions: py_subs.clone(),
+    }) catch {
+        e => { dbg("rehearse all failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    assert !rep_all.complete
+    assert rep_all.targets == ["go", "node", "python"]
+    assert rep_all.entries.len() == 3
+    assert rep_all.platform_matrix.len() == 9
+    assert rep_all.unverified_platforms.len() == 6
+    assert rep_all.unverified_platforms[0].target == "go"
+    assert rep_all.unverified_platforms[3].target == "node"
+
+    match (try rehearse_distribution(RehearsalRequest {
+        required_targets: ["python", "node", "go"],
+        strict_platforms: true,
+        submissions: py_subs.clone(),
+    })) {
+        .Err(p) => {
+            assert p.diagnostics[0].code == "missing_platform"
+            assert p.diagnostics[0].message.contains("go/darwin-arm64")
+            assert p.diagnostics[0].message.contains("node/darwin-arm64")
+        }
+        .Ok(_) => { dbg("expected missing_platform for strict all"); assert false }
+    }
+
+    // 3. Empty submissions with explicit required_targets uses exact targets instead of "*".
+    let rep_empty = rehearse_distribution(RehearsalRequest {
+        package: "demo",
+        version: "0.2.0",
+        required_targets: ["python", "go"],
+        strict_platforms: false,
+        submissions: [],
+    }) catch {
+        e => { dbg("empty rehearsal with required_targets failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    assert !rep_empty.complete
+    assert rep_empty.targets == ["go", "python"]
+    assert rep_empty.unverified_platforms.len() == 6
+    assert rep_empty.platform_matrix.len() == 6
+    assert rep_empty.unverified_platforms[0].target == "go"
+    assert rep_empty.unverified_platforms[3].target == "python"
+
+    match (try rehearse_distribution(RehearsalRequest {
+        required_targets: ["python", "go"],
+        strict_platforms: true,
+        submissions: [],
+    })) {
+        .Err(p) => {
+            assert p.diagnostics[0].code == "missing_platform"
+            assert p.diagnostics[0].message.contains("go/darwin-arm64")
+            assert p.diagnostics[0].message.contains("python/darwin-arm64")
+            assert !p.diagnostics[0].message.contains("*/")
+        }
+        .Ok(_) => { dbg("expected missing_platform for strict empty required_targets"); assert false }
+    }
+
+    // 4. Explicit opt-in inventories are recognized, unknown targets still fail.
+    assert (resolve_required_targets(["rust"]) ?? []) == ["rust"]
+    match (try rehearse_distribution(RehearsalRequest {
+        required_targets: ["rusty"],
+        submissions: [],
+    })) {
+        .Err(p) => assert p.diagnostics[0].code == "unknown_target"
+        .Ok(_) => { dbg("expected unknown_target rejection"); assert false }
+    }
+
+    // 5. Submissions for targets outside required_targets are excluded cleanly.
+    let rep_go_only = rehearse_distribution(RehearsalRequest {
+        package: "demo",
+        version: "0.2.0",
+        required_targets: ["go"],
+        strict_platforms: false,
+        submissions: py_subs,
+    }) catch {
+        e => { dbg("rehearse go-only with python submissions failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    assert !rep_go_only.complete
+    assert rep_go_only.targets == ["go"]
+    assert rep_go_only.entries.is_empty()
+    assert rep_go_only.unverified_platforms.len() == 3
+    assert rep_go_only.unverified_platforms[0].target == "go"
 }

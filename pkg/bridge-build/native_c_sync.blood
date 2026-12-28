@@ -119,14 +119,18 @@ static uint32_t handle_close(const bridge_request_v1 *q, bridge_reply_v1 *r) {
     pthread_mutex_lock(&sched_lock);
     bridge_client *client = find_client_locked(q->handle);
     if (!client) {
+        uint64_t max_id = client_serial;
         pthread_mutex_unlock(&sched_lock);
-        return INVALID_HANDLE;
+        return (q->handle > 0 && q->handle <= max_id) ? SUCCESS : INVALID_HANDLE;
     }
+    client->close_waiters++;
 
     bridge_callback *caller_cb = NULL;
     if (explicit_cb_id) {
         caller_cb = find_callback_locked(explicit_cb_id);
         if (!caller_cb || !caller_cb->in_host) {
+            client->close_waiters--;
+            retire_closed_client_locked(client);
             pthread_mutex_unlock(&sched_lock);
             return INVALID_HANDLE;
         }
@@ -148,6 +152,8 @@ static uint32_t handle_close(const bridge_request_v1 *q, bridge_reply_v1 *r) {
             if (!dup) ancestors[anc_n++] = cur->client;
         }
         if (anc_n > 0 && client_reaches_any_locked(client, ancestors, anc_n)) {
+            client->close_waiters--;
+            retire_closed_client_locked(client);
             pthread_mutex_unlock(&sched_lock);
             return REENTRANT;
         }
@@ -160,13 +166,27 @@ static uint32_t handle_close(const bridge_request_v1 *q, bridge_reply_v1 *r) {
         }
     }
 
-    if (client->state == CLIENT_RETIRED) {
+    if (client->state == CLIENT_RETIRED && !client->close_started) {
+        client->close_started = 1;
         while (client->active_calls > 0) {
             pthread_cond_wait(&client->drain_cond, &sched_lock);
         }
-        for (size_t i = 0; i < edge_n; i++) remove_wait_edge_locked(&edges[i]);
+        uint64_t box = client->owner_box;
+        uint32_t cidx = client->client_idx;
+        client->owner_box = 0;
         pthread_mutex_unlock(&sched_lock);
-        return CRASHED;
+        if (box) {
+            close_unclaimed_open(cidx, box);
+        }
+        pthread_mutex_lock(&sched_lock);
+        client->close_status = SUCCESS;
+        client->close_done = 1;
+        pthread_cond_broadcast(&client->close_cond);
+        for (size_t i = 0; i < edge_n; i++) remove_wait_edge_locked(&edges[i]);
+        client->close_waiters--;
+        retire_closed_client_locked(client);
+        pthread_mutex_unlock(&sched_lock);
+        return SUCCESS;
     }
     if (client->state == CLIENT_OPEN) {
         client->state = CLIENT_CLOSING;
@@ -175,19 +195,23 @@ static uint32_t handle_close(const bridge_request_v1 *q, bridge_reply_v1 *r) {
         uint64_t stop_boxes[64];
         bridge_callback *stop_cbs[64];
         uint64_t drop_fids[16];
+        frame *drop_frames[16];
         size_t stop_cb_count = 0;
         size_t drop_count = 0;
+        size_t drop_frames_count = 0;
         size_t cn = stop_client_calls_locked(client, NULL, CLOSED, stop_targets, stop_boxes, 64,
                                              stop_cbs, 64, &stop_cb_count);
         size_t scb = 0;
         size_t sn = stop_client_streams_locked(client, NULL, CLOSED,
                                                stop_targets + cn, stop_boxes + cn, 64 - cn,
                                                stop_cbs + stop_cb_count, 64 - stop_cb_count, &scb,
-                                               drop_fids, 16, &drop_count);
+                                               drop_fids, 16, &drop_count,
+                                               drop_frames, 16, &drop_frames_count);
         size_t stop_count = cn + sn;
         stop_cb_count += scb;
         pthread_mutex_unlock(&sched_lock);
 
+        for (size_t i = 0; i < drop_frames_count; i++) free_frame(drop_frames[i], 1);
         for (size_t i = 0; i < drop_count; i++) discard_frame_by_id(drop_fids[i]);
         if (stop_cb_count) {
             finish_cb_cancels(stop_cbs, stop_cb_count);
@@ -200,12 +224,22 @@ static uint32_t handle_close(const bridge_request_v1 *q, bridge_reply_v1 *r) {
             pthread_cond_wait(&client->drain_cond, &sched_lock);
         }
         if (client->state == CLIENT_RETIRED) {
-            client->close_status = CRASHED;
+            uint64_t box = client->owner_box;
+            uint32_t cidx = client->client_idx;
+            client->owner_box = 0;
+            pthread_mutex_unlock(&sched_lock);
+            if (box) {
+                close_unclaimed_open(cidx, box);
+            }
+            pthread_mutex_lock(&sched_lock);
+            client->close_status = SUCCESS;
             client->close_done = 1;
             pthread_cond_broadcast(&client->close_cond);
             for (size_t i = 0; i < edge_n; i++) remove_wait_edge_locked(&edges[i]);
+            client->close_waiters--;
+            retire_closed_client_locked(client);
             pthread_mutex_unlock(&sched_lock);
-            return CRASHED;
+            return SUCCESS;
         }
         uint64_t box = client->owner_box;
         uint32_t cidx = client->client_idx;
@@ -231,6 +265,8 @@ static uint32_t handle_close(const bridge_request_v1 *q, bridge_reply_v1 *r) {
             client->close_status = CRASHED;
             client->close_done = 1;
             pthread_cond_broadcast(&client->close_cond);
+            client->close_waiters--;
+            retire_closed_client_locked(client);
             pthread_mutex_unlock(&sched_lock);
             r->trap_code = (uint32_t)trap;
             return TRAP;
@@ -251,6 +287,8 @@ static uint32_t handle_close(const bridge_request_v1 *q, bridge_reply_v1 *r) {
             }
             client->close_done = 1;
             pthread_cond_broadcast(&client->close_cond);
+            client->close_waiters--;
+            retire_closed_client_locked(client);
             pthread_mutex_unlock(&sched_lock);
             return finish_sink(&err_sink, DECLARED_FAILURE, r);
         }
@@ -260,6 +298,8 @@ static uint32_t handle_close(const bridge_request_v1 *q, bridge_reply_v1 *r) {
         client->close_done = 1;
         pthread_cond_broadcast(&client->close_cond);
         uint32_t out = client->close_status;
+        client->close_waiters--;
+        retire_closed_client_locked(client);
         pthread_mutex_unlock(&sched_lock);
         return out;
     }
@@ -268,18 +308,24 @@ static uint32_t handle_close(const bridge_request_v1 *q, bridge_reply_v1 *r) {
         pthread_cond_wait(&client->close_cond, &sched_lock);
     }
     for (size_t i = 0; i < edge_n; i++) remove_wait_edge_locked(&edges[i]);
-    if (client->state == CLIENT_RETIRED || client->close_status == CRASHED) {
+    if (client->close_status == CRASHED) {
+        client->close_waiters--;
+        retire_closed_client_locked(client);
         pthread_mutex_unlock(&sched_lock);
         return CRASHED;
     }
     if (client->close_status == DECLARED_FAILURE) {
         uint32_t sz = client->close_err_size;
         if (sz > 0 && !client->close_err_bytes) {
+            client->close_waiters--;
+            retire_closed_client_locked(client);
             pthread_mutex_unlock(&sched_lock);
             return ALLOCATION_FAILED;
         }
         if (q->destination && sz <= q->capacity) {
             if (sz > 0) memcpy(q->destination, client->close_err_bytes, sz);
+            client->close_waiters--;
+            retire_closed_client_locked(client);
             pthread_mutex_unlock(&sched_lock);
             r->kind = 0;
             r->handle = 0;
@@ -287,8 +333,10 @@ static uint32_t handle_close(const bridge_request_v1 *q, bridge_reply_v1 *r) {
             r->size = sz;
             return DECLARED_FAILURE;
         }
-        frame *copy = malloc(sizeof *copy + sz);
+        frame *copy = calloc(1, sizeof *copy + sz);
         if (!copy) {
+            client->close_waiters--;
+            retire_closed_client_locked(client);
             pthread_mutex_unlock(&sched_lock);
             return ALLOCATION_FAILED;
         }
@@ -296,11 +344,15 @@ static uint32_t handle_close(const bridge_request_v1 *q, bridge_reply_v1 *r) {
         if (sz > 0) {
             memcpy(copy->bytes, client->close_err_bytes, sz);
         }
+        client->close_waiters--;
+        retire_closed_client_locked(client);
         pthread_mutex_unlock(&sched_lock);
         uint32_t acq = acquire(copy, r);
         return acq == SUCCESS ? DECLARED_FAILURE : acq;
     }
     uint32_t out = client->close_status;
+    client->close_waiters--;
+    retire_closed_client_locked(client);
     pthread_mutex_unlock(&sched_lock);
     return out;
 #endif
@@ -342,11 +394,22 @@ static uint32_t handle_sync_call(const bridge_request_v1 *q, bridge_reply_v1 *r,
         if (!is_open && q->selector != PAGE && !q->kind && !q->owner && !q->handle) {
             reply_sink_t sink = { NULL, q->destination, q->capacity, 0, 0 };
             if (rt_enter() != 0) return PROTOCOL_ERROR;
+#if HAS_ARROW
+            arrow_borrow_frame abf = { NULL, NULL, 0, 0, NULL, 0, 0 };
+            arrow_frame_push(&abf);
+#endif
             uint32_t status = RUN(q->selector, q->operation, (uintptr_t)&sink, q->input, q->input_size);
             int32_t trap = LAST_TRAP();
             if (trap > 0) rt_detach_after_trap();
             rt_leave();
-            return finish_direct_run(&sink, status, trap, r);
+#if HAS_ARROW
+            arrow_frame_unborrow(&abf);
+#endif
+            uint32_t out_st = finish_direct_run(&sink, status, trap, r);
+#if HAS_ARROW
+            arrow_frame_finish_reg(&abf, !(out_st == SUCCESS || out_st == DECLARED_FAILURE || out_st == VALIDATION_FAILURE));
+#endif
+            return out_st;
         }
         return UNSUPPORTED;
     }
@@ -360,16 +423,27 @@ static uint32_t handle_sync_call(const bridge_request_v1 *q, bridge_reply_v1 *r,
         if (q->kind || q->owner || q->handle) return PROTOCOL_ERROR;
         reply_sink_t sink = { NULL, q->destination, q->capacity, 0, 0 };
         if (rt_enter() != 0) return PROTOCOL_ERROR;
+#if HAS_ARROW
+        arrow_borrow_frame abf = { NULL, NULL, 0, 0, NULL, 0, 0 };
+        arrow_frame_push(&abf);
+#endif
         uint32_t status = RUN(QUICK, q->operation, (uintptr_t)&sink, q->input, q->input_size);
         int32_t trap = LAST_TRAP();
         if (trap > 0) rt_detach_after_trap();
         rt_leave();
-        return finish_direct_run(&sink, status, trap, r);
+#if HAS_ARROW
+        arrow_frame_unborrow(&abf);
+#endif
+        uint32_t out_st = finish_direct_run(&sink, status, trap, r);
+#if HAS_ARROW
+        arrow_frame_finish_reg(&abf, !(out_st == SUCCESS || out_st == DECLARED_FAILURE || out_st == VALIDATION_FAILURE));
+#endif
+        return out_st;
     } else if (q->selector == PAGE) {
         if (op->kind != OP_PAGE) return PROTOCOL_ERROR;
         if (q->kind != KIND_CLIENT || q->owner != OWNER || !q->handle) return INVALID_HANDLE;
     } else {
-        if (op->kind == OP_QUICK || op->kind == OP_OPEN || op->kind == OP_PAGE || op->kind == OP_STREAM) return PROTOCOL_ERROR;
+        if (op->kind == OP_QUICK || op->kind == OP_OPEN || op->kind == OP_PAGE || op->kind == OP_STREAM || op->kind == OP_PLAIN_STREAM) return PROTOCOL_ERROR;
         if (op->kind == OP_METHOD) {
             if (q->kind != KIND_CLIENT || q->owner != OWNER || !q->handle) return INVALID_HANDLE;
         } else {
@@ -384,12 +458,23 @@ static uint32_t handle_sync_call(const bridge_request_v1 *q, bridge_reply_v1 *r,
             fast_release_ordinary();
             return PROTOCOL_ERROR;
         }
+#if HAS_ARROW
+        arrow_borrow_frame abf = { NULL, NULL, 0, 0, NULL, 0, 0 };
+        arrow_frame_push(&abf);
+#endif
         uint32_t status = RUN(DISPATCH, op->dispatch, (uintptr_t)&sink, q->input, q->input_size);
         int32_t trap = LAST_TRAP();
         if (trap > 0) rt_detach_after_trap();
         rt_leave();
         fast_release_ordinary();
-        return finish_direct_run(&sink, status, trap, r);
+#if HAS_ARROW
+        arrow_frame_unborrow(&abf);
+#endif
+        uint32_t out_st = finish_direct_run(&sink, status, trap, r);
+#if HAS_ARROW
+        arrow_frame_finish_reg(&abf, !(out_st == SUCCESS || out_st == DECLARED_FAILURE || out_st == VALIDATION_FAILURE));
+#endif
+        return out_st;
     }
 
     bridge_callback *parent_cb = tls_cb_top;
@@ -431,8 +516,6 @@ static uint32_t handle_sync_call(const bridge_request_v1 *q, bridge_reply_v1 *r,
             return ALLOCATION_FAILED;
         }
         local.id = ++call_serial;
-        pthread_cond_init(&local.cond, NULL);
-        local.cond_inited = 1;
         call_table_insert_locked(&local);
         client_link_call_locked(client, &local);
     } else if (op->uses_tasks) {

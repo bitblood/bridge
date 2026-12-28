@@ -13,35 +13,71 @@ pub struct TargetConfig {
     pub out_dir: str = ""
 }
 
+/// Shared default settings parsed from `[defaults]` in `bridge.toml`.
+@derive(std.Json, std.Eq)
+pub struct DefaultsConfig {
+    pub providers: Vec<str> = []
+    pub batch: Option<u32> = .None
+    pub location: str = "bridge.toml"
+}
+
+/// Per-binding configuration parsed from `[bindings."<origin>"]` in `bridge.toml`.
+@derive(std.Json, std.Eq)
+pub struct BindingConfig {
+    pub origin: str
+    pub providers: Vec<str> = []
+    pub stream: Option<bool> = .None
+    pub batch: Option<u32> = .None
+    pub location: str = "bridge.toml"
+}
+
+/// Per-client configuration parsed from `[clients."<Service>"]` in `bridge.toml`.
+@derive(std.Json, std.Eq)
+pub struct ClientConfig {
+    pub origin: str
+    pub open: str
+    pub layer: str
+    pub close: str = ""
+    pub location: str = "bridge.toml"
+}
+
 /// Unified `bridge.toml` configuration model.
 pub struct Config {
+    pub package: Option<str> = .None
     pub exports: Vec<str> = []
     pub plain_enums: Vec<str> = []
     pub arrow: bool = false
+    pub stream_batch: u32 = 1
+    pub defaults: DefaultsConfig = DefaultsConfig {}
+    pub bindings: Vec<BindingConfig> = []
+    pub clients: Vec<ClientConfig> = []
     pub targets: Vec<TargetConfig> = []
 }
 
 pub fn Config.empty() -> Config {
-    let targets: Vec<TargetConfig> = [
-        TargetConfig { target: .Python },
-        TargetConfig { target: .Node },
-        TargetConfig { target: .Go },
-    ]
-    Config { targets }
+    Config { targets: [TargetConfig { target: id } for id in bridge_core.TargetId.all()] }
+}
+
+pub fn Config.binding_for(c: Config, origin: str) -> Option<BindingConfig> {
+    for b in c.bindings {
+        if b.origin == origin { return .Some(b.clone()) }
+    }
+    .None
+}
+
+pub fn Config.effective_batch(c: Config, origin: str) -> u32 {
+    if c.binding_for(origin) is .Some(b) {
+        if b.batch is .Some(n) { return n }
+    }
+    if c.defaults.batch is .Some(n) { return n }
+    c.stream_batch
 }
 
 pub fn Config.target_config(c: Config, id: bridge_core.TargetId) -> TargetConfig {
     for tc in c.targets {
         if tc.target == id { return tc.clone() }
     }
-    TargetConfig { target: id }
-}
-
-pub fn Config.has_target(c: Config, id: bridge_core.TargetId) -> bool {
-    for tc in c.targets {
-        if tc.target == id { return tc.configured }
-    }
-    false
+    TargetConfig { target: id, common: bridge_core.CommonSettings { arrow: c.arrow } }
 }
 
 pub fn Config.configured_targets(c: Config) -> Vec<bridge_core.TargetId> {
@@ -67,12 +103,45 @@ pub fn parse_config(text: str) -> Config fails { bridge_core.Problem } {
     let deferred_tables: Vec<(bridge_core.TargetId, TomlTable)> = []
     let has_target_list = false
     let has_target_table = false
+    let has_stream_batch = false
     for entry in doc.root.entries {
         let loc = entry.span.format("bridge.toml")
         match entry.key {
+            "package" => cfg.package = .Some(expect_non_empty_str(entry.value, loc, "package")?)
             "exports" => cfg.exports = expect_str_list(entry.value, loc, "exports")?
             "plain_enums" => cfg.plain_enums = expect_str_list(entry.value, loc, "plain_enums")?
             "arrow" => cfg.arrow = expect_bool(entry.value, loc, "arrow")?
+            "stream_batch" => {
+                if cfg.defaults.batch.is_some() {
+                    fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                        code: "conflicting_setting", location: loc.clone(),
+                        message: "Cannot combine top-level 'stream_batch' with '[defaults] batch' in bridge.toml.",
+                        fix: "Keep either stream_batch or [defaults] batch, not both.",
+                    })
+                }
+                has_stream_batch = true
+                cfg.stream_batch = parse_batch_size(entry.value, loc, "stream_batch")?
+            }
+            "defaults" => {
+                let tbl = expect_table(entry.value, loc, "defaults")?
+                let (parsed_defaults, batch_loc) = parse_defaults_table(tbl, loc)?
+                if has_stream_batch && parsed_defaults.batch.is_some() {
+                    fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                        code: "conflicting_setting", location: batch_loc,
+                        message: "Cannot combine top-level 'stream_batch' with '[defaults] batch' in bridge.toml.",
+                        fix: "Keep either stream_batch or [defaults] batch, not both.",
+                    })
+                }
+                cfg.defaults = parsed_defaults
+            }
+            "bindings" => {
+                let tbl = expect_table(entry.value, loc, "bindings")?
+                cfg.bindings = parse_bindings_table(tbl)?
+            }
+            "clients" => {
+                let tbl = expect_table(entry.value, loc, "clients")?
+                cfg.clients = parse_clients_table(tbl)?
+            }
             "targets" => match entry.value {
                 .Table { table } => {
                     has_target_table = true
@@ -92,10 +161,18 @@ pub fn parse_config(text: str) -> Config fails { bridge_core.Problem } {
                 _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
                     code: "invalid_setting", location: loc.clone(),
                     message: "Expected an array of target names or [targets.<lang>] tables for 'targets'.",
-                    fix: "Use targets = [\"python\", \"node\", \"go\"] or [targets.<lang>] sections.",
+                    fix: "Use targets = [${std.text.join(bridge_core.TargetId.names().map { n => std.json.encode(n) }, ", ")}] or [targets.<lang>] sections.",
                 })
             }
-            "python" | "node" | "typescript" | "go" => {
+            _ => {
+                let .Some(tid) = resolve_target_name(entry.key) else {
+                    let names = std.text.join(bridge_core.TargetId.names(), "|")
+                    fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                        code: "unknown_setting", location: loc.clone(),
+                        message: "Unknown top-level setting '${entry.key}' in bridge.toml.",
+                        fix: "Use package, exports, plain_enums, arrow, stream_batch, [defaults], [bindings.\"<origin>\"], [clients.\"<Service>\"], targets = [...], or [targets.$names].",
+                    })
+                }
                 if has_target_list {
                     fail bridge_core.Problem.one(bridge_core.Diagnostic {
                         code: "conflicting_targets", location: loc.clone(),
@@ -104,15 +181,9 @@ pub fn parse_config(text: str) -> Config fails { bridge_core.Problem } {
                     })
                 }
                 has_target_table = true
-                let tid = parse_target_section_name(entry.key, loc)?
                 let sub = expect_table(entry.value, loc, entry.key)?
                 register_target_table(tid, move sub, loc, mut seen_targets, mut deferred_tables)?
             }
-            _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
-                code: "unknown_setting", location: loc.clone(),
-                message: "Unknown top-level setting '${entry.key}' in bridge.toml.",
-                fix: "Use exports, plain_enums, arrow, targets = [...], or [targets.python|node|go].",
-            })
         }
     }
     for pair in deferred_tables {
@@ -127,6 +198,184 @@ pub fn parse_config(text: str) -> Config fails { bridge_core.Problem } {
     cfg
 }
 
+priv fn parse_batch_size(value: TomlValue, loc: str, key: str) -> u32 fails { bridge_core.Problem } {
+    match value {
+        .Int { value: n } if n >= 1 && n <= 65536 => n.to_u32()
+        _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_setting", location: loc.clone(),
+            message: "Expected an integer between 1 and 65536 for '$key'.",
+            fix: "Set $key = 32 (or another integer from 1 to 65536) in bridge.toml.",
+        })
+    }
+}
+
+priv fn parse_provider_list(value: TomlValue, loc: str) -> Vec<str> fails { bridge_core.Problem } {
+    let items = expect_str_list(value, loc, "providers")?
+    let seen: Vec<str> = []
+    for item in items {
+        if seen.contains(item) {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "duplicate_provider", location: loc.clone(),
+                message: "Provider '$item' is listed more than once in 'providers'.",
+                fix: "List each provider layer at most once.",
+            })
+        }
+        seen.push(item.clone())
+    }
+    items
+}
+
+priv fn parse_defaults_table(tbl: TomlTable, loc: str)
+        -> (DefaultsConfig, str) fails { bridge_core.Problem } {
+    let out = DefaultsConfig { location: loc.clone() }
+    let batch_loc = ""
+    for entry in tbl.entries {
+        let eloc = entry.span.format("bridge.toml")
+        match entry.key {
+            "providers" => out.providers = parse_provider_list(entry.value, eloc)?
+            "batch" => {
+                out.batch = .Some(parse_batch_size(entry.value, eloc, "batch")?)
+                batch_loc = eloc
+            }
+            _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "unknown_setting", location: eloc,
+                message: "Unknown setting '${entry.key}' in [defaults].",
+                fix: "Use providers or batch in [defaults].",
+            })
+        }
+    }
+    (out, batch_loc)
+}
+
+priv fn dotted_binding_hint(prefix: str, tbl: TomlTable) -> str {
+    let path = prefix.clone()
+    let cur = tbl.clone()
+    loop {
+        if cur.entries.len() != 1 { return path }
+        let e = cur.entries[0]
+        if e.value is .Table { table: sub } {
+            path = "$path.${e.key}"
+            cur = sub.clone()
+        } else {
+            return path
+        }
+    }
+}
+
+priv fn is_nested_binding_table(tbl: TomlTable) -> bool {
+    if tbl.entries.is_empty() { return false }
+    for e in tbl.entries {
+        if !(e.value is .Table { .. }) { return false }
+    }
+    true
+}
+
+priv fn parse_bindings_table(tbl: TomlTable) -> Vec<BindingConfig> fails { bridge_core.Problem } {
+    let out: Vec<BindingConfig> = []
+    for entry in tbl.entries {
+        let eloc = entry.span.format("bridge.toml")
+        let origin = entry.key.trim()
+        if origin.is_empty() || origin.contains("*") {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "invalid_setting", location: eloc,
+                message: "Binding key '${entry.key}' must be a specific qualified function name, not empty or a glob.",
+                fix: "Use a concrete qualified origin such as [bindings.\"pkg.fn_name\"].",
+            })
+        }
+        let sub = expect_table(entry.value, eloc, entry.key)?
+        if is_nested_binding_table(sub) {
+            let hint = dotted_binding_hint(origin, sub)
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "invalid_setting", location: eloc,
+                message: "Binding key '$origin' parsed as a nested table instead of a binding configuration.",
+                fix: "Quote the dotted binding origin in bridge.toml, for example [bindings.\"$hint\"].",
+            })
+        }
+        out.push(parse_binding_entry(origin, sub, eloc)?)
+    }
+    out
+}
+
+priv fn parse_binding_entry(origin: str, tbl: TomlTable, loc: str)
+        -> BindingConfig fails { bridge_core.Problem } {
+    let bc = BindingConfig { origin: origin.clone(), location: loc.clone() }
+    for entry in tbl.entries {
+        let eloc = entry.span.format("bridge.toml")
+        match entry.key {
+            "providers" => bc.providers = parse_provider_list(entry.value, eloc)?
+            "stream" => bc.stream = .Some(expect_bool(entry.value, eloc, "stream")?)
+            "batch" => bc.batch = .Some(parse_batch_size(entry.value, eloc, "batch")?)
+            _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "unknown_setting", location: eloc,
+                message: "Unknown setting '${entry.key}' in [bindings.\"$origin\"].",
+                fix: "Use providers, stream, or batch in [bindings.\"$origin\"].",
+            })
+        }
+    }
+    bc
+}
+
+priv fn parse_clients_table(tbl: TomlTable) -> Vec<ClientConfig> fails { bridge_core.Problem } {
+    let out: Vec<ClientConfig> = []
+    for entry in tbl.entries {
+        let eloc = entry.span.format("bridge.toml")
+        let origin = entry.key.trim()
+        if origin.is_empty() || origin.contains("*") {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "invalid_setting", location: eloc,
+                message: "Client key '${entry.key}' must be a specific qualified service name, not empty or a glob.",
+                fix: "Use a concrete qualified service origin such as [clients.\"pkg.Service\"].",
+            })
+        }
+        let sub = expect_table(entry.value, eloc, entry.key)?
+        if is_nested_binding_table(sub) {
+            let hint = dotted_binding_hint(origin, sub)
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "invalid_setting", location: eloc,
+                message: "Client key '$origin' parsed as a nested table instead of a client configuration.",
+                fix: "Quote the dotted service origin in bridge.toml, for example [clients.\"$hint\"].",
+            })
+        }
+        out.push(parse_client_entry(origin, sub, eloc)?)
+    }
+    out
+}
+
+priv fn parse_client_entry(origin: str, tbl: TomlTable, loc: str)
+        -> ClientConfig fails { bridge_core.Problem } {
+    let open = ""
+    let layer = ""
+    let close = ""
+    for entry in tbl.entries {
+        let eloc = entry.span.format("bridge.toml")
+        match entry.key {
+            "open" => open = expect_non_empty_str(entry.value, eloc, "open")?
+            "layer" => layer = expect_non_empty_str(entry.value, eloc, "layer")?
+            "close" => close = expect_non_empty_str(entry.value, eloc, "close")?
+            _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "unknown_setting", location: eloc,
+                message: "Unknown setting '${entry.key}' in [clients.\"$origin\"].",
+                fix: "Use open, layer, or close in [clients.\"$origin\"].",
+            })
+        }
+    }
+    if open.is_empty() {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_setting", location: loc.clone(),
+            message: "Client '$origin' requires an 'open' function in [clients.\"$origin\"].",
+            fix: "Add open = \"pkg.open\" to [clients.\"$origin\"].",
+        })
+    }
+    if layer.is_empty() {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_setting", location: loc.clone(),
+            message: "Client '$origin' requires a 'layer' provider in [clients.\"$origin\"].",
+            fix: "Add layer = \"pkg.ServiceLayer\" to [clients.\"$origin\"].",
+        })
+    }
+    ClientConfig { origin: origin.clone(), open, layer, close, location: loc.clone() }
+}
+
 priv fn set_target_config(mut cfg: Config, move tc: TargetConfig) {
     for i in 0..cfg.targets.len() {
         if cfg.targets[i].target == tc.target {
@@ -138,12 +387,28 @@ priv fn set_target_config(mut cfg: Config, move tc: TargetConfig) {
 }
 
 priv fn resolve_target_name(name: str) -> Option<bridge_core.TargetId> {
-    match name {
-        "python" => .Some(.Python)
-        "node" | "typescript" => .Some(.Node)
-        "go" => .Some(.Go)
-        _ => .None
+    if name.is_empty() { return .None }
+    for id in bridge_core.TargetId.catalog() {
+        let spec = bridge_core.TargetId.spec(id)
+        if name == spec.name || name == spec.alias { return .Some(id) }
     }
+    .None
+}
+
+// Distribution inventory names are canonical. Only user input accepts aliases.
+priv fn target_choices(aliases: bool, conjunction: str) -> str {
+    let names: Vec<str> = []
+    let ids = bridge_core.TargetId.catalog()
+    for id in ids {
+        let spec = bridge_core.TargetId.spec(id)
+        let name = spec.name.clone()
+        if aliases && !spec.alias.is_empty() { name.push(" (or ${spec.alias})") }
+        if names.len() + 1 == ids.len() && !conjunction.is_empty() {
+            name = "$conjunction $name"
+        }
+        names.push(move name)
+    }
+    std.text.join(names, ", ")
 }
 
 priv fn parse_target_section_name(name: str, loc: str) -> bridge_core.TargetId fails { bridge_core.Problem } {
@@ -151,7 +416,7 @@ priv fn parse_target_section_name(name: str, loc: str) -> bridge_core.TargetId f
         fail bridge_core.Problem.one(bridge_core.Diagnostic {
             code: "unknown_target", location: loc.clone(),
             message: "Unknown target section '$name'.",
-            fix: "Supported targets are python, node (or typescript), and go.",
+            fix: "Supported targets are ${target_choices(true, "and")}.",
         })
     }
     tid
@@ -166,7 +431,7 @@ priv fn collect_targets_list(value: TomlValue, span: TomlSpan, loc: str,
             fail bridge_core.Problem.one(bridge_core.Diagnostic {
                 code: "unknown_target", location: loc.clone(),
                 message: "Unknown target '$name' in 'targets'.",
-                fix: "Supported targets are python, node (or typescript), and go.",
+                fix: "Supported targets are ${target_choices(true, "and")}.",
             })
         }
         register_target_table(tid, TomlTable { span }, loc, mut seen, mut out)?
@@ -236,15 +501,23 @@ priv fn apply_target_setting(mut tc: TargetConfig, key: str, value: TomlValue, l
 }
 
 priv fn parse_model_style(raw: str, loc: str) -> bridge_core.ModelStyle fails { bridge_core.Problem } {
-    match raw {
-        "native" | "dataclass" | "plain" | "struct" | "types" => .Native
-        "validated" | "pydantic" | "zod" | "validate" => .Validated
-        _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
-            code: "invalid_setting", location: loc.clone(),
-            message: "Unsupported models style '$raw'.",
-            fix: "Use \"native\" (or \"dataclass\"/\"types\"/\"struct\") or \"validated\" (or \"pydantic\"/\"zod\"/\"validate\").",
-        })
+    if raw == "native" || raw == "plain" { return .Native }
+    if raw == "validated" { return .Validated }
+    let native: Vec<str> = []
+    let validated: Vec<str> = []
+    for id in bridge_core.TargetId.catalog() {
+        let spec = bridge_core.TargetId.spec(id)
+        if raw == spec.default_models { return .Native }
+        if !spec.validated_models.is_empty() && raw == spec.validated_models { return .Validated }
+        let label = std.json.encode(spec.default_models)
+        if !native.contains(label) { native.push(label) }
+        if !spec.validated_models.is_empty() { validated.push(std.json.encode(spec.validated_models)) }
     }
+    fail bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: "invalid_setting", location: loc.clone(),
+        message: "Unsupported models style '$raw'.",
+        fix: "Use \"native\" (or ${std.text.join(native, "/")}) or \"validated\" (or ${std.text.join(validated, "/")}).",
+    })
 }
 
 priv fn parse_type_style(raw: str, loc: str) -> bridge_core.TypeStyle fails { bridge_core.Problem } {
@@ -287,11 +560,35 @@ priv fn parse_formatter_mode(raw: str, loc: str) -> bridge_core.FormatterMode fa
     }
 }
 
+priv fn dotted_rename_hint(prefix: str, tbl: TomlTable) -> (str, str) {
+    let path = prefix.clone()
+    let cur = tbl.clone()
+    loop {
+        if cur.entries.len() != 1 { return (path, "new_name") }
+        let e = cur.entries[0]
+        path = "$path.${e.key}"
+        match e.value {
+            .Str { value: s } => return (path, s.clone())
+            .Table { table: sub } => { cur = sub.clone() }
+            _ => return (path, "new_name")
+        }
+    }
+}
+
 priv fn parse_renames(value: TomlValue, loc: str) -> Vec<bridge_core.Rename> fails { bridge_core.Problem } {
     let tbl = expect_table(value, loc, "renames")?
     let out: Vec<bridge_core.Rename> = []
     for entry in tbl.entries {
         let eloc = entry.span.format("bridge.toml")
+        if entry.value is .Table { table } {
+            let hint = dotted_rename_hint(entry.key, table)
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "invalid_setting",
+                location: eloc,
+                message: "Rename key '${entry.key}' parsed as a nested table instead of a string rename.",
+                fix: "Quote the dotted key in bridge.toml, for example \"${hint.0}\" = \"${hint.1}\".",
+            })
+        }
         let spelling = expect_non_empty_str(entry.value, eloc, entry.key)?
         out.push(bridge_core.Rename {
             origin: entry.key.clone(),
@@ -376,24 +673,6 @@ priv fn expect_str_list(value: TomlValue, loc: str, key: str) -> Vec<str> fails 
     out
 }
 
-/// Apply a target's exclusions to `d` and verify that every rename targets an
-/// existing origin in the selected `Description`.
-pub fn validate_target_config(config: TargetConfig, d: bridge_core.Description)
-        -> bridge_core.Description fails { bridge_core.Problem } {
-    let selected = bridge_core.select(d, bridge_core.Selection { exclude: config.common.exclude.clone() })?
-    for r in config.common.renames {
-        if !bridge_core.origin_exists_in_selected(selected, r.origin) {
-            let loc = if r.location.is_empty() { config.location.clone() } else { r.location.clone() }
-            fail bridge_core.Problem.one(bridge_core.Diagnostic {
-                code: "invalid_rename", location: loc.clone(),
-                message: "Rename target '${r.origin}' does not exist in the selected API.",
-                fix: "Use a qualified origin from the selected API or remove the stale rename.",
-            })
-        }
-    }
-    selected
-}
-
 // ---------------------------------------------------------------------------
 // Unified CLI argument parser
 // ---------------------------------------------------------------------------
@@ -439,7 +718,9 @@ pub struct CliRequest {
     pub out_dir: Option<str> = .None
     pub sdk_dir: Option<str> = .None
     pub stage_dir: Option<str> = .None
+    pub platforms: Vec<str> = []
     pub strict_platforms: bool = false
+    pub verify: bool = false
     pub cases_file: Option<str> = .None
     pub explain: Option<str> = .None
     pub api_diff: bool = false
@@ -458,7 +739,10 @@ priv struct CliState {
     sdk_dir_at: u64 = 0
     stage_dir: Option<str> = .None
     stage_dir_at: u64 = 0
+    platforms: Vec<str> = []
+    platforms_at: u64 = 0
     strict_platforms_at: u64 = 0
+    verify_at: u64 = 0
     cases_file: Option<str> = .None
     cases_at: u64 = 0
     explain: Option<str> = .None
@@ -504,7 +788,9 @@ pub fn parse_cli(args: Vec<str>, project_dir: str) -> CliRequest fails { bridge_
         out_dir: st.out_dir,
         sdk_dir: st.sdk_dir,
         stage_dir: st.stage_dir,
+        platforms: st.platforms,
         strict_platforms: st.strict_platforms_at != 0,
+        verify: st.verify_at != 0,
         cases_file: st.cases_file,
         explain: st.explain,
         api_diff: st.api_diff_at != 0,
@@ -535,9 +821,17 @@ priv fn validate_cli_action_flags(action: CliAction, st: CliState) fails { bridg
         fail cli_err("stage_dir_command", st.stage_dir_at,
             "Only dist accepts --stage-dir.", "Use bridge dist --stage-dir <dir>.")
     }
+    if st.platforms_at != 0 && !(action is .Dist) {
+        fail cli_err("platforms_command", st.platforms_at,
+            "Only dist accepts --platforms.", "Use bridge dist --platforms <list>.")
+    }
     if st.strict_platforms_at != 0 && !(action is .Dist) {
         fail cli_err("strict_platforms_command", st.strict_platforms_at,
             "Only dist accepts --strict-platforms.", "Use bridge dist --strict-platforms.")
+    }
+    if st.verify_at != 0 && !(action is .Package) {
+        fail cli_err("verify_command", st.verify_at,
+            "Only package accepts --verify.", "Use bridge package --verify.")
     }
 }
 
@@ -570,9 +864,27 @@ priv fn parse_cli_arg(args: Vec<str>, arg: str, mut i: u64, mut st: CliState) fa
             st.stage_dir = .Some(cli_option_value(args, i, "--stage-dir")?)
             i += 1
         }
+        "--platforms" => {
+            if st.platforms_at != 0 { fail cli_repeated(i) }
+            st.platforms_at = i
+            let val = cli_option_value(args, i, "--platforms")?
+            i += 1
+            for part in val.split(",") {
+                let p = part.trim()
+                if !p.is_empty() { st.platforms.push(p) }
+            }
+            if st.platforms.is_empty() {
+                fail cli_err("missing_value", i, "Option --platforms needs at least one platform.",
+                    "Use e.g. --platforms darwin-arm64,linux-x86_64.")
+            }
+        }
         "--strict-platforms" => {
             if st.strict_platforms_at != 0 { fail cli_repeated(i) }
             st.strict_platforms_at = i
+        }
+        "--verify" => {
+            if st.verify_at != 0 { fail cli_repeated(i) }
+            st.verify_at = i
         }
         "--cases" => {
             if st.cases_file.is_some() { fail cli_repeated(i) }
@@ -637,7 +949,7 @@ priv fn add_cli_targets(raw: str, idx: u64, mut targets: Vec<bridge_core.TargetI
         }
         let .Some(tid) = resolve_target_name(name) else {
             fail cli_err("unknown_target", idx, "Unknown target '$name'.",
-                "Use python, node (or typescript), go, or all.")
+                "Use ${target_choices(true, "")}, or all.")
         }
         if !targets.contains(tid) { targets.push(tid) }
     }

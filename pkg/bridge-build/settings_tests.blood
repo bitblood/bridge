@@ -12,7 +12,7 @@ priv fn assert_configs_equivalent(a: Config, b: Config) {
     assert a.arrow == b.arrow
     assert a.configured_targets() == b.configured_targets()
     for tid in bridge_core.TargetId.all() {
-        assert a.has_target(tid) == b.has_target(tid)
+        assert a.target_config(tid).configured == b.target_config(tid).configured
         assert normalized_target_config(a.target_config(tid))
             == normalized_target_config(b.target_config(tid))
     }
@@ -85,7 +85,7 @@ arrow = true
     let .Ok(late_arrow) = try parse_config(late_arrow_raw) else { assert false; return }
     let .Ok(expanded_sub) = try parse_config(expanded_sub_raw) else { assert false; return }
     assert late_arrow.configured_targets() == [.Python, .Node]
-    assert !late_arrow.has_target(.Go)
+    assert !late_arrow.target_config(.Go).configured
     assert late_arrow.target_config(.Go).common.arrow
     assert_configs_equivalent(late_arrow, expanded_sub)
 
@@ -273,4 +273,246 @@ module = "example.com/calc"
     assert cfg.target_config(.Python).common.models is .Validated
     assert cfg.target_config(.Node).errors is .Result
     assert cfg.target_config(.Go).module_path == "example.com/calc"
+}
+
+test "cli parser accepts --verify only for package" {
+    let req = parse_cli(["package", "--verify"], "/ws") catch {
+        e => {
+            dbg("package --verify failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert req.action is .Package
+    assert req.verify
+
+    let plain_pkg = parse_cli(["package"], "/ws") catch {
+        e => {
+            dbg("package failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert !plain_pkg.verify
+
+    match (try parse_cli(["package", "--verify", "--verify"], "/ws")) {
+        .Err(p) => assert p.diagnostics[0].code == "duplicate_option"
+        .Ok(_) => { dbg("expected duplicate_option"); assert false }
+    }
+    match (try parse_cli(["generate", "--verify"], "/ws")) {
+        .Err(p) => assert p.diagnostics[0].code == "verify_command"
+        .Ok(_) => { dbg("expected verify_command for generate"); assert false }
+    }
+    match (try parse_cli(["dist", "--verify"], "/ws")) {
+        .Err(p) => assert p.diagnostics[0].code == "verify_command"
+        .Ok(_) => { dbg("expected verify_command for dist"); assert false }
+    }
+}
+
+test "renames with bare dotted key suggests quoting the key" {
+    let raw = """
+exports = ["probe.pt"]
+
+[targets.python.renames]
+probe.pt = "point_sum"
+"""
+    match (try parse_config(raw)) {
+        .Err(p) => {
+            let d = p.diagnostics[0]
+            assert d.code == "invalid_setting"
+            assert d.fix.contains("\"probe.pt\" = \"point_sum\"")
+        }
+        .Ok(_) => { dbg("expected invalid_setting for bare dotted rename key"); assert false }
+    }
+}
+
+test "toml strips UTF-8 BOM and rejects excessive nesting depth without crashing" {
+    let bom_bytes = std.bytes.Bytes.new()
+    bom_bytes.push_byte(0xEF)
+    bom_bytes.push_byte(0xBB)
+    bom_bytes.push_byte(0xBF)
+    bom_bytes.push_str("exports = [\"calc.add\"]\n")
+    let bom_text = bom_bytes.to_str() catch { _ => { assert false; return } }
+    let cfg = parse_config(bom_text) catch {
+        e => { dbg("BOM parse failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    assert cfg.exports == ["calc.add"]
+
+    let deep_arr = "exports = "
+    for _ in 0..80 { deep_arr.push("[") }
+    for _ in 0..80 { deep_arr.push("]") }
+    match (try parse_toml_named("bridge.toml", deep_arr)) {
+        .Err(p) => {
+            assert p.diagnostics[0].code == "settings_syntax"
+            assert p.diagnostics[0].message.contains("nesting depth")
+        }
+        .Ok(_) => { dbg("expected depth error for deeply nested array"); assert false }
+    }
+
+    let deep_tbl = "a = "
+    for _ in 0..80 { deep_tbl.push("{ k = ") }
+    deep_tbl.push("1")
+    for _ in 0..80 { deep_tbl.push(" }") }
+    match (try parse_toml_named("bridge.toml", deep_tbl)) {
+        .Err(p) => {
+            assert p.diagnostics[0].code == "settings_syntax"
+            assert p.diagnostics[0].message.contains("nesting depth")
+        }
+        .Ok(_) => { dbg("expected depth error for deeply nested inline table"); assert false }
+    }
+}
+
+test "catalog names, model styles and aliases resolve consistently across config and CLI" {
+    let ids = bridge_core.TargetId.all()
+    let names = bridge_core.TargetId.names()
+    assert [tc.target for tc in Config.empty().targets] == ids
+    assert parse_cli(["generate", "--target", "all"], "/ws")?.targets == ids
+    assert parse_config("targets = ${std.json.encode(names)}")?.configured_targets() == ids
+    for id in ids {
+        let spec = bridge_core.TargetId.spec(id)
+        assert bridge_core.TargetId.from_str(spec.name) == .Some(id)
+        let native = parse_config("[targets.${spec.name}]\nmodels = \"${spec.default_models}\"")?
+        assert native.target_config(id).common.models is .Native
+        let validated = parse_config("[${spec.name}]\nmodels = \"${spec.validated_models}\"")?
+        assert validated.target_config(id).common.models is .Validated
+        if spec.alias.is_empty() { continue }
+        assert bridge_core.TargetId.from_str(spec.alias).is_none()
+        assert parse_config("[${spec.alias}]")?.configured_targets() == [id]
+        assert parse_config("[targets.${spec.alias}]")?.configured_targets() == [id]
+        let pair = "${spec.alias},${spec.name}"
+        assert parse_cli(["check", "--target", pair], "/ws")?.targets == [id]
+        expect_parse_error("targets = [\"${spec.name}\", \"${spec.alias}\"]", "duplicate_target", "bridge.toml:1:1", spec.name)
+    }
+}
+
+test "rust opt in via TOML or command line keeps stable targets unchanged" {
+    let cfg = parse_config("[targets.rust]\npackage = \"example_sdk\"\nformatter = \"rustfmt\"")?
+    let ids = cfg.configured_targets()
+    assert ids.len() == 1
+    assert bridge_core.TargetId.as_str(ids[0]) == "rust"
+    assert cfg.target_config(ids[0]).common.package_name == "example_sdk"
+    assert parse_config("targets = [\"rust\"]")?.configured_targets() == ids
+    assert parse_cli(["generate", "-t", "rust"], ".")?.targets == ids
+    let defaults = parse_cli(["generate", "-t", "all"], ".")?.targets
+    assert defaults == [.Python, .Node, .Go]
+    assert !defaults.contains(ids[0])
+    let combined = parse_cli(["preview", "-t", "all,rust,rust"], ".")?.targets
+    assert combined.len() == 4 && combined[3] == ids[0]
+    assert parse_config("arrow = true")?.target_config(ids[0]).common.arrow
+    expect_parse_error("targets = [\"rust\", \"rust\"]", "duplicate_target", "bridge.toml:1:1", "rust")
+}
+
+test "settings top-level package selects default workspace member and rejects empty" {
+    let cfg = parse_config("package = \"my_api\"\nexports = [\"my_api.*\"]\ntargets = [\"python\"]")?
+    assert cfg.package == .Some("my_api")
+    assert Config.empty().package.is_none()
+    expect_parse_error("package = \"\"", "invalid_setting", "bridge.toml:1:1", "package")
+}
+
+test "settings defaults and bindings parse providers, stream, and batch" {
+    let raw = """
+exports = ["store.*"]
+targets = ["python", "go"]
+
+[defaults]
+providers = ["database.Postgres"]
+batch = 64
+
+[bindings."store.search"]
+providers = ["database.SearchIndex"]
+
+[bindings."store.watch"]
+stream = true
+batch = 256
+"""
+    let cfg = parse_config(raw)?
+    assert cfg.defaults.providers == ["database.Postgres"]
+    assert cfg.defaults.batch == .Some(64)
+    assert cfg.bindings.len() == 2
+    let .Some(search) = cfg.binding_for("store.search") else { assert false; return }
+    assert search.providers == ["database.SearchIndex"]
+    assert search.stream.is_none()
+    assert search.batch.is_none()
+    let .Some(watch) = cfg.binding_for("store.watch") else { assert false; return }
+    assert watch.providers.is_empty()
+    assert watch.stream == .Some(true)
+    assert watch.batch == .Some(256)
+    assert cfg.effective_batch("store.watch") == 256
+    assert cfg.effective_batch("store.search") == 64
+    assert cfg.effective_batch("store.other") == 64
+}
+
+test "settings defaults and bindings reject invalid keys, unquoted dotted names, and conflicts" {
+    expect_parse_error(
+        "[bindings.profiles.display_name]\nproviders = [\"profiles.LocalUsers\"]\n",
+        "invalid_setting",
+        "bridge.toml:1:1",
+        "nested table",
+    )
+    expect_parse_error(
+        "[bindings.\"profiles.*\"]\nproviders = [\"profiles.LocalUsers\"]\n",
+        "invalid_setting",
+        "bridge.toml:1:1",
+        "glob",
+    )
+    expect_parse_error(
+        "stream_batch = 16\n\n[defaults]\nbatch = 32\n",
+        "conflicting_setting",
+        "bridge.toml:4:1",
+        "batch",
+    )
+    expect_parse_error(
+        "[defaults]\nunknown = true\n",
+        "unknown_setting",
+        "bridge.toml:2:1",
+        "unknown",
+    )
+    expect_parse_error(
+        "[bindings.\"profiles.display_name\"]\nbatch = 0\n",
+        "invalid_setting",
+        "bridge.toml:2:1",
+        "batch",
+    )
+    expect_parse_error(
+        "[bindings.\"profiles.display_name\"]\nproviders = [\"profiles.Local\", \"profiles.Local\"]\n",
+        "duplicate_provider",
+        "bridge.toml:2:1",
+        "profiles.Local",
+    )
+}
+
+test "settings clients table parses open, layer, close and rejects invalid entries" {
+    let raw = """
+targets = ["python", "rust"]
+
+[clients."ledger.Ledger"]
+open = "ledger.open"
+layer = "ledger.LedgerLayer"
+close = "ledger.close"
+"""
+    let cfg = parse_config(raw)?
+    assert cfg.clients.len() == 1
+    assert cfg.clients[0].origin == "ledger.Ledger"
+    assert cfg.clients[0].open == "ledger.open"
+    assert cfg.clients[0].layer == "ledger.LedgerLayer"
+    assert cfg.clients[0].close == "ledger.close"
+
+    expect_parse_error(
+        "[clients.ledger.Ledger]\nopen = \"ledger.open\"\nlayer = \"ledger.LedgerLayer\"\n",
+        "invalid_setting",
+        "bridge.toml:1:1",
+        "nested table",
+    )
+    expect_parse_error(
+        "[clients.\"ledger.Ledger\"]\nopen = \"ledger.open\"\n",
+        "invalid_setting",
+        "bridge.toml:1:1",
+        "layer",
+    )
+    expect_parse_error(
+        "[clients.\"ledger.Ledger\"]\nlayer = \"ledger.LedgerLayer\"\n",
+        "invalid_setting",
+        "bridge.toml:1:1",
+        "open",
+    )
 }

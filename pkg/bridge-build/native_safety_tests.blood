@@ -1,0 +1,1013 @@
+namespace bridge_build
+
+// ---------------------------------------------------------------------------
+// Milestone 1 regression tests: Native ABI & Runtime Safety
+// Covers C1 (stream trap), C2 (keyword fields), C3 (Arrow borrow/deferred
+// release), C4 (bounded client reclamation), C5 (<...> in include_dirs +
+// macOS /private path stripping), C6 (>6 non-literal defaults), C7 (missing
+// capability diagnostic), C8 (CLOSE after trap), C9 (runtime digest in
+// implementation identity), and multi-error fails rows.
+// ---------------------------------------------------------------------------
+
+priv fn safety_stream_and_client_blood() -> str {
+    r#"namespace stream_trap_demo
+
+pub struct DemoState {
+    pub tag: i64
+}
+
+pub fn open_demo(tag: i64) -> DemoState {
+    DemoState { tag }
+}
+
+pub fn close_demo(move s: DemoState) {
+    let _ = s.tag
+}
+
+pub service ItemSink {
+    fn emit(item: i64) -> () fails { bridge_core.StreamStopped }
+}
+
+@derive(bridge_core.Api)
+@bridge_core.Api(open: "stream_trap_demo.open_demo", layer: "stream_trap_demo.DemoLayer", close: "stream_trap_demo.close_demo")
+pub service DemoClient {
+    @bridge_core.Stream(sink: "stream_trap_demo.ItemSink")
+    fn stream_then_trap(count: i64) -> () fails { bridge_core.StreamStopped }
+    @bridge_core.Stream(sink: "stream_trap_demo.ItemSink")
+    fn stream_items(count: i64) -> () fails { bridge_core.StreamStopped }
+    fn ping() -> i64
+}
+
+pub layer DemoLayer(state: view DemoState): DemoClient needs { ItemSink } {
+    fn stream_then_trap(count: i64) -> () fails { bridge_core.StreamStopped } {
+        let i: i64 = 0
+        while i < count {
+            ItemSink.emit(state.tag + i)?
+            i += 1
+        }
+        let xs: Vec<i64> = [1, 2]
+        let _ = xs[99]
+    }
+
+    fn stream_items(count: i64) -> () fails { bridge_core.StreamStopped } {
+        let i: i64 = 0
+        while i < count {
+            ItemSink.emit(state.tag + i)?
+            i += 1
+        }
+    }
+
+    fn ping() -> i64 {
+        state.tag
+    }
+}
+"#
+}
+
+priv fn c_stream_trap_caller(built: BuiltLibrary, open_op: u32, stream_op: u32, ping_op: u32) -> str {
+    let id = built.interface.identity
+    let sym = built.symbol
+    """
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "bridge.h"
+
+enum {
+    SEL_DISPATCH = 2, SEL_TAKE = 5, SEL_OPEN = 7, SEL_CLOSE = 11,
+    SEL_STREAM_START = 16, SEL_STREAM_DEMAND = 17, SEL_STREAM_COMMIT = 19, SEL_STREAM_RELEASE = 22
+};
+enum { ST_TRAP = 0, ST_SUCCESS = 1, ST_CLOSED = 6, ST_CRASHED = 10, ST_INVALID_HANDLE = 15, ST_STREAM_ITEM = 21, ST_STREAM_END = 22 };
+enum { KIND_CLIENT = 1, KIND_STREAM = 3, KIND_FRAME = 5 };
+
+static bridge_request_v1 make_req(uint32_t sel) {
+    bridge_request_v1 q;
+    memset(&q, 0, sizeof q);
+    q.version = 1;
+    q.selector = sel;
+    q.target = "${id.target}";
+    q.api = "${id.api}";
+    q.implementation = "${id.implementation}";
+    q.build = "${id.build}";
+    return q;
+}
+
+int main(void) {
+    bridge_reply_v1 r;
+    int64_t tag = 100;
+    bridge_request_v1 q = make_req(SEL_OPEN);
+    q.operation = ${open_op}u;
+    q.input = (const uint8_t *)&tag;
+    q.input_size = sizeof tag;
+    if ($sym(&q, &r) != ST_SUCCESS || r.kind != KIND_CLIENT) return 10;
+    uint64_t owner = r.owner;
+    uint64_t client = r.handle;
+
+    /* Start stream that emits 2 items then traps on Vec OOB. */
+    int64_t count = 2;
+    q = make_req(SEL_STREAM_START);
+    q.operation = ${stream_op}u;
+    q.kind = KIND_CLIENT;
+    q.owner = owner;
+    q.handle = client;
+    q.input = (const uint8_t *)&count;
+    q.input_size = sizeof count;
+    if ($sym(&q, &r) != ST_SUCCESS || r.kind != KIND_STREAM) return 11;
+    uint64_t stream = r.handle;
+
+    for (int i = 0; i < 2; i++) {
+        q = make_req(SEL_STREAM_DEMAND);
+        q.kind = KIND_STREAM; q.owner = owner; q.handle = stream;
+        if ($sym(&q, &r) != ST_STREAM_ITEM || r.kind != KIND_FRAME) return 20 + i;
+        int64_t val = 0;
+        q = make_req(SEL_TAKE);
+        q.kind = KIND_FRAME; q.owner = owner; q.handle = r.handle;
+        q.destination = (uint8_t *)&val; q.capacity = sizeof val;
+        if ($sym(&q, &r) != ST_SUCCESS || val != 100 + i) return 30 + i;
+        q = make_req(SEL_STREAM_COMMIT);
+        q.kind = KIND_STREAM; q.owner = owner; q.handle = stream;
+        if ($sym(&q, &r) != ST_SUCCESS) return 40 + i;
+    }
+
+    /* 3rd demand MUST report TRAP (0) with non-zero trap_code, NOT STREAM_END (22). */
+    q = make_req(SEL_STREAM_DEMAND);
+    q.kind = KIND_STREAM; q.owner = owner; q.handle = stream;
+    uint32_t st = $sym(&q, &r);
+    if (st != ST_TRAP || r.trap_code == 0) {
+        fprintf(stderr, "expected TRAP(0) with trap_code>0, got st=%u trap=%u\\n", st, r.trap_code);
+        return 50;
+    }
+
+    q = make_req(SEL_STREAM_RELEASE);
+    q.kind = KIND_STREAM; q.owner = owner; q.handle = stream;
+    if ($sym(&q, &r) != ST_SUCCESS) return 51;
+
+    /* Subsequent method call on retired client must still return CRASHED (10). */
+    uint8_t out_buf[8];
+    q = make_req(SEL_DISPATCH);
+    q.operation = ${ping_op}u;
+    q.kind = KIND_CLIENT; q.owner = owner; q.handle = client;
+    q.destination = out_buf; q.capacity = sizeof out_buf;
+    if ($sym(&q, &r) != ST_CRASHED) return 52;
+
+    /* CLOSE (11) after method trap cleanly drains and returns SUCCESS (1). */
+    q = make_req(SEL_CLOSE);
+    q.kind = KIND_CLIENT; q.owner = owner; q.handle = client;
+    if ($sym(&q, &r) != ST_SUCCESS) return 53;
+
+${c_reclaim_checks(sym, open_op, ping_op)}
+    printf("stream_trap_and_reclaim_ok\\n");
+    return 0;
+}
+"""
+}
+
+priv fn c_reclaim_checks(sym: str, open_op: u32, ping_op: u32) -> str {
+    """
+    /* Open and close a target client, then 100 more clients to verify bounded 64-entry
+       closed-client reclamation at exact boundaries (0, 63, 64, and 65 other closed clients). */
+    int64_t target_tag = 777;
+    q = make_req(SEL_OPEN);
+    q.operation = ${open_op}u;
+    q.input = (const uint8_t *)&target_tag;
+    q.input_size = sizeof target_tag;
+    if ($sym(&q, &r) != ST_SUCCESS || r.kind != KIND_CLIENT) return 58;
+    uint64_t target_client = r.handle;
+    q = make_req(SEL_CLOSE);
+    q.kind = KIND_CLIENT; q.owner = owner; q.handle = target_client;
+    if ($sym(&q, &r) != ST_SUCCESS) return 59;
+
+    /* At 0 other closed clients after target: DISPATCH returns CLOSED (6). */
+    q = make_req(SEL_DISPATCH);
+    q.operation = ${ping_op}u;
+    q.kind = KIND_CLIENT; q.owner = owner; q.handle = target_client;
+    q.destination = out_buf; q.capacity = sizeof out_buf;
+    if ($sym(&q, &r) != ST_CLOSED) return 62;
+
+    for (int i = 1; i <= 100; i++) {
+        int64_t t = i;
+        q = make_req(SEL_OPEN);
+        q.operation = ${open_op}u;
+        q.input = (const uint8_t *)&t;
+        q.input_size = sizeof t;
+        if ($sym(&q, &r) != ST_SUCCESS) return 60;
+        uint64_t ch = r.handle;
+        q = make_req(SEL_CLOSE);
+        q.kind = KIND_CLIENT; q.owner = owner; q.handle = ch;
+        if ($sym(&q, &r) != ST_SUCCESS) return 61;
+
+        if (i == 63) {
+            /* target is still the oldest of the 64 retained closed tombstones. */
+            q = make_req(SEL_DISPATCH);
+            q.operation = ${ping_op}u;
+            q.kind = KIND_CLIENT; q.owner = owner; q.handle = target_client;
+            q.destination = out_buf; q.capacity = sizeof out_buf;
+            if ($sym(&q, &r) != ST_CLOSED) return 63;
+            q = make_req(SEL_CLOSE);
+            q.kind = KIND_CLIENT; q.owner = owner; q.handle = target_client;
+            if ($sym(&q, &r) != ST_SUCCESS) return 64;
+        } else if (i == 64 || i == 65) {
+            /* target was evicted past the 64-entry bound: DISPATCH -> INVALID_HANDLE, CLOSE -> SUCCESS. */
+            q = make_req(SEL_DISPATCH);
+            q.operation = ${ping_op}u;
+            q.kind = KIND_CLIENT; q.owner = owner; q.handle = target_client;
+            q.destination = out_buf; q.capacity = sizeof out_buf;
+            if ($sym(&q, &r) != ST_INVALID_HANDLE) return i == 64 ? 65 : 67;
+            q = make_req(SEL_CLOSE);
+            q.kind = KIND_CLIENT; q.owner = owner; q.handle = target_client;
+            if ($sym(&q, &r) != ST_SUCCESS) return i == 64 ? 66 : 68;
+        }
+    }
+"""
+}
+
+test "native stream producer trap reports TRAP not STREAM_END and CLOSE after trap succeeds" {
+    provide { std.sys.Host } {
+        run_stream_trap_safety_test()
+    }
+}
+
+priv fn run_stream_trap_safety_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-stream-trap-") catch { _ => { assert false; return } }
+    defer { let _ = try tmp.close() }
+    let root = tmp.path()
+
+    let ws = "Workspace { members: [\"pkg/bridge-core\", \"pkg/stream-trap-demo\"] }\n"
+    assert (try std.sys.write_text(std.path.join(root, "workspace.blood"), ws)) is .Ok(_)
+    assert (try copy_bridge_core_sources(std.path.join(root, "pkg/bridge-core"))) is .Ok(_)
+    let demo_dir = std.path.join(root, "pkg/stream-trap-demo")
+    assert (try std.sys.Fs.make_dir_all(demo_dir)) is .Ok(_)
+    let pkg_blood = "Package {\n    name: \"stream_trap_demo\"\n    deps: [Dep { name: \"bridge_core\" }]\n}\n"
+    assert (try std.sys.write_text(std.path.join(demo_dir, "package.blood"), pkg_blood)) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(demo_dir, "demo.blood"), safety_stream_and_client_blood())) is .Ok(_)
+
+    let proj = open_project(CliRequest {
+        action: .Generate,
+        project_dir: root,
+        package: .Some("stream_trap_demo"),
+    }) catch {
+        e => { dbg("open_project stream_trap failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    defer proj.close()
+
+    let desc = proj.description()
+    let open_op = desc.clients[0].open.dispatch
+    let stream_op = find_dispatch_id(desc, "stream_trap_demo.DemoClient.stream_then_trap")
+    let ping_op = find_dispatch_id(desc, "stream_trap_demo.DemoClient.ping")
+    assert open_op > 0 && stream_op > 0 && ping_op > 0
+
+    let built = build_library(proj, desc, .Shared) catch {
+        e => { dbg("build_library stream_trap failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let out = run_c_caller_for_library(built, c_stream_trap_caller(built, open_op, stream_op, ping_op))
+    assert out.contains("stream_trap_and_reclaim_ok")
+
+    let items_op = find_dispatch_id(desc, "stream_trap_demo.DemoClient.stream_items")
+    assert items_op > 0
+    let pool_out = run_c_caller_for_library(built, c_stream_pool_concurrent_caller(built, open_op, items_op))
+    assert pool_out.contains("stream_pool_concurrent_ok")
+}
+
+priv fn c_stream_pool_reader_helpers(built: BuiltLibrary) -> str {
+    let id = built.interface.identity
+    let sym = built.symbol
+    """
+#define _POSIX_C_SOURCE 200809L
+#include <errno.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include "bridge.h"
+
+enum {
+    SEL_TAKE = 5, SEL_OPEN = 7, SEL_CLOSE = 11,
+    SEL_STREAM_START = 16, SEL_STREAM_DEMAND = 17, SEL_STREAM_COMMIT = 19, SEL_STREAM_RELEASE = 22
+};
+enum { ST_SUCCESS = 1, ST_STREAM_ITEM = 21, ST_STREAM_END = 22 };
+enum { KIND_CLIENT = 1, KIND_STREAM = 3, KIND_FRAME = 5 };
+
+static bridge_request_v1 make_req(uint32_t sel) {
+    bridge_request_v1 q;
+    memset(&q, 0, sizeof q);
+    q.version = 1;
+    q.selector = sel;
+    q.target = "${id.target}";
+    q.api = "${id.api}";
+    q.implementation = "${id.implementation}";
+    q.build = "${id.build}";
+    return q;
+}
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int got_first;
+    int failed;
+    int release_first;
+} barrier_state_t;
+
+typedef struct {
+    uint64_t owner;
+    uint64_t stream;
+    int64_t base_tag;
+    barrier_state_t *bar;
+    int err;
+} reader_ctx_t;
+
+static void *stream_reader_thread(void *arg) {
+    reader_ctx_t *ctx = (reader_ctx_t *)arg;
+    bridge_reply_v1 r;
+    bridge_request_v1 q = make_req(SEL_STREAM_DEMAND);
+    q.kind = KIND_STREAM; q.owner = ctx->owner; q.handle = ctx->stream;
+    if ($sym(&q, &r) != ST_STREAM_ITEM || r.kind != KIND_FRAME) {
+        ctx->err = 1;
+        pthread_mutex_lock(&ctx->bar->mu);
+        ctx->bar->failed = 1;
+        pthread_cond_broadcast(&ctx->bar->cv);
+        pthread_mutex_unlock(&ctx->bar->mu);
+        return NULL;
+    }
+    int64_t v0 = 0;
+    q = make_req(SEL_TAKE);
+    q.kind = KIND_FRAME; q.owner = ctx->owner; q.handle = r.handle;
+    q.destination = (uint8_t *)&v0; q.capacity = sizeof v0;
+    if ($sym(&q, &r) != ST_SUCCESS || v0 != ctx->base_tag) {
+        ctx->err = 2;
+        pthread_mutex_lock(&ctx->bar->mu);
+        ctx->bar->failed = 1;
+        pthread_cond_broadcast(&ctx->bar->cv);
+        pthread_mutex_unlock(&ctx->bar->mu);
+        return NULL;
+    }
+
+    /* Hold item 0 uncommitted until all concurrent streams receive their first item. */
+    pthread_mutex_lock(&ctx->bar->mu);
+    ctx->bar->got_first++;
+    pthread_cond_broadcast(&ctx->bar->cv);
+    while (!ctx->bar->release_first) {
+        pthread_cond_wait(&ctx->bar->cv, &ctx->bar->mu);
+    }
+    pthread_mutex_unlock(&ctx->bar->mu);
+
+    q = make_req(SEL_STREAM_COMMIT);
+    q.kind = KIND_STREAM; q.owner = ctx->owner; q.handle = ctx->stream;
+    if ($sym(&q, &r) != ST_SUCCESS) { ctx->err = 3; return NULL; }
+
+    q = make_req(SEL_STREAM_DEMAND);
+    q.kind = KIND_STREAM; q.owner = ctx->owner; q.handle = ctx->stream;
+    if ($sym(&q, &r) != ST_STREAM_ITEM || r.kind != KIND_FRAME) { ctx->err = 4; return NULL; }
+    int64_t v1 = 0;
+    q = make_req(SEL_TAKE);
+    q.kind = KIND_FRAME; q.owner = ctx->owner; q.handle = r.handle;
+    q.destination = (uint8_t *)&v1; q.capacity = sizeof v1;
+    if ($sym(&q, &r) != ST_SUCCESS || v1 != ctx->base_tag + 1) { ctx->err = 5; return NULL; }
+
+    q = make_req(SEL_STREAM_COMMIT);
+    q.kind = KIND_STREAM; q.owner = ctx->owner; q.handle = ctx->stream;
+    if ($sym(&q, &r) != ST_SUCCESS) { ctx->err = 6; return NULL; }
+
+    q = make_req(SEL_STREAM_DEMAND);
+    q.kind = KIND_STREAM; q.owner = ctx->owner; q.handle = ctx->stream;
+    if ($sym(&q, &r) != ST_STREAM_END) { ctx->err = 7; return NULL; }
+
+    q = make_req(SEL_STREAM_RELEASE);
+    q.kind = KIND_STREAM; q.owner = ctx->owner; q.handle = ctx->stream;
+    if ($sym(&q, &r) != ST_SUCCESS) { ctx->err = 8; return NULL; }
+    return NULL;
+}
+"""
+}
+
+priv fn c_stream_pool_concurrent_caller(built: BuiltLibrary, open_op: u32, items_op: u32) -> str {
+    let sym = built.symbol
+    let head = c_stream_pool_reader_helpers(built)
+    let tail = """
+static int run_concurrent_round(uint64_t owner, uint64_t client, int64_t tag, int n_streams) {
+    uint64_t streams[10];
+    int64_t count = 2;
+    for (int i = 0; i < n_streams; i++) {
+        bridge_reply_v1 r;
+        bridge_request_v1 q = make_req(SEL_STREAM_START);
+        q.operation = ${items_op}u;
+        q.kind = KIND_CLIENT; q.owner = owner; q.handle = client;
+        q.input = (const uint8_t *)&count; q.input_size = sizeof count;
+        if ($sym(&q, &r) != ST_SUCCESS || r.kind != KIND_STREAM) return 20 + i;
+        streams[i] = r.handle;
+    }
+
+    barrier_state_t bar = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0 };
+    reader_ctx_t ctxs[10];
+    pthread_t ths[10];
+    for (int i = 0; i < n_streams; i++) {
+        ctxs[i] = (reader_ctx_t){ owner, streams[i], tag, &bar, 0 };
+        if (pthread_create(&ths[i], NULL, stream_reader_thread, &ctxs[i]) != 0) return 40 + i;
+    }
+
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += 2;
+
+    pthread_mutex_lock(&bar.mu);
+    int timed_out = 0;
+    while (bar.got_first < n_streams && !bar.failed) {
+        if (pthread_cond_timedwait(&bar.cv, &bar.mu, &deadline) == ETIMEDOUT) {
+            timed_out = 1;
+            break;
+        }
+    }
+    int failed = bar.failed;
+    bar.release_first = 1;
+    pthread_cond_broadcast(&bar.cv);
+    pthread_mutex_unlock(&bar.mu);
+
+    if (timed_out) {
+        fprintf(stderr, "stream pool stalled: only %d/%d streams produced first item within 2s\\n",
+                bar.got_first, n_streams);
+        _exit(70);
+    }
+    for (int i = 0; i < n_streams; i++) {
+        pthread_join(ths[i], NULL);
+        if (ctxs[i].err != 0) return 80 + ctxs[i].err;
+    }
+    return failed ? 71 : 0;
+}
+
+int main(void) {
+    bridge_reply_v1 r;
+    int64_t tag = 200;
+    bridge_request_v1 q = make_req(SEL_OPEN);
+    q.operation = ${open_op}u;
+    q.input = (const uint8_t *)&tag;
+    q.input_size = sizeof tag;
+    if ($sym(&q, &r) != ST_SUCCESS || r.kind != KIND_CLIENT) return 10;
+    uint64_t owner = r.owner;
+    uint64_t client = r.handle;
+
+    /* Warm exactly 1 worker with a 1-item stream and let it park in stream_pool_idle. */
+    int64_t one = 1;
+    q = make_req(SEL_STREAM_START);
+    q.operation = ${items_op}u;
+    q.kind = KIND_CLIENT; q.owner = owner; q.handle = client;
+    q.input = (const uint8_t *)&one; q.input_size = sizeof one;
+    if ($sym(&q, &r) != ST_SUCCESS || r.kind != KIND_STREAM) return 11;
+    uint64_t warm = r.handle;
+
+    q = make_req(SEL_STREAM_DEMAND);
+    q.kind = KIND_STREAM; q.owner = owner; q.handle = warm;
+    if ($sym(&q, &r) != ST_STREAM_ITEM || r.kind != KIND_FRAME) return 12;
+    int64_t wv = 0;
+    q = make_req(SEL_TAKE);
+    q.kind = KIND_FRAME; q.owner = owner; q.handle = r.handle;
+    q.destination = (uint8_t *)&wv; q.capacity = sizeof wv;
+    if ($sym(&q, &r) != ST_SUCCESS || wv != tag) return 13;
+    q = make_req(SEL_STREAM_COMMIT);
+    q.kind = KIND_STREAM; q.owner = owner; q.handle = warm;
+    if ($sym(&q, &r) != ST_SUCCESS) return 14;
+    q = make_req(SEL_STREAM_DEMAND);
+    q.kind = KIND_STREAM; q.owner = owner; q.handle = warm;
+    if ($sym(&q, &r) != ST_STREAM_END) return 15;
+    q = make_req(SEL_STREAM_RELEASE);
+    q.kind = KIND_STREAM; q.owner = owner; q.handle = warm;
+    if ($sym(&q, &r) != ST_SUCCESS) return 16;
+
+    /* Round 1: 1 idle worker, 2 concurrent 2-item streams. Rounds 2..7: k idle workers, k+1 streams (up to LIVE_LIMIT=8). */
+    struct timespec pause_ts = { 0, 10000000L }; /* 10ms */
+    for (int n = 2; n <= 8; n++) {
+        nanosleep(&pause_ts, NULL);
+        int rc = run_concurrent_round(owner, client, tag, n);
+        if (rc != 0) return rc;
+    }
+
+    q = make_req(SEL_CLOSE);
+    q.kind = KIND_CLIENT; q.owner = owner; q.handle = client;
+    if ($sym(&q, &r) != ST_SUCCESS) return 99;
+    printf("stream_pool_concurrent_ok\\n");
+    return 0;
+}
+"""
+    "$head\n$tail"
+}
+
+// ---------------------------------------------------------------------------
+// C3: ArrowBatch invalid handle -> ARGUMENT_ERROR & deferred release while borrowed
+// ---------------------------------------------------------------------------
+
+priv fn arrow_helper_c() -> str {
+    r#"#include <stdatomic.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+struct ArrowSchema {
+    const char *format;
+    const char *name;
+    const char *metadata;
+    int64_t flags;
+    int64_t n_children;
+    struct ArrowSchema **children;
+    struct ArrowSchema *dictionary;
+    void (*release)(struct ArrowSchema *);
+    void *private_data;
+};
+
+struct ArrowArray {
+    int64_t length;
+    int64_t null_count;
+    int64_t offset;
+    int64_t n_buffers;
+    int64_t n_children;
+    const void **buffers;
+    struct ArrowArray **children;
+    struct ArrowArray *dictionary;
+    void (*release)(struct ArrowArray *);
+    void *private_data;
+};
+
+static _Atomic uint64_t g_schema_released = 0;
+static _Atomic uint64_t g_array_released = 0;
+
+static void rel_schema(struct ArrowSchema *s) {
+    atomic_fetch_add(&g_schema_released, 1);
+    s->release = NULL;
+}
+
+static void rel_array(struct ArrowArray *a) {
+    atomic_fetch_add(&g_array_released, 1);
+    a->release = NULL;
+}
+
+uint64_t arrow_test_new_schema(void) {
+    struct ArrowSchema *s = calloc(1, sizeof *s);
+    s->format = "l";
+    s->release = rel_schema;
+    return (uint64_t)(uintptr_t)s;
+}
+
+uint64_t arrow_test_new_array(void) {
+    struct ArrowArray *a = calloc(1, sizeof *a);
+    a->length = 42;
+    a->release = rel_array;
+    return (uint64_t)(uintptr_t)a;
+}
+
+uint64_t arrow_test_release_count(void) {
+    return atomic_load(&g_schema_released) + atomic_load(&g_array_released);
+}
+"#
+}
+
+priv fn arrow_demo_blood() -> str {
+    r#"namespace arrow_safety_demo
+
+extern service ArrowHelper {
+    fn new_schema() -> u64 = "arrow_test_new_schema"
+    fn new_array() -> u64 = "arrow_test_new_array"
+    fn release_count() -> u64 = "arrow_test_release_count"
+}
+
+@derive(bridge_core.Api)
+pub fn make_batch() -> bridge_core.ArrowBatch needs { ArrowHelper } {
+    bridge_core.ArrowBatch {
+        schema_ptr: ArrowHelper.new_schema(),
+        array_ptr: ArrowHelper.new_array(),
+    }
+}
+
+@derive(bridge_core.Api)
+pub fn inspect_batch(b: bridge_core.ArrowBatch) -> u64 {
+    b.schema_ptr
+}
+
+@derive(bridge_core.Api)
+pub fn hold_batch(b: bridge_core.ArrowBatch, ms: u64) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+    if b.schema_ptr != 0 && b.array_ptr != 0 { 1 } else { 0 }
+}
+
+@derive(bridge_core.Api)
+pub fn release_count() -> u64 needs { ArrowHelper } {
+    ArrowHelper.release_count()
+}
+"#
+}
+
+priv fn c_arrow_safety_caller(built: BuiltLibrary, make_op: u32, inspect_op: u32,
+        hold_op: u32, count_op: u32) -> str {
+    let id = built.interface.identity
+    let sym = built.symbol
+    """
+#define _POSIX_C_SOURCE 200809L
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include "bridge.h"
+
+enum { SEL_DISPATCH = 2, SEL_ARROW_TAKE = 23, SEL_ARROW_RELEASE = 24 };
+enum { ST_SUCCESS = 1, ST_ARGUMENT_ERROR = 4, ST_BUSY = 7, ST_INVALID_HANDLE = 15 };
+enum { KIND_ARROW_BATCH = 7 };
+
+static bridge_request_v1 make_req(uint32_t sel) {
+    bridge_request_v1 q;
+    memset(&q, 0, sizeof q);
+    q.version = 1;
+    q.selector = sel;
+    q.target = "${id.target}";
+    q.api = "${id.api}";
+    q.implementation = "${id.implementation}";
+    q.build = "${id.build}";
+    return q;
+}
+
+typedef struct {
+    uint64_t handle;
+    uint32_t status;
+    uint64_t result;
+} hold_ctx_t;
+
+static void *hold_thread(void *arg) {
+    hold_ctx_t *ctx = (hold_ctx_t *)arg;
+    uint8_t in_buf[16];
+    uint64_t ms = 200;
+    memcpy(in_buf, &ctx->handle, 8);
+    memcpy(in_buf + 8, &ms, 8);
+    uint64_t out_val = 0;
+    bridge_reply_v1 r;
+    bridge_request_v1 q = make_req(SEL_DISPATCH);
+    q.operation = ${hold_op}u;
+    q.input = in_buf;
+    q.input_size = 16;
+    q.destination = (uint8_t *)&out_val;
+    q.capacity = sizeof out_val;
+    ctx->status = $sym(&q, &r);
+    ctx->result = out_val;
+    return NULL;
+}
+
+static uint64_t query_release_count(void) {
+    uint64_t out_val = 0;
+    bridge_reply_v1 r;
+    bridge_request_v1 q = make_req(SEL_DISPATCH);
+    q.operation = ${count_op}u;
+    q.destination = (uint8_t *)&out_val;
+    q.capacity = sizeof out_val;
+    if ($sym(&q, &r) != ST_SUCCESS) return 999;
+    return out_val;
+}
+
+int main(void) {
+    bridge_reply_v1 r;
+    /* 1. Never-issued handle must fail with ARGUMENT_ERROR (4). */
+    uint64_t bogus = 123456;
+    uint64_t out_val = 0;
+    bridge_request_v1 q = make_req(SEL_DISPATCH);
+    q.operation = ${inspect_op}u;
+    q.input = (const uint8_t *)&bogus;
+    q.input_size = 8;
+    q.destination = (uint8_t *)&out_val;
+    q.capacity = sizeof out_val;
+    if ($sym(&q, &r) != ST_ARGUMENT_ERROR) return 10;
+
+    /* 2. Create a real batch handle. */
+    uint64_t handle = 0;
+    q = make_req(SEL_DISPATCH);
+    q.operation = ${make_op}u;
+    q.destination = (uint8_t *)&handle;
+    q.capacity = sizeof handle;
+    if ($sym(&q, &r) != ST_SUCCESS || handle == 0) return 11;
+    uint64_t owner = r.owner;
+
+    /* 3. Borrow handle on a worker thread for 200ms. */
+    hold_ctx_t ctx = { handle, 0, 0 };
+    pthread_t th;
+    if (pthread_create(&th, NULL, hold_thread, &ctx) != 0) return 12;
+    struct timespec ts = { 0, 50000000L };
+    nanosleep(&ts, NULL); /* 50ms: hold_batch is actively borrowing handle */
+
+    /* 4. TAKE while borrowed must fail with BUSY (7). */
+    struct ArrowSchema tmp_s;
+    struct ArrowArray tmp_a;
+    q = make_req(SEL_ARROW_TAKE);
+    q.kind = KIND_ARROW_BATCH; q.owner = owner; q.handle = handle;
+    q.input = (const uint8_t *)&tmp_s;
+    q.destination = (uint8_t *)&tmp_a;
+    if ($sym(&q, &r) != ST_BUSY) return 13;
+
+    /* 5. RELEASE while borrowed succeeds immediately but defers release until unborrow. */
+    q = make_req(SEL_ARROW_RELEASE);
+    q.kind = KIND_ARROW_BATCH; q.owner = owner; q.handle = handle;
+    if ($sym(&q, &r) != ST_SUCCESS) return 14;
+    if (query_release_count() != 0) return 15;
+
+    /* Second release must fail with INVALID_HANDLE (15). */
+    if ($sym(&q, &r) != ST_INVALID_HANDLE) return 16;
+
+    /* 6. Wait for hold_batch to finish; deferred release must have run now. */
+    pthread_join(th, NULL);
+    if (ctx.status != ST_SUCCESS || ctx.result != 1) return 17;
+    if (query_release_count() != 2) return 18;
+
+    /* 7. Using the released handle must fail with ARGUMENT_ERROR (4). */
+    q = make_req(SEL_DISPATCH);
+    q.operation = ${inspect_op}u;
+    q.input = (const uint8_t *)&handle;
+    q.input_size = 8;
+    q.destination = (uint8_t *)&out_val;
+    q.capacity = sizeof out_val;
+    if ($sym(&q, &r) != ST_ARGUMENT_ERROR) return 19;
+
+    printf("arrow_borrow_safety_ok\\n");
+    return 0;
+}
+"""
+}
+
+test "native ArrowBatch validates handles and defers release while borrowed" {
+    provide { std.sys.Host } {
+        run_arrow_safety_test()
+    }
+}
+
+priv fn run_arrow_safety_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-arrow-safety-") catch { _ => { assert false; return } }
+    defer { let _ = try tmp.close() }
+    let root = tmp.path()
+
+    let ws = "Workspace { members: [\"pkg/bridge-core\", \"pkg/arrow-safety-demo\"] }\n"
+    assert (try std.sys.write_text(std.path.join(root, "workspace.blood"), ws)) is .Ok(_)
+    assert (try copy_bridge_core_sources(std.path.join(root, "pkg/bridge-core"))) is .Ok(_)
+    let demo_dir = std.path.join(root, "pkg/arrow-safety-demo")
+    assert (try std.sys.Fs.make_dir_all(demo_dir)) is .Ok(_)
+    let pkg_blood = """
+Package {
+    name: "arrow_safety_demo"
+    caps: [.Clock]
+    deps: [Dep { name: "bridge_core" }]
+    ffi: Ffi {
+        symbols: ["arrow_test_new_schema", "arrow_test_new_array", "arrow_test_release_count"]
+        common: Link {
+            c_sources: ["arrow_helper.c"]
+        }
+    }
+}
+"""
+    assert (try std.sys.write_text(std.path.join(demo_dir, "package.blood"), pkg_blood)) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(demo_dir, "arrow_helper.c"), arrow_helper_c())) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(demo_dir, "demo.blood"), arrow_demo_blood())) is .Ok(_)
+
+    let proj = open_project(CliRequest {
+        action: .Generate,
+        project_dir: root,
+        package: .Some("arrow_safety_demo"),
+    }) catch {
+        e => { dbg("open_project arrow_safety failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    defer proj.close()
+
+    let desc = proj.description()
+    let make_op = find_dispatch_id(desc, "arrow_safety_demo.make_batch")
+    let inspect_op = find_dispatch_id(desc, "arrow_safety_demo.inspect_batch")
+    let hold_op = find_dispatch_id(desc, "arrow_safety_demo.hold_batch")
+    let count_op = find_dispatch_id(desc, "arrow_safety_demo.release_count")
+    assert make_op > 0 && inspect_op > 0 && hold_op > 0 && count_op > 0
+
+    let built = build_library(proj, desc, .Shared) catch {
+        e => { dbg("build_library arrow_safety failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let out = run_c_caller_for_library(built,
+        c_arrow_safety_caller(built, make_op, inspect_op, hold_op, count_op))
+    assert out.contains("arrow_borrow_safety_ok")
+}
+
+// ---------------------------------------------------------------------------
+// C2 (keyword fields), F (multi-error fails), C6 (>6 non-literal defaults)
+// ---------------------------------------------------------------------------
+
+test "native emitter compiles keyword fields, multi-error fails, and 8 non-literal defaults" {
+    provide { std.sys.Host } {
+        run_emitter_edge_cases_test()
+    }
+}
+
+priv fn run_emitter_edge_cases_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-emitter-edges-") catch { _ => { assert false; return } }
+    defer { let _ = try tmp.close() }
+    let root = tmp.path()
+
+    let pkg_blood = "Package { name: \"edge_demo\" }\n"
+    let src_blood = """
+namespace edge_demo
+
+pub struct KwRec {
+    pub r#match: i64
+    pub r#loop: str
+    pub r#move: bool
+}
+
+pub enum KwEnum {
+    Hit { r#const: i64, r#for: str }
+    Miss
+}
+
+pub struct ErrA { pub code: i64 }
+pub struct ErrB { pub msg: str }
+
+pub struct ManyDefaults {
+    pub id: u64
+    pub d1: Option<str> = .None
+    pub d2: Option<str> = .None
+    pub d3: Option<str> = .None
+    pub d4: Option<str> = .None
+    pub d5: Option<i64> = .None
+    pub d6: Option<i64> = .None
+    pub d7: Option<i64> = .None
+    pub d8: Option<i64> = .None
+}
+
+pub fn echo_kw(r: KwRec, e: KwEnum) -> KwRec {
+    match e {
+        .Hit { r#const: c, .. } => KwRec { r#match: r.r#match + c, r#loop: r.r#loop.clone(), r#move: r.r#move }
+        .Miss => r.clone()
+    }
+}
+
+pub fn multi_fail(which: i64) -> i64 fails { ErrA, ErrB } {
+    if which == 1 { fail ErrA { code: 7 } }
+    if which == 2 { fail ErrB { msg: "boom" } }
+    which * 10
+}
+
+pub fn accept_many(m: ManyDefaults) -> u64 {
+    m.id
+}
+"""
+    let toml = "exports = [\"edge_demo.echo_kw\", \"edge_demo.multi_fail\", \"edge_demo.accept_many\"]\n"
+    assert (try std.sys.write_text(std.path.join(root, "package.blood"), pkg_blood)) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(root, "edge_demo.blood"), src_blood)) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(root, "bridge.toml"), toml)) is .Ok(_)
+
+    let proj = open_project(CliRequest { action: .Generate, project_dir: root }) catch {
+        e => { dbg("open_project edge_demo failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    defer proj.close()
+
+    let built = build_library(proj, proj.description(), .Shared) catch {
+        e => { dbg("build_library edge_demo failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    assert !built.bytes.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// C5 (<...> includes in include_dirs + macOS /private path stripping)
+// ---------------------------------------------------------------------------
+
+test "angle-bracket includes in include_dirs are staged and /private paths are stripped cleanly" {
+    provide { std.sys.Host } {
+        run_c_angle_include_and_path_test()
+    }
+}
+
+priv fn run_c_angle_include_and_path_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let raw_err = std.bytes.of_str("/private/var/folders/xx/bridge-project-1-0/twice.c:3:1: error: boom\n")
+    let formatted = format_tool_failure_detail([], raw_err, "/var/folders/xx/bridge-project-1-0", false)
+    assert formatted == "twice.c:3:1: error: boom"
+    assert !formatted.contains("/private")
+
+    let tmp = std.r#test.TempDir.with_prefix("bridge-angle-inc-") catch { _ => { assert false; return } }
+    defer { let _ = try tmp.close() }
+    let root = tmp.path()
+    assert (try std.sys.Fs.make_dir_all(std.path.join(root, "inc"))) is .Ok(_)
+
+    let pkg_blood = """
+Package {
+    name: "angle_c"
+    ffi: Ffi {
+        symbols: ["c_triple"]
+        common: Link {
+            c_sources: ["triple.c"]
+            include_dirs: ["inc"]
+        }
+    }
+}
+"""
+    let hdr = "#define TRIPLE_FACTOR 3\n"
+    let c_src = """
+#include <stdint.h>
+#include <triple_cfg.h>
+int64_t c_triple(int64_t x) { return x * TRIPLE_FACTOR; }
+"""
+    let blood_src = """
+namespace angle_c
+
+extern service TripleC {
+    fn c_triple(x: i64) -> i64 = "c_triple"
+}
+
+pub fn triple(x: i64) -> i64 needs { TripleC } {
+    TripleC.c_triple(x)
+}
+"""
+    assert (try std.sys.write_text(std.path.join(root, "package.blood"), pkg_blood)) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(root, "inc/triple_cfg.h"), hdr)) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(root, "triple.c"), c_src)) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(root, "angle_c.blood"), blood_src)) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(root, "bridge.toml"), "exports = [\"angle_c.triple\"]\n")) is .Ok(_)
+
+    let discovered = discover_member_c_inputs(root, ".") catch { _ => { assert false; return } }
+    assert discovered == ["inc/triple_cfg.h", "triple.c"]
+
+    let proj = open_project(CliRequest { action: .Generate, project_dir: root }) catch {
+        e => { dbg("open_project angle_c failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    defer proj.close()
+
+    let built = build_library(proj, proj.description(), .Shared) catch {
+        e => { dbg("build_library angle_c failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    assert !built.bytes.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// C7 (missing author capability diagnostic) & C9 (runtime digest in identity)
+// ---------------------------------------------------------------------------
+
+test "missing author capability produces actionable missing_capability diagnostic" {
+    provide { std.sys.Host } {
+        run_missing_capability_test()
+    }
+}
+
+priv fn run_missing_capability_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-missing-cap-") catch { _ => { assert false; return } }
+    defer { let _ = try tmp.close() }
+    let root = tmp.path()
+
+    let pkg_blood = "Package { name: \"no_caps_demo\" }\n"
+    let src_blood = """
+namespace no_caps_demo
+
+pub fn has_file(p: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(p) catch { _ => false }
+}
+"""
+    assert (try std.sys.write_text(std.path.join(root, "package.blood"), pkg_blood)) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(root, "no_caps_demo.blood"), src_blood)) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(root, "bridge.toml"), "exports = [\"no_caps_demo.has_file\"]\n")) is .Ok(_)
+
+    let proj = open_project(CliRequest { action: .Generate, project_dir: root }) catch {
+        e => { dbg("open_project no_caps_demo failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    defer proj.close()
+
+    match (try build_library(proj, proj.description(), .Shared)) {
+        .Err(p) => {
+            let d = p.diagnostics[0]
+            if d.code != "missing_capability" {
+                dbg("unexpected diag: code=${d.code} msg=${d.message}")
+            }
+            assert d.code == "missing_capability"
+            assert d.message.contains(".Fs")
+            assert d.fix.contains("package.blood") && d.fix.contains("caps")
+        }
+        .Ok(_) => {
+            dbg("expected missing_capability error")
+            assert false
+        }
+    }
+}
+
+test "native runtime digest is deterministic and reflects emitted runtime sections" {
+    let plain = bridge_core.Description {
+        versions: bridge_core.versions(),
+        package: "demo",
+        version: "0.1.0",
+        entries: [bridge_core.Declaration {
+            origin: "demo",
+            kind: .Function,
+            operations: [bridge_core.Operation {
+                origin: "demo.add",
+                dispatch: 1,
+                params: [
+                    bridge_core.Field { name: "a", ty: "i64" },
+                    bridge_core.Field { name: "b", ty: "i64" },
+                ],
+                result: "i64",
+            }],
+        }],
+    }
+    let d1 = native_runtime_digest(plain)
+    let d2 = native_runtime_digest(plain)
+    assert d1.len() == 64
+    assert d1 == d2
+
+    let with_arrow = plain.clone()
+    with_arrow.values = [bridge_core.Value { origin: "bridge_core.ArrowBatch", kind: .ArrowBatch }]
+    with_arrow.entries[0].operations[0].result = "bridge_core.ArrowBatch"
+    let d3 = native_runtime_digest(with_arrow)
+    assert d3.len() == 64
+    assert d3 != d1
+}

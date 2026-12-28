@@ -21,7 +21,7 @@ priv fn test_sample_target() -> Target {
 priv fn test_sample_compiler() -> Compiler {
     Compiler {
         version: bridge_core.BLOOD_VERSION,
-        compiler: "blood-0.0.23-test",
+        compiler: "blood-0.0.25-test",
         store_vintage: "vintage-test",
     }
 }
@@ -338,8 +338,8 @@ test "blood emitter handles plain toml exports, shape, clients, streams and arro
     assert c_fallible.contains(".Ok(result) => {\n            Return.scalar(channel, result.to_u64(), 8)")
 }
 
-test "blood emitter supports clients, callbacks and live streams with Blood 0.0.23 closure syntax" {
-    let d = bridge_core.Description {
+priv fn test_stream_client() -> bridge_core.Description {
+    bridge_core.Description {
         versions: bridge_core.Versions {
             blood: bridge_core.BLOOD_VERSION,
             producer: bridge_core.VERSION,
@@ -415,6 +415,52 @@ test "blood emitter supports clients, callbacks and live streams with Blood 0.0.
             },
         ],
     }
+}
+
+test "native feature selection keeps binding symbols aligned for client lifecycle and exclusions" {
+    let full = test_stream_client()
+    // Keep callbacks on the stream operation only. Excluding that operation
+    // must also drop its symbols and leave a synchronous, client-only binding.
+    full.entries[0].client = .Some(bridge_core.Binding {
+        open: "svc.open_store", layer: "svc.StoreLayer", close: "svc.close_store",
+    })
+    full.entries[0].operations.push(bridge_core.Operation {
+        origin: "svc.Store.count", params: [], result: "u64", dispatch: 3,
+    })
+    let plain = bridge_core.select(full, bridge_core.Selection { exclude: ["svc.Store.watch"] })?
+    // A client needs asynchronous host support, even when it uses no Blood tasks.
+    assert bridge_core.derive_runtime_needs(plain, false).has_async_or_tasks
+    let opening = plain.clone()
+    opening.clients[0].open.uses_tasks = true
+    let closing = plain.clone()
+    let .Some(close) = closing.clients[0].close else { assert false; return }
+    let cleanup = close.clone()
+    cleanup.uses_tasks = true
+    closing.clients[0].close = .Some(cleanup)
+    for (d, tasks, streams) in [
+        (full, true, true), (plain, false, false), (opening, true, false), (closing, true, false),
+    ] {
+        let id = native_fingerprints(d, [], test_sample_compiler(), .Shared, test_sample_target())
+        let abi = describe_native(id, false)
+        let a = render_binding_artifacts([], d, abi, "binding", "b0123456789abcdef0123456789abcd")?
+        let prefix = abi.prefix
+        assert a.package_manifest.contains("\"${prefix}open_client\"")
+        assert a.binding_c.contains("#define HAS_CLIENTS 1\n")
+        assert a.entry_blood.contains("@export(\"${prefix}open_client\")")
+        assert a.package_manifest.contains("\"${prefix}run_tasks\"") == tasks
+        assert a.binding_c.contains("#define RUN_TASKS ${prefix}run_tasks\n") == tasks
+        assert a.entry_blood.contains("@export(\"${prefix}run_tasks\")") == tasks
+        assert a.package_manifest.contains("\"${prefix}run_stream\"") == streams
+        assert a.binding_c.contains("#define RUN_STREAM ${prefix}run_stream\n") == streams
+        assert a.entry_blood.contains("@export(\"${prefix}run_stream\")") == streams
+        assert a.package_manifest.contains("\"${prefix}cb_invoke\"") == streams
+        assert a.binding_c.contains("#define CB_INVOKE ${prefix}cb_invoke\n") == streams
+        assert a.entry_blood.contains("shareable extern service Callback") == streams
+    }
+}
+
+test "blood emitter supports clients, callbacks and live streams with Blood 0.0.25 closure syntax" {
+    let d = test_stream_client()
     let code = native_exports(d, "b999_", "bridge_b999") catch {
         e => {
             dbg("client/stream emit failed: ${e.diagnostics[0].message}")
@@ -503,9 +549,8 @@ Displaying notes found in: .note.ABI-tag
     }
 }
 
-priv fn c_caller_source(built: BuiltLibrary, add_op: u32, greet_op: u32, div_op: u32) -> str {
-    let id = built.interface.identity
-    let src = """
+priv fn c_caller_header(id: bridge_core.LibraryIdentity) -> str {
+    """
 #if !defined(_POSIX_C_SOURCE) && !defined(__APPLE__)
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -538,7 +583,12 @@ static bridge_request_v1 cached_req(uint32_t selector, const bridge_reply_v1 *id
     q.build = id_rep->build;
     return q;
 }
+"""
+}
 
+priv fn c_caller_body_basic(built: BuiltLibrary, add_op: u32, greet_op: u32) -> str {
+    let id = built.interface.identity
+    """
 int main(void) {
     bridge_reply_v1 id_rep;
     bridge_reply_v1 r;
@@ -627,7 +677,11 @@ int main(void) {
     int64_t out_count = 0;
     memcpy(&out_count, greet_out + 17, 8);
     if (out_count != 7) return 35;
+"""
+}
 
+priv fn c_caller_body_tail(built: BuiltLibrary, add_op: u32, greet_op: u32, div_op: u32) -> str {
+    """
     /* Overflow fallback: tiny_buf (cap 2) -> r.kind == HANDLE_FRAME (5), SEL_TAKE retrieves full payload. */
     uint8_t tiny_buf[2];
     q = cached_req(2, &id_rep);
@@ -698,7 +752,13 @@ int main(void) {
     return 0;
 }
 """
-    src
+}
+
+priv fn c_caller_source(built: BuiltLibrary, add_op: u32, greet_op: u32, div_op: u32) -> str {
+    let out = c_caller_header(built.interface.identity)
+    out.push(c_caller_body_basic(built, add_op, greet_op))
+    out.push(c_caller_body_tail(built, add_op, greet_op, div_op))
+    out
 }
 
 priv fn find_dispatch_id(d: bridge_core.Description, origin: str) -> u32 {
@@ -793,22 +853,43 @@ pub fn safe_div(a: i64, b: i64) -> i64 fails { DivZero } {
     assert stat.interface.identity.implementation == shared.interface.identity.implementation
     assert stat.interface.identity.build != shared.interface.identity.build
 
-    // Stage generated header + shared library + C11 test caller and execute natively.
-    let run_dir = std.path.join(root, "c_caller")
-    std.sys.Fs.make_dir_all(run_dir) catch { _ => { assert false; return } }
-    let lib_path = std.path.join(run_dir, shared.filename)
-    std.sys.Fs.write(lib_path, shared.bytes) catch { _ => { assert false; return } }
-    std.sys.write_text(std.path.join(run_dir, "bridge.h"), shared.header) catch { _ => { assert false; return } }
-    std.sys.write_text(std.path.join(run_dir, "caller.c"), c_caller_source(shared, add_op, greet_op, div_op)) catch { _ => { assert false; return } }
+    // Stage generated header + shared & static libraries + C11 test caller OUTSIDE author root.
+    let shared_out = run_c_caller_for_library(shared, c_caller_source(shared, add_op, greet_op, div_op))
+    assert shared_out.contains("inline_add_ns=")
+    let static_out = run_c_caller_for_library(stat, c_caller_source(stat, add_op, greet_op, div_op))
+    assert static_out.contains("inline_add_ns=")
+}
 
-    let cc = run_tool("clang", [
-        "-std=c11", "-O2", "caller.c", shared.filename.clone(),
-        "-Wl,-rpath,.", "-o", "caller",
-    ], run_dir, []) catch {
+priv fn run_c_caller_for_library(built: BuiltLibrary, caller_src: str) -> str
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let caller_tmp = std.r#test.TempDir.with_prefix("bridge-c-caller-") catch {
+        _ => { assert false; return "" }
+    }
+    defer { let _ = try caller_tmp.close() }
+    let run_dir = caller_tmp.path()
+    assert (try std.sys.Fs.write(std.path.join(run_dir, built.filename), built.bytes)) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(run_dir, "bridge.h"), built.header)) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(run_dir, "caller.c"), caller_src)) is .Ok(_)
+
+    let cc_args: Vec<str> = match built.kind {
+        .Shared => [
+            "-std=c11", "-O2", "caller.c", built.filename.clone(),
+            "-Wl,-rpath,.", "-o", "caller",
+        ]
+        .Static => {
+            let a: Vec<str> = ["-std=c11", "-O2", "-pthread", "caller.c", built.filename.clone(), "-o", "caller"]
+            if !std.os.macos() {
+                a.push("-lm")
+                a.push("-ldl")
+            }
+            a
+        }
+    }
+    let cc = run_tool("clang", cc_args, run_dir, []) catch {
         e => {
             dbg("clang caller failed: ${e.diagnostics[0].message}")
             assert false
-            return
+            return ""
         }
     }
     if !(cc.status is .Code { code } && code == 0) {
@@ -817,21 +898,469 @@ pub fn safe_div(a: i64, b: i64) -> i64 fails { DivZero } {
         }
         dbg("clang caller stderr: $err_text")
         assert false
+        return ""
     }
-
     let exec = run_tool(std.path.join(run_dir, "caller"), [], run_dir, []) catch {
         e => {
             dbg("caller exec failed: ${e.diagnostics[0].message}")
             assert false
-            return
+            return ""
         }
     }
     let stdout_text = std.text.from_utf8_slice(exec.stdout.view_of()) catch {
-        _ => { assert false; return }
+        _ => { assert false; return "" }
     }
     if !(exec.status is .Code { code } && code == 0) {
         dbg("caller failed: status=${std.text.show(exec.status)} stdout=$stdout_text")
         assert false
     }
-    assert stdout_text.contains("inline_add_ns=")
+    stdout_text
+}
+
+priv fn c_twice_caller_source(built: BuiltLibrary, twice_op: u32) -> str {
+    let id = built.interface.identity
+    """
+#include <stdint.h>
+#include <string.h>
+#include "bridge.h"
+
+int main(void) {
+    bridge_request_v1 q;
+    bridge_reply_v1 r;
+    memset(&q, 0, sizeof q);
+    q.version = 1;
+    q.selector = 2;
+    q.operation = $twice_op;
+    q.target = "${id.target}";
+    q.api = "${id.api}";
+    q.implementation = "${id.implementation}";
+    q.build = "${id.build}";
+    int64_t x = 21;
+    uint8_t in_buf[8];
+    uint8_t out_buf[8];
+    memcpy(in_buf, &x, 8);
+    q.input = in_buf;
+    q.input_size = 8;
+    q.destination = out_buf;
+    q.capacity = 8;
+    if (${built.symbol}(&q, &r) != 1) return 10;
+    if (r.kind != 0 || r.size != 8) return 11;
+    int64_t out_val = 0;
+    memcpy(&out_val, out_buf, 8);
+    if (out_val != 42) return 12;
+    return 0;
+}
+"""
+}
+
+test "local C sources and headers are staged, fingerprinted, and linked into shared and static libs" {
+    provide { std.sys.Host } {
+        run_local_c_ffi_test()
+    }
+}
+
+priv fn run_local_c_ffi_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-c-ffi-") catch { _ => { assert false; return } }
+    defer { let _ = try tmp.close() }
+    let root = tmp.path()
+
+    let pkg_blood = """
+Package {
+    name: "demo_cffi"
+    ffi: Ffi {
+        symbols: ["c_twice"]
+        common: Link {
+            c_sources: ["twice.c"]
+            include_dirs: ["."]
+        }
+    }
+}
+"""
+    let twice_h = "#include <stdint.h>\nint64_t c_twice(int64_t x);\n"
+    let twice_c = "#include \"twice.h\"\nint64_t c_twice(int64_t x) { return x * 2; }\n"
+    let src_blood = """
+namespace demo_cffi
+
+pub extern service TwiceC {
+    fn c_twice(x: i64) -> i64 = "c_twice"
+}
+
+pub fn twice(x: i64) -> i64 needs { TwiceC } {
+    TwiceC.c_twice(x)
+}
+"""
+    let toml = "exports = [\"demo_cffi.twice\"]\n"
+    assert (try std.sys.write_text(std.path.join(root, "package.blood"), pkg_blood)) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(root, "twice.h"), twice_h)) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(root, "twice.c"), twice_c)) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(root, "demo_cffi.blood"), src_blood)) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(root, "bridge.toml"), toml)) is .Ok(_)
+
+    let req = CliRequest { action: .Generate, project_dir: root.clone() }
+    let proj1 = open_project(req) catch {
+        e => {
+            dbg("open_project failed [${e.diagnostics[0].code}]: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer proj1.close()
+
+    // (a) Staging copied both twice.c and twice.h.
+    assert (try std.sys.Fs.exists(std.path.join(proj1.work, "twice.c"))) is .Ok(true)
+    assert (try std.sys.Fs.exists(std.path.join(proj1.work, "twice.h"))) is .Ok(true)
+
+    // (b) Inputs fingerprint includes twice.c and twice.h.
+    let has_c = for inp in proj1.inputs() {
+        if inp.path == "twice.c" && inp.hash.starts_with("blake3:") { break true }
+    } else { false }
+    let has_h = for inp in proj1.inputs() {
+        if inp.path == "twice.h" && inp.hash.starts_with("blake3:") { break true }
+    } else { false }
+    assert has_c && has_h
+
+    // (c) Both shared and static native libraries build cleanly and execute c_twice(21) == 42.
+    let desc = proj1.description()
+    let twice_op = find_dispatch_id(desc, "demo_cffi.twice")
+    assert twice_op > 0
+
+    let shared = build_library(proj1, desc, .Shared) catch {
+        e => {
+            dbg("build_library Shared failed [${e.diagnostics[0].code}]: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    let stat = build_library(proj1, desc, .Static) catch {
+        e => {
+            dbg("build_library Static failed [${e.diagnostics[0].code}]: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert !shared.bytes.is_empty() && !stat.bytes.is_empty()
+
+    // Execute both shared and static libraries from a separate temp directory outside `root`.
+    let _ = run_c_caller_for_library(shared, c_twice_caller_source(shared, twice_op))
+    let _ = run_c_caller_for_library(stat, c_twice_caller_source(stat, twice_op))
+
+    // (d) Single-input staleness: editing ONLY twice.h changes inputs() and implementation identity.
+    let twice_h_v2 = "#include <stdint.h>\n/* updated header */\nint64_t c_twice(int64_t x);\n"
+    assert (try std.sys.write_text(std.path.join(root, "twice.h"), twice_h_v2)) is .Ok(_)
+    let proj_h2 = open_project(req) catch {
+        e => {
+            dbg("open_project h2 failed [${e.diagnostics[0].code}]: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer proj_h2.close()
+    assert proj_h2.inputs() != proj1.inputs()
+    let id1 = native_identity(proj1, proj1.description(), .Shared, shared.target) catch { _ => { assert false; return } }
+    let id_h2 = native_identity(proj_h2, proj_h2.description(), .Shared, shared.target) catch { _ => { assert false; return } }
+    assert id1.api == id_h2.api
+    assert id1.implementation != id_h2.implementation
+
+    // (e) Editing twice.c also changes the input fingerprint and implementation identity.
+    let twice_c_v2 = "#include \"twice.h\"\nint64_t c_twice(int64_t x) { return x * 3; }\n"
+    assert (try std.sys.write_text(std.path.join(root, "twice.c"), twice_c_v2)) is .Ok(_)
+    let proj2 = open_project(req) catch {
+        e => {
+            dbg("open_project v2 failed [${e.diagnostics[0].code}]: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer proj2.close()
+    assert proj2.inputs() != proj_h2.inputs()
+    let id2 = native_identity(proj2, proj2.description(), .Shared, shared.target) catch { _ => { assert false; return } }
+    assert id1.api == id2.api
+    assert id_h2.implementation != id2.implementation
+}
+
+test "manifest-driven C staging includes arbitrary local extensions (.inc) and ignores unused C files" {
+    provide { std.sys.Host } {
+        run_c_inc_and_unused_files_test()
+    }
+}
+
+priv fn run_c_inc_and_unused_files_test()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    // Part 1: FFI package using #include "twice.inc" from include_dirs compiles/links/runs in shared & static
+    // and editing twice.inc updates implementation identity.
+    let tmp = std.r#test.TempDir.with_prefix("bridge-c-inc-") catch { _ => { assert false; return } }
+    defer { let _ = try tmp.close() }
+    let root = tmp.path()
+
+    let inc_dir = std.path.join(root, "inc")
+    assert (try std.sys.Fs.make_dir_all(inc_dir)) is .Ok(_)
+    let pkg_blood = """
+Package {
+    name: "demo_inc"
+    ffi: Ffi {
+        symbols: ["c_twice"]
+        common: Link {
+            c_sources: ["twice.c"]
+            include_dirs: ["inc"]
+        }
+    }
+}
+"""
+    let twice_inc = "static int64_t twice_factor(void) { return 2; }\n"
+    let twice_c = "#include <stdint.h>\n#include \"twice.inc\"\nint64_t c_twice(int64_t x) { return x * twice_factor(); }\n"
+    let src_blood = """
+namespace demo_inc
+
+pub extern service TwiceC {
+    fn c_twice(x: i64) -> i64 = "c_twice"
+}
+
+pub fn twice(x: i64) -> i64 needs { TwiceC } {
+    TwiceC.c_twice(x)
+}
+"""
+    assert (try std.sys.write_text(std.path.join(root, "package.blood"), pkg_blood)) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(inc_dir, "twice.inc"), twice_inc)) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(root, "twice.c"), twice_c)) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(root, "demo_inc.blood"), src_blood)) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(root, "bridge.toml"), "exports = [\"demo_inc.twice\"]\n")) is .Ok(_)
+
+    let req = CliRequest { action: .Generate, project_dir: root.clone() }
+    let p1 = open_project(req) catch {
+        e => { dbg("open_project inc failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    defer p1.close()
+    assert (try std.sys.Fs.exists(std.path.join(p1.work, "inc/twice.inc"))) is .Ok(true)
+    let has_inc = for inp in p1.inputs() {
+        if inp.path == "inc/twice.inc" { break true }
+    } else { false }
+    assert has_inc
+
+    let desc = p1.description()
+    let op = find_dispatch_id(desc, "demo_inc.twice")
+    let shared = build_library(p1, desc, .Shared) catch {
+        e => { dbg("inc shared failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let stat = build_library(p1, desc, .Static) catch {
+        e => { dbg("inc static failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let _ = run_c_caller_for_library(shared, c_twice_caller_source(shared, op))
+    let _ = run_c_caller_for_library(stat, c_twice_caller_source(stat, op))
+
+    let id_before = native_identity(p1, p1.description(), .Shared, shared.target) catch { _ => { assert false; return } }
+
+    // Adding unused docs/sample.c and docs/examples/example.h leaves FFI inputs and identity unchanged.
+    assert (try std.sys.Fs.make_dir_all(std.path.join(root, "docs/examples"))) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(root, "docs/sample.c"), "int unused(void) { return 0; }\n")) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(root, "docs/examples/example.h"), "int unused(void);\n")) is .Ok(_)
+
+    let p_unused = open_project(req) catch {
+        e => { dbg("open_project unused failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    defer p_unused.close()
+    assert (try std.sys.Fs.exists(std.path.join(p_unused.work, "docs/sample.c"))) is .Ok(false)
+    assert (try std.sys.Fs.exists(std.path.join(p_unused.work, "docs/examples/example.h"))) is .Ok(false)
+    assert p_unused.inputs() == p1.inputs()
+    let id_unused = native_identity(p_unused, p_unused.description(), .Shared, shared.target) catch {
+        _ => { assert false; return }
+    }
+    assert id_unused.implementation == id_before.implementation
+
+    // Editing twice.inc updates inputs() and implementation identity.
+    assert (try std.sys.write_text(
+        std.path.join(inc_dir, "twice.inc"),
+        "static int64_t twice_factor(void) { return 3; }\n",
+    )) is .Ok(_)
+    let p_edited = open_project(req) catch {
+        e => { dbg("open_project inc v2 failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    defer p_edited.close()
+    assert p_edited.inputs() != p1.inputs()
+    let id_edited = native_identity(p_edited, p_edited.description(), .Shared, shared.target) catch {
+        _ => { assert false; return }
+    }
+    assert id_edited.api == id_before.api
+    assert id_edited.implementation != id_before.implementation
+
+    // Part 2: Pure-Blood package also ignores unused docs/sample.c and docs/examples/example.h.
+    let pure_tmp = std.r#test.TempDir.with_prefix("bridge-pure-unused-") catch { _ => { assert false; return } }
+    defer { let _ = try pure_tmp.close() }
+    let pure_root = pure_tmp.path()
+    assert (try std.sys.write_text(std.path.join(pure_root, "package.blood"), "Package { name: \"pure_pkg\" }\n")) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(pure_root, "pure_pkg.blood"), "namespace pure_pkg\npub fn add(a: i64, b: i64) -> i64 { a + b }\n")) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(pure_root, "bridge.toml"), "exports = [\"pure_pkg.add\"]\n")) is .Ok(_)
+
+    let pure_req = CliRequest { action: .Generate, project_dir: pure_root.clone() }
+    let pure1 = open_project(pure_req) catch { _ => { assert false; return } }
+    defer pure1.close()
+    let pure_id1 = native_identity(pure1, pure1.description(), .Shared, shared.target) catch { _ => { assert false; return } }
+
+    assert (try std.sys.Fs.make_dir_all(std.path.join(pure_root, "docs/examples"))) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(pure_root, "docs/sample.c"), "int doc_example(void) { return 1; }\n")) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(pure_root, "docs/examples/example.h"), "int doc_example(void);\n")) is .Ok(_)
+
+    let pure2 = open_project(pure_req) catch { _ => { assert false; return } }
+    defer pure2.close()
+    assert (try std.sys.Fs.exists(std.path.join(pure2.work, "docs/sample.c"))) is .Ok(false)
+    assert (try std.sys.Fs.exists(std.path.join(pure2.work, "docs/examples/example.h"))) is .Ok(false)
+    assert pure2.inputs() == pure1.inputs()
+    let pure_id2 = native_identity(pure2, pure2.description(), .Shared, shared.target) catch { _ => { assert false; return } }
+    assert pure_id2.implementation == pure_id1.implementation
+}
+
+test "broken C source surfaces actual compiler error in native_compile diagnostic" {
+    provide { std.sys.Host } {
+        run_broken_c_diagnostic_test()
+    }
+}
+
+priv fn run_broken_c_diagnostic_test()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-bad-c-") catch { _ => { assert false; return } }
+    defer { let _ = try tmp.close() }
+    let root = tmp.path()
+
+    let pkg_blood = """
+Package {
+    name: "bad_c"
+    ffi: Ffi {
+        symbols: ["c_broken"]
+        common: Link {
+            c_sources: ["broken.c"]
+        }
+    }
+}
+"""
+    let broken_c = "#include <stdint.h>\nint64_t c_broken(int64_t x) { return undeclared_symbol_xyz + x; }\n"
+    let src_blood = """
+namespace bad_c
+
+pub extern service BadC {
+    fn c_broken(x: i64) -> i64 = "c_broken"
+}
+
+pub fn call_broken(x: i64) -> i64 needs { BadC } {
+    BadC.c_broken(x)
+}
+"""
+    assert (try std.sys.write_text(std.path.join(root, "package.blood"), pkg_blood)) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(root, "broken.c"), broken_c)) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(root, "bad_c.blood"), src_blood)) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(root, "bridge.toml"), "exports = [\"bad_c.call_broken\"]\n")) is .Ok(_)
+
+    let proj = open_project(CliRequest { action: .Generate, project_dir: root }) catch {
+        e => { dbg("open_project bad_c failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    defer proj.close()
+
+    match (try build_library(proj, proj.description(), .Shared)) {
+        .Err(p) => {
+            let d = p.diagnostics[0]
+            assert d.code == "native_compile"
+            assert d.message.contains("Blood could not compile the native binding.")
+            assert d.message.contains("undeclared_symbol_xyz") || d.message.contains("broken.c")
+        }
+        .Ok(_) => {
+            dbg("expected native_compile failure for broken C source")
+            assert false
+        }
+    }
+}
+
+test "C include scanner ignores system headers, comments, and string literals" {
+    let sample = r##"
+#include <stdint.h>
+// #include "commented_line.h"
+/*
+#include "commented_block.h"
+*/
+const char *s = "#include \"inside_string.h\"";
+/* leading comment */ #  include "real_a.h"
+#include "sub/real_b.inc"
+"##
+    let found = scan_c_local_includes(std.bytes.of_str(sample).view_of())
+    assert found == ["real_a.h", "sub/real_b.inc"]
+
+    let manifest = """
+Package {
+    name: "multi_link"
+    ffi: Ffi {
+        symbols: ["foo"]
+        common: Link {
+            c_sources: ["common.c"]
+            include_dirs: ["inc"]
+        }
+        macos: Link {
+            c_sources: ["mac.c"]
+            include_dirs: ["mac_inc"]
+        }
+        linux: Link {
+            c_sources: ["linux.c"]
+        }
+    }
+}
+"""
+    let cfg = parse_ffi_c_config(manifest, "package.blood") catch { _ => { assert false; return } }
+    assert cfg.c_sources == ["common.c", "mac.c", "linux.c"]
+    assert cfg.include_dirs == ["inc", "mac_inc"]
+}
+
+test "native binding uses the interface wire limits in both C and Blood" {
+    let d = test_sample_description(false)
+    let id = native_fingerprints(d, [], test_sample_compiler(), .Shared, test_sample_target())
+    let abi = describe_native(id, false)
+    abi.protocol.limits.frame_bytes = 45678
+    abi.protocol.limits.nodes = 9876543
+    abi.protocol.limits.value_depth = 37
+    let a = render_binding_artifacts([], d, abi, "binding", "b0123456789abcdef0123456789abcd")?
+    assert a.binding_c.contains("#define FRAME_LIMIT 45678u\n")
+    assert a.entry_blood.contains("priv const BRIDGE_MAX_BYTES: u64 = 45_678\n")
+    assert a.entry_blood.contains("priv const BRIDGE_MAX_NODES: u64 = 9_876_543\n")
+    assert a.entry_blood.contains("priv const BRIDGE_MAX_DEPTH: u64 = 37\n")
+}
+
+test "native emitter provides PoolTasks in run_tasks when sole Tasks op has local providers" {
+    let d = bridge_core.Description {
+        versions: bridge_core.Versions {
+            blood: bridge_core.BLOOD_VERSION,
+            producer: bridge_core.VERSION,
+            schema: 1,
+            abi: 1,
+            features: ["tasks"],
+        },
+        package: "demo",
+        version: "0.1.0",
+        entries: [
+            bridge_core.Declaration {
+                origin: "demo.promo",
+                kind: .Function,
+                operations: [
+                    bridge_core.Operation {
+                        origin: "demo.promo",
+                        params: [bridge_core.Field { name: "v", ty: "i64" }],
+                        result: "i64",
+                        dispatch: 1,
+                        services: ["demo.Bonus", "std.tasks.Tasks"],
+                        uses_tasks: true,
+                        providers: [
+                            bridge_core.Provider { service: "demo.Bonus", layer: "demo.Boost" },
+                            bridge_core.Provider { service: "std.tasks.Tasks", layer: "std.tasks.PoolTasks" },
+                        ],
+                    },
+                ],
+            },
+        ],
+        providers: [],
+    }
+    let code = native_exports(d, "b0_", "binding") catch {
+        e => {
+            dbg("native_exports failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    let parts = code.split("@export(\"b0_run_tasks\")")
+    assert parts.len() == 2
+    assert parts[1].contains("provide { r#std.r#tasks.r#PoolTasks }")
+    assert parts[1].contains("provide { r#demo.r#Boost }")
 }

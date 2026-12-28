@@ -105,7 +105,8 @@ priv fn c_field_type(f: bridge_core.LayoutField) -> str {
     }
 }
 
-priv fn push_c_record(mut out: str, layout: bridge_core.Layout) {
+/// Append the C record shared by the linked and dynamically loaded bindings.
+pub fn push_c_record(mut out: str, layout: bridge_core.Layout) {
     out.push("struct ${layout.name} {\n")
     for field in layout.fields {
         out.push("    ${c_field_type(field)}${field.name};\n")
@@ -124,12 +125,19 @@ priv fn layout_checks(layout: bridge_core.Layout) -> str {
     out
 }
 
-priv const ARROW_C_HEADER_DECLS: str = r#"#ifndef ARROW_C_DATA_INTERFACE
-#define ARROW_C_DATA_INTERFACE
-#define ARROW_FLAG_DICTIONARY_ORDERED 1
-#define ARROW_FLAG_NULLABLE 2
-#define ARROW_FLAG_MAP_KEYS_SORTED 4
-struct ArrowSchema {
+/// Arrow C Data records. The public header also exports flag macros.
+pub fn arrow_c_header(include_flags: bool) -> str {
+    let out = "#ifndef ARROW_C_DATA_INTERFACE\n#define ARROW_C_DATA_INTERFACE\n"
+    if include_flags {
+        out.push("#define ARROW_FLAG_DICTIONARY_ORDERED 1\n")
+        out.push("#define ARROW_FLAG_NULLABLE 2\n")
+        out.push("#define ARROW_FLAG_MAP_KEYS_SORTED 4\n")
+    }
+    out.push(ARROW_C_STRUCTS)
+    out
+}
+
+priv const ARROW_C_STRUCTS: str = r#"struct ArrowSchema {
     const char *format;
     const char *name;
     const char *metadata;
@@ -170,7 +178,7 @@ typedef uint32_t (*bridge_callback_v1)(const bridge_request_v1 *request, bridge_
     push_c_record(mut h, r)
     h.push("#endif\n")
     if include_arrow {
-        h.push(ARROW_C_HEADER_DECLS)
+        h.push(arrow_c_header(true))
     }
     h.push("#ifdef __cplusplus\nextern \"C\"\n#endif\n")
     h.push("uint32_t $invoke(const bridge_request_v1 *request, bridge_reply_v1 *reply);\n")
@@ -582,6 +590,11 @@ pub fn native_api_hash(description: bridge_core.Description) -> str {
         }
     }
     for provider in mut d.providers { provider.layer = "" }
+    for entry in mut d.entries {
+        for op in mut entry.operations {
+            for provider in mut op.providers { provider.layer = "" }
+        }
+    }
     for value in mut d.values {
         value.doc = ""
         for field in mut value.fields { field.doc = "" }
@@ -646,6 +659,34 @@ priv struct BuildInputs {
     recipe: BuildRecipe
 }
 
+priv fn native_runtime_digest(d: bridge_core.Description) -> str {
+    let p = bridge_core.protocol()
+    let parts: Vec<str> = [
+        "bridge-native-v2",
+        frame_store(p),
+        scheduler_types(p.limits),
+        CALLBACKS_C,
+        SCHEDULER_CORE,
+        SCHEDULER_CLOSE_SYNC,
+        STREAMS_C,
+        INVOKE_PREFIX,
+        INVOKE_SUFFIX,
+        emit_ops_table(d),
+        wire_runtime(p.limits),
+    ]
+    if bridge_core.uses_arrow(d) {
+        parts.push(arrow_runtime(p))
+        parts.push(INVOKE_ARROW_CASES.clone())
+    }
+    if uses_shape(d) {
+        parts.push(SHAPE_VALIDATION_RUNTIME.clone())
+    }
+    if (try native_exports_with_limits(d, "bridge_id_", "binding", p.limits)) is .Ok(glue) {
+        parts.push(move glue)
+    }
+    std.enc.hex_str(std.hash.blake3(std.text.join(parts, "\n---\n")))
+}
+
 /// Compute the 4-tier BLAKE3 `LibraryIdentity` (`target`, `api`, `implementation`, `build`).
 pub fn native_fingerprints(d: bridge_core.Description, inputs: Vec<Input>, compiler: Compiler,
         kind: Library, target: Target) -> bridge_core.LibraryIdentity {
@@ -656,7 +697,7 @@ pub fn native_fingerprints(d: bridge_core.Description, inputs: Vec<Input>, compi
         else { std.text.cmp(a.package, b.package) }
     }
     let implementation = native_hash(ImplementationInputs {
-        emitter: "bridge-native-v2.1",
+        emitter: native_runtime_digest(d),
         api: api.clone(),
         package: d.package.clone(),
         version: d.version.clone(),
@@ -693,14 +734,4 @@ pub fn native_interface_for_target(p: Project, d: bridge_core.Description, kind:
     let abi = describe_native(id, bridge_core.uses_arrow(d))
     let _ = native_exports(d, abi.prefix, "binding")?
     abi
-}
-
-/// Inspect the host target and describe the supported native commands, C11
-/// declarations, and 4-tier BLAKE3 identities for the selected description.
-pub fn native_interface(p: Project, d: bridge_core.Description, kind: Library)
-        -> bridge_core.Interface
-        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
-    let t = native_tools(p.work, p.request.verbose)
-    let target = native_target(t)?
-    native_interface_for_target(p, d, kind, target)?
 }

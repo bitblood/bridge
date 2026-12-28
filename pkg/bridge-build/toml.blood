@@ -45,91 +45,11 @@ pub struct TomlDoc {
     pub root: TomlTable
 }
 
-/// One string key-value pair extracted from an inline or nested table.
-@derive(std.Eq)
-pub struct TomlStrPair {
-    pub key: str
-    pub value: str
-    pub span: TomlSpan
-}
-
-// ---------------------------------------------------------------------------
-// Lookup helpers
-// ---------------------------------------------------------------------------
-
-pub fn TomlTable.get_entry(t: TomlTable, key: str) -> Option<TomlEntry> {
-    for e in t.entries {
-        if e.key == key { return .Some(e.clone()) }
-    }
-    .None
-}
-
-pub fn TomlTable.get_str(t: TomlTable, key: str) -> Option<str> {
-    let .Some(e) = t.get_entry(key) else { return .None }
-    match e.value {
-        .Str { value } => .Some(value)
-        _ => .None
-    }
-}
-
-pub fn TomlTable.get_int(t: TomlTable, key: str) -> Option<i64> {
-    let .Some(e) = t.get_entry(key) else { return .None }
-    match e.value {
-        .Int { value } => .Some(value)
-        _ => .None
-    }
-}
-
-pub fn TomlTable.get_bool(t: TomlTable, key: str) -> Option<bool> {
-    let .Some(e) = t.get_entry(key) else { return .None }
-    match e.value {
-        .Bool { value } => .Some(value)
-        _ => .None
-    }
-}
-
-pub fn TomlTable.get_table(t: TomlTable, key: str) -> Option<TomlTable> {
-    let .Some(e) = t.get_entry(key) else { return .None }
-    match e.value {
-        .Table { table } => .Some(table)
-        _ => .None
-    }
-}
-
-pub fn TomlTable.get_str_array(t: TomlTable, key: str) -> Option<Vec<str>> {
-    let .Some(e) = t.get_entry(key) else { return .None }
-    let .Array { items } = e.value else { return .None }
-    let out: Vec<str> = []
-    for item in items {
-        let .Str { value } = item else { return .None }
-        out.push(value.clone())
-    }
-    .Some(out)
-}
-
-pub fn TomlTable.get_inline_str_map(t: TomlTable, key: str) -> Option<Vec<TomlStrPair>> {
-    let .Some(sub) = t.get_table(key) else { return .None }
-    let out: Vec<TomlStrPair> = []
-    for e in sub.entries {
-        let .Str { value } = e.value else { return .None }
-        out.push(TomlStrPair { key: e.key.clone(), value: value.clone(), span: e.span })
-    }
-    .Some(out)
-}
-
-pub fn TomlDoc.get_table(doc: TomlDoc, path: str) -> Option<TomlTable> {
-    if path.is_empty() { return .Some(doc.root.clone()) }
-    let cur = doc.root.clone()
-    for seg in path.split(".") {
-        let .Some(next) = cur.get_table(seg) else { return .None }
-        cur = next
-    }
-    .Some(cur)
-}
-
 // ---------------------------------------------------------------------------
 // Parser state & diagnostics
 // ---------------------------------------------------------------------------
+
+priv const MAX_TOML_DEPTH: u64 = 64
 
 priv struct TomlParser {
     file: str
@@ -137,16 +57,17 @@ priv struct TomlParser {
     pos: u64 = 0
     line: u64 = 1
     col: u64 = 1
-}
-
-/// Parse TOML text attributed to `bridge.toml`.
-pub fn parse_toml(text: str) -> TomlDoc fails { bridge_core.Problem } {
-    parse_toml_named("bridge.toml", text)?
+    depth: u64 = 0
 }
 
 /// Parse TOML text attributed to a named file for exact `file:line:col` diagnostics.
 pub fn parse_toml_named(file: str, text: str) -> TomlDoc fails { bridge_core.Problem } {
-    let p = TomlParser { file: file.clone(), src: text.clone() }
+    let clean = if text.len() >= 3 && text.byte(0) == 0xEF && text.byte(1) == 0xBB && text.byte(2) == 0xBF {
+        text[3..].clone()
+    } else {
+        text.clone()
+    }
+    let p = TomlParser { file: file.clone(), src: clean }
     let root = TomlTable {}
     let section: Vec<str> = []
     loop {
@@ -498,6 +419,10 @@ priv fn TomlParser.parse_multiline_literal_string(mut p: TomlParser) -> str fail
 
 priv fn TomlParser.parse_array(mut p: TomlParser) -> TomlValue fails { bridge_core.Problem } {
     let start_span = p.span()
+    if p.depth >= MAX_TOML_DEPTH {
+        fail p.err_at(start_span, "TOML nesting depth exceeds maximum of $MAX_TOML_DEPTH.")
+    }
+    p.depth += 1
     let _ = p.advance() // '['
     let items: Vec<TomlValue> = []
     loop {
@@ -505,6 +430,7 @@ priv fn TomlParser.parse_array(mut p: TomlParser) -> TomlValue fails { bridge_co
         if p.eof() { fail p.err_at(start_span, "Unterminated array.") }
         if p.peek() == 93 {
             let _ = p.advance()
+            p.depth -= 1
             return .Array { items }
         }
         items.push(p.parse_value()?)
@@ -514,6 +440,7 @@ priv fn TomlParser.parse_array(mut p: TomlParser) -> TomlValue fails { bridge_co
             let _ = p.advance()
         } else if p.peek() == 93 {
             let _ = p.advance()
+            p.depth -= 1
             return .Array { items }
         } else {
             fail p.err_at(p.span(), "Expected ',' or ']' in array.")
@@ -523,11 +450,16 @@ priv fn TomlParser.parse_array(mut p: TomlParser) -> TomlValue fails { bridge_co
 
 priv fn TomlParser.parse_inline_table(mut p: TomlParser) -> TomlValue fails { bridge_core.Problem } {
     let start_span = p.span()
+    if p.depth >= MAX_TOML_DEPTH {
+        fail p.err_at(start_span, "TOML nesting depth exceeds maximum of $MAX_TOML_DEPTH.")
+    }
+    p.depth += 1
     let _ = p.advance() // '{'
     let table = TomlTable { span: start_span, explicit: true, inline_locked: true }
     p.skip_inline_ws()
     if !p.eof() && p.peek() == 125 {
         let _ = p.advance()
+        p.depth -= 1
         return .Table { table }
     }
     loop {
@@ -550,10 +482,12 @@ priv fn TomlParser.parse_inline_table(mut p: TomlParser) -> TomlValue fails { br
             p.skip_inline_ws()
             if !p.eof() && p.peek() == 125 {
                 let _ = p.advance()
+                p.depth -= 1
                 return .Table { table }
             }
         } else if p.peek() == 125 {
             let _ = p.advance()
+            p.depth -= 1
             return .Table { table }
         } else {
             fail p.err_at(p.span(), "Expected ',' or '}' in inline table.")
