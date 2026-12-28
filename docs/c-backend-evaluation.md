@@ -1,6 +1,6 @@
 # Next-Backend Evaluation: Typed C11 Consumer & C / C++ / Rust Feasibility
 
-**Status:** Evaluation complete (experimental targets kept **out** of the default registry)  
+**Status:** Rust is available by explicit selection. See the [implementation findings](#7-rust-implementation-findings).
 **ABI baseline:** Bridge Native ABI v1 ([`docs/native-abi-v1.md`](native-abi-v1.md))  
 **Executable experiment:** [`pkg/bridge-testkit/c_wrapper_eval_tests.blood`](../pkg/bridge-testkit/c_wrapper_eval_tests.blood) (`mise run test -k 'c_wrapper_eval' -x`)
 
@@ -122,4 +122,17 @@ Following [`docs/adding-a-language.md`](adding-a-language.md), any new backend p
 
 1. **Prioritize Rust as the next full Bridge backend.** It maps 1:1 to Blood's type, error, and ownership model, compiles directly against Bridge's `.Static` archive via a generated Cargo crate (`build.rs` + `#[repr(C)]` v1 bindings), avoids cross-OS dynamic-loader (`rpath`/DLL) distribution pain, and integrates cleanly with the Apache Arrow C Data Interface (`arrow-array::ffi`).
 2. **Keep C11/C++ as a secondary option.** The v1 native ABI (`b<build>_invoke` + `bridge.h`) already allows C/C++ integrators to write thin handwritten wrappers (~175 LOC shared runtime + ~40 LOC/op) without any ABI changes. A full generated C/C++ backend should wait until there is concrete demand for CMake/pkg-config distribution.
-3. **Keep experimental targets out of the default registry.** Neither `c`, `cpp`, nor `rust` is registered in `bridge_langs.available_targets()` (which remains `python`, `node`, `go`). Any future backend must remain out of the default registry until its own contract tests, host-runtime E2E tests (with `blood` removed from `PATH`), and local packaging/staging verification pass.
+3. **Keep experimental targets out of the default registry.** The default list in `bridge_langs.available_targets()` remains `python`, `node`, `go`. The CLI accepts `rust` by name. Any future backend must remain out of the default registry until its own contract tests, host-runtime E2E tests (with `blood` removed from `PATH`), and local packaging/staging verification pass.
+
+## 7. Rust implementation findings
+
+The [Rust backend](../pkg/bridge-langs/rust) generates a Cargo path dependency with a static archive and a build script. The runtime generates request and reply layouts from the supplied ABI, checks sizes and offsets at compile time, and uses `Drop` to discard untaken overflow frames. It needed no native ABI changes.
+
+| Decision | Evidence from the fourth backend |
+| --- | --- |
+| Distinguish discoverable targets from defaults | Explicit Rust selection works in CLI and TOML. The default three languages keep their existing contract, including Arrow and validated models. |
+| Share source module packaging | Cargo and cgo need the same archive checks, staging of sources and host files, and relocation into a clean consumer directory. Their archive destinations and manifest validation differ. |
+| Share Cargo execution | Authored tests and staged verification both run a separate offline project. An isolated Cargo home prevents host compiler wrappers from changing these checks. |
+| Keep typed dispatch and host codecs | Preview, generation, freshness checks and distribution already reuse the existing pipeline. Rust ownership, error variants and wire decoding need language-specific code. A plugin loader or universal template engine would still need these decisions. |
+
+The [consumer test](../pkg/bridge-testkit/rust_e2e_tests.blood) removes the producer before building the staged crate. With Cargo on PATH it checks exact integers, declared failures with and without payloads, a record containing Unicode and embedded NULs, and oversized replies. The [runtime tests](../pkg/bridge-langs/rust/rust_runtime_tests.blood) use a synthetic peer to exercise failed transfers. Promotion into the default set still requires support for the shared feature contracts and verification on the other release hosts.

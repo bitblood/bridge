@@ -1,93 +1,68 @@
-# Adding a Language Target to Bridge
+# Adding a language target to Bridge
 
-Bridge isolates language-specific rendering and packaging from Blood inspection, Shape discovery, and native C ABI compilation. Adding a new host language (such as Rust, Java, C#, Swift, or Kotlin) follows five small steps and automatically plugs into the CLI and cross-language contract test suite.
+Bridge builds each target into the CLI. A backend describes the target, validates its settings, renders source files and packages native artifacts. The registry owns the shared steps for preview, generation and freshness checks.
 
-## 1. Register the target ID and config alias
+## 1. Register the language and its names
 
-1. Add a new variant to `bridge_core.TargetId` in [`pkg/bridge-core/target_sdk.blood`](../pkg/bridge-core/target_sdk.blood):
-   - Update `TargetId`, `TargetId.from_str`, `TargetId.as_str`, and `TargetId.all`.
-   - `TargetId.default_subdir` automatically uses `TargetId.as_str(t)`.
-2. Wire config and CLI parsing in [`pkg/bridge-build/settings.blood`](../pkg/bridge-build/settings.blood):
-   - Add `TargetConfig { target: .<Lang> }` to `Config.empty()`.
-   - Accept the section name in `parse_config`, `parse_target_section_name`, and `add_cli_targets`.
-   - Reuse existing `TargetConfig` fields (`common`, `module_path`, `errors`, `initialisms`, `out_dir`) whenever possible before adding a new language-specific field.
+Start with [`TargetId`](../pkg/bridge-core/target_sdk.blood). Add a variant, include it in `TargetId.catalog()` in the desired display order and return its `TargetSpec` from `TargetId.spec`. Supply a canonical lowercase name, an optional alias and the native and validated model names. Set `opt_in: true` to allow explicit selection while keeping it out of `TargetId.all()` and `--target all`. Use an empty validated model name when validation is unavailable and reject validated settings during preparation.
 
-## 2. Reuse `bridge_core` Target SDK and `bridge_langs/common.blood`
+The canonical name is also the default output subdirectory. [Configuration and CLI parsing](../pkg/bridge-build/settings.blood) derive the target list, TOML section names, aliases, `--target all` and model labels from this catalog. For example, `bridge preview --target typescript` selects Node. Declaring both `node` and `typescript` in the TOML target list fails with `duplicate_target`. Distribution inventory lookup uses canonical names only.
 
-Do not re-implement IR traversal, casing, Shape bound math, README formatting, or external formatter execution. Reuse the shared primitives:
+Run `mise run test -k catalog -x` from the repository root as you work. An incomplete backend will produce compiler errors wherever a match still needs a case.
 
-- **In [`pkg/bridge-core/target_sdk.blood`](../pkg/bridge-core/target_sdk.blood):**
-  - Casing & naming: `to_snake_case`, `to_camel_case`, `to_pascal_case`, `to_pascal_case_initialisms`, `default_failure_type_name`, `lookup_rename`.
-  - IR queries: `find_value`, `find_source`, `find_client_facts`, `find_callback_decl`, `visible_params`, `trailing_defaulted_record`, `is_plain_enum`, `is_plain_value_enum`, `collect_failure_types`, `collect_callback_ops`.
-  - Shape & Arrow helpers: `effective_int_bounds_all`, `collect_deferred_rules`, `uses_arrow`.
-- **In [`pkg/bridge-langs/common.blood`](../pkg/bridge-langs/common.blood):**
-  - `build_readme_shell(ReadmeSpec)` for consistent installation, usage, deferred-rule, capability, and runtime-limit documentation.
-  - `apply_optional_formatter(...)` for `FormatterMode.Auto` / `.None` / `.Explicit` staging and invocation.
-  - `field_offset(layout, name)` and `field_width(layout, name)` for exact C ABI struct offsets (`bridge_request_v1` / `bridge_reply_v1`).
-  - `validations_for(d, owner_origin, field_name)`, `doc_of(...)`, `settings_surface_digest(...)`, and `langs_error(...)`.
+## 2. Implement the backend
 
-## 3. Implement `pkg/bridge-langs/<lang>/`
+Put the implementation in `pkg/bridge-langs/<lang>/` under `namespace bridge_langs`. Follow the existing [Python](../pkg/bridge-langs/python), [Node](../pkg/bridge-langs/node), [Go](../pkg/bridge-langs/go) or [Rust](../pkg/bridge-langs/rust) backend. Keep tests beside the code they exercise.
 
-Create a subfolder `pkg/bridge-langs/<lang>/` in `namespace bridge_langs` (following the layout of `python/`, `node/`, and `go/`). Keep every file under 1,500 lines and every function under 150 lines by splitting responsibilities across focused files:
-
-| File | Responsibility |
+| File | Work owned by the backend |
 | --- | --- |
-| `<lang>_settings.blood` | Resolve defaults from `bridge_build.TargetConfig`, check reserved keywords and host naming collisions, validate exclusions/renames via `bridge_build.validate_target_config`, and return `bridge_core.Selection` (`<lang>_validate`). |
-| `<lang>_models.blood` | Render data types, enums, error types, and operation signatures for both `ModelStyle.Native` and `ModelStyle.Validated` (applying Shape rules from `validations_for` and `effective_int_bounds_all`). |
-| `<lang>_runtime.blood` | Emit native FFI loader/binding glue, binary wire codec, client/callback/stream runtime helpers, and optional Arrow C Data Interface bindings (only when `bridge_core.uses_arrow(selected)` is true). |
-| `<lang>_pack.blood` | Assemble `bridge_core.Rendered` (`<lang>_render`), run `apply_optional_formatter`, bundle the compiled native library (`Shared` or `Static`) into `bridge_build.Generation` (`<lang>_pack`), and build the compile-free check baseline (`<lang>_pack_check`). |
+| `<lang>_settings.blood` | Call `bridge_core.prepare_selection` and `resolve_styles`, validate names and renames, and return a `SelectionPlan` and typed settings from `<lang>_prepare`. Include all output-affecting settings in `<lang>_settings_surface`. |
+| `<lang>_models.blood` | Emit host types, errors, signatures and validators. Reuse the casing and IR helpers in [target_sdk.blood](../pkg/bridge-core/target_sdk.blood). |
+| `<lang>_runtime.blood` | Emit host bindings and codecs for the selected API. Use the supplied interface and `RuntimeNeeds` as described below. |
+| `<lang>_pack.blood` | Return source files, examples and validation notes from `<lang>_render_with_settings`. Use `prepare_render_description`, `build_readme_shell` and `finalize_rendered` from [common.blood](../pkg/bridge-langs/common.blood). For a source module linking the archive directly, use `place_module_archive` in registry dispatch. Implement a separate packer for a wheel, addon or other host-specific format. |
 
-Split client/callback/stream or ABI emitters into sibling files (for example `<lang>_clients.blood` or `<lang>_abi.blood`) if a file grows large. Add unit tests alongside the backend in `pkg/bridge-langs/<lang>_tests.blood`.
+### Runtime and validation
 
-## 4. Wire the target in `pkg/bridge-langs/registry.blood`
+Read the ABI codes and limits from `abi.protocol`. [The protocol schema](../pkg/bridge-core/protocol.blood) owns the numeric values. [Native symbol helpers](../pkg/bridge-build/native_codes.blood) supply C spellings. [Host protocol helpers](../pkg/bridge-langs/protocol.blood) group commands and statuses, select handles and render C declarations. Follow the Go backend for selected declarations or Node for a complete C table. Read layout offsets using `field_offset`. For C declarations reuse [`push_c_record` and `arrow_c_header`](../pkg/bridge-build/native_abi.blood). Keep Arrow declarations and bindings behind `needs.has_arrow`.
 
-Connect the new backend in a single dispatch file, [`pkg/bridge-langs/registry.blood`](../pkg/bridge-langs/registry.blood):
+[Native feature selection](../pkg/bridge-build/native_compile.blood) checks whether an operation actually uses Blood tasks before adding cancellation exports. An asynchronous host API alone does not require those symbols. If a capability needs new native exports, update `binding_symbols` so the generated Blood manifest and C names agree.
 
-1. Add a `TargetInfo` entry in `target_info(id)`:
+Review the supported rules in [validation_plan.blood](../pkg/bridge-core/validation_plan.blood), including field casing and constraints on containers. Emit only validators the host can enforce faithfully. Use `bridge_core.plan_validation` to identify deferred rules and surface them in preview, SDK documentation and the generated reference. Blood remains authoritative for deferred rules.
 
-```blood
-.Rust => TargetInfo {
-    id: .Rust,
-    display_name: "Rust",
-    default_subdir: "rust",
-    library_kind: .Static, // .Shared for dynamic loader, .Static for archive linking
-    default_models: "struct",
-    validated_models: "validator",
-    formatter_tool: "rustfmt",
-    install_hint: "cargo add --path ./bridge-out/rust",
-}
-```
+## 3. Connect the registry
 
-2. Add one match arm in each registry entrypoint:
-   - `validate_target` -> `<lang>_validate(d, config)?`
-   - `render_target` -> `<lang>_render(d, config, abi)?`
-   - `pack_target` -> `<lang>_pack(p, d, config, built)?`
-   - `pack_target_check` -> `<lang>_pack_check(p, d, config, abi)?`
+In [registry.blood](../pkg/bridge-langs/registry.blood), add the following cases.
 
-`bridge targets`, `bridge preview`, `bridge generate`, and `bridge check` in [`pkg/bridge/cli.blood`](../pkg/bridge/cli.blood) automatically discover and execute the new target via `bridge_langs.available_targets()` and the registry functions.
+1. In `backend`, supply the display name, shared or static library kind, installation hint, formatter executable, arguments and optional configuration markers. `target_info` combines these with the core catalog for `bridge targets`.
+2. Add the typed variant to `ResolvedSettings`. In `prepare_target_plan`, return the selection, renames, settings digest and resolved settings. The registry builds the common plan.
+3. In `render_target_at`, apply any output override to the local settings and call the backend renderer. The original plan must remain reusable.
+4. In `pack_target_plan`, attach the required native files to the artifact. In `target_install_hint`, produce the install command for the actual output directory. Reuse the same helper in the generated README where applicable.
 
-## 5. Inherit the contract suite and add E2E checks
+Preview calls the renderer directly. Both generation and checking call `render_project` to resolve the install path, render and format the same source files. Checking uses an expected artifact and skips native compilation. Both paths use `assemble_generation`.
 
-Because [`pkg/bridge-testkit/contract.blood`](../pkg/bridge-testkit/contract.blood) loops over `bridge_langs.available_targets()`, your target immediately runs through:
+## 4. Finish the host integrations
 
-- `assert_all_targets_render` — valid relative paths, required manifest files, non-empty signatures, and byte-for-byte determinism.
-- `assert_shape_models_all_targets` — validated model generation, narrowed integer bounds, and deferred validation reporting.
-- `assert_arrow_isolation_all_targets` — strict zero-overhead isolation when Arrow is unused, and full Arrow bindings when `ArrowBatch` is exported.
-- `assert_renames_and_excludes_all_targets` — symbol exclusion, host renaming, and rejection of dangling renames.
+| Surface | Required work |
+| --- | --- |
+| Starter TOML and tools | Set package or module naming in [init.blood](../pkg/bridge/init.blood) and runner requirements in [doctor.blood](../pkg/bridge/doctor.blood) via `host_tools`. Add checks for any special headers or tools. Static targets already probe `ar`. |
+| Documentation | Supply host names and metadata in [docs_gen.blood](../pkg/bridge-langs/docs_gen.blood). Review error presentation in [explain.blood](../pkg/bridge/explain.blood). |
+| Consumer tests | Add a runner such as [test_cmd_rust.blood](../pkg/bridge/test_cmd_rust.blood) and dispatch to it from `execute_target_tests` in [test_cmd.blood](../pkg/bridge/test_cmd.blood). |
+| Distribution | Select the artifact collector in [package_stage.blood](../pkg/bridge-build/package_stage.blood) and share [module staging](../pkg/bridge-build/module_stage.blood) when shipping sources with a static archive. Implement the isolated consumer check in [package_verify.blood](../pkg/bridge/package_verify.blood). |
 
-Update the four per-target match arms in `contract.blood`:
-- `assert_expected_target_files` — assert your language's required manifest/entrypoint files exist.
-- `assert_validated_target_output` — assert Shape bounds and validator annotations appear in validated mode.
-- `assert_has_arrow_markers` — assert your Arrow C Data Interface entrypoints appear only when `ArrowBatch` is active.
-- `target_rename_spelling` — provide a valid idiomatic identifier for the target's rename test.
+## 5. Verify behavior
 
-Then add a real host-runtime execution test in [`pkg/bridge-testkit/e2e_tests.blood`](../pkg/bridge-testkit/e2e_tests.blood) using `consumer_env_without_blood` to prove the generated SDK builds/runs in the host runtime with `blood` removed from `PATH`.
+Opt-in backends can call `assert_target_renders` and `assert_target_deterministic` directly. Cover unsupported features with explicit rejection tests as in [rust_e2e_tests.blood](../pkg/bridge-testkit/rust_e2e_tests.blood).
 
-## Upgrading an existing language backend
+The [cross-language contracts](../pkg/bridge-testkit/contract.blood) iterate `available_targets()`. Add expectations for required files, validated models, Arrow presence and absence, and renamed symbols. Include an actual installed-package test with `testkit_env_without_blood` from [test_env.blood](../pkg/bridge-testkit/test_env.blood). Exercise a successful call and a declared error.
 
-When extending Python, Node.js/TypeScript, or Go (for example, adding a new model feature, ABI capability, or packaging option):
+Verify the default directory and a custom `--out` path. Generate twice to check determinism, then use `bridge check --api-diff` and confirm no changes. Verify that a stale file fails the check. Run `mise run gate` and `mise run integration` from the repository root.
 
-1. **Preserve determinism:** Sort emitted collections and hash any new config option into `settings_surface_digest(...)` so `bridge check` detects configuration drift reliably.
-2. **Preserve Arrow isolation:** Guard every Arrow header, class, or command branch behind `bridge_core.uses_arrow(selected)` and verify with `assert_arrow_isolation_all_targets`.
-3. **Keep Shape authoritative in Blood:** Emit host validators for constraints that map cleanly (`effective_int_bounds_all`, `validations_for`), and surface unmapped rules via `collect_deferred_rules` in `Rendered.deferred` and `build_readme_shell`.
-4. **Verify everything:** Run `mise run gate` to confirm `layout`, `blood check`, `blood lint`, `bandage` complexity limits (`< 50` complexity, `< 150` lines/fn, `< 1,500` lines/file), all unit/contract/E2E tests, and the `dist/bridge` release build pass.
+## Migrating an existing backend
+
+Ordinary Blood libraries still only need `bridge.toml`. Authors who opt into advanced APIs can continue to use `bridge_core` for macros, services and Arrow batches. The following changes concern workspace-internal helpers used by backend maintainers.
+
+| Previous helper | Replacement |
+| --- | --- |
+| `py_pack_plan`, `node_pack_plan`, `go_pack_plan` | Prepare a plan with `prepare_target_plan(id, description, config)` and pass it to `pack_target_plan(project, plan, built)`. |
+| Per-language `*_settings_with_project_out` and `*_format_rendered` | Use `pack_target_plan` or `pack_target_plan_check(project, plan, abi)`. For an in-memory preview use `render_target_plan(plan, abi)`. |
+| `C_ABI_CORE_STATUS_ENUM`, `C_ABI_FULL_ENUMS` and `PY_ACCEL_ARROW_DECLS_C` | Generate complete bindings with `go_render_abi`, `node_render_addon_c_for` or `py_render_accel_c`. The accelerator record helper fragment alone no longer includes protocol declarations. |

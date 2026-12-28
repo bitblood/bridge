@@ -1,23 +1,40 @@
 # bridge
 
-Compile ordinary Blood libraries into native, typed Python, Node.js/TypeScript, and Go SDKs from a single `bridge` CLI and `bridge.toml` — with no edits to your Blood code.
+Compile a Blood library into native, typed Python, Node.js/TypeScript, Go, or Rust packages from a single `bridge.toml` file — without editing your Blood code.
 
-> **Pre-alpha notice:** Blood (`0.0.23`) is pre-alpha software. Do not use Blood's crypto or TLS packages in production.
+> **Pre-alpha notice:** Blood (`0.0.25`) is pre-alpha software. Do not use Blood's crypto or TLS packages in production.
 
 ## Contents
 
+- [Install](#install)
 - [Quickstart](#quickstart)
-- [Configuration (`bridge.toml`)](#configuration-bridgetoml)
-- [CLI commands](#cli-commands)
+- [Configure `bridge.toml`](#configure-bridgetoml)
 - [Supported targets](#supported-targets)
-- [Key capabilities](#key-capabilities)
-- [Architecture and docs](#architecture-and-docs)
-- [Install and develop](#install-and-develop)
+- [Common tasks](#common-tasks)
+- [CLI reference](#cli-reference)
+- [Limits and defaults](#limits-and-defaults)
+- [Build from source](#build-from-source)
 - [License](#license)
+
+## Install
+
+Install the prebuilt binary (Linux x86_64/arm64 and macOS 15+ Apple Silicon):
+
+```sh
+curl -fsSL https://github.com/bitblood/bridge/releases/latest/download/install.sh | sh
+```
+
+You need **Blood (`0.0.25`)** and **Clang 16+** on the machine that builds SDKs, plus whichever target runtime you want to test (Python 3, Node.js, Go, or Rust 1.77+). People who install your generated SDKs do **not** need Blood.
+
+Check that your tools are ready:
+
+```sh
+bridge doctor
+```
 
 ## Quickstart
 
-Start with a normal Blood library package in a new folder, `greeter/`. It needs no dependency on `bridge` or `shape`.
+Create a new folder called `greeter/` with a plain Blood library. It needs no dependency on `bridge`.
 
 `greeter/package.blood`:
 
@@ -50,170 +67,285 @@ pub fn greet(user: User) -> str fails { GreetError } {
 }
 ```
 
-Inside `greeter/`, create a starter config with `bridge init`, or write `greeter/bridge.toml`:
+Inside `greeter/`, create `greeter/bridge.toml` (or run `bridge init` to generate a starter file):
 
 ```toml
 exports = ["greeter.greet"]
 targets = ["python", "node", "go"]
 ```
 
-Check your host tools, preview generated signatures without compiling, then build and publish all configured SDKs into `./bridge-out`:
+Generate all three SDKs from inside `greeter/`:
 
 ```sh
-bridge doctor --target all
-bridge preview --target python,node,go
-bridge generate --target all --out ./bridge-out
+bridge generate
 ```
 
-Generated layout:
+Output:
 
 ```text
-bridge-out/
-├── python/   # wheel (*.whl), pyproject.toml, README.md
-├── node/     # package.json, dist/index.js, dist/index.d.ts, N-API .node addon
-└── go/       # go.mod, greeter.go, internal/bridgeabi/ (cgo + libbridge.a)
+Generated SDKs for package 'greeter':
+  [python] .../.bridge-out/python
+    files: 5 source, 1 native (6 total, shared)
+    install: python3 -m pip install ./.bridge-out/python/*.whl
+  [node] .../.bridge-out/node
+    files: 4 source, 2 native (6 total, static)
+    install: npm install --ignore-scripts ./.bridge-out/node/*.tgz
+  [go] .../.bridge-out/go
+    files: 6 source, 1 native (7 total, static)
+    install: go mod edit -replace=greeter=./.bridge-out/go && go mod tidy
 ```
 
-Verify in CI that published SDKs still match your Blood sources:
+### Call the generated SDK
+
+In Python (from `greeter/`):
 
 ```sh
-bridge check --target all --out ./bridge-out --api-diff
+python3 -m venv .venv
+.venv/bin/python -m pip install ./.bridge-out/python/*.whl
+.venv/bin/python -c 'import greeter; print(greeter.greet(greeter.User(id=1, name="Ada", roles=[])))'
+```
+
+Output:
+
+```text
+Hello, Ada (#1)!
+```
+
+The same function works in Node.js and Go after installing their artifacts from `.bridge-out/node` or `.bridge-out/go`:
+
+```js
+// Node.js (ESM)
+import { greet } from "greeter";
+console.log(await greet({ id: 1n, name: "Ada", roles: [] }));
+```
+
+```go
+// Go
+out, err := greeter.Greet(greeter.User{ID: 1, Name: "Ada"})
 ```
 
 ### One change and one common failure
 
-- **Change an export:** Add a new function to `greeter.blood` (or switch `exports = ["greeter.*"]`) and run `bridge preview`. All three targets pick up the new signature immediately.
-- **Stale SDK error:** After editing `greeter.blood` without regenerating, `bridge check --out ./bridge-out --api-diff` exits with status `1`, prints `STALE` and the semantic API diff, and tells you to re-run `bridge generate` (`0` = up to date, `1` = stale, `2` = error).
+- **Try a declared error:** Passing a blank name raises `greeter.GreetError` (`EmptyName`) in Python (and throws or returns an error in Node/Go):
+  ```sh
+  .venv/bin/python -c 'import greeter; greeter.greet(greeter.User(id=1, name="  ", roles=[]))'
+  ```
+- **Add another function:** Add a `pub fn` to `greeter.blood`, switch to `exports = ["greeter.*"]` in `bridge.toml`, and run `bridge preview` to see the updated signatures without compiling.
+- **Stale SDK error:** If you edit `greeter.blood` and forget to regenerate, `bridge check --api-diff` exits with code `1`, prints `STALE` with a summary of what changed, and tells you to re-run `bridge generate`.
 
-## Configuration (`bridge.toml`)
+## Configure `bridge.toml`
 
-Use concise `targets = [...]` when defaults are enough:
-
-```toml
-exports = ["greeter.greet"]
-targets = ["python", "node", "go"]
-```
-
-Or use `[targets.<lang>]` tables to customize package names, model modes, renames, exclusions, formatters, or output directories (use either `targets = [...]` or `[targets.<lang>]`, not both):
+Use `targets = [...]` when defaults are enough, or `[targets.<lang>]` tables to customize package names, validation models, renames, exclusions, or output folders (use one style or the other, not both):
 
 ```toml
 exports = ["greeter.*"]
 
 [targets.python]
 package = "greeter"
-models = "dataclass"
+models = "dataclass"      # or "pydantic"
 
 [targets.node]
 package = "greeter-sdk"
-models = "types"
-errors = "throw"
+models = "types"          # or "zod"
+errors = "throw"          # or "result"
 
 [targets.go]
 module = "example.com/greeter"
-models = "struct"
+models = "struct"         # or "validate"
 ```
 
-Top-level keys: `exports`, `plain_enums`, `arrow`, and either `targets = [...]` or `[targets.python|node|go]`. Per-target keys: `package`, `module`, `models`, `types`, `errors` (Node), `formatter`, `renames`, `exclude`, `initialisms` (Go), `arrow`, and `out`.
+Common per-target keys: `package`, `module` (Go), `models`, `types` (`"native"` or `"exact"`), `errors` (Node), `formatter` (`"auto"`, `"none"`, or a tool name), `renames`, `exclude`, `initialisms` (Go), `arrow`, and `out`.
 
-## CLI commands
+### Multi-package workspaces
 
-| Command | Purpose |
-| --- | --- |
-| `bridge init` | Inspect the current Blood package and write a starter `bridge.toml` (refuses to overwrite an existing file) |
-| `bridge doctor` | Check required build/test tools and optional formatters without writing output |
-| `bridge preview` | Inspect generated signatures, files, and deferred validation rules without compiling |
-| `bridge preview --explain <origin>` | Explain one operation's wire encoding, host type conversions, and direct-call tier (alias: `--op`) |
-| `bridge generate` | Compile native libraries and publish typed host SDKs |
-| `bridge check` | Verify published SDKs match current sources (`0` = ok, `1` = stale, `2` = error); add `--api-diff` to classify API changes by consumer impact |
-| `bridge test --cases <file>` | Run opt-in authored JSON consumer test cases against generated Python, Node, and Go SDKs |
-| `bridge docs` | Generate deterministic Markdown reference docs per target (`--out <dir>`) |
-| `bridge package` | Stage verified distribution packages with SHA-256 inventories (`--sdk-dir <dir>`, `--out <dir>`) |
-| `bridge dist` | Rehearse multi-host distribution from staged inventories as a dry-run (`--stage-dir <dir>`, `--out <dir\|file.json>`, `--strict-platforms`) |
-| `bridge targets` | List supported host targets, model modes, library kinds, and formatters |
-| `bridge --help` / `bridge --version` | Show CLI usage or Bridge and Blood versions |
+- **One SDK for the whole repo:** Put a single `bridge.toml` at the workspace root and set `package = "<member>"` to choose which workspace package is exported by default. Then `bridge generate`, `bridge check`, and `bridge test` work from the repo root with no `-p` flag (and `-p <other>` or running inside another member folder still overrides it):
+  ```toml
+  package = "my_api"
+  exports = ["my_api.*"]
+  targets = ["python", "node", "go"]
+  ```
+- **Multiple independent SDKs:** Put a `bridge.toml` inside each exported member folder (`pkg/billing/bridge.toml`, `pkg/auth/bridge.toml`) and select it with `bridge generate -p billing` (or run from inside `pkg/billing/`).
 
-Common options: `-t, --target <python|node|go|all>`, `-p, --package <name>`, `-o, --out <path>`, `--json` (deterministic machine-readable output), and `-v, --verbose`.
+### Service providers (`needs { ... }`)
+
+If an exported Blood function declares `needs { ... }`, Bridge automatically wires a unique compatible `pub layer` for it. When multiple layers exist — or one function needs a different layer — pick them in `bridge.toml` (every `[bindings."<origin>"]` entry is exported automatically):
+
+```toml
+exports = ["store.*"]
+targets = ["python", "go"]
+
+[defaults]
+providers = ["database.Postgres"]
+
+[bindings."store.search"]
+providers = ["database.SearchIndex"]
+```
+
+Providers resolve in order: `[bindings."<origin>"].providers` → `[defaults].providers` → Blood's `default` provider → a unique compatible `pub layer`.
+
+### Stateful clients and live streams
+
+Expose a stateful Blood service as a client class/struct (with `open` and `close`) purely from `bridge.toml` — no `bridge_core` import needed:
+
+```toml
+[clients."ledger.Ledger"]
+open = "ledger.open"
+layer = "ledger.LedgerLayer"
+close = "ledger.close" # optional unless your state must be explicitly closed
+
+[bindings."ledger.Ledger.watch"]
+stream = true
+batch = 64             # pack 64 items per native call (default: 1)
+```
+
+Standalone functions can also stream items by taking a trailing `emit: (T) -> bool` (or `emit: (T) -> () fails E`) callback parameter. Set `stream_batch = N` at the top level or `batch = N` per binding to batch items across the native boundary.
 
 ## Supported targets
 
-| Target | Default models (`models = "native"`) | Validated models (`models = "validated"`) | Native artifact & host binding | Optional formatter |
+| Target | Default models | Validated models | Native binding | Optional formatter |
 | --- | --- | --- | --- | --- |
-| **Python** (`python`) | `dataclass` | `pydantic` (Pydantic v2 `BaseModel` + `Field(...)`) | Shared library packaged in `.whl`, loaded via GIL-releasing `ctypes.CDLL` | `ruff` |
-| **Node.js / TypeScript** (`node` or `typescript`) | `types` (plain TS interfaces) | `zod` (Zod schemas + inferred types) | Static library linked into a prebuilt N-API `.node` addon + ESM `dist/index.js` & `.d.ts` | `prettier` |
-| **Go** (`go`) | `struct` (plain Go structs) | `validate` (`validate:"..."` struct tags + zero-dep `Validate() error`) | Relocatable Go module with cgo bindings linked against `libbridge.a` | `gofmt` |
+| **Python** (`python`) | `dataclass` | `pydantic` (Pydantic v2) | Wheel (`.whl`) with `abi3` C extension (`ctypes` fallback) | `ruff` |
+| **Node.js / TypeScript** (`node`) | `types` (TS interfaces) | `zod` (Zod schemas) | Tarball (`.tgz`) with prebuilt N-API `.node` addon + ESM | `prettier` |
+| **Go** (`go`) | `struct` | `validate` (zero-dep `Validate() error`) | Relocatable Go module with cgo + `libbridge.a` | `gofmt` |
+| **Rust** (`rust`, opt-in) | `struct` and enums | `validate` (zero-dep `validate(&self)`) | Self-contained Cargo crate + static archive | `rustfmt` |
 
-Every target also supports `formatter = "auto" | "none" | "<tool>"`, `types = "native" | "exact"`, `renames = { ... }`, `exclude = [...]`, and per-target `out = "..."`. Node also supports `errors = "throw" | "result"`, and Go supports `initialisms = [...]`.
+### Using the Rust target
 
-> **Host toolchain note:** Python 3, Node.js, and Go consumer execution are verified end-to-end in `bridge-testkit` with `blood` removed from `PATH`. `mise install` pins matching host runtimes automatically.
+Rust is opt-in: select it with `--target rust` or add `"rust"` to `targets` in `bridge.toml` (`--target all` selects Python, Node, and Go). You need Cargo and Rust 1.77+ on the build host.
 
-## Key capabilities
+From [examples/greeter](examples/greeter):
 
-### Ordinary Blood types work standalone
+```sh
+bridge doctor --target rust
+bridge generate --target rust
+bridge test --target rust --cases bridge.cases.json
+bridge package --target rust --verify --out dist/staged
+```
 
-Export any public Blood function (`exports = ["pkg.fn"]` or `exports = ["pkg.*"]`) using plain structs, enums, `Option<T>`, `Vec<T>`, `Vec<u8>`, `Map<str, T>`, `std.time.Timestamp`, `std.time.Duration`, `Result<T, E>`, and `fails { ... }` error rows. Author packages need zero dependency on `bridge_core` or `shape`.
+Then depend on the generated crate in any Rust project's `Cargo.toml`:
 
-### Optional Shape integration
+```toml
+[dependencies]
+greeter = { path = "../dist/staged/rust/artifacts" }
+```
 
-When an exported Blood struct or enum implements `shape.Describe`, `bridge` automatically discovers it and enriches generated models—still without requiring `bridge_core` in your package. In validated model mode (`pydantic`, `zod`, or `validate`), Shape bounds (`min`, `max`, `gt`, `lt`, `range`, length, prefix/suffix, patterns) narrow primitive integer ranges and emit host-side validators. Any custom rule that cannot be faithfully mirrored in the host language stays authoritative in Blood and is listed under deferred rules in `bridge preview` and the generated SDK `README.md`.
+```rust
+use greeter::{greet, User};
 
-### Optional Apache Arrow C Data Interface
+fn main() {
+    let user = User { id: 1, name: String::from("Ada"), roles: vec![] };
+    assert_eq!(greet(user).unwrap(), "Hello, Ada (#1)!");
+}
+```
 
-Use `bridge_core.ArrowBatch` to transfer columnar data across the native boundary without copying through the wire encoder:
+Match `Err(greeter::Error::Declared(err))` to handle declared Blood errors. Rust supports functions, stateful clients (`close` / `Drop`), callbacks (`Error::HostError`), validated models (`models = "validate"`), pagination (`PageIter`), live streams (`StreamIter`), and `ArrowBatch`.
 
-- **Python:** `ArrowBatch` implements the Arrow PyCapsule Interface (`__arrow_c_array__`) for zero-copy handoff to PyArrow, Polars, DuckDB, and pandas.
-- **Node.js:** `ArrowBatch.takeCData()` returns `{ schemaPtr, arrayPtr }` (plus `close()` and `[Symbol.dispose]()`).
-- **Go:** `(*ArrowBatch).TakeCData(schemaPtr, arrayPtr uintptr) error` (compatible with `apache/arrow-go/arrow/cdata`) and `Close() error`.
+## Common tasks
 
-When no exported API uses `ArrowBatch` (and `arrow = true` is not set), zero Arrow headers, runtime glue, or symbols are emitted.
+### Preview changes without compiling
 
-### Advanced `@derive(bridge_core.Api)` APIs
+Inspect generated signatures, file lists, and deferred validation rules before compiling native code:
 
-For stateful or streaming libraries, depend on `bridge_core` and annotate services or enums with `@derive(bridge_core.Api)`:
+```sh
+bridge preview
+bridge preview --explain greeter.greet
+```
+
+### Run shared tests across every target
+
+Write one JSON file of input/output test cases (see [examples/greeter/bridge.cases.json](examples/greeter/bridge.cases.json)) and run it against all generated SDKs:
+
+```sh
+bridge test --cases bridge.cases.json
+```
+
+### Generate Markdown reference docs
+
+```sh
+bridge docs --out ./docs/api
+```
+
+### Add input validation with Shape (`0.3.0+`)
+
+If your Blood structs use `@derive(shape.Schema)` (Shape `0.3.0` or newer), Bridge automatically discovers those constraints — still without requiring `bridge_core` in your package.
+
+Set `models = "pydantic"` (Python), `models = "zod"` (Node), or `models = "validate"` (Go/Rust) to generate host-side validators. Any rule that cannot be expressed natively in the host language is still enforced in Blood and listed under deferred rules in `bridge preview` and the generated `README.md`.
+
+### Pass columnar data with Apache Arrow
+
+For large tables or numeric arrays, add `bridge_core` to your Blood package and use `bridge_core.ArrowBatch` to transfer data zero-copy through the Arrow C Data Interface:
+
+- **Python:** `__arrow_c_array__` PyCapsule handoff to PyArrow, Polars, DuckDB, and pandas.
+- **Node.js:** `batch.takeCData()` (`{ schemaPtr, arrayPtr }`, `close()`, `[Symbol.dispose]()`).
+- **Go:** `batch.TakeCData(schemaPtr, arrayPtr)` and `batch.Close()`.
+- **Rust:** `batch.take_c_data()` (`(ArrowSchema, ArrowArray)`, `close()`, `Drop`).
+
+If none of your exports use `ArrowBatch`, no Arrow code or headers are generated.
+
+### Advanced annotations (`@derive(bridge_core.Api)`)
+
+If you prefer attributes in Blood source over `bridge.toml`, depend on `bridge_core` to annotate:
 
 - **Stateful clients:** `@bridge_core.Api(open: "pkg.open", layer: "pkg.Layer", close: "pkg.close")`
-- **Bidirectional callbacks:** `@bridge_core.Api(callback: true)` and `@bridge_core.Call(callbacks: "pkg.Listener")`
-- **Backpressured live streams:** `@bridge_core.Stream(sink: "pkg.Sink")` returning `()` with `fails { bridge_core.StreamStopped }`
+- **Callbacks:** `@bridge_core.Api(callback: true)` and `@bridge_core.Call(callbacks: "pkg.Listener")`
+- **Streams:** `@bridge_core.Stream(batch: 64)`
 - **Cursor pagination:** `@bridge_core.Pages(after: "after", limit: "limit", size: 500)`
-- **Plain-value enums:** `@bridge_core.Api(plain: true)` (or `plain_enums = ["pkg.Value"]` in `bridge.toml`) for single-field union enums rendered directly as host primitives
+- **Plain-value enums:** `@bridge_core.Api(plain: true)` (or `plain_enums = ["pkg.Value"]` in `bridge.toml`)
 
-### Native performance
+### Stage and verify release artifacts
 
-Generated SDKs call directly into compiled in-process shared or static native libraries through a single stripped C ABI entry symbol with fixed 96-byte request (`bridge_request_v1`) and 64-byte reply (`bridge_reply_v1`) layouts verified by `_Static_assert`. Consumers never need `blood` installed at runtime.
+Stage platform artifacts with SHA-256 checksums and run isolated consumer checks (with `blood` removed from `PATH`):
 
-## Architecture and docs
+```sh
+bridge package --target all --sdk-dir ./.bridge-out --out ./dist/packages --verify
+bridge dist --stage-dir ./dist/packages
+```
 
-| Package | Role |
+In multi-platform CI, collect each OS/CPU's staged folder under `./dist/packages/<platform>/<target>/` and verify the full matrix:
+
+```sh
+bridge dist --stage-dir ./dist/packages --strict-platforms
+```
+
+## CLI reference
+
+| Command | What it does |
 | --- | --- |
-| [`pkg/bridge-core`](pkg/bridge-core/package.blood) | Zero-capability IR (`Description`, `Interface`, `Rendered`), `@derive(bridge_core.Api)` / `QuickApi` macros, `ArrowBatch`, wire protocol, and shared Target SDK helpers |
-| [`pkg/bridge-build`](pkg/bridge-build/package.blood) | Pure-Blood TOML parser, `bridge.toml` & CLI settings, workspace inspection & `shape.Describe` probing, native C ABI emitter/compiler, atomic output publish/check, and local package staging / distribution rehearsal |
-| [`pkg/bridge-langs`](pkg/bridge-langs/package.blood) | Central target registry (`registry.blood`), shared helpers, and language backends under `python/`, `node/`, and `go/` |
-| [`pkg/bridge-testkit`](pkg/bridge-testkit/package.blood) | Cross-language contract assertions, synthetic IR fixtures, shared consumer test cases, benchmarks, and native compile + Python/Node/Go E2E tests |
-| [`pkg/bridge`](pkg/bridge/package.blood) | Unified `bridge` CLI binary (`bridge.main`; capabilities: `Fs`, `Process`, `Env`, `Clock`, `Stdio`) |
+| `bridge init` | Write a starter `bridge.toml` for the current Blood package |
+| `bridge doctor` | Check required compilers, host runtimes, and optional formatters |
+| `bridge preview` | Show generated signatures and files without compiling (`--explain <fn>` for one operation) |
+| `bridge generate` | Compile native libraries and publish host SDKs (default: `./.bridge-out`) |
+| `bridge check` | Check if published SDKs match Blood sources (`0` = ok, `1` = stale, `2` = error; add `--api-diff`) |
+| `bridge test --cases <file>` | Run authored JSON test cases against generated SDKs |
+| `bridge docs` | Generate Markdown API docs per target (`--out <dir>`) |
+| `bridge package` | Stage artifacts with checksums (`--verify` runs isolated consumer checks) |
+| `bridge dist` | Rehearse a multi-platform release from staged packages (`--strict-platforms` for CI) |
+| `bridge targets` | List supported targets, model modes, and formatters |
+| `bridge --help` / `--version` | Show CLI usage or Bridge and Blood versions |
 
-Design and contributor docs:
+Common flags: `-t, --target <python|node|go|rust|all>`, `-p, --package <name>`, `-o, --out <path>`, `--json`, and `-v, --verbose`.
 
-- [Adding a language target](docs/adding-a-language.md) — how to implement and register a new host backend
-- [Native ABI v1 contract](docs/native-abi-v1.md) — stable C11 ABI layouts, status codes, handle ownership, and compatibility policy
-- [Typed C11 consumer & C/C++/Rust evaluation](docs/c-backend-evaluation.md) — feasibility study and next-backend recommendation
+## Limits and defaults
 
-## Install and develop
+- **Default output folder:** `./.bridge-out` (dot-prefixed so `blood check` skips generated files). Output folders for different targets must not overlap or nest inside each other.
+- **Stream batching:** `stream_batch` defaults to `1` and accepts `1..=65536`.
+- **Shape support:** Requires Shape `0.3.0` or newer.
+- **Rust target preview:** Accepts one declared failure type per operation and does not yet support time types, patches, or defaulted/refined parameters (use `exclude` under `[targets.rust]` to skip unsupported exports).
+- **C FFI inputs:** When your Blood package calls local C code, Bridge tracks and stages `ffi` `c_sources`, `include_dirs`, and local quoted `#include "..."` files.
+- **Permissions:** The `bridge` CLI requires `Fs`, `Process`, `Env`, `Clock`, and `Stdio` capabilities. `bridge_core` requests zero capabilities.
 
-Prebuilt binaries are published on the [latest release](https://github.com/bitblood/bridge/releases/latest) once tagged. To build and run from source, you need Git, [mise](https://mise.jdx.dev/), and Clang 16+. `mise install` pins Blood `0.0.23`, Bandage `0.1.0`, Go `1.26.12`, Node `24.21.0`, and Python `3.12.15` from [`mise.toml`](mise.toml).
+## Build from source
+
+Requires Git, [mise](https://mise.jdx.dev/), and Clang 16+:
 
 ```sh
 mise trust
-mise install              # install pinned Blood, Bandage, Go 1.26, Node 24, Python 3.12
-mise run setup            # download dependencies, Blood skill, and pre-commit hook
-mise run gate             # layout, check, lint, bandage, all tests, and release binary build
-mise run dev -- --help    # run the CLI directly from source
-mise run build            # build dist/bridge
-```
-
-To use the local build from other directories, symlink it once onto your `PATH`:
-
-```sh
+mise install
+mise run build
 ln -s "$PWD/dist/bridge" ~/.local/bin/bridge
 ```
+
+Contributor guides: [Adding a language target](docs/adding-a-language.md) · [Native ABI v1 contract](docs/native-abi-v1.md).
 
 ## License
 
