@@ -1,0 +1,54 @@
+namespace bridge_langs
+
+test "rust settings enforce crate names, semver, renames and typed operation support" {
+    let d = sample_rich_description(false, false)
+    let cfg = bridge_build.TargetConfig { target: .Rust }
+    let (_, settings) = rust_prepare(d, cfg)?
+    assert settings.package_name == "demo_pkg"
+    assert settings.version == "1.2.3"
+    let names = rust_plan_names(d, settings)?
+    assert names.lookup("demo.Error") == .Some("DemoError")
+    for bad in ["../bad", "type", "9crate", "bad name", "bad\""] {
+        cfg.common.package_name = bad.clone()
+        let .Err(p) = try rust_prepare(d, cfg) else { assert false; return }
+        assert p.diagnostics[0].code == "invalid_package_name"
+    }
+    cfg.common.package_name = "rust-demo"
+    d.version = "1.2.3-beta.1+build"
+    let _ = rust_prepare(d, cfg)?
+    d.version = "1.2.3\n[dependencies]"
+    let .Err(bad) = try rust_prepare(d, cfg) else { assert false; return }
+    assert bad.diagnostics[0].code == "invalid_version"
+    d.version = "1.2.3"
+    cfg.common.renames = [bridge_core.Rename { origin: "demo.User.age", name: "email" }]
+    let .Err(collision) = try rust_prepare(d, cfg) else { assert false; return }
+    assert collision.diagnostics[0].code == "name_collision"
+    cfg.common.renames = [bridge_core.Rename { origin: "demo.User.age", name: "match" }]
+    let .Err(keyword) = try rust_prepare(d, cfg) else { assert false; return }
+    assert keyword.diagnostics[0].code == "invalid_rename"
+    cfg.common.renames = []
+    let _ = rust_prepare(sample_client_description(), cfg)?
+    cfg.common.arrow = true
+    let _ = rust_prepare(sample_rich_description(false, true), cfg)?
+    cfg.common.arrow = false
+    cfg.common.models = .Validated
+    let (_, v_settings) = rust_prepare(d, cfg)?
+    assert v_settings.models == "validate"
+}
+
+test "rust rejects recursive inline layouts and reserved names while allowing vector recursion" {
+    let d = sample_rich_description(false, false)
+    let cfg = bridge_build.TargetConfig { target: .Rust }
+    cfg.common.renames = [bridge_core.Rename { origin: "demo.User", name: "ValidationIssue" }]
+    let .Err(collision) = try rust_prepare(d, cfg) else { assert false; return }
+    assert collision.diagnostics[0].code == "name_collision"
+    cfg.common.renames = []
+    d.values.push(bridge_core.Value { origin: "maybe_user", kind: .Option, args: ["demo.User"] })
+    d.values[0].fields.push(bridge_core.Field { name: "child", ty: "maybe_user" })
+    let .Err(recursive) = try rust_prepare(d, cfg) else { assert false; return }
+    assert recursive.diagnostics[0].code == "unsupported_feature"
+    d.values[d.values.len() - 1].kind = .List
+    let plan = prepare_target_plan(.Rust, d, cfg)?
+    let rendered = render_target_plan(plan, sample_abi(false))?
+    assert find_rendered_text(rendered, "src/lib.rs").contains("pub child: Vec<User>")
+}

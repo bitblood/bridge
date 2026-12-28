@@ -95,9 +95,32 @@ function _invokeAsyncDirect(operation, payload, signal) {
 
 "#
 
-priv const NODE_JS_CALLBACK_RUNTIME: str = r#"const _cbContext = new AsyncLocalStorage();
+priv const NODE_JS_CALLBACK_RUNTIME: str = r#"const _cbContext = new _AsyncLocalStorage();
 const _activeCallbacks = new Map();
 const _hostErrors = new Map();
+const _callHostTokens = new Map();
+const _clientHostTokens = new Map();
+const _clientInFlight = new Map();
+
+function _trackHostErrorToken(map, key, token) {
+  if (key === 0n || token === 0n) return;
+  let set = map.get(key);
+  if (set === undefined) {
+    set = new Set();
+    map.set(key, set);
+  }
+  set.add(token);
+}
+
+function _purgeHostErrorTokens(map, key, keepToken) {
+  if (key === 0n) return;
+  const set = map.get(key);
+  if (set === undefined) return;
+  map.delete(key);
+  for (const tok of set) {
+    if (tok !== keepToken) _hostErrors.delete(tok);
+  }
+}
 
 function _restoreHostError(token) {
   if (token !== 0n && _hostErrors.has(token)) {
@@ -108,8 +131,8 @@ function _restoreHostError(token) {
   return new ProtocolError("Unknown or expired HostError token");
 }
 
-function _makeCallbackBridge(fixedClientHandle, dispatchTable) {
-  return (isCancel, cbId, opDispatch, scopeId, _isPerCall, argsBytes, cbDepth) => {
+function _makeCallbackBridge(fixedClientHandle, dispatchTable, streamTokenSet = null) {
+  return (isCancel, cbId, opDispatch, scopeId, isPerCall, argsBytes, cbDepth) => {
     if (isCancel) {
       const ac = _activeCallbacks.get(cbId);
       if (ac) ac.abort();
@@ -156,6 +179,13 @@ function _makeCallbackBridge(fixedClientHandle, dispatchTable) {
         const rep = addon.completeCallback(cbId, 13, null);
         if (rep && rep.status === 1 && rep.hostErrorToken !== 0n) {
           _hostErrors.set(rep.hostErrorToken, err);
+          if (streamTokenSet !== null) {
+            streamTokenSet.add(rep.hostErrorToken);
+          } else if (isPerCall) {
+            _trackHostErrorToken(_callHostTokens, scopeId, rep.hostErrorToken);
+          } else if (clientHandle !== 0n) {
+            _trackHostErrorToken(_clientHostTokens, clientHandle, rep.hostErrorToken);
+          }
         }
       } finally {
         _activeCallbacks.delete(cbId);
@@ -163,17 +193,6 @@ function _makeCallbackBridge(fixedClientHandle, dispatchTable) {
     });
   };
 }
-
-"#
-
-priv const NODE_JS_CLIENT_FINALIZER: str = r#"const _clientSecret = Symbol("bridgeClient");
-const _clientFinalizer = new FinalizationRegistry((handle) => {
-  try {
-    _loader.get().closeClient(handle, 0n, false, 0);
-  } catch {
-    // Best-effort abandonment cleanup.
-  }
-});
 
 "#
 
@@ -211,24 +230,33 @@ function _encodeLimitU32(limit) {
 "#
 
 priv const NODE_JS_PAGE_ITERABLE_HEAD: str = r#"function _createPageIterable(
-  clientHandle, dispatch, buildPayload, limit, decodePage, decodeFail, cbFn, signal, isResultMode
+  clientRef, clientHandle, dispatch, buildPayload, limit, decodePage, decodeFail, cbFn, signal, isResultMode, isClosed = null
 ) {
   let started = false;
+  let heldClient = clientRef;
   return {
     [Symbol.asyncIterator]() {
       if (started) throw new ReentrancyError("Page iterable is single-pass and already started");
       started = true;
+      let keepClient = heldClient;
+      heldClient = null;
       let exhausted = false;
       let reachedEnd = false;
       let prevCursor = undefined;
       let buffer = [];
       let bufIdx = 0;
+      const finish = () => {
+        exhausted = true;
+        buffer = [];
+        bufIdx = 0;
+        keepClient = null;
+      };
       return {
         async next() {
           if (exhausted) return { value: undefined, done: true };
+          void keepClient;
           if (signal && signal.aborted) {
-            exhausted = true;
-            buffer = [];
+            finish();
             throw _makeAbortError();
           }
           if (bufIdx < buffer.length) {
@@ -236,44 +264,48 @@ priv const NODE_JS_PAGE_ITERABLE_HEAD: str = r#"function _createPageIterable(
             if (bufIdx >= buffer.length) { buffer = []; bufIdx = 0; }
             return { value: isResultMode ? { ok: true, value: item } : item, done: false };
           }
-          if (reachedEnd) { exhausted = true; return { value: undefined, done: true }; }
+          if (reachedEnd) { finish(); return { value: undefined, done: true }; }
+          if (isClosed && isClosed()) {
+            finish();
+            throw new ClosedError();
+          }
           const payload = buildPayload(prevCursor, limit);
           let reply;
           try {
             reply = await _invokeAdmitted(dispatch, payload, clientHandle, false, cbFn, signal);
           } catch (err) {
-            exhausted = true;
+            finish();
             throw err;
           }
           if (reply.status === 1) {
             let page;
-            try { page = decodePage(reply.bytes); } catch (err) { exhausted = true; throw err; }
+            try { page = decodePage(reply.bytes); } catch (err) { finish(); throw err; }
             const items = page.items;
             const nextCursor = page.next;
             if (!Array.isArray(items) || items.length > limit) {
-              exhausted = true;
+              finish();
               throw new ProtocolError("Page item count exceeds requested limit");
             }
             if (nextCursor !== undefined) {
               if (items.length === 0) {
-                exhausted = true;
+                finish();
                 throw new ProtocolError("Nonfinal page must not be empty");
               }
               if (prevCursor !== undefined && nextCursor <= prevCursor) {
-                exhausted = true;
+                finish();
                 throw new ProtocolError("Page cursor did not advance strictly");
               }
             }
             prevCursor = nextCursor;
             if (nextCursor === undefined) reachedEnd = true;
-            if (items.length === 0) { exhausted = true; return { value: undefined, done: true }; }
+            if (items.length === 0) { finish(); return { value: undefined, done: true }; }
             buffer = items;
             bufIdx = 1;
             const first = items[0];
             if (bufIdx >= buffer.length) { buffer = []; bufIdx = 0; }
             return { value: isResultMode ? { ok: true, value: first } : first, done: false };
           }
-          exhausted = true;
+          finish();
           if (reply.status === 2 && decodeFail) {
             const err = decodeFail(reply.bytes);
             if (isResultMode) return { value: { ok: false, error: err }, done: false };
@@ -289,9 +321,7 @@ priv const NODE_JS_PAGE_ITERABLE_HEAD: str = r#"function _createPageIterable(
 priv const NODE_JS_PAGE_ITERABLE_TAIL: str = r#"          throw _statusToError(reply.status);
         },
         async return() {
-          exhausted = true;
-          buffer = [];
-          bufIdx = 0;
+          finish();
           return { value: undefined, done: true };
         },
       };
@@ -310,20 +340,31 @@ priv const NODE_JS_STREAM_HEAD: str = r#"const _streamFinalizer = new Finalizati
 });
 
 function _createStreamIterator(
-  clientHandle, dispatch, payload, decodeItem, decodeFail, cbFn, signal, isResultMode
+  clientRef, clientHandle, dispatch, payload, decodeItem, decodeFail, cbFn, signal, isResultMode, streamTokens = null, batched = false, isClosed = null
 ) {
+  let keepClient = clientRef;
   let streamHandle = 0n;
   let started = false;
   let exhausted = false;
   let disposed = false;
   let readInFlight = false;
   let iterConsumed = false;
+  let batchBuf = [];
+  let batchIdx = 0;
   const finToken = {};
 
   const detachSignal = () => {
     if (signal) signal.removeEventListener("abort", onAbort);
   };
+  const purgeStreamTokens = (keepToken) => {
+    if (streamTokens === null || streamTokens.size === 0) return;
+    for (const tok of streamTokens) {
+      if (tok !== keepToken) _hostErrors.delete(tok);
+    }
+    streamTokens.clear();
+  };
   const releaseNative = () => {
+    keepClient = null;
     if (streamHandle !== 0n) {
       const h = streamHandle;
       streamHandle = 0n;
@@ -336,15 +377,60 @@ function _createStreamIterator(
       try { _loader.get().streamStop(streamHandle, 5); } catch {}
     }
   };
+  const _closeArrowValues = (val) => {
+    if (!val || typeof val !== "object") return;
+    if (typeof val.takeCData === "function" && typeof val.close === "function") {
+      try { val.close(); } catch {}
+      return;
+    }
+    if (Array.isArray(val)) {
+      for (const x of val) _closeArrowValues(x);
+      return;
+    }
+    if (val instanceof Map) {
+      for (const x of val.values()) _closeArrowValues(x);
+      return;
+    }
+    for (const k of Object.keys(val)) _closeArrowValues(val[k]);
+  };
+  const cancelAborted = () => {
+    exhausted = true;
+    if (batched && batchIdx < batchBuf.length) {
+      for (let i = batchIdx; i < batchBuf.length; i++) {
+        _closeArrowValues(batchBuf[i]);
+      }
+    }
+    batchBuf = [];
+    batchIdx = 0;
+    detachSignal();
+    purgeStreamTokens(0n);
+    if (streamHandle !== 0n) {
+      const h = streamHandle;
+      try { _loader.get().streamStop(h, 5); } catch {}
+      releaseNative();
+    } else {
+      keepClient = null;
+    }
+  };
   const dispose = () => {
     if (disposed) return;
     disposed = true;
     exhausted = true;
+    if (batched && batchIdx < batchBuf.length) {
+      for (let i = batchIdx; i < batchBuf.length; i++) {
+        _closeArrowValues(batchBuf[i]);
+      }
+    }
+    batchBuf = [];
+    batchIdx = 0;
     detachSignal();
+    purgeStreamTokens(0n);
     if (streamHandle !== 0n) {
       const h = streamHandle;
       try { _loader.get().streamStop(h, 0); } catch {}
       releaseNative();
+    } else {
+      keepClient = null;
     }
   };
 
@@ -356,17 +442,31 @@ function _createStreamIterator(
     },
     async next() {
       if (exhausted || disposed) return { value: undefined, done: true };
+      void keepClient;
+      if (batched && batchIdx < batchBuf.length) {
+        if (signal && signal.aborted) {
+          cancelAborted();
+          throw _makeAbortError();
+        }
+        const nextItem = batchBuf[batchIdx++];
+        if (batchIdx >= batchBuf.length) { batchBuf = []; batchIdx = 0; }
+        return { value: isResultMode ? { ok: true, value: nextItem } : nextItem, done: false };
+      }
       if (readInFlight) throw new ReentrancyError("Overlapping stream read is not allowed");
 "#
 
 priv const NODE_JS_STREAM_MID: str = r#"      if (signal && signal.aborted) {
-        exhausted = true;
-        detachSignal();
-        releaseNative();
+        cancelAborted();
         throw _makeAbortError();
       }
       const addon = _loader.get();
       if (!started) {
+        if (isClosed && isClosed()) {
+          exhausted = true;
+          detachSignal();
+          releaseNative();
+          throw new ClosedError();
+        }
         started = true;
         const st = addon.streamStart(clientHandle, dispatch, payload, depth, cbFn);
         if (!st || st.status !== 1 || st.streamHandle === 0n) {
@@ -401,7 +501,10 @@ priv const NODE_JS_STREAM_MID: str = r#"      if (signal && signal.aborted) {
       if (disposed) {
 "#
 
-priv const NODE_JS_STREAM_BODY: str = r#"        return { value: undefined, done: true };
+priv const NODE_JS_STREAM_BODY: str = r#"        if (reply.status === 21 && reply.bytes) {
+          try { _closeArrowValues(decodeItem(reply.bytes)); } catch {}
+        }
+        return { value: undefined, done: true };
       }
       if (reply.status === 21) {
         let item;
@@ -414,11 +517,26 @@ priv const NODE_JS_STREAM_BODY: str = r#"        return { value: undefined, done
           releaseNative();
           throw err;
         }
-        if (streamHandle === 0n || disposed) return { value: undefined, done: true };
+        if (streamHandle === 0n || disposed) {
+          _closeArrowValues(item);
+          return { value: undefined, done: true };
+        }
         const commitSt = addon.streamCommit(streamHandle);
         if (commitSt === 1) {
+          if (signal && signal.aborted) {
+            _closeArrowValues(item);
+            cancelAborted();
+            throw _makeAbortError();
+          }
+          if (batched) {
+            if (item.length === 0) return iterator.next();
+            const first = item[0];
+            if (item.length > 1) { batchBuf = item; batchIdx = 1; }
+            return { value: isResultMode ? { ok: true, value: first } : first, done: false };
+          }
           return { value: isResultMode ? { ok: true, value: item } : item, done: false };
         }
+        _closeArrowValues(item);
         exhausted = true;
         detachSignal();
         releaseNative();
@@ -482,9 +600,23 @@ priv fn node_emit_js_admitted_dispatch(mut out: str, needs: bridge_core.RuntimeN
         out.push("          try { addon.closeClient(handleOrToken, 0n, false, 0); } catch {}\n        }\n")
     }
     if needs.has_callbacks {
+        out.push("        _purgeHostErrorTokens(_callHostTokens, callId, 0n);\n")
+        out.push("        if (clientHandle !== 0n) {\n")
+        out.push("          const rem = (_clientInFlight.get(clientHandle) || 1) - 1;\n")
+        out.push("          if (rem <= 0) { _clientInFlight.delete(clientHandle); _purgeHostErrorTokens(_clientHostTokens, clientHandle, 0n); }\n")
+        out.push("          else { _clientInFlight.set(clientHandle, rem); }\n        }\n")
         out.push("        if (status === 13 && handleOrToken !== 0n) {\n          _hostErrors.delete(handleOrToken);\n        }\n")
     }
-    out.push("        return;\n      }\n      settled = true;\n      resolve({ status, bytes, trapCode, handleOrToken });\n    });\n")
+    out.push("        return;\n      }\n      settled = true;\n")
+    if needs.has_callbacks {
+        out.push("      const keepTok = status === 13 ? handleOrToken : 0n;\n")
+        out.push("      _purgeHostErrorTokens(_callHostTokens, callId, keepTok);\n")
+        out.push("      if (clientHandle !== 0n) {\n")
+        out.push("        const rem = (_clientInFlight.get(clientHandle) || 1) - 1;\n")
+        out.push("        if (rem <= 0) { _clientInFlight.delete(clientHandle); _purgeHostErrorTokens(_clientHostTokens, clientHandle, keepTok); }\n")
+        out.push("        else { _clientInFlight.set(clientHandle, rem); }\n      }\n")
+    }
+    out.push("      resolve({ status, bytes, trapCode, handleOrToken });\n    });\n")
     out.push("    let submitted;\n    try {\n")
     out.push("      submitted = addon.admitCall(operation, payload, clientHandle, depth, isOpen, cbFn, reqId);\n")
     out.push("    } catch (err) {\n      _pendingAsync.delete(reqId);\n      cleanup();\n")
@@ -492,7 +624,11 @@ priv fn node_emit_js_admitted_dispatch(mut out: str, needs: bridge_core.RuntimeN
     out.push("    if (!submitted || submitted.status !== 1) {\n")
     out.push("      _pendingAsync.delete(reqId);\n      cleanup();\n")
     out.push("      if (!settled) {\n        settled = true;\n        reject(_statusToError(submitted ? submitted.status : 11));\n      }\n      return;\n    }\n")
-    out.push("    callId = submitted.callId;\n    if (signal && signal.aborted) onAbort();\n  });\n}\n\n")
+    out.push("    callId = submitted.callId;\n")
+    if needs.has_callbacks {
+        out.push("    if (clientHandle !== 0n) _clientInFlight.set(clientHandle, (_clientInFlight.get(clientHandle) || 0) + 1);\n")
+    }
+    out.push("    if (signal && signal.aborted) onAbort();\n  });\n}\n\n")
 
     out.push("function _invokeAsyncDirect(operation, payload, signal) {\n")
     out.push("  if (signal != null) {\n    return _invokeAdmitted(operation, payload, 0n, false, null, signal);\n  }\n")
@@ -513,7 +649,13 @@ priv fn node_emit_js_admitted_dispatch(mut out: str, needs: bridge_core.RuntimeN
 }
 
 priv fn node_emit_js_client_helpers(mut out: str, has_callbacks: bool) {
-    out.push(NODE_JS_CLIENT_FINALIZER)
+    out.push("const _clientSecret = Symbol(\"bridgeClient\");\n")
+    out.push("const _clientFinalizer = new FinalizationRegistry((handle) => {\n")
+    if has_callbacks {
+        out.push("  _clientInFlight.delete(handle);\n")
+        out.push("  _purgeHostErrorTokens(_clientHostTokens, handle, 0n);\n")
+    }
+    out.push("  try {\n    _loader.get().closeClient(handle, 0n, false, 0);\n  } catch {\n    // Best-effort abandonment cleanup.\n  }\n});\n\n")
     out.push("function _closeClientNative(handle, keepAlive) {\n")
     if has_callbacks {
         out.push("  const ctx = _cbContext.getStore();\n")
@@ -525,7 +667,11 @@ priv fn node_emit_js_client_helpers(mut out: str, has_callbacks: bool) {
     }
     out.push("  const addon = _loader.get();\n")
     out.push("  return new Promise((resolve, reject) => {\n    const reqId = _nextReqId++;\n")
-    out.push("    _pendingAsync.set(reqId, (status, bytes, trapCode) => {\n      resolve({ status, bytes, trapCode });\n    });\n")
+    out.push("    _pendingAsync.set(reqId, (status, bytes, trapCode) => {\n")
+    if has_callbacks {
+        out.push("      if (status !== 12) { _clientInFlight.delete(handle); _purgeHostErrorTokens(_clientHostTokens, handle, 0n); }\n")
+    }
+    out.push("      resolve({ status, bytes, trapCode });\n    });\n")
     out.push("    try {\n      addon.closeClient(handle, explicitCbId, keepAlive, reqId);\n")
     out.push("    } catch (err) {\n      _pendingAsync.delete(reqId);\n      reject(err);\n    }\n  });\n}\n\n")
 }
@@ -550,10 +696,12 @@ priv fn node_emit_js_stream_helpers(mut out: str, has_callbacks: bool) {
     }
     out.push(NODE_JS_STREAM_MID)
     if has_callbacks {
+        out.push("        purgeStreamTokens(0n);\n")
         out.push("        if (reply.status === 13 && reply.handleOrToken !== 0n) _hostErrors.delete(reply.handleOrToken);\n")
     }
     out.push(NODE_JS_STREAM_BODY)
     if has_callbacks {
+        out.push("      purgeStreamTokens(reply.status === 13 ? reply.handleOrToken : 0n);\n")
         out.push("      if (reply.status === 13) throw _restoreHostError(reply.handleOrToken);\n")
     }
     out.push(NODE_JS_STREAM_TAIL)
@@ -615,7 +763,7 @@ priv fn node_new_local_alloc(params: Vec<str>, extra_reserved: Vec<str>) -> brid
     let alloc = bridge_core.LocalNameAlloc.with_reserved(js_hard_keywords())
     bridge_core.LocalNameAlloc.reserve_all(mut alloc, [
         "Object", "Array", "Error", "TypeError", "Symbol", "undefined", "null",
-        "ArgumentError", "ProtocolError", "_WireOut", "_WireIn", "_loader",
+        "ArgumentError", "ClosedError", "ProtocolError", "_WireOut", "_WireIn", "_loader",
         "_invokeAsync", "_invokeAsyncDirect", "_invokeAdmitted", "_closeClientNative",
         "_clientSecret", "_clientFinalizer", "_makeCallbackBridge",
         "_createPageIterable", "_createStreamIterator", "_concatBytes",
@@ -744,6 +892,13 @@ priv fn node_emit_js_options_prelude(mut out: str, opt_required: bool,
 priv fn node_emit_js_call_cb_setup(mut out: str, d: bridge_core.Description, plan: NodeNaming,
         settings: NodeSettings, op: bridge_core.Operation, call_cb_ops: Vec<bridge_core.Operation>,
         vars: NodeOpVars) {
+    node_emit_js_call_cb_setup_with_tokens(mut out, d, plan, settings, op, call_cb_ops, vars, "")
+}
+
+priv fn node_emit_js_call_cb_setup_with_tokens(mut out: str, d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, op: bridge_core.Operation, call_cb_ops: Vec<bridge_core.Operation>,
+        vars: NodeOpVars, token_arg: str) {
+    let tok_suffix = if token_arg.is_empty() { "" } else { ", $token_arg" }
     if call_cb_ops.is_empty() {
         out.push("    const ${vars.cb} = null;\n")
         return
@@ -763,7 +918,7 @@ priv fn node_emit_js_call_cb_setup(mut out: str, d: bridge_core.Description, pla
             let k = std.json.encode(prop)
             node_emit_js_cb_entry(mut out, d, plan, settings, cb_op, "${vars.opts}[$k]", "      ")
         }
-        out.push("    });\n")
+        out.push("    }$tok_suffix);\n")
         return
     }
     out.push("    let ${vars.has_any_cb} = false;\n    const ${vars.cb_table} = {};\n")
@@ -777,7 +932,7 @@ priv fn node_emit_js_call_cb_setup(mut out: str, d: bridge_core.Description, pla
         node_emit_js_cb_entry(mut out, d, plan, settings, cb_op, "${vars.opts}[$k]", "        ")
         out.push("      });\n    }\n")
     }
-    out.push("    const ${vars.cb} = ${vars.has_any_cb} ? _makeCallbackBridge(this.#handle, ${vars.cb_table}) : null;\n")
+    out.push("    const ${vars.cb} = ${vars.has_any_cb} ? _makeCallbackBridge(this.#handle, ${vars.cb_table}$tok_suffix) : null;\n")
 }
 
 priv fn node_emit_js_encode_params_body(mut out: str, d: bridge_core.Description, plan: NodeNaming,
@@ -801,6 +956,39 @@ priv fn node_emit_js_encode_params_body(mut out: str, d: bridge_core.Description
         out.push("${indent}${node_js_encode_call(d, settings, rec.origin, NodeEncSite { expr: vars.opts.clone(), depth: "1", run_val: "true", writer: vars.bw.clone() })};\n")
     }
     out.push("${indent}const ${vars.payload} = ${vars.bw}.finish();\n")
+}
+
+priv fn node_emit_js_encode_params_checked(mut out: str, d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, op: bridge_core.Operation, vars: NodeOpVars,
+        wrap_validation_result: bool, indent: str) {
+    if !wrap_validation_result {
+        node_emit_js_encode_params(mut out, d, plan, settings, op, vars, indent)
+        return
+    }
+    out.push("${indent}let ${vars.payload};\n${indent}try {\n")
+    out.push("${indent}  const ${vars.bw} = new _WireOut();\n")
+    let trailing = bridge_core.trailing_defaulted_record(d, op)
+    let vp = bridge_core.visible_params(op)
+    let count = if trailing.is_some() { vp.len() - 1 } else { vp.len() }
+    for i in 0..count {
+        let p = vp[i]
+        let p_name = node_host_name(plan, "${op.origin}.${p.name}")
+        if p.fallback is .Required {
+            out.push("${indent}  ${node_js_encode_call(d, settings, p.ty, NodeEncSite { expr: p_name, depth: "1", run_val: "true", writer: vars.bw.clone() })};\n")
+        } else {
+            let k = std.json.encode(p_name)
+            out.push("${indent}  if (!Object.prototype.hasOwnProperty.call(${vars.opts}, $k) || ${vars.opts}[$k] === undefined) {\n")
+            out.push("${indent}    ${vars.bw}.rawU8(0);\n${indent}  } else {\n${indent}    ${vars.bw}.rawU8(1);\n")
+            out.push("${indent}    ${node_js_encode_call(d, settings, p.ty, NodeEncSite { expr: "${vars.opts}[$k]", depth: "1", run_val: "true", writer: vars.bw.clone() })};\n${indent}  }\n")
+        }
+    }
+    if trailing is .Some(rec) {
+        out.push("${indent}  ${node_js_encode_call(d, settings, rec.origin, NodeEncSite { expr: vars.opts.clone(), depth: "1", run_val: "true", writer: vars.bw.clone() })};\n")
+    }
+    out.push("${indent}  ${vars.payload} = ${vars.bw}.finish();\n")
+    out.push("${indent}} catch (${vars.verr}) {\n")
+    out.push("${indent}  if (${vars.verr} instanceof ValidationError) return { ok: false, error: ${vars.verr} };\n")
+    out.push("${indent}  throw ${vars.verr};\n${indent}}\n")
 }
 
 priv fn node_emit_js_encode_params(mut out: str, d: bridge_core.Description, plan: NodeNaming,
@@ -862,7 +1050,8 @@ priv fn node_emit_js_client_open(mut out: str, d: bridge_core.Description, plan:
         out.push("    if (typeof ${vars.opts}[$k] !== \"function\") {\n")
         out.push("      throw new ArgumentError(\"Missing required callback function\");\n    }\n")
     }
-    node_emit_js_encode_params(mut out, d, plan, settings, open_op, vars, "    ")
+    let wrap_open_val = open_has_result && settings.models == "zod" && node_op_uses_shape(d, plan, open_op)
+    node_emit_js_encode_params_checked(mut out, d, plan, settings, open_op, vars, wrap_open_val, "    ")
     if client_cb_ops.is_empty() {
         out.push("    const ${vars.cb} = null;\n")
     } else {
@@ -932,7 +1121,7 @@ priv fn node_emit_js_client_page(mut out: str, d: bridge_core.Description, plan:
     out.push("      const ${vars.page} = ${node_js_decode_call_with(d, settings, op.result, "1", vars.br)};\n      ${vars.br}.checkEnd();\n      return ${vars.page};\n    };\n")
     node_emit_js_decode_fail_fn(mut out, d, settings, op.failures, vars)
     let res_flag = if settings.errors == "result" { "true" } else { "false" }
-    out.push("    return _createPageIterable(this.#handle, ${op.dispatch}, ${vars.build_payload}, $size, ${vars.decode_page}, ${vars.decode_fail}, ${vars.cb}, ${vars.signal}, $res_flag);\n")
+    out.push("    return _createPageIterable(this, this.#handle, ${op.dispatch}, ${vars.build_payload}, $size, ${vars.decode_page}, ${vars.decode_fail}, ${vars.cb}, ${vars.signal}, $res_flag, () => this.#closed);\n")
 }
 
 priv fn node_emit_js_decode_fail_fn(mut out: str, d: bridge_core.Description,
@@ -965,7 +1154,9 @@ priv fn node_emit_js_client_method(mut out: str, d: bridge_core.Description, pla
             out.push("  async $m_name(${std.text.join(js_params, ", ")}) {\n")
             node_emit_js_options_prelude(mut out, opt_required, true, vars, "    ")
             node_emit_js_call_cb_setup(mut out, d, plan, settings, op, call_cb_ops, vars)
-            node_emit_js_encode_params(mut out, d, plan, settings, op, vars, "    ")
+            let wrap_val = has_result_wrapper && settings.models == "zod" && node_op_uses_shape(d, plan, op)
+            node_emit_js_encode_params_checked(mut out, d, plan, settings, op, vars, wrap_val, "    ")
+            out.push("    if (this.#closed) throw new ClosedError();\n")
             out.push("    const ${vars.reply} = await _invokeAdmitted(${op.dispatch}, ${vars.payload}, this.#handle, false, ${vars.cb}, ${vars.signal});\n")
             node_emit_js_reply_dispatch(mut out, d, settings, op, has_result_wrapper, needs.has_callbacks, vars, "    ")
             out.push("  }\n\n")
@@ -977,16 +1168,30 @@ priv fn node_emit_js_client_method(mut out: str, d: bridge_core.Description, pla
             node_emit_js_client_page(mut out, d, plan, settings, op, after, limit, size, vars)
             out.push("  }\n\n")
         }
-        .Stream { item, .. } => {
+        .Stream { item, demand, .. } => {
             out.push("  $m_name(${std.text.join(js_params, ", ")}) {\n")
             node_emit_js_options_prelude(mut out, opt_required, false, vars, "    ")
-            node_emit_js_call_cb_setup(mut out, d, plan, settings, op, call_cb_ops, vars)
+            if call_cb_ops.is_empty() {
+                out.push("    const ${vars.cb} = null;\n")
+            } else {
+                out.push("    const _bStreamTokens = new Set();\n")
+                node_emit_js_call_cb_setup_with_tokens(mut out, d, plan, settings, op, call_cb_ops, vars, "_bStreamTokens")
+            }
             node_emit_js_encode_params(mut out, d, plan, settings, op, vars, "    ")
-            out.push("    const ${vars.decode_item} = (bytes) => {\n      const ${vars.br} = new _WireIn(bytes);\n")
-            out.push("      const ${vars.item} = ${node_js_decode_call_with(d, settings, item, "1", vars.br)};\n      ${vars.br}.checkEnd();\n      return ${vars.item};\n    };\n")
+            if demand > 1 {
+                out.push("    const ${vars.decode_item} = (bytes) => {\n      const ${vars.br} = new _WireIn(bytes);\n")
+                out.push("      const _bn = ${vars.br}.rawU32();\n      const ${vars.item} = [];\n")
+                out.push("      for (let _bi = 0; _bi < _bn; _bi++) { ${vars.item}.push(${node_js_decode_call_with(d, settings, item, "1", vars.br)}); }\n")
+                out.push("      ${vars.br}.checkEnd();\n      return ${vars.item};\n    };\n")
+            } else {
+                out.push("    const ${vars.decode_item} = (bytes) => {\n      const ${vars.br} = new _WireIn(bytes);\n")
+                out.push("      const ${vars.item} = ${node_js_decode_call_with(d, settings, item, "1", vars.br)};\n      ${vars.br}.checkEnd();\n      return ${vars.item};\n    };\n")
+            }
             node_emit_js_decode_fail_fn(mut out, d, settings, op.failures, vars)
             let res_flag = if is_result_mode { "true" } else { "false" }
-            out.push("    return _createStreamIterator(this.#handle, ${op.dispatch}, ${vars.payload}, ${vars.decode_item}, ${vars.decode_fail}, ${vars.cb}, ${vars.signal}, $res_flag);\n")
+            let tok_arg = if call_cb_ops.is_empty() { "null" } else { "_bStreamTokens" }
+            let batch_flag = if demand > 1 { "true" } else { "false" }
+            out.push("    return _createStreamIterator(this, this.#handle, ${op.dispatch}, ${vars.payload}, ${vars.decode_item}, ${vars.decode_fail}, ${vars.cb}, ${vars.signal}, $res_flag, $tok_arg, $batch_flag, () => this.#closed);\n")
             out.push("  }\n\n")
         }
     }
@@ -997,7 +1202,7 @@ priv fn node_emit_js_client(mut out: str, d: bridge_core.Description, plan: Node
     let cls_name = node_host_type(plan, entry.origin)
     let .Some(cf) = bridge_core.find_client_facts(d, entry.origin) else { return }
 
-    out.push("export class $cls_name {\n  #handle;\n  #finToken;\n\n")
+    out.push("export class $cls_name {\n  #handle;\n  #finToken;\n  #closed = false;\n\n")
     out.push("  constructor(secret, handle) {\n")
     out.push("    if (secret !== _clientSecret) throw new TypeError(\"Use ${cls_name}.open() to construct ${cls_name}\");\n")
     out.push("    this.#handle = handle;\n    this.#finToken = {};\n")
@@ -1012,8 +1217,9 @@ priv fn node_emit_js_client(mut out: str, d: bridge_core.Description, plan: Node
     let close_has_result = settings.errors == "result" && !close_failures.is_empty()
     let default_vars = NodeOpVars {}
     out.push("  async close() {\n")
+    out.push("    if (this.#closed) return${if close_has_result { " { ok: true, value: undefined }" } else { "" }};\n")
     out.push("    const _bReply = await _closeClientNative(this.#handle, true);\n")
-    out.push("    if (_bReply.status !== 12) _clientFinalizer.unregister(this.#finToken);\n")
+    out.push("    if (_bReply.status !== 12) {\n      this.#closed = true;\n      _clientFinalizer.unregister(this.#finToken);\n    }\n")
     out.push("    if (_bReply.status === 1) return${if close_has_result { " { ok: true, value: undefined }" } else { "" }};\n")
     if !close_failures.is_empty() {
         out.push("    if (_bReply.status === 2) {\n")
@@ -1024,8 +1230,9 @@ priv fn node_emit_js_client(mut out: str, d: bridge_core.Description, plan: Node
     }
     out.push("    throw _statusToError(_bReply.status);\n  }\n\n")
     out.push("  async [Symbol.asyncDispose]() {\n")
+    out.push("    if (this.#closed) return;\n")
     out.push("    const _bReply = await _closeClientNative(this.#handle, true);\n")
-    out.push("    if (_bReply.status !== 12) _clientFinalizer.unregister(this.#finToken);\n")
+    out.push("    if (_bReply.status !== 12) {\n      this.#closed = true;\n      _clientFinalizer.unregister(this.#finToken);\n    }\n")
     out.push("    if (_bReply.status === 1) return;\n")
     if !close_failures.is_empty() {
         out.push("    if (_bReply.status === 2) {\n")
@@ -1092,11 +1299,42 @@ priv fn node_emit_js_sync_companion(mut out: str, d: bridge_core.Description,
         out.push("  if (options !== undefined && (typeof options !== \"object\" || options === null)) {\n")
         out.push("    throw new ArgumentError(\"Expected options object\");\n  }\n  const ${vars.opts} = options ?? {};\n")
     }
+    let wrap_val = has_result_wrapper && settings.models == "zod" && node_op_uses_shape(d, plan, op)
     out.push("  const ${vars.bw} = _WireOut.acquire();\n  let ${vars.reply};\n  try {\n")
     node_emit_js_encode_params_body(mut out, d, plan, settings, op, vars, "    ")
     out.push("    ${vars.reply} = _loader.get().callSyncInline(2, ${op.dispatch}, ${vars.payload});\n")
+    if wrap_val {
+        out.push("  } catch (${vars.verr}) {\n    if (${vars.verr} instanceof ValidationError) return { ok: false, error: ${vars.verr} };\n    throw ${vars.verr};\n")
+    }
     out.push("  } finally {\n    ${vars.bw}.release();\n  }\n")
     node_emit_js_reply_dispatch(mut out, d, settings, op, has_result_wrapper, false, vars, "  ")
+    out.push("}\n\n")
+}
+
+priv fn node_emit_js_standalone_stream(mut out: str, d: bridge_core.Description,
+        plan: NodeNaming, settings: NodeSettings, op: bridge_core.Operation,
+        fn_name: str, js_params: Vec<str>, has_opt: bool, vars: NodeOpVars,
+        item: str, demand: u32) {
+    out.push("export function $fn_name(${std.text.join(js_params, ", ")}) {\n")
+    if has_opt {
+        node_emit_js_options_prelude(mut out, false, false, vars, "  ")
+    } else {
+        out.push("  const ${vars.signal} = undefined;\n")
+    }
+    node_emit_js_encode_params(mut out, d, plan, settings, op, vars, "  ")
+    if demand > 1 {
+        out.push("  const ${vars.decode_item} = (bytes) => {\n    const ${vars.br} = new _WireIn(bytes);\n")
+        out.push("    const _bn = ${vars.br}.rawU32();\n    const ${vars.item} = [];\n")
+        out.push("    for (let _bi = 0; _bi < _bn; _bi++) { ${vars.item}.push(${node_js_decode_call_with(d, settings, item, "1", vars.br)}); }\n")
+        out.push("    ${vars.br}.checkEnd();\n    return ${vars.item};\n  };\n")
+    } else {
+        out.push("  const ${vars.decode_item} = (bytes) => {\n    const ${vars.br} = new _WireIn(bytes);\n")
+        out.push("    const ${vars.item} = ${node_js_decode_call_with(d, settings, item, "1", vars.br)};\n    ${vars.br}.checkEnd();\n    return ${vars.item};\n  };\n")
+    }
+    node_emit_js_decode_fail_fn(mut out, d, settings, op.failures, vars)
+    let res_flag = if settings.errors == "result" { "true" } else { "false" }
+    let batch_flag = if demand > 1 { ", true" } else { "" }
+    out.push("  return _createStreamIterator(null, 0n, ${op.dispatch}, ${vars.payload}, ${vars.decode_item}, ${vars.decode_fail}, null, ${vars.signal}, $res_flag, null$batch_flag);\n")
     out.push("}\n\n")
 }
 
@@ -1131,6 +1369,10 @@ priv fn node_emit_js_operations_with_needs(mut out: str, d: bridge_core.Descript
             let alloc = node_new_local_alloc(req_params, extra_reserved)
             let vars = node_alloc_op_vars(mut alloc)
             if has_opt { js_params.push("options = undefined") }
+            if op.delivery is .Stream { item, demand, .. } {
+                node_emit_js_standalone_stream(mut out, d, plan, settings, op, fn_name, js_params, has_opt, vars, item, demand)
+                continue
+            }
             let async_kw = if is_quick { "" } else { "async " }
             out.push("export ${async_kw}function $fn_name(${std.text.join(js_params, ", ")}) {\n")
             if has_opt {
@@ -1141,13 +1383,17 @@ priv fn node_emit_js_operations_with_needs(mut out: str, d: bridge_core.Descript
                     out.push("  if (${vars.signal} != null && ${vars.signal}.aborted) throw _makeAbortError();\n")
                 }
             }
+            let wrap_val = has_result_wrapper && settings.models == "zod" && node_op_uses_shape(d, plan, op)
             if is_quick {
                 out.push("  const ${vars.bw} = _WireOut.acquire();\n  let ${vars.reply};\n  try {\n")
                 node_emit_js_encode_params_body(mut out, d, plan, settings, op, vars, "    ")
                 out.push("    ${vars.reply} = _loader.get().callQuick(${op.dispatch}, ${vars.payload});\n")
+                if wrap_val {
+                    out.push("  } catch (${vars.verr}) {\n    if (${vars.verr} instanceof ValidationError) return { ok: false, error: ${vars.verr} };\n    throw ${vars.verr};\n")
+                }
                 out.push("  } finally {\n    ${vars.bw}.release();\n  }\n")
             } else {
-                node_emit_js_encode_params(mut out, d, plan, settings, op, vars, "  ")
+                node_emit_js_encode_params_checked(mut out, d, plan, settings, op, vars, wrap_val, "  ")
                 if node_is_pure_sync_op(entry.kind, op) {
                     out.push("  const ${vars.reply} = await _invokeAsyncDirect(${op.dispatch}, ${vars.payload}, ${vars.signal});\n")
                 } else {

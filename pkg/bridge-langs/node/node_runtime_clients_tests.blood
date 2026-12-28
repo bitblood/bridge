@@ -55,7 +55,7 @@ test "Node generated functions reserve parameters and allocate fresh locals per 
             ],
         },
     }
-    let settings = node_configure(d, cfg) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    let (_, settings) = node_prepare(d, cfg) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
     let plan = node_plan_names(d, settings) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
     let js = ""
     let needs = bridge_core.derive_runtime_needs(d, settings.arrow)
@@ -112,7 +112,8 @@ priv fn run_node_scalar_trim_render_test()
         target: .Node,
         common: bridge_core.CommonSettings { package_name: "scalar-only" },
     }
-    let rendered = node_render(d, cfg, node_pack_test_abi(false)) catch { _ => { assert false; return } }
+    let plan = prepare_target_plan(.Node, d, cfg) catch { _ => { assert false; return } }
+    let rendered = render_target_plan(plan, node_pack_test_abi(false)) catch { _ => { assert false; return } }
     let js = node_pack_test_find_file(rendered, "dist/index.js")
     assert !js.is_empty()
 
@@ -361,7 +362,8 @@ test "Node async runtime handles null signal, sync-throw cleanup, checked typeda
         target: .Node,
         common: bridge_core.CommonSettings { package_name: "review-fixes", types: .Native },
     }
-    let rendered = node_render(d, native_cfg, abi) catch { _ => { assert false; return } }
+    let plan = prepare_target_plan(.Node, d, native_cfg) catch { _ => { assert false; return } }
+    let rendered = render_target_plan(plan, abi) catch { _ => { assert false; return } }
     let js = node_pack_test_find_file(rendered, "dist/index.js")
     assert !js.contains("_bSignal !== undefined")
     assert !js.contains("if (signal !== undefined)")
@@ -375,7 +377,7 @@ test "Node async runtime handles null signal, sync-throw cleanup, checked typeda
     assert js.contains("} catch (err) {\n            _pendingAsync.delete(reqId);\n            reject(err);")
 
     // Native Duration sample divides nanoseconds by 1_000_000 (1.5s -> 1500ms); exact preserves bigint ns.
-    let native_settings = node_configure(d, native_cfg) catch { _ => { assert false; return } }
+    let (_, native_settings) = node_prepare(d, native_cfg) catch { _ => { assert false; return } }
     let native_plan = node_plan_names(d, native_settings) catch { _ => { assert false; return } }
     match node_render_sample_value(d, native_plan, native_settings, .Duration { nanos: 1_500_000_000 }) {
         .Value { code } => assert code == "1500"
@@ -385,7 +387,7 @@ test "Node async runtime handles null signal, sync-throw cleanup, checked typeda
         target: .Node,
         common: bridge_core.CommonSettings { package_name: "review-fixes", types: .Exact },
     }
-    let exact_settings = node_configure(d, exact_cfg) catch { _ => { assert false; return } }
+    let (_, exact_settings) = node_prepare(d, exact_cfg) catch { _ => { assert false; return } }
     let exact_plan = node_plan_names(d, exact_settings) catch { _ => { assert false; return } }
     match node_render_sample_value(d, exact_plan, exact_settings, .Duration { nanos: 1_500_000_000 }) {
         .Value { code } => assert code == "1500000000n"
@@ -393,7 +395,7 @@ test "Node async runtime handles null signal, sync-throw cleanup, checked typeda
     }
 
     // N-API C11 addon checks napi_create_typedarray and propagates -2 OOM from js_string_has_lone_surrogate.
-    let c_src = node_render_addon_c(abi, false)
+    let c_src = node_render_addon_c_for(d, abi, native_settings)
     assert c_src.contains("static int js_string_has_lone_surrogate(")
     assert c_src.contains("if (!heap_u16) return -2;")
     assert c_src.contains("int ls = js_string_has_lone_surrogate(env, val);\n        if (ls == -2) return -2;")
@@ -401,4 +403,155 @@ test "Node async runtime handles null signal, sync-throw cleanup, checked typeda
     assert c_src.contains("napi_value argv[7] = {NULL, NULL, NULL, NULL, NULL, NULL, NULL};")
     assert c_src.contains("if (napi_create_typedarray(env, napi_uint8_array, n, ab, 0, &ta) != napi_ok)")
     assert c_src.contains("if (napi_create_typedarray(env, napi_uint8_array, rep_len, ab, 0, &out_bytes) != napi_ok)")
+
+    // F3: Stream iterator receives `this` and retains keepClient until completion/dispose.
+    assert js.contains("return _createStreamIterator(this, this.#handle,")
+    assert js.contains("let keepClient = clientRef;")
+    assert js.contains("void keepClient;")
+
+    // Issue #10: Client tracks closed state locally so ClosedError survives >64 other closes.
+    assert js.contains("#closed = false;")
+    assert js.contains("if (this.#closed) return;")
+    assert js.contains("this.#closed = true;")
+
+    // Issue #11: Batched stream checks signal.aborted before yielding buffered items.
+    assert js.contains("if (batched && batchIdx < batchBuf.length) {\n        if (signal && signal.aborted) {\n          cancelAborted();\n          throw _makeAbortError();\n        }")
+}
+
+priv const NODE_M3B_E2E_SOURCE: str = r#"
+namespace m3b_e2e
+
+pub enum ApiError {
+    Timeout { why: str, after_ms: u32 = 1000 }
+}
+
+pub fn join(a: str, b: str) -> str {
+    "$a/$b"
+}
+
+pub fn process(x: str) -> str {
+    "proc:$x"
+}
+
+pub fn describe_err(e: ApiError) -> str fails { ApiError } {
+    match e {
+        .Timeout { why, after_ms } => "$why:$after_ms"
+    }
+}
+
+pub fn echo_map(m: Map<str, i32>) -> Map<str, i32> {
+    m.clone()
+}
+"#
+
+priv const NODE_M3B_E2E_TOML: str = r#"
+exports = [
+    "m3b_e2e.join",
+    "m3b_e2e.process",
+    "m3b_e2e.describe_err",
+    "m3b_e2e.echo_map",
+]
+
+[targets.node]
+package = "m3b-e2e"
+models = "native"
+errors = "throw"
+formatter = "none"
+"#
+
+priv const NODE_M3B_E2E_SCRIPT: str = r#"
+import assert from "node:assert/strict";
+import { writeFileSync, copyFileSync, mkdirSync } from "node:fs";
+import { dirname, join as pathJoin } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  join,
+  process as procFn,
+  describeErr,
+  echoMap,
+  ApiTimeoutError,
+  ArgumentError,
+  WrongLibraryError,
+} from "./dist/index.js";
+
+// F2: exporting `join` and `process` works at runtime.
+assert.equal(await join("a", "b"), "a/b");
+assert.equal(await procFn("ok"), "proc:ok");
+
+// F5: error-enum variant with defaulted field round-trips both omitted and provided.
+assert.equal(await describeErr(new ApiTimeoutError({ why: "slow" })), "slow:1000");
+assert.equal(await describeErr(new ApiTimeoutError({ why: "fast", afterMs: 5 })), "fast:5");
+
+// F7: Map<str, T> rejects JS Map, Set, Date with ArgumentError and accepts plain objects + null-proto objects.
+for (const bad of [new Map([["a", 1]]), new Set([1]), new Date()]) {
+  await assert.rejects(() => echoMap(bad), (err) => err instanceof ArgumentError);
+}
+assert.deepEqual(await echoMap({ a: 1, b: 2 }), { a: 1, b: 2 });
+const nullProto = Object.create(null);
+nullProto.k = 9;
+assert.deepEqual(await echoMap(nullProto), { k: 9 });
+
+// F9: corrupt addon.node throws WrongLibraryError with "Failed to load native addon" and preserves cause.
+{
+  const root = dirname(fileURLToPath(import.meta.url));
+  const corruptDir = pathJoin(root, "corrupt-sdk");
+  const target = `${process.platform}-${process.arch === "x64" ? "x86_64" : process.arch}`;
+  mkdirSync(pathJoin(corruptDir, "dist"), { recursive: true });
+  mkdirSync(pathJoin(corruptDir, "native", target), { recursive: true });
+  copyFileSync(pathJoin(root, "dist", "index.js"), pathJoin(corruptDir, "dist", "index.js"));
+  writeFileSync(pathJoin(corruptDir, "native", target, "addon.node"), "not-a-valid-binary");
+  const corruptMod = await import(pathToFileURL(pathJoin(corruptDir, "dist", "index.js")).href);
+  await assert.rejects(
+    () => corruptMod.join("x", "y"),
+    (err) =>
+      err instanceof corruptMod.WrongLibraryError &&
+      err.message.includes("Failed to load native addon") &&
+      err.cause !== undefined
+  );
+}
+
+console.log("NODE_M3B_E2E_OK");
+"#
+
+test "Node M3b E2E: F2 exports, F5 error-enum default, F7 map guard, F9 loader cause" {
+    provide { std.sys.Host } {
+        run_node_m3b_e2e_test()
+    }
+}
+
+priv fn run_node_m3b_e2e_test()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-node-m3b-e2e-") catch { _ => { assert false; return } }
+    defer tmp.close_quiet()
+    let root = tmp.path()
+
+    let pkg_blood = "Package {\n    name: \"m3b_e2e\"\n}\n"
+    std.sys.write_text(std.path.join(root, "package.blood"), pkg_blood) catch { _ => { assert false; return } }
+    std.sys.write_text(std.path.join(root, "m3b_e2e.blood"), NODE_M3B_E2E_SOURCE) catch { _ => { assert false; return } }
+    std.sys.write_text(std.path.join(root, "bridge.toml"), NODE_M3B_E2E_TOML) catch { _ => { assert false; return } }
+
+    let req = bridge_build.CliRequest { action: .Generate, project_dir: root.clone() }
+    let project = bridge_build.open_project(req) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    defer project.close()
+
+    let info = target_info(.Node)
+    let config = project.config().target_config(.Node)
+    let full = project.description()
+    let sel = validate_target(.Node, full, config) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    let selected = bridge_core.select(full, sel) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    let built = bridge_build.build_library(project, selected, info.library_kind) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    let gen = pack_target(.Node, project, full, config, built) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    let out_dir = std.path.join(root, "bridge-out/node")
+    let published = bridge_build.publish_output(out_dir, move gen) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+
+    let script_path = std.path.join(published.root, "verify_m3b.mjs")
+    std.sys.write_text(script_path, NODE_M3B_E2E_SCRIPT) catch { _ => { assert false; return } }
+    let out = bridge_build.run_tool("node", ["--expose-gc", script_path], published.root, []) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    let ok = out.status is .Code { code } && code == 0
+    if !ok {
+        dbg(std.text.from_utf8_lossy(out.stdout))
+        dbg(std.text.from_utf8_lossy(out.stderr))
+    }
+    assert ok
+    assert std.text.from_utf8_lossy(out.stdout).contains("NODE_M3B_E2E_OK")
 }

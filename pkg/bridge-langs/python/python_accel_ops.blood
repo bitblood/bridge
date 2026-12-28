@@ -5,41 +5,6 @@ namespace bridge_langs
 // Data `PyCapsule` entrypoints for `_bridge_accel.c`
 // ---------------------------------------------------------------------------
 
-pub const PY_ACCEL_ARROW_DECLS_C: str = r#"#ifndef ARROW_C_DATA_INTERFACE
-#define ARROW_C_DATA_INTERFACE
-struct ArrowSchema {
-    const char *format;
-    const char *name;
-    const char *metadata;
-    int64_t flags;
-    int64_t n_children;
-    struct ArrowSchema **children;
-    struct ArrowSchema *dictionary;
-    void (*release)(struct ArrowSchema *);
-    void *private_data;
-};
-struct ArrowArray {
-    int64_t length;
-    int64_t null_count;
-    int64_t offset;
-    int64_t n_buffers;
-    int64_t n_children;
-    const void **buffers;
-    struct ArrowArray **children;
-    struct ArrowArray *dictionary;
-    void (*release)(struct ArrowArray *);
-    void *private_data;
-};
-#endif
-
-enum {
-    SEL_ARROW_TAKE = 23,
-    SEL_ARROW_RELEASE = 24,
-    HANDLE_ARROW_BATCH = 7
-};
-
-"#
-
 pub const PY_ACCEL_ARROW_OPS_C: str = r#"static void arrow_schema_capsule_destructor(PyObject *capsule) {
     if (!PyCapsule_IsValid(capsule, "arrow_schema")) return;
     struct ArrowSchema *s = (struct ArrowSchema *)PyCapsule_GetPointer(capsule, "arrow_schema");
@@ -120,6 +85,13 @@ static PyObject *py_accel_arrow_take_capsules(PyObject *self, PyObject *const *a
         free(array);
         return raise_bridge_error(0u, st, NULL, 0, r.trap_code);
     }
+    if (schema->release == NULL || array->release == NULL) {
+        if (schema->release != NULL) { schema->release(schema); schema->release = NULL; }
+        if (array->release != NULL) { array->release(array); array->release = NULL; }
+        free(schema);
+        free(array);
+        return raise_bridge_error(0u, ST_CLOSED, NULL, 0, 0);
+    }
 
     PyObject *schema_cap = PyCapsule_New(schema, "arrow_schema", arrow_schema_capsule_destructor);
     if (!schema_cap) {
@@ -175,7 +147,73 @@ static PyObject *py_accel_arrow_release(PyObject *self, PyObject *const *args, P
 
 "#
 
-pub const PY_ACCEL_CLIENT_OPS_C: str = r#"static PyObject *py_accel_admit_call(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+pub const PY_ACCEL_CLIENT_OPS_C: str = r#"static PyObject *py_accel_call_client_inline(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (!accel_ready()) return raise_bridge_error(0u, ST_CRASHED, NULL, 0, 0);
+    if (nargs != 4) {
+        PyErr_Format(PyExc_TypeError, "call_client_inline expects 4 arguments, got %zd", nargs);
+        return NULL;
+    }
+    uint64_t op_u = 0, client_owner = 0, client_handle = 0;
+    const uint8_t *in_ptr = NULL;
+    uint32_t in_len = 0;
+    if (!parse_arg_unsigned(args[0], UINT32_MAX, "u32", &op_u)) return NULL;
+    int pr = parse_payload_bytes(args[1], &in_ptr, &in_len);
+    if (pr < 0) return raise_bridge_error((uint32_t)op_u, ST_TOO_LARGE, NULL, 0, 0);
+    if (pr == 0) return NULL;
+    if (!parse_arg_unsigned(args[2], UINT64_MAX, "u64", &client_owner)) return NULL;
+    if (!parse_arg_unsigned(args[3], UINT64_MAX, "u64", &client_handle)) return NULL;
+
+    uint8_t out_buf[INLINE_OUT_CAP];
+    const uint8_t *out_data = NULL;
+    uint32_t out_len = 0;
+    uint8_t *heap_out = NULL;
+    bridge_request_v1 q = make_base_request(SEL_DISPATCH);
+    q.operation = (uint32_t)op_u;
+    q.kind = HANDLE_CLIENT;
+    q.owner = client_owner;
+    q.handle = client_handle;
+    q.input = in_ptr;
+    q.input_size = in_len;
+    q.destination = out_buf;
+    q.capacity = INLINE_OUT_CAP;
+
+    bridge_reply_v1 r;
+    memset(&r, 0, sizeof(r));
+    uint32_t st = 0;
+    Py_BEGIN_ALLOW_THREADS
+    st = g_invoke(&q, &r);
+    record_owner_nogil(r.owner);
+    if (!reply_id_ok(&r)) {
+        if (r.kind == HANDLE_FRAME && r.handle != 0) discard_frame_nogil(&r);
+        st = ST_PROTOCOL_ERROR;
+    } else if (st == ST_SUCCESS || st == ST_DECLARED_FAILURE || st == ST_VALIDATION_FAILURE) {
+        uint32_t take_st = take_reply_bytes_nogil(&r, out_buf, INLINE_OUT_CAP,
+                                                  &out_data, &out_len, &heap_out);
+        if (take_st != ST_SUCCESS) st = take_st;
+    }
+    Py_END_ALLOW_THREADS
+
+    PyObject *py_st = PyLong_FromUnsignedLong((unsigned long)st);
+    PyObject *py_bytes = out_data
+        ? PyBytes_FromStringAndSize((const char *)out_data, (Py_ssize_t)out_len)
+        : PyBytes_FromStringAndSize("", 0);
+    PyObject *py_trap = PyLong_FromUnsignedLong((unsigned long)r.trap_code);
+    if (heap_out) free(heap_out);
+    if (!py_st || !py_bytes || !py_trap) {
+        Py_XDECREF(py_st);
+        Py_XDECREF(py_bytes);
+        Py_XDECREF(py_trap);
+        return NULL;
+    }
+    PyObject *tup = PyTuple_Pack(3, py_st, py_bytes, py_trap);
+    Py_DECREF(py_st);
+    Py_DECREF(py_bytes);
+    Py_DECREF(py_trap);
+    return tup;
+}
+
+static PyObject *py_accel_admit_call(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
     (void)self;
     if (!accel_ready()) return raise_bridge_error(0u, ST_CRASHED, NULL, 0, 0);
     if (nargs != 6) {
@@ -446,8 +484,8 @@ static PyObject *py_accel_stream_start(PyObject *self, PyObject *const *args, Py
 
     bridge_request_v1 q = make_base_request(SEL_STREAM_START);
     q.operation = (uint32_t)op_u;
-    q.kind = HANDLE_CLIENT;
-    q.owner = client_owner;
+    q.kind = client_handle ? HANDLE_CLIENT : 0u;
+    q.owner = client_handle ? client_owner : 0u;
     q.handle = client_handle;
     q.input = in_ptr;
     q.input_size = in_len;

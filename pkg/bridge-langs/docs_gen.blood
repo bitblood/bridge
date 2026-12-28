@@ -37,7 +37,6 @@ priv struct DocsTargetMeta {
     models_label: str
     types_label: str
     code_lang: str
-    model_style: bridge_core.ModelStyle
     error_note: str
 }
 
@@ -58,7 +57,6 @@ priv fn docs_target_meta(plan: TargetPlan) -> DocsTargetMeta {
             models_label: settings.models.clone(),
             types_label: settings.types.clone(),
             code_lang: "python",
-            model_style: if settings.models == "pydantic" { .Validated } else { .Native },
             error_note: "Declared failures raise typed exception classes with catchable group base classes and exhaustive union aliases.",
         }
         .Node { settings } => DocsTargetMeta {
@@ -67,12 +65,19 @@ priv fn docs_target_meta(plan: TargetPlan) -> DocsTargetMeta {
             models_label: settings.models.clone(),
             types_label: settings.types.clone(),
             code_lang: "ts",
-            model_style: if settings.models == "zod" { .Validated } else { .Native },
             error_note: if settings.errors == "result" {
                 "Configured with `errors = \"result\"`: declared failures return `{ ok: false, error }` while infrastructure errors reject."
             } else {
                 "Declared failures throw typed `Error` subclasses with literal `name` tags and `instanceof` group support."
             },
+        }
+        .Rust { settings } => DocsTargetMeta {
+            package_name: settings.package_name.clone(),
+            version: settings.version.clone(),
+            models_label: settings.models.clone(),
+            types_label: settings.types.clone(),
+            code_lang: "rust",
+            error_note: "Match `Err(Error::Declared(error))` to distinguish a declared Blood failure from a runtime error.",
         }
         .Go { settings } => DocsTargetMeta {
             package_name: settings.module_path.clone(),
@@ -80,34 +85,31 @@ priv fn docs_target_meta(plan: TargetPlan) -> DocsTargetMeta {
             models_label: settings.models.clone(),
             types_label: settings.types.clone(),
             code_lang: "go",
-            model_style: if settings.models == "validate" { .Validated } else { .Native },
             error_note: "Declared Blood failures implement `error` and `Unwrap()` where nested. Inspect domain errors with `errors.As`.",
         }
     }
 }
 
-priv fn docs_resolve_host_names(plan: TargetPlan) -> Map<str, str> fails { bridge_core.Problem } {
+priv fn docs_named_description(plan: TargetPlan)
+        -> (bridge_core.Description, Map<str, str>) fails { bridge_core.Problem } {
     let desc = plan.selected.clone()
     desc.entries.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
     desc.values.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
     desc.sources.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
-    match plan.settings {
+    let names = match plan.settings {
         .Python { settings } => py_plan_names(desc, settings)?.names
         .Node { settings } => node_plan_names(desc, settings)?.names
+        .Rust { settings } => rust_plan_names(desc, settings)?
         .Go { settings } => go_plan_names(desc, settings)?.names
     }
+    (desc, names)
 }
 
 /// Compute the deterministic `bridge_core.ValidationPlan` for a prepared `TargetPlan`,
 /// matching the placement used by `preview` and `README.md`.
 pub fn plan_target_validation(plan: TargetPlan) -> bridge_core.ValidationPlan fails { bridge_core.Problem } {
-    let meta = docs_target_meta(plan)
-    let names = docs_resolve_host_names(plan)?
-    let desc = plan.selected.clone()
-    desc.entries.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
-    desc.values.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
-    desc.sources.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
-    bridge_core.plan_validation(desc, plan.info.id, meta.model_style, names)
+    let (desc, names) = docs_named_description(plan)?
+    bridge_core.plan_validation(desc, plan.info.id, plan.config.common.models, names)
 }
 
 priv fn docs_synthetic_abi(plan: TargetPlan) -> bridge_core.Interface {
@@ -146,14 +148,7 @@ priv fn docs_host_name(ctx: DocsContext, origin: str, fallback: str) -> str {
 }
 
 priv fn docs_field_host_name(ctx: DocsContext, field_origin: str, blood_name: str) -> str {
-    if ctx.host_names.lookup(field_origin) is .Some(name) {
-        return name
-    }
-    match ctx.plan.info.id {
-        .Python => bridge_core.to_snake_case(blood_name)
-        .Node => bridge_core.to_camel_case(blood_name)
-        .Go => bridge_core.to_pascal_case(blood_name)
-    }
+    bridge_core.resolve_host_field_name(ctx.plan.info.id, ctx.host_names, field_origin, blood_name)
 }
 
 priv fn docs_is_renamed(ctx: DocsContext, origin: str) -> bool {
@@ -171,7 +166,7 @@ priv fn docs_default_label(fb: bridge_core.DefaultValue) -> str {
     match fb {
         .Required => "required"
         .Computed => "optional (computed default)"
-        .Literal { value, .. } => "optional (default: `$value`)"
+        .Literal { .. } => "optional (default: `${bridge_core.format_default_value(fb)}`)"
     }
 }
 
@@ -550,7 +545,7 @@ pub fn generate_reference_docs_from_rendered(
     val_plan: bridge_core.ValidationPlan,
 ) -> ReferenceDocs fails { bridge_core.Problem } {
     let meta = docs_target_meta(plan)
-    let host_names = docs_resolve_host_names(plan)?
+    let (_, host_names) = docs_named_description(plan)?
     let failure_types = bridge_core.collect_failure_types(plan.selected)
     let ctx = DocsContext {
         plan: plan.clone(),

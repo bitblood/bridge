@@ -84,23 +84,64 @@ priv fn go_verify_rendered_module(rendered: bridge_core.Rendered)
     }
     assert go_files.len() >= 4
 
-    // If `gofmt` happens to be installed on PATH, run `gofmt -e` to verify real Go parsing!
+    // If `gofmt` is installed on PATH, run `gofmt -e` to verify real Go parsing!
     if bridge_build.tool_available("gofmt") {
-        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("bridge-go-check-") else { return }
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("bridge-go-check-") else { assert false; return }
         defer tmp.close_quiet()
         let dir = tmp.path()
         let args: Vec<str> = ["-e"]
         for f in go_files {
             let dest = std.path.join(dir, f.path)
             if (try std.path.parent(dest)) is .Ok(parent) {
-                let _ = try std.sys.Fs.make_dir_all(parent)
+                assert (try std.sys.Fs.make_dir_all(parent)) is .Ok(_)
             }
-            let _ = try std.sys.Fs.write(dest, f.bytes)
+            assert (try std.sys.Fs.write(dest, f.bytes)) is .Ok(_)
             args.push(dest)
         }
         let res = try bridge_build.run_tool("gofmt", args, dir, [])
-        if res is .Ok(out) {
-            assert out.status is .Code { code } && code == 0
+        match res {
+            .Ok(out) => {
+                let ok = out.status is .Code { code } && code == 0
+                if !ok {
+                    dbg("gofmt -e failed:\n${std.text.from_utf8_lossy(out.stderr)}")
+                }
+                assert ok
+            }
+            .Err(e) => {
+                dbg("gofmt invocation error: ${e.diagnostics[0].message}")
+                assert false
+            }
+        }
+    }
+}
+
+priv fn go_vet_rendered_module(rendered: bridge_core.Rendered)
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    go_verify_rendered_module(rendered)
+    assert bridge_build.tool_available("go")
+    let .Ok(tmp) = try std.r#test.TempDir.with_prefix("bridge-go-vet-") else { assert false; return }
+    defer tmp.close_quiet()
+    let dir = tmp.path()
+    for f in rendered.files {
+        if f.path != "go.mod" && !f.path.ends_with(".go") { continue }
+        let dest = std.path.join(dir, f.path)
+        if (try std.path.parent(dest)) is .Ok(parent) {
+            assert (try std.sys.Fs.make_dir_all(parent)) is .Ok(_)
+        }
+        assert (try std.sys.Fs.write(dest, f.bytes)) is .Ok(_)
+    }
+    let res = try bridge_build.run_tool("go", ["vet", "./..."], dir, ["GOPROXY=off", "CGO_ENABLED=1"])
+    match res {
+        .Ok(out) => {
+            let ok = out.status is .Code { code } && code == 0
+            if !ok {
+                dbg("go vet ./... failed:\n${std.text.from_utf8_lossy(out.stderr)}")
+            }
+            assert ok
+        }
+        .Err(e) => {
+            dbg("go vet invocation error: ${e.diagnostics[0].message}")
+            assert false
         }
     }
 }
@@ -511,6 +552,7 @@ priv fn go_check_c_preamble_compiles(abi_go: str, needs: bridge_core.RuntimeNeed
     }
     if needs.has_clients {
         c_src.push("    (void)bridge_close_client_inline;\n")
+        c_src.push("    (void)bridge_call_client_inline;\n")
     }
     if needs.has_callbacks {
         c_src.push("    (void)bridge_callback_complete;\n")
@@ -632,4 +674,211 @@ priv fn run_go_inline_fast_path_test() needs { std.sys.Fs, std.sys.Process, std.
     let r_arrow = render_target(.Go, d_arrow, cfg, sample_abi(true)) catch { _ => { assert false; return } }
     let abi_arrow = find_rendered_text(r_arrow, "internal/bridgeabi/abi.go")
     go_check_c_preamble_compiles(abi_arrow, bridge_core.derive_runtime_needs(d_arrow, true))
+}
+
+test "go nested Option, Patch, Result, List, and Map codecs avoid variable shadowing and self-assignment" {
+    provide { std.sys.Host } {
+        run_go_nested_containers_test()
+    }
+}
+
+priv fn run_go_nested_containers_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let d = bridge_core.Description {
+        versions: base_versions([]),
+        package: "nest_pkg",
+        version: "0.1.0",
+        values: [
+            bridge_core.Value { origin: "opt<str>", kind: .Option, args: ["str"] },
+            bridge_core.Value { origin: "opt<opt<str>>", kind: .Option, args: ["opt<str>"] },
+            bridge_core.Value { origin: "patch<str>", kind: .Patch, args: ["str"] },
+            bridge_core.Value { origin: "opt<patch<str>>", kind: .Option, args: ["patch<str>"] },
+            bridge_core.Value { origin: "patch<opt<str>>", kind: .Patch, args: ["opt<str>"] },
+            bridge_core.Value { origin: "res<str, i32>", kind: .Result, args: ["str", "i32"] },
+            bridge_core.Value { origin: "res<res<str, i32>, str>", kind: .Result, args: ["res<str, i32>", "str"] },
+            bridge_core.Value { origin: "list<str>", kind: .List, args: ["str"] },
+            bridge_core.Value { origin: "list<list<str>>", kind: .List, args: ["list<str>"] },
+            bridge_core.Value { origin: "map<str, opt<opt<str>>>", kind: .Map, args: ["str", "opt<opt<str>>"] },
+            bridge_core.Value {
+                origin: "nest.Envelope",
+                kind: .Record,
+                fields: [
+                    bridge_core.Field { name: "nested_opt", ty: "opt<opt<str>>" },
+                    bridge_core.Field {
+                        name: "patch_opt",
+                        ty: "opt<opt<str>>",
+                        fallback: .Literal { kind: "none", value: "none" },
+                    },
+                ],
+            },
+        ],
+        entries: [
+            bridge_core.Declaration {
+                origin: "nest.echo_nested_opt",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "nest.echo_nested_opt",
+                    params: [bridge_core.Field { name: "v", ty: "opt<opt<str>>" }],
+                    result: "opt<opt<str>>",
+                    dispatch: 1,
+                }],
+            },
+            bridge_core.Declaration {
+                origin: "nest.echo_nested_res",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "nest.echo_nested_res",
+                    params: [
+                        bridge_core.Field { name: "r", ty: "res<res<str, i32>, str>" },
+                        bridge_core.Field { name: "p", ty: "patch<opt<str>>" },
+                        bridge_core.Field { name: "op", ty: "opt<patch<str>>" },
+                        bridge_core.Field { name: "m", ty: "map<str, opt<opt<str>>>" },
+                        bridge_core.Field { name: "ll", ty: "list<list<str>>" },
+                        bridge_core.Field { name: "env", ty: "nest.Envelope" },
+                    ],
+                    result: "res<res<str, i32>, str>",
+                    dispatch: 2,
+                }],
+            },
+        ],
+    }
+
+    let cfg = bridge_build.TargetConfig {
+        target: .Go,
+        module_path: "example.com/nest",
+    }
+    let rendered = render_target(.Go, d, cfg, sample_abi(false)) catch { _ => { assert false; return } }
+    let nest_go = find_rendered_text(rendered, "nest/nest.go")
+
+    // Must never emit self-referential assignments from shadowed inner scratch locals.
+    assert !nest_go.contains("_iv = &_iv")
+    assert !nest_go.contains("_b_iv = &_b_iv")
+    assert !nest_go.contains("_ov = bridgeabi.Ok[string, int32](_ov)")
+    assert !nest_go.contains("_b_ov = bridgeabi.Ok[string, int32](_b_ov)")
+    assert !nest_go.contains("_iv = bridgeabi.Set(_iv)")
+    assert !nest_go.contains("_b_iv = bridgeabi.Set(_b_iv)")
+
+    // Nested decode levels use distinct depth-suffixed scratch locals.
+    assert nest_go.contains("_b_iv = &_b_d1_iv")
+    assert nest_go.contains("_iv = &_d1_iv")
+    assert nest_go.contains("_b_ov = bridgeabi.Ok[string, int32](_b_d1_ov)")
+
+    go_verify_rendered_module(rendered)
+}
+
+test "go unit-valued collections/results and predeclared param names compile cleanly" {
+    provide { std.sys.Host } {
+        run_go_unit_and_predeclared_param_test()
+    }
+}
+
+priv fn run_go_unit_and_predeclared_param_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    assert to_go_unexported("len", []) == "lenVal"
+    assert to_go_unexported("bridgeabi", []) == "bridgeabiVal"
+    assert to_go_unexported("context", []) == "contextVal"
+
+    let d = bridge_core.Description {
+        versions: base_versions([]),
+        package: "edge_pkg",
+        version: "0.1.0",
+        values: [
+            bridge_core.Value { origin: "list<()>", kind: .List, args: ["()"] },
+            bridge_core.Value { origin: "list<str>", kind: .List, args: ["str"] },
+            bridge_core.Value { origin: "res<(), str>", kind: .Result, args: ["()", "str"] },
+            bridge_core.Value { origin: "res<str, ()>", kind: .Result, args: ["str", "()"] },
+            bridge_core.Value { origin: "patch<()>", kind: .Patch, args: ["()"] },
+            bridge_core.Value { origin: "opt<()>", kind: .Option, args: ["()"] },
+            bridge_core.Value { origin: "opt<opt<()>>", kind: .Option, args: ["opt<()>"] },
+            bridge_core.Value {
+                origin: "edge_pkg.UnitHolder",
+                kind: .Record,
+                fields: [
+                    bridge_core.Field { name: "unit_patch", ty: "patch<()>" },
+                    bridge_core.Field {
+                        name: "nested_unit_opt",
+                        ty: "opt<opt<()>>",
+                        fallback: .Literal { kind: "none", value: "none" },
+                    },
+                ],
+            },
+        ],
+        entries: [
+            bridge_core.Declaration {
+                origin: "edge_pkg.unit_list",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "edge_pkg.unit_list",
+                    params: [bridge_core.Field { name: "xs", ty: "list<()>" }],
+                    result: "list<()>",
+                    dispatch: 1,
+                }],
+            },
+            bridge_core.Declaration {
+                origin: "edge_pkg.res_unit_ok",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "edge_pkg.res_unit_ok",
+                    params: [bridge_core.Field { name: "r", ty: "res<(), str>" }],
+                    result: "res<(), str>",
+                    dispatch: 2,
+                }],
+            },
+            bridge_core.Declaration {
+                origin: "edge_pkg.res_unit_err",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "edge_pkg.res_unit_err",
+                    params: [bridge_core.Field { name: "r", ty: "res<str, ()>" }],
+                    result: "res<str, ()>",
+                    dispatch: 3,
+                }],
+            },
+            bridge_core.Declaration {
+                origin: "edge_pkg.counted",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "edge_pkg.counted",
+                    params: [bridge_core.Field { name: "len", ty: "list<str>" }],
+                    result: "u64",
+                    dispatch: 4,
+                }],
+            },
+            bridge_core.Declaration {
+                origin: "edge_pkg.echo_holder",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "edge_pkg.echo_holder",
+                    params: [bridge_core.Field { name: "h", ty: "edge_pkg.UnitHolder" }],
+                    result: "edge_pkg.UnitHolder",
+                    dispatch: 5,
+                }],
+            },
+        ],
+    }
+
+    let cfg = bridge_build.TargetConfig {
+        target: .Go,
+        module_path: "example.com/edgepkg",
+    }
+    let rendered = render_target(.Go, d, cfg, sample_abi(false)) catch { _ => { assert false; return } }
+    let edge_go = find_rendered_text(rendered, "edge_pkg.go")
+    let readme = find_rendered_text(rendered, "README.md")
+
+    assert edge_go.contains("for range xs {")
+    assert edge_go.contains("func Counted(lenVal []string) (uint64, error)")
+    assert readme.contains("./.bridge-out/go")
+
+    go_verify_rendered_module(rendered)
+
+    // Explicit rename of parameter to Go predeclared name or bridgeabi fails cleanly with name_collision.
+    for bad_name in ["len", "bridgeabi", "context"] {
+        let bad_cfg = bridge_build.TargetConfig {
+            target: .Go,
+            module_path: "example.com/edgepkg",
+            common: bridge_core.CommonSettings {
+                renames: [bridge_core.Rename { origin: "edge_pkg.counted.len", name: bad_name.clone() }],
+            },
+        }
+        let bad = try validate_target(.Go, d, bad_cfg)
+        assert bad is .Err(p) && p.diagnostics[0].code == "name_collision"
+    }
 }

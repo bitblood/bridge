@@ -1,0 +1,131 @@
+namespace bridge_langs
+
+priv fn rust_validate_test_render(fields: Vec<bridge_core.Field>, values: Vec<bridge_core.Value>,
+        sources: Vec<bridge_core.Source>) -> str fails { bridge_core.Problem } {
+    let all_values: Vec<bridge_core.Value> = [
+        bridge_core.Value {
+            origin: "bounds.Item",
+            kind: .Record,
+            fields: fields.clone(),
+        },
+    ]
+    for v in values { all_values.push(v.clone()) }
+    let d = bridge_core.Description {
+        package: "bounds",
+        version: "1.0.0",
+        versions: bridge_core.versions(),
+        entries: [bridge_core.Declaration {
+            kind: .Function,
+            origin: "bounds.check",
+            operations: [bridge_core.Operation {
+                origin: "bounds.check",
+                params: [bridge_core.Field { name: "item", ty: "bounds.Item" }],
+                result: "()",
+                dispatch: 1,
+            }],
+        }],
+        values: all_values,
+        sources: sources.clone(),
+    }
+    let cfg = bridge_build.TargetConfig {
+        target: .Rust,
+        common: bridge_core.CommonSettings { models: .Validated, formatter: .None },
+    }
+    let rendered = render_target(.Rust, d, cfg, sample_abi(false))?
+    find_rendered_text(rendered, "src/lib.rs")
+}
+
+test "rust validation omits impossible primitive integer bounds and keeps narrower bounds" {
+    let src = rust_validate_test_render(
+        [
+            bridge_core.Field { name: "full_u8", ty: "u8" },
+            bridge_core.Field { name: "narrow_u8", ty: "u8" },
+            bridge_core.Field { name: "full_i8", ty: "i8" },
+            bridge_core.Field { name: "full_u64", ty: "u64" },
+            bridge_core.Field { name: "full_i64", ty: "i64" },
+            bridge_core.Field { name: "half_range", ty: "u8" },
+            bridge_core.Field { name: "opt_u8", ty: "opt<u8>" },
+        ],
+        [bridge_core.Value { origin: "opt<u8>", kind: .Option, args: ["u8"] }],
+        [
+            bridge_core.Source {
+                origin: "bounds.Item.full_u8",
+                validation: [
+                    bridge_core.Validation { field: "full_u8", rule: "min", arguments: ["0"] },
+                    bridge_core.Validation { field: "full_u8", rule: "max", arguments: ["255"] },
+                ],
+            },
+            bridge_core.Source {
+                origin: "bounds.Item.narrow_u8",
+                validation: [
+                    bridge_core.Validation { field: "narrow_u8", rule: "min", arguments: ["18"] },
+                    bridge_core.Validation { field: "narrow_u8", rule: "max", arguments: ["120"] },
+                ],
+            },
+            bridge_core.Source {
+                origin: "bounds.Item.full_i8",
+                validation: [
+                    bridge_core.Validation { field: "full_i8", rule: "min", arguments: ["-128"] },
+                    bridge_core.Validation { field: "full_i8", rule: "max", arguments: ["127"] },
+                ],
+            },
+            bridge_core.Source {
+                origin: "bounds.Item.full_u64",
+                validation: [
+                    bridge_core.Validation { field: "full_u64", rule: "min", arguments: ["0"] },
+                    bridge_core.Validation { field: "full_u64", rule: "max", arguments: ["18446744073709551615"] },
+                ],
+            },
+            bridge_core.Source {
+                origin: "bounds.Item.full_i64",
+                validation: [
+                    bridge_core.Validation { field: "full_i64", rule: "min", arguments: ["-9223372036854775808"] },
+                    bridge_core.Validation { field: "full_i64", rule: "max", arguments: ["9223372036854775807"] },
+                ],
+            },
+            bridge_core.Source {
+                origin: "bounds.Item.half_range",
+                validation: [
+                    bridge_core.Validation { field: "half_range", rule: "range", arguments: ["0", "100"] },
+                ],
+            },
+            bridge_core.Source {
+                origin: "bounds.Item.opt_u8",
+                validation: [
+                    bridge_core.Validation { field: "opt_u8", rule: "min", arguments: ["0"] },
+                    bridge_core.Validation { field: "opt_u8", rule: "max", arguments: ["255"] },
+                ],
+            },
+        ],
+    )?
+    assert !src.contains("self.full_u8 < 0")
+    assert !src.contains("self.full_u8 > 255")
+    assert src.contains("self.narrow_u8 < 18")
+    assert src.contains("self.narrow_u8 > 120")
+    assert !src.contains("self.full_i8 < -128")
+    assert !src.contains("self.full_i8 > 127")
+    assert !src.contains("self.full_u64 < 0")
+    assert !src.contains("self.full_u64 > 18446744073709551615")
+    assert !src.contains("self.full_i64 < -9223372036854775808")
+    assert !src.contains("self.full_i64 > 9223372036854775807")
+    assert !src.contains("self.half_range < 0")
+    assert src.contains("self.half_range > 100")
+    assert !src.contains("if let Some(ref __v) = self.opt_u8")
+}
+
+test "rust validation omits unused issues vector when all rules are redundant integer bounds" {
+    let src = rust_validate_test_render(
+        [bridge_core.Field { name: "byte_val", ty: "u8" }],
+        [],
+        [bridge_core.Source {
+            origin: "bounds.Item.byte_val",
+            validation: [
+                bridge_core.Validation { field: "byte_val", rule: "min", arguments: ["0"] },
+                bridge_core.Validation { field: "byte_val", rule: "max", arguments: ["255"] },
+            ],
+        }],
+    )?
+    assert src.contains("pub fn validate(&self) -> Result<(), Vec<ValidationIssue>>")
+    assert !src.contains("let mut issues")
+    assert src.contains("Ok(())")
+}

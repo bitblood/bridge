@@ -522,7 +522,7 @@ priv fn run_python_wheel_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env
         target: .Python,
         common: bridge_core.CommonSettings { package_name: "demo-sdk" },
     }
-    let settings = py_configure(d, cfg) catch { _ => { assert false; return } }
+    let (_, settings) = py_prepare(d, cfg) catch { _ => { assert false; return } }
     let rendered = render_target(.Python, d, cfg, sample_abi(false)) catch { _ => { assert false; return } }
 
     let mac_target = bridge_build.Target {
@@ -544,8 +544,8 @@ priv fn run_python_wheel_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env
         identity: sample_abi(false).identity,
         files: [bridge_core.File { path: "libb333_invoke.dylib", bytes: std.bytes.of_str("FAKE_DYLIB") }],
     }
-    let whl1 = py_build_wheel(settings, rendered.files, art) catch { _ => { assert false; return } }
-    let whl2 = py_build_wheel(settings, rendered.files, art) catch { _ => { assert false; return } }
+    let whl1 = py_build_wheel_with_accel(settings, rendered.files, art, .None) catch { _ => { assert false; return } }
+    let whl2 = py_build_wheel_with_accel(settings, rendered.files, art, .None) catch { _ => { assert false; return } }
 
     // Byte-for-byte deterministic wheel output!
     assert whl1.path == "demo_sdk-1.2.3-py3-none-macosx_15_0_arm64.whl"
@@ -892,4 +892,209 @@ priv fn run_python_accel_arrow_syntax_test() needs { std.sys.Fs, std.sys.Process
     assert c_arrow.contains("\"arrow_release\"")
 
     py_accel_clang_syntax_check(c_arrow, "arrow")
+}
+
+test "python exporting builtin-named functions does not shadow codec builtins at runtime" {
+    provide { std.sys.Host } {
+        run_python_builtin_shadowing_test()
+    }
+}
+
+priv fn run_python_builtin_shadowing_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let d = bridge_core.Description {
+        versions: base_versions([]),
+        package: "catalog",
+        version: "0.1.0",
+        values: [
+            bridge_core.Value { origin: "list<str>", kind: .List, args: ["str"] },
+            bridge_core.Value { origin: "map<str, str>", kind: .Map, args: ["str", "str"] },
+        ],
+        entries: [
+            bridge_core.Declaration {
+                origin: "catalog.list",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "catalog.list",
+                    params: [],
+                    result: "list<str>",
+                    dispatch: 1,
+                }],
+            },
+            bridge_core.Declaration {
+                origin: "catalog.dict",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "catalog.dict",
+                    params: [],
+                    result: "map<str, str>",
+                    dispatch: 2,
+                }],
+            },
+            bridge_core.Declaration {
+                origin: "catalog.str",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "catalog.str",
+                    params: [],
+                    result: "str",
+                    dispatch: 3,
+                }],
+            },
+            bridge_core.Declaration {
+                origin: "catalog.len",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "catalog.len",
+                    params: [
+                        bridge_core.Field { name: "items", ty: "list<str>" },
+                        bridge_core.Field { name: "meta", ty: "map<str, str>" },
+                    ],
+                    result: "u64",
+                    dispatch: 4,
+                }],
+            },
+            bridge_core.Declaration {
+                origin: "catalog.range",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "catalog.range",
+                    params: [bridge_core.Field { name: "n", ty: "u32" }],
+                    result: "list<str>",
+                    dispatch: 5,
+                }],
+            },
+        ],
+    }
+
+    let cfg = bridge_build.TargetConfig { target: .Python }
+    let rendered = render_target(.Python, d, cfg, sample_abi(false)) catch { _ => { assert false; return } }
+    let init_py = find_rendered_text(rendered, "catalog/__init__.py")
+
+    assert init_py.contains("import builtins as _builtins")
+    assert init_py.contains("if not _builtins.isinstance(val, _builtins.list):")
+    assert init_py.contains("w.raw_u32(_builtins.len(val))")
+    assert init_py.contains("if not _builtins.isinstance(val, _builtins.dict):")
+    assert init_py.contains("if not _builtins.isinstance(k, _builtins.str):")
+    assert init_py.contains("for _ in _builtins.range(n)")
+
+    // Verify in real Python 3 that encoding/decoding works even though list/dict/str/len/range are exported.
+    let tmp = std.r#test.TempDir.with_prefix("bridge-py-builtins-") catch { _ => { assert false; return } }
+    defer tmp.close_quiet()
+    let dir = tmp.path()
+    for f in rendered.files {
+        let dest = std.path.join(dir, f.path)
+        if (try std.path.parent(dest)) is .Ok(parent) {
+            let _ = try std.sys.Fs.make_dir_all(parent)
+        }
+        let _ = try std.sys.Fs.write(dest, f.bytes)
+    }
+    let script = r#"import typing
+import catalog
+from catalog._runtime import _WireWriter, _WireReader
+
+assert callable(catalog.list)
+assert callable(catalog.dict)
+assert callable(catalog.str)
+assert callable(catalog.len)
+assert callable(catalog.range)
+
+hints = typing.get_type_hints(catalog.len)
+assert hints["items"] == list[str], f"unexpected items hint: {hints}"
+assert hints["meta"] == dict[str, str], f"unexpected meta hint: {hints}"
+assert hints["return"] is int, f"unexpected return hint: {hints}"
+
+w = _WireWriter()
+catalog._enc_0(w, ["a", "b"], 1, True)
+r = _WireReader(w.finish())
+assert catalog._dec_0(r, 1) == ["a", "b"]
+
+w2 = _WireWriter()
+catalog._enc_1(w2, {"k": "v"}, 1, True)
+r2 = _WireReader(w2.finish())
+assert catalog._dec_1(r2, 1) == {"k": "v"}
+print("PY_BUILTINS_OK")
+"#
+    let res = try bridge_build.run_tool("python3", ["-c", script], dir, ["PYTHONPATH=$dir"])
+    assert res is .Ok(out) && out.status is .Code { code } && code == 0
+    if res is .Ok(out) {
+        assert std.text.from_utf8_lossy(out.stdout).contains("PY_BUILTINS_OK")
+    }
+}
+
+test "python error field renamed to _builtins constructs cleanly and reserved error members fail" {
+    provide { std.sys.Host } {
+        run_python_error_builtins_shadow_test()
+    }
+}
+
+priv fn run_python_error_builtins_shadow_test()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let d = sample_rich_description(false, false)
+    let cfg = bridge_build.TargetConfig {
+        target: .Python,
+        common: bridge_core.CommonSettings {
+            renames: [bridge_core.Rename { origin: "demo.Error.NotFound.id", name: "_builtins" }],
+        },
+    }
+    let rendered = render_target(.Python, d, cfg, sample_abi(false)) catch { _ => { assert false; return } }
+    let init_py = find_rendered_text(rendered, "demo_pkg/__init__.py")
+    let readme = find_rendered_text(rendered, "README.md")
+
+    assert !init_py.contains("_builtins.super(")
+    assert !init_py.contains("__mro__[-2]")
+    assert init_py.contains("for _base in self.__class__.__mro__:")
+    assert readme.contains("./.bridge-out/python/*.whl")
+
+    let tmp = std.r#test.TempDir.with_prefix("bridge-py-err-shadow-") catch { _ => { assert false; return } }
+    defer tmp.close_quiet()
+    let dir = tmp.path()
+    for f in rendered.files {
+        let dest = std.path.join(dir, f.path)
+        if (try std.path.parent(dest)) is .Ok(parent) {
+            let _ = try std.sys.Fs.make_dir_all(parent)
+        }
+        let _ = try std.sys.Fs.write(dest, f.bytes)
+    }
+    let script = r#"import demo_pkg
+err = demo_pkg.DemoNotFoundError(_builtins="abc")
+assert isinstance(err, demo_pkg.DemoError)
+assert isinstance(err, Exception)
+assert err._builtins == "abc"
+assert err.args == ("DemoNotFoundError",)
+
+class SubErr(demo_pkg.DemoNotFoundError):
+    pass
+sub = SubErr(_builtins="xyz")
+assert isinstance(sub, demo_pkg.DemoNotFoundError)
+assert sub._builtins == "xyz"
+assert sub.args == ("DemoNotFoundError",)
+
+class CustomMixin:
+    def __init__(self, *args, **kwargs):
+        raise AssertionError("Mixin.__init__ must not be called by generated error base lookup")
+
+class MixinSubErr(demo_pkg.DemoNotFoundError, CustomMixin):
+    pass
+msub = MixinSubErr(_builtins="mix")
+assert isinstance(msub, demo_pkg.DemoNotFoundError)
+assert msub._builtins == "mix"
+assert msub.args == ("DemoNotFoundError",)
+print("PY_ERR_SHADOW_OK")
+"#
+    let res = try bridge_build.run_tool("python3", ["-c", script], dir, ["PYTHONPATH=$dir"])
+    assert res is .Ok(out) && out.status is .Code { code } && code == 0
+    if res is .Ok(out) {
+        assert std.text.from_utf8_lossy(out.stdout).contains("PY_ERR_SHADOW_OK")
+    }
+
+    for reserved in ["self", "__init__", "__class__", "__mro__"] {
+        let bad_cfg = bridge_build.TargetConfig {
+            target: .Python,
+            common: bridge_core.CommonSettings {
+                renames: [bridge_core.Rename { origin: "demo.Error.NotFound.id", name: reserved.clone() }],
+            },
+        }
+        let bad = try validate_target(.Python, d, bad_cfg)
+        assert bad is .Err(p) && p.diagnostics[0].code == "name_collision"
+    }
 }

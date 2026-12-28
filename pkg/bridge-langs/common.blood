@@ -17,15 +17,6 @@ pub struct TargetInfo {
     pub install_hint: str
 }
 
-/// Unified render + packaging output returned by a language backend.
-pub struct TargetResult {
-    pub target: bridge_core.TargetId
-    pub rendered: bridge_core.Rendered
-    pub files: Vec<bridge_core.File>
-    pub settings_surface: str
-    pub install_hint: str
-}
-
 /// Optional named section embedded inside a generated README.
 pub struct ReadmeSection {
     pub heading: str
@@ -70,14 +61,6 @@ pub fn settings_surface_digest<T: std.Json>(value: T) -> str {
 pub fn field_offset(layout: bridge_core.Layout, name: str) -> Option<u32> {
     for f in layout.fields {
         if f.name == name { return .Some(f.offset) }
-    }
-    .None
-}
-
-/// Look up the exact byte width of a field in an ABI `bridge_core.Layout`.
-pub fn field_width(layout: bridge_core.Layout, name: str) -> Option<u32> {
-    for f in layout.fields {
-        if f.name == name { return .Some(f.width) }
     }
     .None
 }
@@ -166,6 +149,51 @@ pub fn build_readme_shell(spec: ReadmeSpec) -> str {
 pub fn last_path_segment(path: str) -> str {
     let parts = path.split("/")
     parts.get_cloned(parts.len() - 1) ?? path.clone()
+}
+
+/// Format a configured or overridden SDK output directory for README install commands.
+/// Resolve the SDK output path override for README install instructions,
+/// relativizing paths under the project root so producer machine paths
+/// never leak into generated READMEs.
+pub fn effective_install_out_dir(p: bridge_build.Project, default_subdir: str) -> Option<str> {
+    let raw_opt = if p.request.action is .Package { p.request.sdk_dir } else { p.request.out_dir }
+    let .Some(raw_out) = raw_opt else { return .None }
+    let trimmed = raw_out.trim()
+    if trimmed.is_empty() { return .None }
+    let target = std.path.normalize(std.path.join(trimmed, default_subdir))
+    if !std.path.is_abs(target) {
+        return .Some(target)
+    }
+    let bases: Vec<str> = [
+        std.path.normalize(p.request.project_dir),
+        std.path.normalize(p.config_root()),
+    ]
+    for base in bases {
+        if !base.is_empty() && std.path.is_under_in(std.path.host_flavor(), target, base) {
+            let rel = std.path.relative(base, target)
+            if !rel.is_empty() && !rel.starts_with("..") && !std.path.is_abs(rel) {
+                return .Some("./$rel")
+            }
+        }
+    }
+    .Some("./.bridge-out/$default_subdir")
+}
+
+pub fn format_install_dir_display(out_dir: str, default_subdir: str) -> str {
+    let trimmed = out_dir.trim()
+    if trimmed.is_empty() {
+        return "./.bridge-out/$default_subdir"
+    }
+    let clean = std.path.normalize(trimmed)
+    while clean.len() > 1 && clean.ends_with("/") {
+        clean = clean[..clean.len() - 1].clone()
+    }
+    if clean == "." { return "." }
+    if std.path.is_abs(clean) || clean.starts_with("./") || clean.starts_with("../") {
+        clean
+    } else {
+        "./$clean"
+    }
 }
 
 /// True for ASCII alphanumeric code points (`A-Z`, `a-z`, `0-9`).
@@ -316,7 +344,10 @@ pub fn apply_optional_formatter(
             if !auto_markers.is_empty() && !project_has_formatter_config(project_dir, auto_markers) {
                 return
             }
-            if !bridge_build.tool_available(default_tool) { return }
+            if !bridge_build.tool_available(default_tool) {
+                rendered.formatting[0].formatter = "unavailable:$default_tool"
+                return
+            }
             (default_tool.clone(), false)
         }
         .Explicit { tool: explicit } => {
@@ -358,7 +389,8 @@ pub fn apply_optional_formatter(
             }
         }
         .Err(prob) => {
-            if strict { fail prob }
+            let _ = strict
+            fail prob
         }
     }
 }
@@ -370,12 +402,16 @@ pub fn push_c_abi_header(mut out: str, abi: bridge_core.Interface) {
     out.push("#include <string.h>\n\n")
     out.push(abi.declarations)
     out.push("\n")
-    out.push("#define BRIDGE_EXPECTED_VERSION 1u\n")
+    push_c_expected_identity(mut out, abi)
+    out.push("#define BRIDGE_INVOKE_FN ${abi.invoke}\n\n")
+}
+
+priv fn push_c_expected_identity(mut out: str, abi: bridge_core.Interface) {
+    out.push("#define BRIDGE_EXPECTED_VERSION ${abi.protocol.version}u\n")
     out.push("#define BRIDGE_EXPECTED_TARGET ${std.json.encode(abi.identity.target)}\n")
     out.push("#define BRIDGE_EXPECTED_API ${std.json.encode(abi.identity.api)}\n")
     out.push("#define BRIDGE_EXPECTED_IMPL ${std.json.encode(abi.identity.implementation)}\n")
     out.push("#define BRIDGE_EXPECTED_BUILD ${std.json.encode(abi.identity.build)}\n")
-    out.push("#define BRIDGE_INVOKE_FN ${abi.invoke}\n\n")
 }
 
 /// Return the inner type `T` when `field` is a non-required `Option<Option<T>>` (3-state patch).
@@ -462,4 +498,64 @@ pub fn plan_pascal_value_type_name(
     names.insert(v.origin.clone(), type_name.clone())
     checks.push(bridge_core.Name { origin: v.origin.clone(), scope: "module", spelling: type_name.clone() })
     type_name
+}
+
+/// Default host error variant class/struct name derived from an error group name
+/// and a PascalCase / exported variant name.
+pub fn default_error_variant_name(group_name: str, variant_pascal: str) -> str {
+    if group_name.ends_with("Error") && group_name.len() > 5 {
+        let stem = group_name[..group_name.len() - 5].clone()
+        "${stem}${variant_pascal}Error"
+    } else {
+        "${group_name}${variant_pascal}Error"
+    }
+}
+
+/// Construct a UTF-8 `bridge_core.File` from a path and text content.
+pub fn text_file(path: str, content: str) -> bridge_core.File {
+    bridge_core.File { path: path.clone(), bytes: std.bytes.of_str(content) }
+}
+
+/// Finalize a rendered SDK: sort files deterministically, append validation
+/// preview notes, and attach optional formatter metadata.
+pub fn finalize_rendered(
+    move files: Vec<bridge_core.File>,
+    move signatures: Vec<bridge_core.Signature>,
+    move examples: Vec<bridge_core.Example>,
+    move val_plan: bridge_core.ValidationPlan,
+    formatter: str,
+    move format_paths: Vec<str>,
+    move preview: str,
+) -> bridge_core.Rendered {
+    files.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    let val_preview = bridge_core.format_validation_preview(val_plan)
+    if !val_preview.is_empty() {
+        preview.push("\n$val_preview")
+    }
+    let formatting: Vec<bridge_core.Formatting> = if formatter == "none" {
+        []
+    } else {
+        [bridge_core.Formatting { formatter: formatter.clone(), paths: format_paths }]
+    }
+    bridge_core.Rendered {
+        files,
+        signatures,
+        examples,
+        deferred: val_plan.deferred,
+        formatting,
+        preview,
+    }
+}
+
+/// Cargo and cgo consume the native archive directly. Change only its path.
+priv fn place_module_archive(mut art: bridge_build.Artifact, path: str) fails { bridge_core.Problem } {
+    if art.library != .Static || art.files.len() != 1 || art.files[0].bytes.is_empty() {
+        fail langs_error(LangIssue {
+            code: "missing_artifact",
+            location: art.identity.target.clone(),
+            message: "Expected one compiled static library for this module.",
+            fix: "Run bridge generate to compile the native archive.",
+        })
+    }
+    art.files[0].path = path.clone()
 }

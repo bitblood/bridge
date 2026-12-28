@@ -1,0 +1,453 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Regression tests for Go backend review findings (G1-G10 + A4)
+// ---------------------------------------------------------------------------
+
+priv fn go_reg_sample_description() -> bridge_core.Description {
+    bridge_core.Description {
+        versions: base_versions(["shape"]),
+        package: "reg_pkg",
+        version: "0.2.0",
+        entries: [
+            bridge_core.Declaration {
+                origin: "reg_pkg.echo_opts",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "reg_pkg.echo_opts",
+                    params: [bridge_core.Field { name: "rec", ty: "reg_pkg.OptRec" }],
+                    result: "reg_pkg.OptRec",
+                    dispatch: 1,
+                }],
+            },
+            bridge_core.Declaration {
+                origin: "reg_pkg.echo_ev",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "reg_pkg.echo_ev",
+                    params: [bridge_core.Field { name: "ev", ty: "reg_pkg.Ev" }],
+                    result: "reg_pkg.Ev",
+                    dispatch: 2,
+                }],
+            },
+        ],
+        values: [
+            bridge_core.Value { origin: "opt<str>", kind: .Option, args: ["str"] },
+            bridge_core.Value { origin: "opt<opt<str>>", kind: .Option, args: ["opt<str>"] },
+            bridge_core.Value {
+                origin: "reg_pkg.OptRec",
+                kind: .Record,
+                fields: [
+                    bridge_core.Field {
+                        name: "dflt_some",
+                        ty: "opt<str>",
+                        fallback: .Computed,
+                    },
+                    bridge_core.Field {
+                        name: "dflt_none",
+                        ty: "opt<str>",
+                        fallback: .Literal { kind: "none", value: "none" },
+                    },
+                    bridge_core.Field {
+                        name: "email",
+                        ty: "opt<str>",
+                        fallback: .Literal { kind: "none", value: "none" },
+                    },
+                    bridge_core.Field { name: "age", ty: "u8" },
+                ],
+            },
+            bridge_core.Value {
+                origin: "reg_pkg.Ev",
+                kind: .Enum,
+                variants: [
+                    bridge_core.Variant {
+                        name: "Upd",
+                        fields: [
+                            bridge_core.Field {
+                                name: "note",
+                                ty: "opt<opt<str>>",
+                                fallback: .Literal { kind: "none", value: "none" },
+                            },
+                            bridge_core.Field {
+                                name: "label",
+                                ty: "opt<str>",
+                                fallback: .Computed,
+                            },
+                            bridge_core.Field {
+                                name: "n",
+                                ty: "u32",
+                                fallback: .Literal { kind: "u32", value: "3" },
+                            },
+                        ],
+                        positional: false,
+                        doc: "",
+                    },
+                    bridge_core.Variant {
+                        name: "Plain",
+                        fields: [bridge_core.Field { name: "v", ty: "i32" }],
+                        positional: false,
+                        doc: "",
+                    },
+                ],
+            },
+        ],
+        sources: [
+            bridge_core.Source {
+                origin: "reg_pkg.OptRec",
+                validation: [
+                    bridge_core.Validation { field: "email", rule: "format", arguments: ["email"] },
+                    bridge_core.Validation { field: "age", rule: "min", arguments: ["18"] },
+                ],
+            },
+        ],
+    }
+}
+
+test "go vet passes for defaulted non-None Option, variant nested Option patch, optional email format, and local Validate()" {
+    provide { std.sys.Host } {
+        run_go_reg_vet_models_test()
+    }
+}
+
+priv fn run_go_reg_vet_models_test()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let d = go_reg_sample_description()
+    let cfg = bridge_build.TargetConfig {
+        target: .Go,
+        module_path: "example.com/reg_pkg",
+        common: bridge_core.CommonSettings { models: .Validated },
+    }
+    let rendered = render_target(.Go, d, cfg, sample_abi(false)) catch { _ => { assert false; return } }
+    let root_go = find_rendered_text(rendered, "reg_pkg.go")
+
+    // G2: defaulted Option<str> with non-None default uses Change[string] so None vs omitted are distinct
+    assert root_go.contains("DfltSome bridgeabi.Change[string] `json:\"dflt_some,omitzero\"`")
+    assert root_go.contains("DfltNone *string `json:\"dflt_none,omitempty\"`")
+    assert root_go.contains("out.DfltSome = bridgeabi.Clear[string]()")
+    assert root_go.contains("out.DfltSome = bridgeabi.Set(_iv)")
+
+    // G3: variant decoding handles nested Option<Option<str>> and defaulted non-None Option<str>
+    assert root_go.contains("out.Note = bridgeabi.Change[string]{}")
+    assert root_go.contains("out.Note = bridgeabi.Clear[string]()")
+    assert root_go.contains("out.Label = bridgeabi.Clear[string]()")
+
+    // G5: optional *string email format binds `_val := *m.Email` instead of slicing `*m.Email[_at+1:]`
+    assert root_go.contains("_val := *m.Email")
+    assert !root_go.contains("*m.Email[_at+1:]")
+
+    // A4: validated mode calls Validate() locally before crossing FFI
+    assert root_go.contains("if err := rec.Validate(); err != nil { return _zero, err }")
+
+    go_vet_rendered_module(rendered)
+}
+
+test "go rejects lowercase renames for exported symbols and accepts parameter renames" {
+    let d = go_reg_sample_description()
+    for (origin, bad_name, expected_fix) in [
+        ("reg_pkg.echo_opts", "clearValue", "ClearValue"),
+        ("reg_pkg.OptRec", "myRec", "MyRec"),
+        ("reg_pkg.OptRec.age", "errorValue", "ErrorValue"),
+        ("reg_pkg.Ev.Upd", "updVariant", "UpdVariant"),
+    ] {
+        let cfg = bridge_build.TargetConfig {
+            target: .Go,
+            module_path: "example.com/reg_pkg",
+            common: bridge_core.CommonSettings {
+                renames: [bridge_core.Rename { origin: origin.clone(), name: bad_name.clone() }],
+            },
+        }
+        let res = try validate_target(.Go, d, cfg)
+        assert res is .Err(p) && p.diagnostics[0].code == "invalid_rename"
+            && p.diagnostics[0].fix.contains(expected_fix)
+    }
+
+    // Local parameter rename in lowercase remains valid
+    let ok_cfg = bridge_build.TargetConfig {
+        target: .Go,
+        module_path: "example.com/reg_pkg",
+        common: bridge_core.CommonSettings {
+            renames: [bridge_core.Rename { origin: "reg_pkg.echo_opts.rec", name: "inputRec" }],
+        },
+    }
+    let ok_res = try validate_target(.Go, d, ok_cfg)
+    assert ok_res is .Ok(_)
+}
+
+test "go aliases sub-namespaces colliding with std imports and rejects internal sub-package" {
+    provide { std.sys.Host } {
+        run_go_reg_subns_test()
+    }
+}
+
+priv fn run_go_reg_subns_test()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    // Sub-namespace `c.time` alongside stdlib `time.Time` compiles cleanly via `ns_time` alias
+    let d_time = bridge_core.Description {
+        versions: base_versions([]),
+        package: "c",
+        version: "0.1.0",
+        entries: [bridge_core.Declaration {
+            origin: "c.record_event",
+            kind: .Function,
+            operations: [bridge_core.Operation {
+                origin: "c.record_event",
+                params: [
+                    bridge_core.Field { name: "ev", ty: "c.time.Event" },
+                    bridge_core.Field { name: "at", ty: "std.time.Timestamp" },
+                ],
+                result: "c.time.Event",
+                dispatch: 1,
+            }],
+        }],
+        values: [
+            bridge_core.Value { origin: "std.time.Timestamp", kind: .Timestamp },
+            bridge_core.Value {
+                origin: "c.time.Event",
+                kind: .Record,
+                fields: [bridge_core.Field { name: "label", ty: "str" }],
+            },
+        ],
+    }
+    let cfg = bridge_build.TargetConfig { target: .Go, module_path: "example.com/c" }
+    let rendered = render_target(.Go, d_time, cfg, sample_abi(false)) catch { _ => { assert false; return } }
+    let root_go = find_rendered_text(rendered, "c.go")
+    assert root_go.contains("\t\"time\"\n")
+    assert root_go.contains("\tns_time \"example.com/c/time\"\n")
+    assert root_go.contains("func RecordEvent(ev ns_time.Event, at time.Time) (ns_time.Event, error)")
+    go_vet_rendered_module(rendered)
+
+    // Sub-namespace `c.internal` is rejected with a clear diagnostic
+    let d_internal = bridge_core.Description {
+        versions: base_versions([]),
+        package: "c",
+        version: "0.1.0",
+        entries: [bridge_core.Declaration {
+            origin: "c.internal.helper",
+            kind: .Function,
+            operations: [bridge_core.Operation {
+                origin: "c.internal.helper",
+                params: [],
+                result: "i64",
+                dispatch: 1,
+            }],
+        }],
+    }
+    let res = try validate_target(.Go, d_internal, cfg)
+    assert res is .Err(p) && p.diagnostics[0].code == "invalid_package_name"
+        && p.diagnostics[0].message.contains("internal")
+}
+
+test "go README install command includes go mod tidy and respects out_dir" {
+    assert go_install_dir_display("") == "./.bridge-out/go"
+    assert go_install_dir_display("sdk-a/go") == "./sdk-a/go"
+    assert go_install_dir_display("./sdk-a/go/") == "./sdk-a/go"
+    assert go_install_dir_display("/tmp/sdk-a/go") == "/tmp/sdk-a/go"
+
+    let d = sample_rich_description(false, false)
+    let cfg = bridge_build.TargetConfig {
+        target: .Go,
+        module_path: "example.com/demo",
+        out_dir: "sdk-a/go",
+    }
+    let rendered = render_target(.Go, d, cfg, sample_abi(false)) catch { _ => { assert false; return } }
+    let readme = find_rendered_text(rendered, "README.md")
+    assert readme.contains("go mod edit -replace=example.com/demo=./sdk-a/go && go mod tidy")
+    assert !readme.contains("./.bridge-out/go")
+}
+
+test "go ArrowBatch KeepAlive, safe TakeCData, client KeepAlive, and hostOutcomes cleanup pass go vet" {
+    provide { std.sys.Host } {
+        run_go_reg_lifecycle_vet_test()
+    }
+}
+
+priv fn run_go_reg_lifecycle_vet_test()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    // 1. ArrowBatch KeepAlive + safe TakeCData(0, 0)
+    let d_arrow = sample_rich_description(false, true)
+    let cfg_arrow = bridge_build.TargetConfig {
+        target: .Go,
+        module_path: "example.com/arrowreg",
+        common: bridge_core.CommonSettings { arrow: true },
+    }
+    let r_arrow = render_target(.Go, d_arrow, cfg_arrow, sample_abi(true)) catch { _ => { assert false; return } }
+    let wire_go = find_rendered_text(r_arrow, "internal/bridgeabi/wire.go")
+    let demo_go = find_rendered_text(r_arrow, "demo/demo.go")
+    assert wire_go.contains("w.pinned = append(w.pinned, b)")
+    assert wire_go.contains("func (w *WireOut) KeepAlive()")
+    assert wire_go.contains("runtime.KeepAlive(w.pinned)")
+    assert demo_go.contains("w.KeepAlive()")
+    go_vet_rendered_module(r_arrow)
+
+    // 2. Client KeepAlive across Close/methods/pages/streams + hostOutcomes cleanup
+    let d_cli = sample_client_description()
+    let cfg_cli = bridge_build.TargetConfig {
+        target: .Go,
+        module_path: "example.com/clireg",
+    }
+    let r_cli = render_target(.Go, d_cli, cfg_cli, sample_abi(false)) catch { _ => { assert false; return } }
+    let svc_go = find_rendered_text(r_cli, "svc/svc.go")
+    let rt_go = find_rendered_text(r_cli, "internal/bridgeabi/runtime.go")
+    assert svc_go.contains("defer runtime.KeepAlive(c)")
+    assert svc_go.contains("closed  atomic.Bool")
+    assert svc_go.contains("if c.closed.Load() { return nil }")
+    assert svc_go.contains("c.closed.Store(true)")
+    assert rt_go.contains("func InCallback(ctx context.Context) bool")
+    assert rt_go.contains("clientHostOutcomes = make(map[uint64][]uint64)")
+    assert rt_go.contains("enterClientCall(client.Handle)")
+    assert rt_go.contains("defer exitClientCall(client.Handle)")
+    assert rt_go.contains("cleanupClientHostOutcomes(handle)")
+    go_vet_rendered_module(r_cli)
+}
+
+priv const GO_REG_E2E_SOURCE: str = r#"
+namespace reg_e2e
+
+pub struct OptRec {
+    pub dflt_some: Option<str> = .Some("d")
+    pub dflt_none: Option<str> = .None
+    pub age: u8
+}
+
+pub enum Ev {
+    Upd { note: Option<Option<str>> = .None, n: u32 = 3 }
+    Plain { v: i32 }
+}
+
+pub fn echo_opt(r: OptRec) -> OptRec {
+    r.clone()
+}
+
+pub fn make_none() -> OptRec {
+    OptRec { dflt_some: .None, dflt_none: .None, age: 25 }
+}
+
+pub fn echo_ev(e: Ev) -> Ev {
+    e.clone()
+}
+"#
+
+priv const GO_REG_E2E_MAIN_GO: str = r#"package main
+
+import (
+	"fmt"
+	"os"
+
+	"example.com/reg_e2e"
+)
+
+func must(cond bool, msg string) {
+	if !cond {
+		fmt.Fprintln(os.Stderr, "FAIL:", msg)
+		os.Exit(1)
+	}
+}
+
+func main() {
+	// 1. Omitting dflt_some uses Blood default Some("d")
+	r1, err := reg_e2e.EchoOpt(reg_e2e.OptRec{Age: 21})
+	must(err == nil, fmt.Sprintf("omitted dflt_some failed: %v", err))
+	v1, ok1 := r1.DfltSome.Value()
+	must(ok1 && v1 == "d", fmt.Sprintf("expected Set(d), got %+v", r1.DfltSome))
+
+	// 2. Blood returning None decodes as Clear() and round-trips back as None (NOT Some("d")!)
+	rNone, err := reg_e2e.MakeNone()
+	must(err == nil, fmt.Sprintf("MakeNone failed: %v", err))
+	must(rNone.DfltSome.IsClear(), fmt.Sprintf("expected Clear, got %+v", rNone.DfltSome))
+	rBack, err := reg_e2e.EchoOpt(rNone)
+	must(err == nil, fmt.Sprintf("EchoOpt(None) failed: %v", err))
+	must(rBack.DfltSome.IsClear(), fmt.Sprintf("round-trip turned None into %+v", rBack.DfltSome))
+
+	// 3. Explicit Set("x") round-trips as Set("x")
+	rSet, err := reg_e2e.EchoOpt(reg_e2e.OptRec{DfltSome: reg_e2e.Set("x"), Age: 30})
+	must(err == nil, fmt.Sprintf("EchoOpt(Set) failed: %v", err))
+	vSet, okSet := rSet.DfltSome.Value()
+	must(okSet && vSet == "x", fmt.Sprintf("expected Set(x), got %+v", rSet.DfltSome))
+
+	// 4. Enum variant with defaulted Option<Option<str>> compiles and round-trips
+	evIn := &reg_e2e.EvUpd{Note: reg_e2e.Set("hello")}
+	evOut, err := reg_e2e.EchoEv(evIn)
+	must(err == nil, fmt.Sprintf("EchoEv failed: %v", err))
+	upd, ok := evOut.(*reg_e2e.EvUpd)
+	must(ok, fmt.Sprintf("expected *EvUpd, got %T", evOut))
+	nv, nok := upd.Note.Value()
+	must(nok && nv == "hello", fmt.Sprintf("expected Set(hello), got %+v", upd.Note))
+	must(upd.N != nil && *upd.N == 3, fmt.Sprintf("expected default n=3, got %v", upd.N))
+
+	fmt.Println("GO_REG_E2E_OK")
+}
+"#
+
+test "go e2e round-trips defaulted Option<str>=Some, variant Option<Option<str>>, and go mod tidy install" {
+    provide { std.sys.Host } {
+        run_go_reg_e2e()
+    }
+}
+
+priv fn run_go_reg_e2e()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-go-reg-e2e-") catch { _ => { assert false; return } }
+    defer tmp.close_quiet()
+    let root = tmp.path()
+
+    let pkg_dir = std.path.join(root, "pkg/reg-e2e")
+    std.sys.Fs.make_dir_all(pkg_dir) catch { _ => { assert false; return } }
+    std.sys.write_text(std.path.join(root, "workspace.blood"), "Workspace {\n    members: [\"pkg/reg-e2e\"]\n}\n") catch { _ => { assert false; return } }
+    std.sys.write_text(std.path.join(pkg_dir, "package.blood"), "Package {\n    name: \"reg_e2e\"\n    version: \"0.1.0\"\n}\n") catch { _ => { assert false; return } }
+    std.sys.write_text(std.path.join(pkg_dir, "reg_e2e.blood"), GO_REG_E2E_SOURCE) catch { _ => { assert false; return } }
+    std.sys.write_text(
+        std.path.join(root, "bridge.toml"),
+        "exports = [\"reg_e2e.*\"]\n\n[targets.go]\nmodule = \"example.com/reg_e2e\"\nmodels = \"validated\"\nformatter = \"none\"\n",
+    ) catch { _ => { assert false; return } }
+
+    let req = bridge_build.CliRequest {
+        action: .Generate,
+        project_dir: root.clone(),
+        targets: [.Go],
+        out_dir: .Some("custom-out"),
+    }
+    let project = bridge_build.open_project(req) catch { e => { dbg("open: ${e.diagnostics[0].message}"); assert false; return } }
+    defer project.close()
+    let desc = project.description()
+    let tc = project.config().target_config(.Go)
+    let plan = prepare_target_plan(.Go, desc, tc) catch { e => { dbg("plan: ${e.diagnostics[0].message}"); assert false; return } }
+    let built = bridge_build.build_library(project, plan.selected, .Static) catch { e => { dbg("build: ${e.diagnostics[0].message}"); assert false; return } }
+    let gen = pack_target_plan(project, plan, built) catch { e => { dbg("pack: ${e.diagnostics[0].message}"); assert false; return } }
+
+    // Verify README uses --out path and includes `&& go mod tidy`
+    let readme = find_rendered_text(gen.rendered, "README.md")
+    assert readme.contains("go mod edit -replace=example.com/reg_e2e=./custom-out/go && go mod tidy")
+
+    let sdk_dir = std.path.join(root, "custom-out/go")
+    let _ = bridge_build.publish_output(sdk_dir, move gen) catch { e => { dbg("publish: ${e.diagnostics[0].message}"); assert false; return } }
+
+    // Verify `bridge check` matches the published `--out` README with zero staleness
+    let host = bridge_build.host_target(project.work) catch { e => { dbg("host: ${e.diagnostics[0].message}"); assert false; return } }
+    let abi = bridge_build.native_interface_for_target(project, plan.selected, .Static, host) catch { e => { dbg("abi: ${e.diagnostics[0].message}"); assert false; return } }
+    let expected = pack_target_plan_check(project, plan, abi) catch { e => { dbg("check_plan: ${e.diagnostics[0].message}"); assert false; return } }
+    let chk = bridge_build.check_output(sdk_dir, expected, true) catch { e => { dbg("check: ${e.diagnostics[0].message}"); assert false; return } }
+    assert chk.status == 0 && !chk.stale
+
+    let consumer_dir = std.path.join(root, "consumer")
+    std.sys.Fs.make_dir_all(consumer_dir) catch { _ => { assert false; return } }
+    std.sys.write_text(std.path.join(consumer_dir, "main.go"), GO_REG_E2E_MAIN_GO) catch { _ => { assert false; return } }
+
+    let env: Vec<str> = ["GOPROXY=off", "CGO_ENABLED=1"]
+    let init_res = bridge_build.run_tool("go", ["mod", "init", "consumer"], consumer_dir, env) catch { _ => { assert false; return } }
+    assert init_res.status is .Code { code } && code == 0
+
+    // Run the exact documented install workflow: `go mod edit -replace=...` + `go mod tidy`
+    let edit_res = bridge_build.run_tool("go", ["mod", "edit", "-replace=example.com/reg_e2e=../custom-out/go"], consumer_dir, env) catch { _ => { assert false; return } }
+    assert edit_res.status is .Code { code } && code == 0
+    let tidy_res = bridge_build.run_tool("go", ["mod", "tidy"], consumer_dir, env) catch { _ => { assert false; return } }
+    assert tidy_res.status is .Code { code } && code == 0
+
+    let run_res = bridge_build.run_tool("go", ["run", "."], consumer_dir, env) catch { _ => { assert false; return } }
+    let stdout = std.text.from_utf8_lossy(run_res.stdout)
+    let stderr = std.text.from_utf8_lossy(run_res.stderr)
+    if !(run_res.status is .Code { code } && code == 0) {
+        dbg("go run failed:\nstdout=$stdout\nstderr=$stderr")
+    }
+    assert run_res.status is .Code { code } && code == 0
+    assert stdout.contains("GO_REG_E2E_OK")
+}

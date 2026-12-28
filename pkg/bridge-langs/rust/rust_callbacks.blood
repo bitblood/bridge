@@ -1,0 +1,293 @@
+namespace bridge_langs
+
+priv fn rust_cb_param_name(names: Map<str, str>, origin: str) -> str {
+    let base = bridge_core.to_snake_case(bridge_core.last_segment(origin))
+    if rust_keyword(base) { "${base}_" } else { base }
+}
+
+priv fn rust_cb_ret_type(d: bridge_core.Description, names: Map<str, str>,
+        op: bridge_core.Operation) -> str fails { bridge_core.Problem } {
+    let rty = rust_type(d, names, op.result)?
+    if op.failures.is_empty() {
+        "Result<$rty, String>"
+    } else {
+        "Result<$rty, ${rust_err_type(d, names, op.failures)?}>"
+    }
+}
+
+priv fn rust_emit_callback_trait(mut src: str, d: bridge_core.Description, names: Map<str, str>,
+        cb: bridge_core.Declaration, mut signatures: Vec<bridge_core.Signature>)
+        fails { bridge_core.Problem } {
+    let tname = rust_host(names, cb.origin)
+    signatures.push(bridge_core.Signature {
+        origin: cb.origin.clone(), name: tname.clone(), signature: "pub trait $tname: Send + Sync",
+        docs: doc_of(d, cb.origin, cb.doc),
+    })
+    src.push("\npub trait $tname: Send + Sync {\n")
+    for op in cb.operations {
+        let mname = rust_host(names, op.origin)
+        let params: Vec<str> = ["&self"]
+        for p in op.params {
+            let pn = rust_host(names, "${op.origin}.${p.name}")
+            params.push("$pn: ${rust_type(d, names, p.ty)?}")
+        }
+        let ret = rust_cb_ret_type(d, names, op)?
+        src.push("    fn $mname(${std.text.join(params, ", ")}) -> $ret;\n")
+    }
+    src.push("}\n")
+}
+
+priv fn rust_emit_cb_op_arm(mut src: str, d: bridge_core.Description, names: Map<str, str>,
+        var_name: str, op: bridge_core.Operation, indent: str) fails { bridge_core.Problem } {
+    let mname = rust_host(names, op.origin)
+    src.push("$indent${op.dispatch} => {\n")
+    let args: Vec<str> = []
+    if !op.params.is_empty() {
+        src.push("$indent    let mut _r = Reader::from_slice(_input);\n")
+        for i in 0..op.params.len() {
+            let pty = rust_type(d, names, op.params[i].ty)?
+            src.push("$indent    let _a$i: $pty = match Wire::decode(&mut _r) { Ok(v) => v, Err(e) => return runtime::CallbackOutcome::HostError(e.to_string()) };\n")
+            args.push("_a$i")
+        }
+        src.push("$indent    if let Err(e) = _r.check_end() { return runtime::CallbackOutcome::HostError(e.to_string()); }\n")
+    }
+    src.push("$indent    match $var_name.$mname(${std.text.join(args, ", ")}) {\n")
+    src.push("$indent        Ok(_res) => {\n")
+    src.push("$indent            let mut _w = Writer::new();\n")
+    src.push("$indent            match _res.encode(&mut _w) {\n")
+    src.push("$indent                Ok(()) => runtime::CallbackOutcome::Success(_w.into_bytes()),\n")
+    src.push("$indent                Err(e) => runtime::CallbackOutcome::HostError(e.to_string()),\n")
+    src.push("$indent            }\n")
+    src.push("$indent        }\n")
+    if op.failures.is_empty() {
+        src.push("$indent        Err(_e) => runtime::CallbackOutcome::HostError(_e),\n")
+    } else {
+        src.push("$indent        Err(Error::Declared(_f)) => {\n")
+        src.push("$indent            let mut _w = Writer::new();\n")
+        src.push("$indent            match _f.encode(&mut _w) {\n")
+        src.push("$indent                Ok(()) => runtime::CallbackOutcome::Declared(_w.into_bytes()),\n")
+        src.push("$indent                Err(e) => runtime::CallbackOutcome::HostError(e.to_string()),\n")
+        src.push("$indent            }\n")
+        src.push("$indent        }\n")
+        src.push("$indent        Err(_e) => runtime::CallbackOutcome::HostError(_e.to_string()),\n")
+    }
+    src.push("$indent    }\n")
+    src.push("$indent}\n")
+}
+
+priv fn rust_emit_cb_handler_expr(mut src: str, d: bridge_core.Description, names: Map<str, str>,
+        cb_origins: Vec<str>, optional: bool, indent: str) fails { bridge_core.Problem } {
+    if cb_origins.is_empty() {
+        src.push("${indent}let _cb: Option<runtime::CallbackFn> = None;\n")
+        return
+    }
+    if optional && cb_origins.len() == 1 {
+        let origin = cb_origins[0]
+        let var = rust_cb_param_name(names, origin)
+        src.push("${indent}let _cb: Option<runtime::CallbackFn> = $var.map(|$var| {\n")
+        src.push("$indent    std::sync::Arc::new(move |_op: u32, _input: &[u8]| -> runtime::CallbackOutcome {\n")
+        src.push("$indent        match _op {\n")
+        for cb in d.callbacks {
+            if cb.origin != origin { continue }
+            for cop in cb.operations {
+                rust_emit_cb_op_arm(mut src, d, names, var, cop, "$indent            ")?
+            }
+        }
+        src.push("$indent            _ => runtime::CallbackOutcome::HostError(\"unknown callback operation\".to_string()),\n")
+        src.push("$indent        }\n")
+        src.push("$indent    }) as runtime::CallbackFn\n")
+        src.push("$indent});\n")
+        return
+    }
+    src.push("${indent}let _cb: Option<runtime::CallbackFn> = Some(std::sync::Arc::new(move |_op: u32, _input: &[u8]| -> runtime::CallbackOutcome {\n")
+    src.push("$indent    match _op {\n")
+    for origin in cb_origins {
+        let var = rust_cb_param_name(names, origin)
+        for cb in d.callbacks {
+            if cb.origin != origin { continue }
+            for cop in cb.operations {
+                rust_emit_cb_op_arm(mut src, d, names, var, cop, "$indent        ")?
+            }
+        }
+    }
+    src.push("$indent        _ => runtime::CallbackOutcome::HostError(\"unknown callback operation\".to_string()),\n")
+    src.push("$indent    }\n")
+    src.push("$indent}));\n")
+}
+
+priv const RUST_CALLBACK_RT: str = r#"
+#[allow(dead_code)]
+pub(crate) enum CallbackOutcome {
+    Success(Vec<u8>),
+    Declared(Vec<u8>),
+    HostError(String),
+}
+
+pub(crate) type CallbackFn = std::sync::Arc<dyn Fn(u32, &[u8]) -> CallbackOutcome + Send + Sync>;
+
+#[derive(Default)]
+struct CallbackRegistry {
+    client_cbs: std::collections::HashMap<u64, CallbackFn>,
+    call_cbs: std::collections::HashMap<u64, CallbackFn>,
+    host_errors: std::collections::HashMap<u64, String>,
+}
+
+fn cb_registry() -> &'static std::sync::Mutex<CallbackRegistry> {
+    static REG: std::sync::OnceLock<std::sync::Mutex<CallbackRegistry>> = std::sync::OnceLock::new();
+    REG.get_or_init(|| std::sync::Mutex::new(CallbackRegistry::default()))
+}
+
+fn register_client_cb(handle: u64, cb: CallbackFn) {
+    let prev = if let Ok(mut reg) = cb_registry().lock() {
+        reg.client_cbs.insert(handle, cb)
+    } else {
+        None
+    };
+    drop(prev);
+}
+
+fn unregister_client_cb(handle: u64) {
+    let prev = if let Ok(mut reg) = cb_registry().lock() {
+        reg.client_cbs.remove(&handle)
+    } else {
+        None
+    };
+    drop(prev);
+}
+
+fn register_call_cb(handle: u64, cb: CallbackFn) {
+    let prev = if let Ok(mut reg) = cb_registry().lock() {
+        reg.call_cbs.insert(handle, cb)
+    } else {
+        None
+    };
+    drop(prev);
+}
+
+fn unregister_call_cb(handle: u64) {
+    let prev = if let Ok(mut reg) = cb_registry().lock() {
+        reg.call_cbs.remove(&handle)
+    } else {
+        None
+    };
+    drop(prev);
+}
+
+fn take_host_error(token: u64) -> String {
+    if let Ok(mut reg) = cb_registry().lock() {
+        if let Some(msg) = reg.host_errors.remove(&token) { return msg; }
+    }
+    "host callback failed".to_string()
+}
+
+type CbTask = Box<dyn FnOnce() + Send + 'static>;
+
+struct CbPool {
+    queue: std::collections::VecDeque<CbTask>,
+    idle: usize,
+}
+
+fn dispatch_cb_task(task: CbTask) {
+    static POOL: std::sync::OnceLock<(std::sync::Mutex<CbPool>, std::sync::Condvar)> = std::sync::OnceLock::new();
+    let (mu, cv) = POOL.get_or_init(|| {
+        (std::sync::Mutex::new(CbPool { queue: std::collections::VecDeque::new(), idle: 0 }), std::sync::Condvar::new())
+    });
+    let spawn_needed = if let Ok(mut p) = mu.lock() {
+        p.queue.push_back(task);
+        if p.queue.len() <= p.idle {
+            cv.notify_one();
+            false
+        } else {
+            true
+        }
+    } else {
+        false
+    };
+    if !spawn_needed { return; }
+    let _ = std::thread::spawn(move || {
+        loop {
+            let next = {
+                let Ok(mut p) = mu.lock() else { return; };
+                if let Some(t) = p.queue.pop_front() {
+                    t
+                } else if p.idle >= 4 {
+                    return;
+                } else {
+                    p.idle += 1;
+                    loop {
+                        if let Some(t) = p.queue.pop_front() {
+                            p.idle -= 1;
+                            break t;
+                        }
+                        let Ok(g) = cv.wait(p) else { return; };
+                        p = g;
+                    }
+                }
+            };
+            next();
+        }
+    });
+}
+
+unsafe extern "C" fn bridge_cb_trampoline(q: *const Request, _r: *mut Reply) -> u32 {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if q.is_null() { return ST_PROTOCOL_ERROR; }
+        let req = unsafe { &*q };
+        if req.selector == SEL_CALLBACK_CANCEL { return ST_SUCCESS; }
+        if req.selector != SEL_CALLBACK { return ST_PROTOCOL_ERROR; }
+        let is_per_call = req.capacity != 0;
+        let owner_id = req.destination as usize as u64;
+        let cb_owner = req.owner;
+        let cb_handle = req.handle;
+        let op = req.operation;
+        let input = if req.input_size > 0 && !req.input.is_null() {
+            unsafe { std::slice::from_raw_parts(req.input, req.input_size as usize) }.to_vec()
+        } else {
+            Vec::new()
+        };
+        let handler = {
+            let Ok(reg) = cb_registry().lock() else { return ST_HOST_ERROR; };
+            if is_per_call {
+                reg.call_cbs.get(&owner_id).cloned()
+            } else {
+                reg.client_cbs.get(&owner_id).cloned()
+            }
+        };
+        let Some(handler) = handler else { return ST_HOST_ERROR; };
+        dispatch_cb_task(Box::new(move || {
+            let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(op, &input))) {
+                Ok(o) => o,
+                Err(_) => CallbackOutcome::HostError("callback panicked".to_string()),
+            };
+            let (out_st, bytes, host_msg) = match outcome {
+                CallbackOutcome::Success(b) => (ST_SUCCESS, b, None),
+                CallbackOutcome::Declared(b) => (ST_DECLARED_FAILURE, b, None),
+                CallbackOutcome::HostError(m) => (ST_HOST_ERROR, Vec::new(), Some(m)),
+            };
+            let comp = Request {
+                operation: out_st,
+                kind: HANDLE_CALLBACK,
+                owner: cb_owner,
+                handle: cb_handle,
+                input: if bytes.is_empty() { ptr::null() } else { bytes.as_ptr() },
+                input_size: bytes.len() as u32,
+                ..request(SEL_CALLBACK_COMPLETE)
+            };
+            if out_st == ST_HOST_ERROR {
+                if let Ok(mut reg) = cb_registry().lock() {
+                    let (st, rep) = call(&comp);
+                    if st == ST_SUCCESS && rep.handle != 0 {
+                        if let Some(msg) = host_msg {
+                            reg.host_errors.insert(rep.handle, msg);
+                        }
+                    }
+                }
+            } else {
+                let _ = call(&comp);
+            }
+        }));
+        ST_PENDING
+    }));
+    res.unwrap_or(ST_HOST_ERROR)
+}
+"#

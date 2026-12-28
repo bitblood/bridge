@@ -1,0 +1,150 @@
+namespace bridge_langs
+
+test "rust crate uses typed records, positional and named variants, exact signatures and shared validation metadata" {
+    let d = sample_rich_description(true, false)
+    let cfg = bridge_build.TargetConfig { target: .Rust, out_dir: "my-sdk" }
+    cfg.common.renames = [
+        bridge_core.Rename { origin: "demo.User.age", name: "years" },
+        bridge_core.Rename { origin: "demo.create_user", name: "register" },
+        bridge_core.Rename { origin: "demo.create_user.role", name: "buf" },
+    ]
+    let plan = prepare_target_plan(.Rust, d, cfg)?
+    let rendered = render_target_plan(plan, sample_abi(false))?
+    assert rendered == render_target_plan(plan, sample_abi(false))?
+    let src = find_rendered_text(rendered, "src/lib.rs")
+    assert src.contains("pub fn register(user: User, buf: Role) -> Result<User, Error<DemoError>>")
+    assert src.contains("pub years: u8")
+    assert src.contains("pub tags: Vec<String>")
+    assert src.contains("pub bio: Option<String>")
+    assert src.contains("Text(String)")
+    assert src.contains("NotFound { id: String }")
+    assert src.contains("begin_shape()?")
+    assert src.contains("supplied()?")
+    assert src.contains("runtime::invoke(2, true,")
+    assert !rendered.deferred.is_empty()
+    let manifest = find_rendered_text(rendered, "Cargo.toml")
+    assert manifest.contains("name = \"demo_pkg\"")
+    assert manifest.contains("version = \"1.2.3\"")
+    assert !manifest.contains("[dependencies]")
+    assert find_rendered_text(rendered, "build.rs").contains("libbridge.a")
+    assert find_rendered_text(rendered, "README.md").contains("./my-sdk")
+    assert find_rendered_text(rendered, "src/runtime.rs").contains("extern \"C\"")
+}
+
+test "rust string literals preserve control characters and Unicode in both docs and consumer cases" {
+    let chars = std.text.from_utf8([0, 9, 10, 13, 8, 12, 31, 127])?
+    assert rust_string_literal(chars) == r#"String::from("\x00\x09\x0a\x0d\x08\x0c\x1f\x7f")"#
+    assert rust_string_literal("雪😀\"\\") == r#"String::from("雪😀\"\\")"#
+    assert rust_string_literal("Ada") == r#"String::from("Ada")"#
+}
+
+test "rust nullary operation encodes its empty argument list as a zero-byte unit" {
+    let d = bridge_core.Description {
+        package: "demo", version: "1.0.0", versions: bridge_core.versions(),
+        entries: [bridge_core.Declaration {
+            kind: .Function, origin: "demo.flush",
+            operations: [bridge_core.Operation { origin: "demo.flush", params: [], result: "()", dispatch: 1 }],
+        }],
+    }
+    let rendered = render_target(.Rust, d, bridge_build.TargetConfig { target: .Rust }, sample_abi(false))?
+    let src = find_rendered_text(rendered, "src/lib.rs")
+    assert src.contains("pub fn flush() -> Result<(), Error>")
+    assert src.contains("().encode(&mut buf)")
+    let rt = find_rendered_text(rendered, "src/runtime.rs")
+    assert !rt.contains("NativeClient")
+    assert !rt.contains("PageIter")
+    assert !rt.contains("StreamIter")
+    assert !rt.contains("ArrowBatch")
+}
+
+test "rust renders stateful clients, pagination, batched streams, and ArrowBatch with trimmed runtime" {
+    let page_rec = bridge_core.Value {
+        origin: "feed.Page",
+        kind: .Record,
+        fields: [
+            bridge_core.Field { name: "items", ty: "list<str>" },
+            bridge_core.Field { name: "next", ty: "opt<u64>" },
+        ],
+    }
+    let open_op = bridge_core.Operation {
+        origin: "feed.open",
+        params: [bridge_core.Field { name: "limit", ty: "i64" }],
+        result: "feed.State",
+        dispatch: 1,
+    }
+    let client_decl = bridge_core.Declaration {
+        origin: "feed.Feed",
+        kind: .Client,
+        client: .Some(bridge_core.Binding { open: "feed.open", layer: "feed.layer", close: "" }),
+        operations: [
+            bridge_core.Operation {
+                origin: "feed.Feed.list",
+                params: [
+                    bridge_core.Field { name: "prefix", ty: "str" },
+                    bridge_core.Field { name: "after", ty: "opt<u64>" },
+                    bridge_core.Field { name: "limit", ty: "u32" },
+                ],
+                result: "feed.Page",
+                delivery: .Page { after: "after", limit: "limit", size: 2, item: "str" },
+                dispatch: 2,
+            },
+            bridge_core.Operation {
+                origin: "feed.Feed.watch",
+                params: [bridge_core.Field { name: "prefix", ty: "str" }],
+                result: "()",
+                delivery: .Stream { sink: "", item: "str", stop: "closure:bool", demand: 8 },
+                dispatch: 3,
+            },
+        ],
+    }
+    let arrow_fn = bridge_core.Declaration {
+        origin: "feed.batches",
+        kind: .Function,
+        operations: [bridge_core.Operation {
+            origin: "feed.batches",
+            params: [],
+            result: "()",
+            delivery: .Stream { sink: "", item: "bridge_core.ArrowBatch", stop: "closure:fails", demand: 1 },
+            dispatch: 4,
+        }],
+    }
+    let d = bridge_core.Description {
+        package: "feed", version: "1.0.0", versions: bridge_core.versions(),
+        entries: [client_decl, arrow_fn],
+        clients: [bridge_core.ClientFacts {
+            origin: "feed.Feed",
+            layer: "feed.layer",
+            state: "feed.State",
+            by_view: false,
+            shareable: true,
+            needs_cleanup: false,
+            open: open_op,
+        }],
+        values: [
+            page_rec,
+            bridge_core.Value { origin: "list<str>", kind: .List, args: ["str"] },
+            bridge_core.Value { origin: "opt<u64>", kind: .Option, args: ["u64"] },
+            bridge_core.Value { origin: "bridge_core.ArrowBatch", kind: .ArrowBatch },
+        ],
+    }
+    let cfg = bridge_build.TargetConfig {
+        target: .Rust,
+        common: bridge_core.CommonSettings { arrow: true, formatter: .None },
+    }
+    let rendered = render_target(.Rust, d, cfg, sample_abi(true))?
+    let lib = find_rendered_text(rendered, "src/lib.rs")
+    let rt = find_rendered_text(rendered, "src/runtime.rs")
+    assert lib.contains("pub struct Feed")
+    assert lib.contains("pub fn open(limit: i64) -> Result<Self, Error>")
+    assert lib.contains("pub fn close(mut self) -> Result<(), Error>")
+    assert lib.contains("pub fn list(&self, prefix: String) -> PageIter<'_, String>")
+    assert lib.contains("pub fn watch(&self, prefix: String) -> StreamIter<'_, String>")
+    assert lib.contains("StreamIter::new(self.inner.owner, self.inner.handle,")
+    assert lib.contains(", payload, true)")
+    assert lib.contains("pub fn batches() -> StreamIter<'static, ArrowBatch>")
+    assert lib.contains("pub use runtime::{BridgeError as Error, ValidationIssue, PageIter, StreamIter, ArrowBatch, ArrowSchema, ArrowArray};")
+    assert rt.contains("pub struct PageIter")
+    assert rt.contains("pub struct StreamIter")
+    assert rt.contains("pub struct ArrowBatch")
+    assert rt.contains("SEL_ARROW_TAKE")
+}

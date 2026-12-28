@@ -17,6 +17,7 @@ pub struct PySettings {
     pub renames: Vec<bridge_core.Rename> = []
     pub exclude: Vec<str> = []
     pub arrow: bool = false
+    pub out_dir: str = ""
 }
 
 /// Resolved Python host names for every reachable symbol in the selected API.
@@ -28,6 +29,7 @@ pub struct PyNaming {
     pub data_variants: Map<str, str>
     pub failure_types: Vec<str>
     pub shape_models: Vec<str>
+    pub shadowed_builtins: Vec<str> = []
 }
 
 priv fn py_push_char(mut out: str, code: u32) {
@@ -122,6 +124,7 @@ priv fn py_reserved_module_words(arrow: bool) -> Vec<str> {
         "BusyError", "TooLargeError", "WrongLibraryError", "CrashedError",
         "ProtocolError", "ReentrancyError", "ArgumentError",
         "UNSET", "UnsetType", "Some", "Ok", "Err",
+        "_builtins", "_datetime", "_os", "_asyncio", "_warnings",
         "_runtime", "_clients", "_bridge_accel",
     ] {
         out.push(w.clone())
@@ -137,6 +140,7 @@ priv fn py_error_reserved_members() -> Vec<str> {
         "args", "with_traceback", "add_note",
         "__cause__", "__context__", "__traceback__", "__notes__",
         "__reduce__", "__reduce_ex__", "__setstate__", "__str__", "__repr__",
+        "self", "__init__", "__class__", "__mro__",
     ]
 }
 
@@ -144,6 +148,12 @@ priv fn py_client_reserved_methods() -> Vec<str> {
     [
         "close", "aclose", "__init__", "__enter__", "__exit__",
         "__aenter__", "__aexit__", "__del__",
+    ]
+}
+
+priv fn py_pydantic_reserved_fields() -> Vec<str> {
+    [
+        "model_config", "model_fields", "model_computed_fields",
     ]
 }
 
@@ -200,15 +210,7 @@ priv fn py_configure_with_plan(
         })
     }
 
-    let models = match config.common.models {
-        .Native => "dataclass"
-        .Validated => "pydantic"
-    }
-    let types = match config.common.types {
-        .Native => "native"
-        .Exact => "exact"
-    }
-    let formatter = validate_formatter_mode(.Python, config.common.formatter, loc)?
+    let (models, types, formatter) = resolve_styles(.Python, config.common, loc)?
     let renames = py_validate_renames(sel_plan.selected, config.common.renames, loc)?
     let version = if sel_plan.selected.version.is_empty() { "0.0.0" } else { sel_plan.selected.version.clone() }
 
@@ -223,15 +225,8 @@ priv fn py_configure_with_plan(
         renames,
         exclude: sel_plan.selection.exclude.clone(),
         arrow: sel_plan.arrow,
+        out_dir: config.out_dir.clone(),
     }
-}
-
-/// Validate a `TargetConfig` for Python against `d` and produce normalized `PySettings`.
-pub fn py_configure(d: bridge_core.Description, config: bridge_build.TargetConfig)
-        -> PySettings fails { bridge_core.Problem } {
-    let loc = if config.location.is_empty() { "bridge.toml" } else { config.location.clone() }
-    let sel_plan = bridge_core.prepare_selection(d, config.common.exclude, config.common.arrow, loc)?
-    py_configure_with_plan(sel_plan, config, loc)?
 }
 
 /// Prepare Python selection, settings, and full host naming plan in one pass.
@@ -256,13 +251,7 @@ pub fn py_settings_surface(settings: PySettings) -> str {
 // ---------------------------------------------------------------------------
 
 priv fn py_default_error_variant_class(group_name: str, variant_name: str) -> str {
-    let vp = bridge_core.to_pascal_case(variant_name)
-    if group_name.ends_with("Error") && group_name.len() > 5 {
-        let stem = group_name[..group_name.len() - 5].clone()
-        "${stem}${vp}Error"
-    } else {
-        "${group_name}${vp}Error"
-    }
+    default_error_variant_name(group_name, bridge_core.to_pascal_case(variant_name))
 }
 
 priv fn py_plan_op_params(
@@ -270,10 +259,14 @@ priv fn py_plan_op_params(
     settings: PySettings,
     op: bridge_core.Operation,
     scope: str,
+    is_method: bool,
     mut names: Map<str, str>,
     mut checks: Vec<bridge_core.Name>,
 ) {
     push_reserved_names(mut checks, scope, "python", py_hard_keywords())
+    if is_method {
+        push_reserved_names(mut checks, scope, "python", ["self", "cls"])
+    }
     let vis = bridge_core.visible_params(op)
     let trailing = bridge_core.trailing_defaulted_record(d, op)
     let count = if trailing.is_some() { vis.len() - 1 } else { vis.len() }
@@ -317,7 +310,7 @@ priv fn py_plan_client_entry(
 
     if bridge_core.find_client_facts(d, entry.origin) is .Some(cf) {
         let open_scope = "params:${cf.open.origin}"
-        py_plan_op_params(d, settings, cf.open, open_scope, mut names, mut checks)
+        py_plan_op_params(d, settings, cf.open, open_scope, true, mut names, mut checks)
         if entry.client is .Some(binding) {
             for cb_op in bridge_core.collect_callback_ops(d, binding.callbacks) {
                 let cb_name = bridge_core.lookup_rename(settings.renames, cb_op.origin)
@@ -338,7 +331,7 @@ priv fn py_plan_client_entry(
         names.insert(op.origin.clone(), m_name.clone())
         checks.push(bridge_core.Name { origin: op.origin.clone(), scope: method_scope.clone(), spelling: m_name })
         let param_scope = "params:${op.origin}"
-        py_plan_op_params(d, settings, op, param_scope, mut names, mut checks)
+        py_plan_op_params(d, settings, op, param_scope, true, mut names, mut checks)
         for cb_op in bridge_core.collect_callback_ops(d, op.callbacks) {
             let base_cb = bridge_core.lookup_rename(settings.renames, cb_op.origin)
                 ?? bridge_core.to_snake_case(bridge_core.last_segment(cb_op.origin))
@@ -364,6 +357,11 @@ priv fn py_plan_fields(
     push_reserved_names(mut checks, field_scope, "python", py_hard_keywords())
     if is_fail {
         push_reserved_names(mut checks, field_scope, "Exception", py_error_reserved_members())
+    } else {
+        push_reserved_names(mut checks, field_scope, "python", ["self"])
+        if settings.models == "pydantic" {
+            push_reserved_names(mut checks, field_scope, "BaseModel", py_pydantic_reserved_fields())
+        }
     }
     for f in fields {
         let f_origin = "$owner_origin.${f.name}"
@@ -469,7 +467,7 @@ pub fn py_plan_names(d: bridge_core.Description, settings: PySettings) -> PyNami
                     spelling: "${fn_name}_async",
                 })
             }
-            py_plan_op_params(d, settings, op, "params:${op.origin}", mut names, mut checks)
+            py_plan_op_params(d, settings, op, "params:${op.origin}", false, mut names, mut checks)
         }
     }
 
@@ -487,6 +485,20 @@ pub fn py_plan_names(d: bridge_core.Description, settings: PySettings) -> PyNami
 
     bridge_core.validate_names(checks)?
 
+    let py_builtin_names: Vec<str> = [
+        "bool", "int", "float", "str", "bytes", "list", "dict", "tuple", "type", "datetime",
+    ]
+    let shadowed_builtins: Vec<str> = []
+    for c in checks {
+        let relevant_scope = c.scope == "module" || c.scope.starts_with("fields:")
+        if relevant_scope && !c.reserved && py_builtin_names.contains(c.spelling) {
+            if !shadowed_builtins.contains(c.spelling) {
+                shadowed_builtins.push(c.spelling.clone())
+            }
+        }
+    }
+    shadowed_builtins.sort()
+
     PyNaming {
         names,
         async_clients,
@@ -495,6 +507,23 @@ pub fn py_plan_names(d: bridge_core.Description, settings: PySettings) -> PyNami
         data_variants,
         failure_types,
         shape_models,
+        shadowed_builtins,
+    }
+}
+
+pub fn py_builtin_type(plan: PyNaming, name: str) -> str {
+    if plan.shadowed_builtins.contains(name) {
+        "_builtins.$name"
+    } else {
+        name.clone()
+    }
+}
+
+pub fn py_datetime_mod(plan: PyNaming) -> str {
+    if plan.shadowed_builtins.contains("datetime") {
+        "_datetime"
+    } else {
+        "datetime"
     }
 }
 

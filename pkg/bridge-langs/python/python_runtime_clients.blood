@@ -74,28 +74,42 @@ priv fn py_render_on_fork(has_callbacks: bool) -> str {
     out
 }
 
+priv struct PyStatusExprs {
+    kind: str
+    handle: str
+    token: str
+    trap: str
+}
+
+priv fn py_push_status_error_common(
+    mut out: str,
+    has_callbacks: bool,
+    exprs: PyStatusExprs,
+) {
+    if has_callbacks {
+        out.push("    if status == _ST_HOST_ERROR:\n")
+        out.push("        if ${exprs.kind} == _HANDLE_HOST_ERROR and ${exprs.handle}:\n")
+        out.push("            orig = _take_host_error(${exprs.token})\n")
+        out.push("            if orig is not None:\n")
+        out.push("                return orig\n")
+        out.push("        return ProtocolError(\"Invalid or expired HostError token.\")\n")
+    }
+    out.push("    if status in (_ST_TRAP, _ST_CRASHED):\n")
+    out.push("        return CrashedError(f\"Native Blood call trapped or client retired (code={${exprs.trap}}).\")\n")
+    out.push(PY_RT_STATUS_TO_ERROR_COMMON)
+}
+
 priv fn py_render_status_errors(has_callbacks: bool) -> str {
     let out = "\n\n# ==================== ERROR TRANSLATION & CALL CANCELLATION ====================\n\n"
     out.push(PY_RT_STATUS_TO_ERROR_HEAD)
-    if has_callbacks {
-        out.push("    if status == _ST_HOST_ERROR:\n")
-        out.push("        if rep.kind == _HANDLE_HOST_ERROR and rep.handle:\n")
-        out.push("            orig = _take_host_error(int(rep.handle))\n")
-        out.push("            if orig is not None:\n")
-        out.push("                return orig\n")
-        out.push("        return ProtocolError(\"Invalid or expired HostError token.\")\n")
-    }
-    out.push(PY_RT_STATUS_TO_ERROR_TAIL)
+    py_push_status_error_common(mut out, has_callbacks, PyStatusExprs {
+        kind: "rep.kind", handle: "rep.handle", token: "int(rep.handle)", trap: "int(rep.trap_code)",
+    })
+    out.push("\n\n")
     out.push(PY_RT_STATUS_TO_ERROR_ACCEL_HEAD)
-    if has_callbacks {
-        out.push("    if status == _ST_HOST_ERROR:\n")
-        out.push("        if kind == _HANDLE_HOST_ERROR and handle:\n")
-        out.push("            orig = _take_host_error(handle)\n")
-        out.push("            if orig is not None:\n")
-        out.push("                return orig\n")
-        out.push("        return ProtocolError(\"Invalid or expired HostError token.\")\n")
-    }
-    out.push(PY_RT_STATUS_TO_ERROR_ACCEL_TAIL)
+    py_push_status_error_common(mut out, has_callbacks, PyStatusExprs {
+        kind: "kind", handle: "handle", token: "handle", trap: "trap_code",
+    })
     out
 }
 
@@ -150,8 +164,12 @@ priv fn py_render_client_close(has_callbacks: bool) -> str {
     out.push("    done_ev = threading.Event()\n")
     out.push("    result: list[Any] = [None]\n\n")
     out.push("    def worker() -> None:\n")
-    out.push("        result[0] = _finish_close_worker(owner, handle, explicit_cb_id, decode_close_fail, False)\n")
-    out.push("        done_ev.set()\n\n")
+    out.push("        try:\n")
+    out.push("            result[0] = _finish_close_worker(owner, handle, explicit_cb_id, decode_close_fail, False)\n")
+    out.push("        except BaseException as exc:\n")
+    out.push("            result[0] = exc\n")
+    out.push("        finally:\n")
+    out.push("            done_ev.set()\n\n")
     if has_callbacks {
         out.push("    try:\n")
         out.push("        _run_daemon(worker)\n")
@@ -180,7 +198,11 @@ priv fn py_render_client_close(has_callbacks: bool) -> str {
     out.push("        if not fut.done():\n")
     out.push("            fut.set_exception(exc) if exc is not None else fut.set_result(None)\n\n")
     out.push("    def worker() -> None:\n")
-    out.push("        exc = _finish_close_worker(owner, handle, explicit_cb_id, decode_close_fail, True)\n")
+    out.push("        exc: BaseException | None = None\n")
+    out.push("        try:\n")
+    out.push("            exc = _finish_close_worker(owner, handle, explicit_cb_id, decode_close_fail, True)\n")
+    out.push("        except BaseException as err:\n")
+    out.push("            exc = err\n")
     out.push("        if not loop.is_closed():\n")
     out.push("            try:\n")
     out.push("                loop.call_soon_threadsafe(deliver, exc)\n")
@@ -308,23 +330,89 @@ priv fn py_render_run_call_clients(has_callbacks: bool) -> str {
         "    uses_tasks: bool = False, has_cb: bool = False, call_cb_handler: Any = None,\n"
     }
     let setup = py_render_run_call_admit_setup(has_callbacks)
-    let out = "\n\ndef _run_call_sync(\n"
+    let out = ""
+    if has_callbacks {
+        out.push("\n\ndef _cleanup_unstarted_call(call_id: int, client_handle: int) -> None:\n")
+        out.push("    with _cb_lock:\n")
+        out.push("        _call_callbacks.pop(call_id, None)\n")
+        out.push("        _active_call_ctx.pop(call_id, None)\n")
+        out.push("        if client_handle:\n")
+        out.push("            cids = _client_active_calls.get(client_handle)\n")
+        out.push("            if cids:\n")
+        out.push("                try:\n")
+        out.push("                    cids.remove(call_id)\n")
+        out.push("                except ValueError:\n")
+        out.push("                    pass\n")
+        out.push("                if not cids:\n")
+        out.push("                    _client_active_calls.pop(client_handle, None)\n")
+    }
+    let cleanup_stmt = if has_callbacks {
+        "        if not started:\n            _cleanup_unstarted_call(call_id, client_handle)\n"
+    } else {
+        ""
+    }
+    out.push("\n\ndef _call_client_direct_sync(\n")
+    out.push("    op_id: int, payload: bytes, decode_ok: Callable[[bytes], Any] | None,\n")
+    out.push("    decode_fail: Callable[[bytes], BaseException] | None,\n")
+    out.push("    client_owner: int, client_handle: int,\n")
+    out.push(") -> Any:\n")
+    out.push("    a = _accel\n")
+    out.push("    if a is not None:\n")
+    out.push("        st, data, trap = a.call_client_inline(op_id, payload, client_owner, client_handle)\n")
+    out.push("        if st == _ST_SUCCESS:\n")
+    out.push("            return decode_ok(data) if decode_ok is not None else None\n")
+    out.push("        raise _status_to_error_accel(st, 0, 0, data, trap, decode_fail, False)\n")
+    out.push("    invoke_fn = _ensure_loaded()\n")
+    out.push("    in_buf = ctypes.create_string_buffer(payload, len(payload)) if payload else None\n")
+    out.push("    out_buf = _get_inline_buf()\n")
+    out.push("    req = _make_request(\n")
+    out.push("        _SEL_DISPATCH, operation=op_id, kind=_HANDLE_CLIENT,\n")
+    out.push("        owner=client_owner, handle=client_handle,\n")
+    out.push("        input_ptr=ctypes.addressof(in_buf) if in_buf is not None else 0,\n")
+    out.push("        input_size=len(payload),\n")
+    out.push("        capacity=_INLINE_CAP, dest_ptr=ctypes.addressof(out_buf),\n")
+    out.push("    )\n")
+    out.push("    rep = _BridgeReplyV1()\n")
+    out.push("    st = int(invoke_fn(ctypes.byref(req), ctypes.byref(rep)))\n")
+    out.push("    if st == _ST_SUCCESS:\n")
+    out.push("        data = _extract_inline_or_take(invoke_fn, rep, out_buf)\n")
+    out.push("        return decode_ok(data) if decode_ok is not None else None\n")
+    out.push("    if st == _ST_DECLARED_FAILURE:\n")
+    out.push("        data = _extract_inline_or_take(invoke_fn, rep, out_buf)\n")
+    out.push("        if decode_fail is None:\n")
+    out.push("            raise ProtocolError(\"Unexpected declared failure for operation without failures.\")\n")
+    out.push("        raise decode_fail(data)\n")
+    out.push("    if st == _ST_VALIDATION_FAILURE:\n")
+    out.push("        raise _decode_validation_error(_extract_inline_or_take(invoke_fn, rep, out_buf))\n")
+    out.push("    raise _status_to_error(invoke_fn, st, rep, decode_fail, False)\n")
+    out.push("\n\ndef _run_call_sync(\n")
     out.push("    op_id: int, payload: bytes, decode_ok: Callable[[bytes], Any] | None,\n")
     out.push("    decode_fail: Callable[[bytes], BaseException] | None, *,\n")
-    out.push("    client_owner: int = 0, client_handle: int = 0, is_open: bool = False,\n")
+    out.push("    client_owner: int = 0, client_handle: int = 0, is_open: bool = False, is_page: bool = False,\n")
     out.push(cb_param)
     out.push(") -> Any:\n")
+    if has_callbacks {
+        out.push("    if not is_open and not is_page and not uses_tasks and not has_cb and call_cb_handler is None and client_handle and _cb_ctx.get() is None and client_handle not in _client_callbacks:\n")
+        out.push("        return _call_client_direct_sync(op_id, payload, decode_ok, decode_fail, client_owner, client_handle)\n")
+    } else {
+        out.push("    if not is_open and not is_page and not uses_tasks and not has_cb and call_cb_handler is None and client_handle:\n")
+        out.push("        return _call_client_direct_sync(op_id, payload, decode_ok, decode_fail, client_owner, client_handle)\n")
+    }
     out.push(setup)
     out.push(PY_RT_RUN_CALL_SYNC_BODY)
+    out.push(cleanup_stmt)
+    out.push("        raise\n    if state[2] is not None:\n        raise state[2]\n    return state[1]\n")
     out.push("\n\nasync def _run_call_async(\n")
     out.push("    op_id: int, payload: bytes, decode_ok: Callable[[bytes], Any] | None,\n")
     out.push("    decode_fail: Callable[[bytes], BaseException] | None, *,\n")
-    out.push("    client_owner: int = 0, client_handle: int = 0, is_open: bool = False,\n")
+    out.push("    client_owner: int = 0, client_handle: int = 0, is_open: bool = False, is_page: bool = False,\n")
     out.push(cb_param)
     out.push(") -> Any:\n")
     out.push("    loop = asyncio.get_running_loop()\n")
     out.push(setup)
     out.push(PY_RT_RUN_CALL_ASYNC_BODY)
+    out.push(cleanup_stmt)
+    out.push("        raise\n")
     out
 }
 
@@ -399,6 +487,8 @@ priv const PY_RT_COMBINE_EXIT_ERRORS: str = r#"
 def _combine_exit_errors(body_exc: BaseException | None, close_exc: BaseException) -> None:
     if body_exc is None:
         raise close_exc
+    if isinstance(body_exc, CrashedError) and isinstance(close_exc, (CrashedError, ClosedError)):
+        return
     if isinstance(body_exc, Exception) and isinstance(close_exc, Exception):
         raise ExceptionGroup("Scope body and cleanup both failed", [body_exc, close_exc])
     raise BaseExceptionGroup("Scope body and cleanup both failed", [body_exc, close_exc])
@@ -593,6 +683,16 @@ def _complete_callback_raw(owner: int, cb_id: int, op_status: int, payload: byte
     return st, int(rep.kind), int(rep.handle)
 
 
+def _complete_host_error(active: _ActiveCallback, exc: BaseException, call_id: int) -> None:
+    with _host_err_lock:
+        res = active.complete_once(_ST_HOST_ERROR)
+        if res is not None and res[0] == _ST_SUCCESS and res[1] == _HANDLE_HOST_ERROR and res[2]:
+            token = int(res[2])
+            _host_errors[token] = exc
+            if call_id:
+                _call_host_err_tokens.setdefault(call_id, []).append(token)
+
+
 def _finish_cb_exc(active: _ActiveCallback, spec: _CbOpSpec, exc: BaseException, call_id: int) -> None:
     if spec.failure_types and spec.encode_failure is not None and isinstance(exc, spec.failure_types):
         try:
@@ -601,18 +701,14 @@ def _finish_cb_exc(active: _ActiveCallback, spec: _CbOpSpec, exc: BaseException,
             active.complete_once(_ST_TOO_LARGE)
             return
         except BaseException:
-            res = active.complete_once(_ST_HOST_ERROR)
-            if res is not None and res[0] == _ST_SUCCESS and res[1] == _HANDLE_HOST_ERROR and res[2]:
-                _record_host_error(int(res[2]), exc, call_id)
+            _complete_host_error(active, exc, call_id)
             return
         active.complete_once(_ST_DECLARED_FAILURE, err_bytes)
         return
     if isinstance(exc, asyncio.CancelledError) and active.cancelled_by_bridge:
         active.complete_once(_ST_CANCELLED)
         return
-    res = active.complete_once(_ST_HOST_ERROR)
-    if res is not None and res[0] == _ST_SUCCESS and res[1] == _HANDLE_HOST_ERROR and res[2]:
-        _record_host_error(int(res[2]), exc, call_id)
+    _complete_host_error(active, exc, call_id)
 
 
 def _finish_cb_ok(active: _ActiveCallback, spec: _CbOpSpec, val: Any, call_id: int) -> None:
@@ -622,9 +718,7 @@ def _finish_cb_ok(active: _ActiveCallback, spec: _CbOpSpec, val: Any, call_id: i
         active.complete_once(_ST_TOO_LARGE)
         return
     except BaseException as exc:
-        res = active.complete_once(_ST_HOST_ERROR)
-        if res is not None and res[0] == _ST_SUCCESS and res[1] == _HANDLE_HOST_ERROR and res[2]:
-            _record_host_error(int(res[2]), exc, call_id)
+        _complete_host_error(active, exc, call_id)
         return
     active.complete_once(_ST_SUCCESS, res_bytes)
 
@@ -795,9 +889,7 @@ priv const PY_RT_STATUS_TO_ERROR_HEAD: str = r#"def _status_to_error(
             return exc
 "#
 
-priv const PY_RT_STATUS_TO_ERROR_TAIL: str = r#"    if status in (_ST_TRAP, _ST_CRASHED):
-        return CrashedError(f"Native Blood call trapped or client retired (code={int(rep.trap_code)}).")
-    if status == _ST_CANCELLED:
+priv const PY_RT_STATUS_TO_ERROR_COMMON: str = r#"    if status == _ST_CANCELLED:
         return asyncio.CancelledError() if is_async else KeyboardInterrupt()
     if status == _ST_CLOSED:
         return ClosedError("Bridge client is closed.")
@@ -814,8 +906,6 @@ priv const PY_RT_STATUS_TO_ERROR_TAIL: str = r#"    if status in (_ST_TRAP, _ST_
     if status == _ST_INVALID_HANDLE:
         return ProtocolError("Invalid or stale Bridge native handle.")
     return ProtocolError(f"Unexpected native status code {status}.")
-
-
 "#
 
 priv const PY_RT_STATUS_TO_ERROR_ACCEL_HEAD: str = r#"def _status_to_error_accel(
@@ -836,27 +926,6 @@ priv const PY_RT_STATUS_TO_ERROR_ACCEL_HEAD: str = r#"def _status_to_error_accel
             return _decode_validation_error(data)
         except BaseException as exc:
             return exc
-"#
-
-priv const PY_RT_STATUS_TO_ERROR_ACCEL_TAIL: str = r#"    if status in (_ST_TRAP, _ST_CRASHED):
-        return CrashedError(f"Native Blood call trapped or client retired (code={trap_code}).")
-    if status == _ST_CANCELLED:
-        return asyncio.CancelledError() if is_async else KeyboardInterrupt()
-    if status == _ST_CLOSED:
-        return ClosedError("Bridge client is closed.")
-    if status == _ST_BUSY:
-        return BusyError("Bridge concurrency or stream capacity limit reached.")
-    if status in (_ST_TOO_LARGE, _ST_ALLOCATION_FAILED):
-        return TooLargeError("Value exceeded Bridge frame, depth, node, or allocation budget.")
-    if status == _ST_WRONG_LIBRARY:
-        return WrongLibraryError("Native library identity mismatch. Regenerate with bridge generate.")
-    if status == _ST_REENTRANT:
-        return ReentrancyError("Forbidden reentrant Bridge call or close cycle.")
-    if status == _ST_ARGUMENT_ERROR:
-        return ArgumentError("Native argument validation failed.")
-    if status == _ST_INVALID_HANDLE:
-        return ProtocolError("Invalid or stale Bridge native handle.")
-    return ProtocolError(f"Unexpected native status code {status}.")
 "#
 
 priv const PY_RT_CANCEL_CALL_RAW: str = r#"
@@ -965,11 +1034,11 @@ def _run_call_sync(
         state[1], state[2] = val, exc
         done_ev.set()
 
-    _run_daemon(
-        _complete_worker, call_owner, call_id, False,
-        decode_ok, decode_fail, state, state_lock, on_done,
-    )
     try:
+        _run_daemon(
+            _complete_worker, call_owner, call_id, False,
+            decode_ok, decode_fail, state, state_lock, on_done,
+        )
         while not done_ev.wait(timeout=0.05):
             pass
     except BaseException:
@@ -1009,11 +1078,11 @@ async def _run_call_async(
         except RuntimeError:
             pass
 
-    _run_daemon(
-        _complete_worker, call_owner, call_id, True,
-        decode_ok, decode_fail, state, state_lock, on_done,
-    )
     try:
+        _run_daemon(
+            _complete_worker, call_owner, call_id, True,
+            decode_ok, decode_fail, state, state_lock, on_done,
+        )
         return await fut
     except BaseException:
         with state_lock:
@@ -1116,11 +1185,13 @@ priv const PY_RT_RUN_CALL_SYNC_BODY: str = r#"
         state[1], state[2] = val, exc
         done_ev.set()
 
-    _run_daemon(
-        _complete_worker, call_owner, call_id, client_handle, is_open, False,
-        depth, ancestors, decode_ok, decode_fail, state, state_lock, on_done,
-    )
+    started = False
     try:
+        _run_daemon(
+            _complete_worker, call_owner, call_id, client_handle, is_open, False,
+            depth, ancestors, decode_ok, decode_fail, state, state_lock, on_done,
+        )
+        started = True
         while not done_ev.wait(timeout=0.05):
             pass
     except BaseException:
@@ -1130,10 +1201,6 @@ priv const PY_RT_RUN_CALL_SYNC_BODY: str = r#"
             _cancel_call_raw(call_owner, call_id)
         elif is_open and state[2] is None and isinstance(state[1], tuple):
             _close_handle_raw(state[1][0], state[1][1])
-        raise
-    if state[2] is not None:
-        raise state[2]
-    return state[1]
 "#
 
 priv const PY_RT_RUN_CALL_ASYNC_BODY: str = r#"
@@ -1162,11 +1229,13 @@ priv const PY_RT_RUN_CALL_ASYNC_BODY: str = r#"
             if is_open and exc is None and isinstance(val, tuple):
                 _close_and_unregister_raw(val[0], val[1])
 
-    _run_daemon(
-        _complete_worker, call_owner, call_id, client_handle, is_open, True,
-        depth, ancestors, decode_ok, decode_fail, state, state_lock, on_done,
-    )
+    started = False
     try:
+        _run_daemon(
+            _complete_worker, call_owner, call_id, client_handle, is_open, True,
+            depth, ancestors, decode_ok, decode_fail, state, state_lock, on_done,
+        )
+        started = True
         return await fut
     except BaseException:
         with state_lock:
@@ -1177,5 +1246,4 @@ priv const PY_RT_RUN_CALL_ASYNC_BODY: str = r#"
             res_val = fut.result()
             if isinstance(res_val, tuple):
                 _run_daemon(_close_handle_raw, res_val[0], res_val[1])
-        raise
 "#

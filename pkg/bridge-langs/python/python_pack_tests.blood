@@ -90,7 +90,8 @@ test "python README sample qualifies records, enums, patches, results, and impor
         values,
     }
     let cfg = bridge_build.TargetConfig { target: .Python }
-    let rendered = py_render(d, cfg, pack_test_abi(false)) catch { _ => { assert false; return } }
+    let plan = prepare_target_plan(.Python, d, cfg) catch { _ => { assert false; return } }
+    let rendered = render_target_plan(plan, pack_test_abi(false)) catch { _ => { assert false; return } }
     assert rendered.examples.len() == 1
     let code = rendered.examples[0].code
     assert code.starts_with("import datetime\nimport demo_pkg\n")
@@ -128,7 +129,8 @@ test "python README omits unsynthesizable ArrowBatch example with a reason" {
         target: .Python,
         common: bridge_core.CommonSettings { arrow: true },
     }
-    let rendered = py_render(d, cfg, pack_test_abi(true)) catch { _ => { assert false; return } }
+    let plan = prepare_target_plan(.Python, d, cfg) catch { _ => { assert false; return } }
+    let rendered = render_target_plan(plan, pack_test_abi(true)) catch { _ => { assert false; return } }
     assert rendered.examples.is_empty()
     let readme = pack_test_find_file(rendered, "README.md")
     assert !readme.contains("```python")
@@ -160,7 +162,8 @@ test "python README omits recursive required record example with a reason" {
         ],
     }
     let cfg = bridge_build.TargetConfig { target: .Python }
-    let rendered = py_render(d, cfg, pack_test_abi(false)) catch { _ => { assert false; return } }
+    let plan = prepare_target_plan(.Python, d, cfg) catch { _ => { assert false; return } }
+    let rendered = render_target_plan(plan, pack_test_abi(false)) catch { _ => { assert false; return } }
     assert rendered.examples.is_empty()
     let readme = pack_test_find_file(rendered, "README.md")
     assert !readme.contains("```python")
@@ -189,7 +192,8 @@ test "python scalar runtime omits stream, callback, page, and client infrastruct
         values: [],
     }
     let cfg = bridge_build.TargetConfig { target: .Python }
-    let rendered = py_render(d, cfg, pack_test_abi(false)) catch { _ => { assert false; return } }
+    let plan = prepare_target_plan(.Python, d, cfg) catch { _ => { assert false; return } }
+    let rendered = render_target_plan(plan, pack_test_abi(false)) catch { _ => { assert false; return } }
 
     assert pack_test_find_file(rendered, "scalar_trim/_clients.py") == ""
     let init_py = pack_test_find_file(rendered, "scalar_trim/__init__.py")
@@ -283,7 +287,8 @@ test "python client-only runtime omits callback, stream, and page infrastructure
         values: [],
     }
     let cfg = bridge_build.TargetConfig { target: .Python }
-    let rendered = py_render(d, cfg, pack_test_abi(false)) catch { _ => { assert false; return } }
+    let plan = prepare_target_plan(.Python, d, cfg) catch { _ => { assert false; return } }
+    let rendered = render_target_plan(plan, pack_test_abi(false)) catch { _ => { assert false; return } }
 
     let clients_py = pack_test_find_file(rendered, "client_only/_clients.py")
     assert !clients_py.is_empty()
@@ -482,4 +487,93 @@ test "python trimmed scalar SDK executes sync, async, typed errors, and overflow
     provide { std.sys.Host } {
         run_python_trimmed_scalar_e2e()
     }
+}
+
+test "python README uses configured out_dir, synthesizes client args, and documents sync callback worker thread" {
+    let open_op = bridge_core.Operation {
+        origin: "svc.Store.open",
+        params: [bridge_core.Field { name: "label", ty: "str" }],
+        result: "()",
+        dispatch: 1,
+    }
+    let ping_op = bridge_core.Operation {
+        origin: "svc.Store.ping",
+        params: [bridge_core.Field { name: "n", ty: "u64" }],
+        result: "u64",
+        dispatch: 2,
+        callbacks: ["svc.Hooks"],
+    }
+    let cb_op = bridge_core.Operation {
+        origin: "svc.Hooks.on_tick",
+        params: [bridge_core.Field { name: "step", ty: "u64" }],
+        result: "()",
+        dispatch: 3,
+    }
+    let d = bridge_core.Description {
+        versions: pack_test_versions([]),
+        package: "svc",
+        version: "0.1.0",
+        entries: [
+            bridge_core.Declaration {
+                origin: "svc.Store",
+                kind: .Client,
+                client: .Some(bridge_core.Binding {
+                    open: "svc.Store.open",
+                    layer: "svc.Store",
+                    close: "",
+                }),
+                operations: [ping_op],
+            },
+        ],
+        clients: [
+            bridge_core.ClientFacts {
+                origin: "svc.Store",
+                layer: "svc.Store",
+                state: "svc.State",
+                by_view: false,
+                shareable: true,
+                needs_cleanup: false,
+                open: open_op,
+            },
+        ],
+        callbacks: [
+            bridge_core.Declaration {
+                origin: "svc.Hooks",
+                kind: .Callback,
+                operations: [cb_op],
+            },
+        ],
+    }
+    let cfg = bridge_build.TargetConfig {
+        target: .Python,
+        out_dir: "out2/python",
+    }
+    let plan = prepare_target_plan(.Python, d, cfg) catch { _ => { assert false; return } }
+    let rendered = render_target_plan(plan, pack_test_abi(false)) catch { _ => { assert false; return } }
+    let readme = pack_test_find_file(rendered, "README.md")
+
+    assert readme.contains("python3 -m pip install --no-index --no-deps ./out2/python/*.whl")
+    assert !readme.contains("./.bridge-out/python/*.whl")
+    assert readme.contains("import svc\nwith svc.Store(\"")
+    assert readme.contains(") as c:\n    pass")
+    assert !readme.contains("svc.Store(...)")
+    assert readme.contains("## Callbacks and Threading")
+    assert readme.contains("blood-bridge")
+    assert readme.contains("ContextVar")
+    assert readme.contains("threading.local")
+
+    assert py_install_dir_display("") == "./.bridge-out/python"
+    assert py_install_dir_display("out2/python") == "./out2/python"
+    assert py_install_dir_display("./out2/python/") == "./out2/python"
+    assert py_install_dir_display("/tmp/out2/python") == "/tmp/out2/python"
+}
+
+test "py_wheel_version normalizes multi-segment semver prereleases to valid PEP 440" {
+    assert py_wheel_version("1.0.0-rc.1") == "1.0.0rc1"
+    assert py_wheel_version("1.0.0-rc.1.2") == "1.0.0rc1.post2"
+    assert py_wheel_version("1.0.0-rc.1.2.3") == "1.0.0rc1+2.3"
+    assert py_wheel_version("1.0.0-alpha.2.1") == "1.0.0a2.post1"
+    assert py_wheel_version("1.0.0-beta.3.4") == "1.0.0b3.post4"
+    assert py_wheel_version("1.0.0-dev.1.2") == "1.0.0.dev1+2"
+    assert py_wheel_version("1.0.0-rc.foo") == "1.0.0.dev0+rc.foo"
 }

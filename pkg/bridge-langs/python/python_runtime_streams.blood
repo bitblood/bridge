@@ -89,7 +89,7 @@ class _PageIterator(_BasePageIter[_T]):
                     self._op_id, self._build_payload(prev_cursor, self._page_size),
                     self._decode_page, self._decode_fail,
                     client_owner=self._client_owner, client_handle=self._client_handle,
-                    uses_tasks=self._uses_tasks,
+                    uses_tasks=self._uses_tasks, is_page=True,
                 )
                 _validate_page(items, next_cursor, prev_cursor, self._page_size)
             except BaseException:
@@ -132,7 +132,7 @@ class _AsyncPageIterator(_BasePageIter[_T]):
                     self._op_id, self._build_payload(prev_cursor, self._page_size),
                     self._decode_page, self._decode_fail,
                     client_owner=self._client_owner, client_handle=self._client_handle,
-                    uses_tasks=self._uses_tasks,
+                    uses_tasks=self._uses_tasks, is_page=True,
                 )
                 _validate_page(items, next_cursor, prev_cursor, self._page_size)
             except BaseException:
@@ -149,6 +149,23 @@ class _AsyncPageIterator(_BasePageIter[_T]):
 priv const PY_RT_STREAMS_HEAD: str = r#"
 
 # ==================== LIVE STREAM READERS ====================
+
+def _close_arrow_values(val: Any) -> None:
+    if hasattr(type(val), "__arrow_c_array__"):
+        try:
+            val.close()
+        except BaseException:
+            pass
+    elif isinstance(val, (list, tuple)):
+        for x in val:
+            _close_arrow_values(x)
+    elif isinstance(val, dict):
+        for x in val.values():
+            _close_arrow_values(x)
+    elif hasattr(val, "__dict__"):
+        for x in vars(val).values():
+            _close_arrow_values(x)
+
 
 def _stream_stop_raw(owner: int, handle: int, op: int) -> None:
     a = _accel
@@ -175,16 +192,22 @@ def _stream_release_raw(owner: int, handle: int) -> None:
 def _stream_start_raw(
     client_owner: int, client_handle: int, op_id: int, payload: bytes, depth: int, uses_tasks: bool,
 ) -> tuple[int, int]:
+    global _loaded_owner
     _check_tasks_fork(uses_tasks)
     if len(payload) > MAX_FRAME_BYTES:
         raise TooLargeError(f"Request payload exceeds {MAX_FRAME_BYTES} byte limit.")
     a = _accel
     if a is not None:
-        return a.stream_start(client_owner, client_handle, op_id, payload, depth)
+        so, sh = a.stream_start(client_owner, client_handle, op_id, payload, depth)
+        if _loaded_owner == 0 and so:
+            _loaded_owner = int(so)
+        return so, sh
     invoke_fn = _ensure_loaded()
     in_buf = ctypes.create_string_buffer(payload, len(payload)) if payload else None
     req = _make_request(
-        _SEL_STREAM_START, operation=op_id, kind=_HANDLE_CLIENT, owner=client_owner,
+        _SEL_STREAM_START, operation=op_id,
+        kind=_HANDLE_CLIENT if client_handle else 0,
+        owner=client_owner if client_handle else 0,
         handle=client_handle, input_ptr=ctypes.addressof(in_buf) if in_buf is not None else 0,
         input_size=len(payload), capacity=depth,
     )
@@ -193,6 +216,8 @@ def _stream_start_raw(
     if st == _ST_SUCCESS:
         if rep.kind != _HANDLE_STREAM or not rep.owner or not rep.handle:
             raise ProtocolError("Native STREAM_START did not return a valid Stream handle.")
+        if _loaded_owner == 0:
+            _loaded_owner = int(rep.owner)
         return int(rep.owner), int(rep.handle)
     raise _status_to_error(invoke_fn, st, rep, None, False)
 
@@ -212,7 +237,12 @@ def _stream_demand_worker(
         if caller_gone:
 "#
 
-priv const PY_RT_STREAMS_MID: str = r#"            return
+priv const PY_RT_STREAMS_MID: str = r#"            if st == _ST_STREAM_ITEM and r_data is not None:
+                try:
+                    _close_arrow_values(decode_item(r_data))
+                except BaseException:
+                    pass
+            return
         if st == _ST_STREAM_END:
             on_done("end", None)
             return
@@ -229,8 +259,10 @@ priv const PY_RT_STREAMS_MID: str = r#"            return
             if c_st == _ST_SUCCESS:
                 on_done("item", item)
             elif c_st == _ST_STREAM_END:
+                _close_arrow_values(item)
                 on_done("end", None)
             else:
+                _close_arrow_values(item)
                 on_done("err", _status_to_error_accel(c_st, 0, 0, None, c_trap, decode_fail, is_async))
             return
         on_done("err", _status_to_error_accel(st, r_kind, r_handle, r_data, r_trap, decode_fail, is_async))
@@ -265,8 +297,10 @@ priv const PY_RT_STREAMS_READER_HEAD: str = r#"        return
         if c_st == _ST_SUCCESS:
             on_done("item", item)
         elif c_st == _ST_STREAM_END:
+            _close_arrow_values(item)
             on_done("end", None)
         else:
+            _close_arrow_values(item)
             on_done("err", _status_to_error(invoke_fn, c_st, c_rep, decode_fail, is_async))
         return
     on_done("err", _status_to_error(invoke_fn, st, rep, decode_fail, is_async))
@@ -275,12 +309,16 @@ priv const PY_RT_STREAMS_READER_HEAD: str = r#"        return
 class _BaseStreamReader(Generic[_T]):
     def __init__(
         self, pid: int, client_owner: int, client_handle: int, op_id: int, payload: bytes,
-        uses_tasks: bool, decode_item: Callable[[bytes], _T],
+        uses_tasks: bool, decode_item: Callable[[bytes], Any],
         decode_fail: Callable[[bytes], BaseException] | None,
+        batched: bool = False,
     ) -> None:
         self._pid, self._client_owner, self._client_handle = pid, client_owner, client_handle
         self._op_id, self._payload, self._uses_tasks = op_id, payload, uses_tasks
         self._decode_item, self._decode_fail = decode_item, decode_fail
+        self._batched = batched
+        self._buf: list[_T] = []
+        self._idx = 0
         self._stream_owner = 0
         self._stream_handle = 0
         self._reading = False
@@ -300,7 +338,11 @@ class _BaseStreamReader(Generic[_T]):
                 return
             self._disposed = True
             self._exhausted = True
+            leftover = self._buf[self._idx:] if self._batched else []
+            self._buf, self._idx = [], 0
             so, sh = self._release_locked()
+        for it in leftover:
+            _close_arrow_values(it)
         if sh:
             _stream_stop_raw(so, sh, 0)
             _stream_release_raw(so, sh)
@@ -375,45 +417,58 @@ class _StreamReader(_BaseStreamReader[_T]):
 
     def __next__(self) -> _T:
         _check_fork_pid(self._pid)
-        so, sh = self._ensure_started(StopIteration)
-        try:
-            done_ev = threading.Event()
-            st_lock = threading.Lock()
-            st_box: list[Any] = [False, "", None]
-
-            def on_done(kind: str, val: Any) -> None:
-                st_box[1], st_box[2] = kind, val
-                done_ev.set()
-
-            _run_daemon(_stream_demand_worker, so, sh, False, self._decode_item, self._decode_fail, st_box, st_lock, on_done)
+        if self._batched and self._idx < len(self._buf):
+            item = self._buf[self._idx]
+            self._idx += 1
+            if self._idx >= len(self._buf):
+                self._buf, self._idx = [], 0
+            return item
+        while True:
+            so, sh = self._ensure_started(StopIteration)
             try:
-                while not done_ev.wait(timeout=0.05):
-                    pass
-            except BaseException:
-                with st_lock:
-                    already, st_box[0] = st_box[0], True
-                if not already:
-                    _stream_stop_raw(so, sh, _ST_CANCELLED)
+                done_ev = threading.Event()
+                st_lock = threading.Lock()
+                st_box: list[Any] = [False, "", None]
+
+                def on_done(kind: str, val: Any) -> None:
+                    st_box[1], st_box[2] = kind, val
+                    done_ev.set()
+
+                try:
+                    _run_daemon(_stream_demand_worker, so, sh, False, self._decode_item, self._decode_fail, st_box, st_lock, on_done)
+                    while not done_ev.wait(timeout=0.05):
+                        pass
+                except BaseException:
+                    with st_lock:
+                        already, st_box[0] = st_box[0], True
+                    if not already:
+                        _stream_stop_raw(so, sh, _ST_CANCELLED)
+                    with self._lock:
+                        self._exhausted = True
+                        rso, rsh = self._release_locked()
+                    if rsh:
+                        _stream_release_raw(rso, rsh)
+                    raise
+                kind, val = st_box[1], st_box[2]
+                if kind == "item":
+                    if not self._batched:
+                        return val
+                    if not val:
+                        continue
+                    if len(val) > 1:
+                        self._buf, self._idx = val, 1
+                    return val[0]
                 with self._lock:
                     self._exhausted = True
                     rso, rsh = self._release_locked()
                 if rsh:
                     _stream_release_raw(rso, rsh)
-                raise
-            kind, val = st_box[1], st_box[2]
-            if kind == "item":
-                return val
-            with self._lock:
-                self._exhausted = True
-                rso, rsh = self._release_locked()
-            if rsh:
-                _stream_release_raw(rso, rsh)
-            if kind == "end":
-                raise StopIteration
-            raise val
-        finally:
-            with self._lock:
-                self._reading = False
+                if kind == "end":
+                    raise StopIteration
+                raise val
+            finally:
+                with self._lock:
+                    self._reading = False
 
 
 class _AsyncStreamReader(_BaseStreamReader[_T]):
@@ -435,49 +490,62 @@ class _AsyncStreamReader(_BaseStreamReader[_T]):
 
     async def __anext__(self) -> _T:
         _check_fork_pid(self._pid)
-        so, sh = self._ensure_started(StopAsyncIteration)
-        try:
-            loop = asyncio.get_running_loop()
-            fut: asyncio.Future[tuple[str, Any]] = loop.create_future()
-            st_lock = threading.Lock()
-            st_box: list[Any] = [False]
-
-            def deliver(kind: str, val: Any) -> None:
-                if not fut.done():
-                    fut.set_result((kind, val))
-
-            def on_done(kind: str, val: Any) -> None:
-                if not loop.is_closed():
-                    try:
-                        loop.call_soon_threadsafe(deliver, kind, val)
-                    except RuntimeError:
-                        pass
-
-            _run_daemon(_stream_demand_worker, so, sh, True, self._decode_item, self._decode_fail, st_box, st_lock, on_done)
+        if self._batched and self._idx < len(self._buf):
+            item = self._buf[self._idx]
+            self._idx += 1
+            if self._idx >= len(self._buf):
+                self._buf, self._idx = [], 0
+            return item
+        while True:
+            so, sh = self._ensure_started(StopAsyncIteration)
             try:
-                kind, val = await fut
-            except BaseException:
-                with st_lock:
-                    already, st_box[0] = st_box[0], True
-                if not already:
-                    _stream_stop_raw(so, sh, _ST_CANCELLED)
+                loop = asyncio.get_running_loop()
+                fut: asyncio.Future[tuple[str, Any]] = loop.create_future()
+                st_lock = threading.Lock()
+                st_box: list[Any] = [False]
+
+                def deliver(kind: str, val: Any) -> None:
+                    if not fut.done():
+                        fut.set_result((kind, val))
+
+                def on_done(kind: str, val: Any) -> None:
+                    if not loop.is_closed():
+                        try:
+                            loop.call_soon_threadsafe(deliver, kind, val)
+                        except RuntimeError:
+                            pass
+
+                try:
+                    _run_daemon(_stream_demand_worker, so, sh, True, self._decode_item, self._decode_fail, st_box, st_lock, on_done)
+                    kind, val = await fut
+                except BaseException:
+                    with st_lock:
+                        already, st_box[0] = st_box[0], True
+                    if not already:
+                        _stream_stop_raw(so, sh, _ST_CANCELLED)
+                    with self._lock:
+                        self._exhausted = True
+                        rso, rsh = self._release_locked()
+                    if rsh:
+                        _stream_release_raw(rso, rsh)
+                    raise
+                if kind == "item":
+                    if not self._batched:
+                        return val
+                    if not val:
+                        continue
+                    if len(val) > 1:
+                        self._buf, self._idx = val, 1
+                    return val[0]
                 with self._lock:
                     self._exhausted = True
                     rso, rsh = self._release_locked()
                 if rsh:
                     _stream_release_raw(rso, rsh)
-                raise
-            if kind == "item":
-                return val
-            with self._lock:
-                self._exhausted = True
-                rso, rsh = self._release_locked()
-            if rsh:
-                _stream_release_raw(rso, rsh)
-            if kind == "end":
-                raise StopAsyncIteration
-            raise val
-        finally:
-            with self._lock:
-                self._reading = False
+                if kind == "end":
+                    raise StopAsyncIteration
+                raise val
+            finally:
+                with self._lock:
+                    self._reading = False
 "#

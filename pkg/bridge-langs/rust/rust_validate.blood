@@ -1,0 +1,412 @@
+namespace bridge_langs
+
+priv fn rust_is_int_ty(ty: str) -> bool {
+    match ty {
+        "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" => true
+        _ => false
+    }
+}
+
+priv fn rust_is_float_ty(ty: str) -> bool {
+    ty == "f32" || ty == "f64"
+}
+
+priv fn rust_str_lit(s: str) -> str {
+    let out = "\""
+    for c in s.chars() {
+        match c {
+            34 => out.push("\\\"")
+            92 => out.push("\\\\")
+            10 => out.push("\\n")
+            13 => out.push("\\r")
+            9 => out.push("\\t")
+            _ => std.text.push_char(mut out, c)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv struct RustIssueSpec {
+    field: str
+    code: str
+    msg: str
+}
+
+priv struct RustFieldVal {
+    indent: str
+    field: str
+    val: str
+    leaf_ty: str
+}
+
+priv fn rust_push_issue(mut out: str, indent: str, spec: RustIssueSpec) {
+    let f = rust_str_lit(spec.field)
+    let c = rust_str_lit(spec.code)
+    let m = rust_str_lit(spec.msg)
+    out.push("${indent}issues.push(ValidationIssue { path: $f.to_string(), code: $c.to_string(), message: $m.to_string(), at: None, field: Some($f.to_string()) });\n")
+}
+
+priv struct RustIntBounds {
+    min: str
+    max: str
+}
+
+priv enum RustBoundCheck {
+    Never
+    Always
+    Expr(str)
+}
+
+priv fn rust_int_bounds(ty: str) -> Option<RustIntBounds> {
+    match ty {
+        "i8" => .Some(RustIntBounds { min: "-128", max: "127" })
+        "u8" => .Some(RustIntBounds { min: "0", max: "255" })
+        "i16" => .Some(RustIntBounds { min: "-32768", max: "32767" })
+        "u16" => .Some(RustIntBounds { min: "0", max: "65535" })
+        "i32" => .Some(RustIntBounds { min: "-2147483648", max: "2147483647" })
+        "u32" => .Some(RustIntBounds { min: "0", max: "4294967295" })
+        "i64" => .Some(RustIntBounds { min: "-9223372036854775808", max: "9223372036854775807" })
+        "u64" => .Some(RustIntBounds { min: "0", max: "18446744073709551615" })
+        _ => .None
+    }
+}
+
+priv fn rust_norm_int(s: str) -> Option<(bool, str)> {
+    let neg = false
+    let digits = ""
+    let seen = false
+    let first = true
+    for c in s.chars() {
+        if first && c == 45 {
+            neg = true
+        } else if first && c == 43 {
+            ()
+        } else if c >= 48 && c <= 57 {
+            seen = true
+            if c != 48 || !digits.is_empty() { std.text.push_char(mut digits, c) }
+        } else {
+            return .None
+        }
+        first = false
+    }
+    if !seen { return .None }
+    if digits.is_empty() { return .Some((false, "0")) }
+    .Some((neg, digits))
+}
+
+priv fn rust_cmp_int(a: str, b: str) -> Option<i32> {
+    let .Some((na, da)) = rust_norm_int(a) else { return .None }
+    let .Some((nb, db)) = rust_norm_int(b) else { return .None }
+    if na != nb { return .Some(if na { -1 } else { 1 }) }
+    let mag: i32 = if da.len() != db.len() {
+        if da.len() < db.len() { -1 } else { 1 }
+    } else if da == db {
+        0
+    } else if da < db {
+        -1
+    } else {
+        1
+    }
+    .Some(if na { -mag } else { mag })
+}
+
+priv fn rust_int_cmp_check(val: str, op: str, arg: str, b: RustIntBounds) -> RustBoundCheck {
+    let .Some(cmin) = rust_cmp_int(arg, b.min) else { return .Expr("$val $op $arg") }
+    let .Some(cmax) = rust_cmp_int(arg, b.max) else { return .Expr("$val $op $arg") }
+    match op {
+        "<" => if cmin <= 0 { .Never } else if cmax > 0 { .Always } else { .Expr("$val < $arg") }
+        ">" => if cmax >= 0 { .Never } else if cmin < 0 { .Always } else { .Expr("$val > $arg") }
+        "<=" => if cmin < 0 { .Never } else if cmax >= 0 { .Always } else { .Expr("$val <= $arg") }
+        ">=" => if cmax > 0 { .Never } else if cmin <= 0 { .Always } else { .Expr("$val >= $arg") }
+        _ => .Expr("$val $op $arg")
+    }
+}
+
+priv fn rust_num_cmp_check(fv: RustFieldVal, op: str, arg: str, lit: str) -> RustBoundCheck {
+    if rust_int_bounds(fv.leaf_ty) is .Some(b) {
+        return rust_int_cmp_check(fv.val, op, arg, b)
+    }
+    .Expr("${fv.val} $op $lit")
+}
+
+priv fn rust_or_bound_checks(a: RustBoundCheck, b: RustBoundCheck) -> RustBoundCheck {
+    match a {
+        .Always => .Always
+        .Never => match b {
+            .Always => .Always
+            .Never => .Never
+            .Expr(cb) => .Expr(cb.clone())
+        }
+        .Expr(ca) => match b {
+            .Always => .Always
+            .Never => .Expr(ca.clone())
+            .Expr(cb) => .Expr("$ca || $cb")
+        }
+    }
+}
+
+priv fn rust_emit_bound_check(mut out: str, indent: str, check: RustBoundCheck, spec: RustIssueSpec) {
+    match check {
+        .Never => ()
+        .Always => rust_push_issue(mut out, indent, spec)
+        .Expr(cond) => {
+            out.push("${indent}if $cond {\n")
+            rust_push_issue(mut out, "$indent    ", spec)
+            out.push("$indent}\n")
+        }
+    }
+}
+
+priv fn rust_emit_num_rule(mut out: str, fv: RustFieldVal, rule: bridge_core.PlannedRule) {
+    let arg0 = rule.arguments.get_cloned(0) ?? ""
+    if arg0.is_empty() { return }
+    let lit0 = if rust_is_float_ty(fv.leaf_ty) && !arg0.contains(".") && !arg0.contains("e") && !arg0.contains("E") {
+        "${arg0}.0"
+    } else { arg0.clone() }
+    let indent = fv.indent
+    let val = fv.val
+    let field = fv.field.clone()
+    match rule.rule {
+        "min" => rust_emit_bound_check(mut out, indent, rust_num_cmp_check(fv, "<", arg0, lit0),
+            RustIssueSpec { field, code: "min", msg: "value must be >= $arg0" })
+        "max" => rust_emit_bound_check(mut out, indent, rust_num_cmp_check(fv, ">", arg0, lit0),
+            RustIssueSpec { field, code: "max", msg: "value must be <= $arg0" })
+        "gt" => rust_emit_bound_check(mut out, indent, rust_num_cmp_check(fv, "<=", arg0, lit0),
+            RustIssueSpec { field, code: "gt", msg: "value must be > $arg0" })
+        "lt" => rust_emit_bound_check(mut out, indent, rust_num_cmp_check(fv, ">=", arg0, lit0),
+            RustIssueSpec { field, code: "lt", msg: "value must be < $arg0" })
+        "range" => {
+            let arg1 = rule.arguments.get_cloned(1) ?? ""
+            if arg1.is_empty() { return }
+            let lit1 = if rust_is_float_ty(fv.leaf_ty) && !arg1.contains(".") && !arg1.contains("e") && !arg1.contains("E") {
+                "${arg1}.0"
+            } else { arg1.clone() }
+            let lo = rust_num_cmp_check(fv, "<", arg0, lit0)
+            let hi = rust_num_cmp_check(fv, ">", arg1, lit1)
+            rust_emit_bound_check(mut out, indent, rust_or_bound_checks(lo, hi),
+                RustIssueSpec { field, code: "range", msg: "value must be in [$arg0, $arg1]" })
+        }
+        "multiple_of" if rust_is_int_ty(fv.leaf_ty) => {
+            out.push("${indent}if $val % $lit0 != 0 {\n")
+            rust_push_issue(mut out, "$indent    ", RustIssueSpec { field, code: "multiple_of", msg: "value must be a multiple of $arg0" })
+            out.push("$indent}\n")
+        }
+        _ => ()
+    }
+}
+
+priv fn rust_emit_str_rule(mut out: str, fv: RustFieldVal,
+        rule: bridge_core.PlannedRule, mut uses_fmt: bool) {
+    let arg0 = rule.arguments.get_cloned(0) ?? ""
+    if arg0.is_empty() { return }
+    let indent = fv.indent
+    let val = fv.val
+    let field = fv.field.clone()
+    match rule.rule {
+        "min_len" => {
+            out.push("${indent}if $val.chars().count() < $arg0 {\n")
+            rust_push_issue(mut out, "$indent    ", RustIssueSpec { field, code: "min_len", msg: "length must be >= $arg0" })
+            out.push("$indent}\n")
+        }
+        "max_len" => {
+            out.push("${indent}if $val.chars().count() > $arg0 {\n")
+            rust_push_issue(mut out, "$indent    ", RustIssueSpec { field, code: "max_len", msg: "length must be <= $arg0" })
+            out.push("$indent}\n")
+        }
+        "starts_with" => {
+            let lit = rust_str_lit(arg0)
+            out.push("${indent}if !$val.starts_with($lit) {\n")
+            rust_push_issue(mut out, "$indent    ", RustIssueSpec { field, code: "starts_with", msg: "must start with $arg0" })
+            out.push("$indent}\n")
+        }
+        "ends_with" => {
+            let lit = rust_str_lit(arg0)
+            out.push("${indent}if !$val.ends_with($lit) {\n")
+            rust_push_issue(mut out, "$indent    ", RustIssueSpec { field, code: "ends_with", msg: "must end with $arg0" })
+            out.push("$indent}\n")
+        }
+        "format" => {
+            uses_fmt = true
+            let lit = rust_str_lit(arg0)
+            out.push("${indent}if !__bridge_check_format($lit, $val.as_str()) {\n")
+            rust_push_issue(mut out, "$indent    ", RustIssueSpec { field, code: "format", msg: "must be a valid $arg0" })
+            out.push("$indent}\n")
+        }
+        _ => ()
+    }
+}
+
+priv fn rust_emit_list_rule(mut out: str, fv: RustFieldVal, rule: bridge_core.PlannedRule) {
+    let arg0 = rule.arguments.get_cloned(0) ?? ""
+    let indent = fv.indent
+    let val = fv.val
+    let field = fv.field.clone()
+    match rule.rule {
+        "min_items" if !arg0.is_empty() => {
+            out.push("${indent}if $val.len() < $arg0 {\n")
+            rust_push_issue(mut out, "$indent    ", RustIssueSpec { field, code: "min_items", msg: "must have at least $arg0 items" })
+            out.push("$indent}\n")
+        }
+        "max_items" if !arg0.is_empty() => {
+            out.push("${indent}if $val.len() > $arg0 {\n")
+            rust_push_issue(mut out, "$indent    ", RustIssueSpec { field, code: "max_items", msg: "must have at most $arg0 items" })
+            out.push("$indent}\n")
+        }
+        "unique_items" => {
+            out.push("${indent}for __i in 0..$val.len() {\n")
+            out.push("${indent}    if $val[__i + 1..].contains(&$val[__i]) {\n")
+            rust_push_issue(mut out, "$indent        ", RustIssueSpec { field, code: "unique_items", msg: "items must be unique" })
+            out.push("${indent}        break;\n")
+            out.push("${indent}    }\n")
+            out.push("$indent}\n")
+        }
+        _ => ()
+    }
+}
+
+priv fn rust_validated_records(d: bridge_core.Description, vp: bridge_core.ValidationPlan) -> Vec<str> {
+    let direct: Vec<str> = []
+    for fvp in vp.fields {
+        if !fvp.host_rules.is_empty() && !direct.contains(fvp.owner_origin) {
+            direct.push(fvp.owner_origin.clone())
+        }
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for v in d.values {
+            if !(v.kind is .Record) || direct.contains(v.origin) { continue }
+            for f in v.fields {
+                if rust_ty_refs_validated(d, f.ty, direct) {
+                    direct.push(v.origin.clone())
+                    changed = true
+                    break
+                }
+            }
+        }
+    }
+    direct
+}
+
+priv fn rust_ty_refs_validated(d: bridge_core.Description, ty: str, validated: Vec<str>) -> bool {
+    if validated.contains(ty) { return true }
+    let .Some(v) = bridge_core.find_value(d, ty) else { return false }
+    if (v.kind is .Option || v.kind is .List) && !v.args.is_empty() {
+        return validated.contains(v.args[0])
+    }
+    false
+}
+
+priv fn rust_field_plan_for(vp: bridge_core.ValidationPlan, owner: str, field: str)
+        -> Option<bridge_core.FieldValidationPlan> {
+    for fvp in vp.fields {
+        if fvp.owner_origin == owner && fvp.blood_field == field { return .Some(fvp.clone()) }
+    }
+    .None
+}
+
+priv fn rust_emit_nested_validate(mut out: str, d: bridge_core.Description,
+        f: bridge_core.Field, hname: str, validated: Vec<str>) {
+    let prefix = rust_str_lit(f.name)
+    if validated.contains(f.ty) {
+        out.push("        if let Err(sub) = self.$hname.validate() {\n")
+        out.push("            for mut iss in sub { iss.path = format!(\"{}.{}\", $prefix, iss.path); issues.push(iss); }\n")
+        out.push("        }\n")
+        return
+    }
+    let .Some(fv) = bridge_core.find_value(d, f.ty) else { return }
+    if fv.kind is .Option && !fv.args.is_empty() && validated.contains(fv.args[0]) {
+        out.push("        if let Some(ref inner) = self.$hname {\n")
+        out.push("            if let Err(sub) = inner.validate() {\n")
+        out.push("                for mut iss in sub { iss.path = format!(\"{}.{}\", $prefix, iss.path); issues.push(iss); }\n")
+        out.push("            }\n")
+        out.push("        }\n")
+    } else if fv.kind is .List && !fv.args.is_empty() && validated.contains(fv.args[0]) {
+        out.push("        for (idx, item) in self.$hname.iter().enumerate() {\n")
+        out.push("            if let Err(sub) = item.validate() {\n")
+        out.push("                for mut iss in sub { iss.path = format!(\"{}[{}].{}\", $prefix, idx, iss.path); issues.push(iss); }\n")
+        out.push("            }\n")
+        out.push("        }\n")
+    }
+}
+
+priv fn rust_emit_model_validate(mut src: str, d: bridge_core.Description, names: Map<str, str>,
+        vp: bridge_core.ValidationPlan, validated: Vec<str>, v: bridge_core.Value,
+        mut uses_fmt: bool) {
+    if !(v.kind is .Record) || !validated.contains(v.origin) { return }
+    let name = rust_host(names, v.origin)
+    let body = ""
+    for f in v.fields {
+        let hname = rust_host(names, "${v.origin}.${f.name}")
+        if rust_field_plan_for(vp, v.origin, f.name) is .Some(fvp) && !fvp.host_rules.is_empty() {
+            let is_opt = bridge_core.find_value(d, f.ty) is .Some(fv) && fv.kind is .Option
+            let indent = if is_opt { "            " } else { "        " }
+            let val = if is_opt {
+                if rust_is_int_ty(fvp.leaf_ty) || rust_is_float_ty(fvp.leaf_ty) { "*__v" } else { "__v" }
+            } else {
+                "self.$hname"
+            }
+            let fbody = ""
+            let fv = RustFieldVal { indent, field: f.name.clone(), val, leaf_ty: fvp.leaf_ty.clone() }
+            for rule in fvp.host_rules {
+                if rust_is_int_ty(fvp.leaf_ty) || rust_is_float_ty(fvp.leaf_ty) {
+                    rust_emit_num_rule(mut fbody, fv, rule)
+                } else if fvp.leaf_ty == "str" {
+                    rust_emit_str_rule(mut fbody, fv, rule, mut uses_fmt)
+                } else {
+                    rust_emit_list_rule(mut fbody, fv, rule)
+                }
+            }
+            if !fbody.is_empty() {
+                if is_opt { body.push("        if let Some(ref __v) = self.$hname {\n") }
+                body.push(fbody)
+                if is_opt { body.push("        }\n") }
+            }
+        }
+        rust_emit_nested_validate(mut body, d, f, hname, validated)
+    }
+    src.push("\nimpl $name {\n")
+    src.push("    pub fn validate(&self) -> Result<(), Vec<ValidationIssue>> {\n")
+    if body.is_empty() {
+        src.push("        Ok(())\n")
+    } else {
+        src.push("        let mut issues: Vec<ValidationIssue> = Vec::new();\n")
+        src.push(body)
+        src.push("        if issues.is_empty() { Ok(()) } else { Err(issues) }\n")
+    }
+    src.push("    }\n}\n")
+}
+
+priv fn rust_format_helper() -> str {
+    r#"
+fn __bridge_check_format(fmt: &str, value: &str) -> bool {
+    match fmt {
+        "email" => {
+            let mut parts = value.split('@');
+            let (Some(local), Some(domain), None) = (parts.next(), parts.next(), parts.next()) else { return false };
+            !local.is_empty() && domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.') && !value.chars().any(char::is_whitespace)
+        }
+        "uuid" => {
+            let b = value.as_bytes();
+            b.len() == 36 && b[8] == b'-' && b[13] == b'-' && b[18] == b'-' && b[23] == b'-'
+                && b.iter().enumerate().all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
+        }
+        "uri" | "url" => {
+            if let Some((scheme, rest)) = value.split_once("://") {
+                !scheme.is_empty() && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) && !rest.is_empty()
+            } else { false }
+        }
+        "date" => {
+            let b = value.as_bytes();
+            b.len() == 10 && b[4] == b'-' && b[7] == b'-'
+                && b.iter().enumerate().all(|(i, c)| matches!(i, 4 | 7) || c.is_ascii_digit())
+        }
+        "datetime" | "date-time" => {
+            value.len() >= 19 && (value.contains('T') || value.contains(' ')) && __bridge_check_format("date", &value[..10])
+        }
+        _ => true,
+    }
+}
+"#
+}

@@ -4,13 +4,13 @@ namespace bridge_langs
 // Unit tests for Python local variable hygiene & argument name preservation
 // ---------------------------------------------------------------------------
 
-test "py_fresh_local allocates base when unused and increments on collision" {
-    let used: Vec<str> = ["w", "_payload"]
-    assert py_fresh_local(mut used, "_bridge_acc") == "_bridge_acc"
-    assert py_fresh_local(mut used, "_bridge_acc") == "_bridge_acc_0"
-    assert py_fresh_local(mut used, "_payload") == "_payload_0"
-    assert py_fresh_local(mut used, "_payload") == "_payload_1"
-    assert py_fresh_local(mut used, "w") == "w_0"
+test "py_claim_local allocates base when unused and increments on collision" {
+    let alloc = bridge_core.LocalNameAlloc.with_reserved(["w", "_payload"])
+    assert py_claim_local(mut alloc, "_bridge_acc") == "_bridge_acc"
+    assert py_claim_local(mut alloc, "_bridge_acc") == "_bridge_acc_0"
+    assert py_claim_local(mut alloc, "_payload") == "_payload_0"
+    assert py_claim_local(mut alloc, "_payload") == "_payload_1"
+    assert py_claim_local(mut alloc, "w") == "w_0"
 }
 
 test "py_render_init preserves w and helper-named keyword parameters without shadowing" {
@@ -65,7 +65,7 @@ test "py_render_init preserves w and helper-named keyword parameters without sha
             ],
         },
     }
-    let settings = py_configure(d, cfg) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    let (_, settings) = py_prepare(d, cfg) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
     let plan = py_plan_names(d, settings) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
     let init_py = py_render_init(d, plan, settings)
 
@@ -178,7 +178,7 @@ test "py_render_clients avoids shadowing w and helper locals in client methods a
             ],
         },
     }
-    let settings = py_configure(d, cfg) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    let (_, settings) = py_prepare(d, cfg) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
     let plan = py_plan_names(d, settings) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
     let clients_py = py_render_clients(d, plan, settings)
 
@@ -196,4 +196,404 @@ test "py_render_clients avoids shadowing w and helper locals in client methods a
     assert clients_py.contains("def _encode_page_2(_a0) -> Callable[[int | None, int], bytes]:")
     assert clients_py.contains("        _payload_0 = _encode_op_3(w, _payload)")
     assert clients_py.contains("        _build_0 = _encode_page_2(_build)")
+}
+
+priv fn py_test_run_script(files: Vec<bridge_core.File>, script: str, prefix: str)
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix(prefix) catch { _ => { assert false; return } }
+    defer tmp.close_quiet()
+    let dir = tmp.path()
+    for f in files {
+        let dest = std.path.join(dir, f.path)
+        if (try std.path.parent(dest)) is .Ok(parent) {
+            let _ = try std.sys.Fs.make_dir_all(parent)
+        }
+        let _ = try std.sys.Fs.write(dest, f.bytes)
+    }
+    let res = try bridge_build.run_tool("python3", ["-c", script.clone()], dir, ["PYTHONPATH=$dir", "PYTHONDONTWRITEBYTECODE=1"])
+    if !(res is .Ok(out) && out.status is .Code { code } && code == 0) {
+        if res is .Ok(out) {
+            dbg(std.text.from_utf8_lossy(out.stderr))
+        }
+        assert false
+    }
+}
+
+test "python defaulted builtin-named fields use _builtins and _datetime in pydantic and dataclass modes" {
+    let d = bridge_core.Description {
+        versions: pack_test_versions([]),
+        package: "query_pkg",
+        version: "0.1.0",
+        entries: [
+            bridge_core.Declaration {
+                origin: "query_pkg.search",
+                kind: .Function,
+                operations: [
+                    bridge_core.Operation {
+                        origin: "query_pkg.search",
+                        params: [bridge_core.Field { name: "q", ty: "query_pkg.Query" }],
+                        result: "query_pkg.Query",
+                        dispatch: 1,
+                    },
+                ],
+            },
+        ],
+        values: [
+            bridge_core.Value { origin: "list<str>", kind: .List, args: ["str"] },
+            bridge_core.Value { origin: "map<str,i64>", kind: .Map, args: ["str", "i64"] },
+            bridge_core.Value { origin: "std.bytes.Bytes", kind: .Bytes },
+            bridge_core.Value { origin: "std.time.Timestamp", kind: .Timestamp },
+            bridge_core.Value {
+                origin: "query_pkg.Query",
+                kind: .Record,
+                fields: [
+                    bridge_core.Field { name: "list", ty: "list<str>", fallback: .Computed },
+                    bridge_core.Field { name: "dict", ty: "map<str,i64>", fallback: .Computed },
+                    bridge_core.Field { name: "bytes", ty: "std.bytes.Bytes", fallback: .Computed },
+                    bridge_core.Field { name: "int", ty: "i64", fallback: .Literal { kind: "int", value: "0" } },
+                    bridge_core.Field { name: "float", ty: "f64", fallback: .Literal { kind: "float", value: "0.0" } },
+                    bridge_core.Field { name: "datetime", ty: "std.time.Timestamp", fallback: .Computed },
+                ],
+            },
+        ],
+    }
+
+    for style in [bridge_core.ModelStyle.Validated, bridge_core.ModelStyle.Native] {
+        let cfg = bridge_build.TargetConfig {
+            target: .Python,
+            common: bridge_core.CommonSettings { package_name: "query-pkg", models: style },
+        }
+        let rendered = render_target(.Python, d, cfg, pack_test_abi(false)) catch { _ => { assert false; return } }
+        let init_py = pack_test_find_file(rendered, "query_pkg/__init__.py")
+        let runtime_py = pack_test_find_file(rendered, "query_pkg/_runtime.py")
+        assert init_py.contains("import datetime as _datetime")
+        assert init_py.contains("list: _builtins.list[str] | UnsetType = UNSET")
+        assert init_py.contains("dict: _builtins.dict[str, _builtins.int] | UnsetType = UNSET")
+        assert init_py.contains("bytes: _builtins.bytes | UnsetType = UNSET")
+        assert init_py.contains("int: _builtins.int | UnsetType = UNSET")
+        assert init_py.contains("float: _builtins.float | UnsetType = UNSET")
+        assert init_py.contains("datetime: _datetime.datetime | UnsetType = UNSET")
+        assert runtime_py.contains("def __get_pydantic_core_schema__(")
+
+        if style is .Native {
+            provide { std.sys.Host } {
+                py_test_run_script(rendered.files, r#"
+import typing
+import query_pkg
+hints = typing.get_type_hints(query_pkg.Query)
+assert "list" in hints and "dict" in hints and "datetime" in hints
+q = query_pkg.Query()
+assert q.list is query_pkg.UNSET
+"#, "bridge-py-builtin-fields-")
+            }
+        }
+    }
+}
+
+test "python client open param os does not shadow os.getpid and method param self_ or cls is rejected" {
+    let open_op = bridge_core.Operation {
+        origin: "agent.Agent.open",
+        params: [
+            bridge_core.Field { name: "os", ty: "str" },
+            bridge_core.Field { name: "arch", ty: "str" },
+        ],
+        result: "()",
+        dispatch: 1,
+    }
+    let d_ok = bridge_core.Description {
+        versions: pack_test_versions([]),
+        package: "agent",
+        version: "0.1.0",
+        entries: [
+            bridge_core.Declaration {
+                origin: "agent.Agent",
+                kind: .Client,
+                client: .Some(bridge_core.Binding {
+                    open: "agent.Agent.open",
+                    layer: "agent.Agent",
+                    close: "",
+                }),
+                operations: [
+                    bridge_core.Operation {
+                        origin: "agent.Agent.ping",
+                        params: [bridge_core.Field { name: "os", ty: "str" }],
+                        result: "str",
+                        dispatch: 2,
+                    },
+                ],
+            },
+        ],
+        clients: [
+            bridge_core.ClientFacts {
+                origin: "agent.Agent",
+                layer: "agent.Agent",
+                state: "agent.State",
+                by_view: false,
+                shareable: true,
+                needs_cleanup: false,
+                open: open_op.clone(),
+            },
+        ],
+    }
+    let cfg = bridge_build.TargetConfig { target: .Python }
+    let rendered = render_target(.Python, d_ok, cfg, pack_test_abi(false)) catch { _ => { assert false; return } }
+    let clients_py = pack_test_find_file(rendered, "agent/_clients.py")
+    assert clients_py.contains("import os as _os")
+    assert clients_py.contains("self._pid: int = _os.getpid()")
+    assert !clients_py.contains("= os.getpid()")
+    assert !clients_py.contains("!= os.getpid()")
+    assert clients_py.contains("if self._handle != 0 and not self._closed:")
+    assert clients_py.contains("nested 'async with' is not supported")
+
+    for bad_param in ["self_", "self", "cls"] {
+        let d_bad = bridge_core.Description {
+            versions: pack_test_versions([]),
+            package: "agent",
+            version: "0.1.0",
+            entries: [
+                bridge_core.Declaration {
+                    origin: "agent.Agent",
+                    kind: .Client,
+                    client: .Some(bridge_core.Binding {
+                        open: "agent.Agent.open",
+                        layer: "agent.Agent",
+                        close: "",
+                    }),
+                    operations: [
+                        bridge_core.Operation {
+                            origin: "agent.Agent.tag",
+                            params: [bridge_core.Field { name: bad_param.clone(), ty: "str" }],
+                            result: "()",
+                            dispatch: 2,
+                        },
+                    ],
+                },
+            ],
+            clients: [
+                bridge_core.ClientFacts {
+                    origin: "agent.Agent",
+                    layer: "agent.Agent",
+                    state: "agent.State",
+                    by_view: false,
+                    shareable: true,
+                    needs_cleanup: false,
+                    open: open_op.clone(),
+                },
+            ],
+        }
+        let res = try validate_target(.Python, d_bad, cfg)
+        assert res is .Err(p) && p.diagnostics[0].code == "name_collision"
+    }
+}
+
+test "python pydantic mode rejects model_config field name with collision diagnostic" {
+    let d = bridge_core.Description {
+        versions: pack_test_versions([]),
+        package: "deploy",
+        version: "0.1.0",
+        entries: [
+            bridge_core.Declaration {
+                origin: "deploy.apply",
+                kind: .Function,
+                operations: [
+                    bridge_core.Operation {
+                        origin: "deploy.apply",
+                        params: [bridge_core.Field { name: "dep", ty: "deploy.Deployment" }],
+                        result: "()",
+                        dispatch: 1,
+                    },
+                ],
+            },
+        ],
+        values: [
+            bridge_core.Value {
+                origin: "deploy.Deployment",
+                kind: .Record,
+                fields: [
+                    bridge_core.Field { name: "name", ty: "str" },
+                    bridge_core.Field { name: "model_config", ty: "str" },
+                ],
+            },
+        ],
+    }
+    let pyd_cfg = bridge_build.TargetConfig {
+        target: .Python,
+        common: bridge_core.CommonSettings { models: .Validated },
+    }
+    let bad = try validate_target(.Python, d, pyd_cfg)
+    assert bad is .Err(p) && p.diagnostics[0].code == "name_collision"
+
+    let renamed_cfg = bridge_build.TargetConfig {
+        target: .Python,
+        common: bridge_core.CommonSettings {
+            models: .Validated,
+            renames: [bridge_core.Rename { origin: "deploy.Deployment.model_config", name: "cfg" }],
+        },
+    }
+    let ok_pyd = try validate_target(.Python, d, renamed_cfg)
+    assert ok_pyd is .Ok(_)
+
+    let dc_cfg = bridge_build.TargetConfig {
+        target: .Python,
+        common: bridge_core.CommonSettings { models: .Native },
+    }
+    let ok_dc = try validate_target(.Python, d, dc_cfg)
+    assert ok_dc is .Ok(_)
+}
+
+priv fn py_runtime_fixes_description() -> bridge_core.Description {
+    let open_op = bridge_core.Operation {
+        origin: "rt_check.Client.open",
+        params: [],
+        result: "()",
+        dispatch: 1,
+    }
+    bridge_core.Description {
+        versions: pack_test_versions(["arrow"]),
+        package: "rt_check",
+        version: "0.1.0",
+        entries: [
+            bridge_core.Declaration {
+                origin: "rt_check.Client",
+                kind: .Client,
+                client: .Some(bridge_core.Binding {
+                    open: "rt_check.Client.open",
+                    layer: "rt_check.Client",
+                    close: "",
+                }),
+                operations: [
+                    bridge_core.Operation {
+                        origin: "rt_check.Client.echo_batch",
+                        params: [bridge_core.Field { name: "b", ty: "bridge_core.ArrowBatch" }],
+                        result: "bridge_core.ArrowBatch",
+                        dispatch: 2,
+                    },
+                ],
+            },
+        ],
+        clients: [
+            bridge_core.ClientFacts {
+                origin: "rt_check.Client",
+                layer: "rt_check.Client",
+                state: "rt_check.State",
+                by_view: false,
+                shareable: true,
+                needs_cleanup: false,
+                open: open_op,
+            },
+        ],
+        values: [
+            bridge_core.Value { origin: "bridge_core.ArrowBatch", kind: .ArrowBatch },
+        ],
+    }
+}
+
+test "python runtime handles timestamp overflow, arrow busy/moved, daemon failure cancel, crashed exit, and close try/finally" {
+    let d = py_runtime_fixes_description()
+    let cfg = bridge_build.TargetConfig {
+        target: .Python,
+        common: bridge_core.CommonSettings { arrow: true },
+    }
+    let rendered = render_target(.Python, d, cfg, pack_test_abi(true)) catch { _ => { assert false; return } }
+    let accel_c = py_render_accel_c(d, pack_test_abi(true))
+    assert accel_c.contains("if (schema->release == NULL || array->release == NULL)")
+
+    provide { std.sys.Host } {
+        py_test_run_script(rendered.files, r#"
+import asyncio
+import datetime
+import rt_check
+from rt_check import _runtime as rt
+
+# 1. write_timestamp OverflowError -> ArgumentError
+w = rt._WireWriter()
+bad_dt = datetime.datetime.min.replace(tzinfo=datetime.timezone(datetime.timedelta(hours=14)))
+try:
+    w.write_timestamp(bad_dt, 1)
+    raise AssertionError("expected ArgumentError for overflowing UTC timestamp")
+except rt.ArgumentError:
+    pass
+
+# 2. _combine_exit_errors propagates CrashedError without ExceptionGroup
+rt._combine_exit_errors(rt.CrashedError("trap"), rt.CrashedError("retired"))
+rt._combine_exit_errors(rt.CrashedError("trap"), rt.ClosedError("closed"))
+
+# 3. _run_daemon failure cancels admitted calls (sync & async) - 40 failures leak 0 slots
+admitted = []
+cancelled = []
+orig_admit = rt._admit_call
+orig_cancel = rt._cancel_call_raw
+orig_daemon = rt._run_daemon
+try:
+    def fake_admit(*args, **kwargs):
+        cid = len(admitted) + 1
+        admitted.append(cid)
+        return (1, cid)
+    def fake_cancel(owner, cid):
+        cancelled.append(cid)
+    def fail_daemon(*args, **kwargs):
+        raise RuntimeError("can't start new thread")
+    rt._admit_call = fake_admit
+    rt._cancel_call_raw = fake_cancel
+    rt._run_daemon = fail_daemon
+
+    for _ in range(20):
+        try:
+            rt._run_call_sync(2, b"", None, None)
+            raise AssertionError("expected RuntimeError")
+        except RuntimeError:
+            pass
+    async def run_async_fails():
+        for _ in range(20):
+            try:
+                await rt._run_call_async(2, b"", None, None)
+                raise AssertionError("expected RuntimeError")
+            except RuntimeError:
+                pass
+    asyncio.run(run_async_fails())
+    assert len(admitted) == 40 and cancelled == admitted
+finally:
+    rt._admit_call = orig_admit
+    rt._cancel_call_raw = orig_cancel
+    rt._run_daemon = orig_daemon
+
+# 4. _close_sync signals done_ev even when _finish_close_worker raises
+orig_finish = rt._finish_close_worker
+try:
+    def boom_finish(*args, **kwargs):
+        raise RuntimeError("cleanup boom")
+    rt._finish_close_worker = boom_finish
+    try:
+        rt._close_sync(1, 99, None)
+        raise AssertionError("expected RuntimeError")
+    except RuntimeError as exc:
+        assert "cleanup boom" in str(exc)
+finally:
+    rt._finish_close_worker = orig_finish
+
+# 5. ArrowBatch restores handle on BusyError and rejects moved (release == NULL) batches
+released = []
+orig_release = rt._arrow_release_raw
+orig_accel = rt._accel
+try:
+    rt._arrow_release_raw = lambda ow, h: released.append((ow, h))
+    class BusyAccel:
+        def arrow_take_capsules(self, ow, h):
+            raise rt.BusyError("borrowed")
+    rt._accel = BusyAccel()
+    b = rt.ArrowBatch(1, 42)
+    try:
+        b.__arrow_c_array__()
+        raise AssertionError("expected BusyError")
+    except rt.BusyError:
+        pass
+    assert not b._consumed and b._handle == 42
+    b.close()
+    assert released == [(1, 42)]
+    assert b._closed and b._handle == 0
+finally:
+    rt._arrow_release_raw = orig_release
+    rt._accel = orig_accel
+"#, "bridge-py-runtime-fixes-")
+    }
 }

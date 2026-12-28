@@ -39,19 +39,19 @@ pub fn py_type_expr(d: bridge_core.Description, plan: PyNaming,
         settings: PySettings, ty: str) -> str {
     match ty {
         "()" => "None"
-        "bool" => "bool"
-        "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" => "int"
-        "f32" | "f64" => "float"
-        "str" => "str"
+        "bool" => py_builtin_type(plan, "bool")
+        "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" => py_builtin_type(plan, "int")
+        "f32" | "f64" => py_builtin_type(plan, "float")
+        "str" => py_builtin_type(plan, "str")
         _ => {
             let .Some(v) = bridge_core.find_value(d, ty) else { return "Any" }
             match v.kind {
-                .Bytes => "bytes"
-                .Timestamp => if settings.types == "exact" { "int" } else { "datetime.datetime" }
-                .Duration => if settings.types == "exact" { "int" } else { "datetime.timedelta" }
+                .Bytes => py_builtin_type(plan, "bytes")
+                .Timestamp => if settings.types == "exact" { py_builtin_type(plan, "int") } else { "${py_datetime_mod(plan)}.datetime" }
+                .Duration => if settings.types == "exact" { py_builtin_type(plan, "int") } else { "${py_datetime_mod(plan)}.timedelta" }
                 .ArrowBatch => "ArrowBatch"
-                .List => "list[${py_type_expr(d, plan, settings, v.args[0])}]"
-                .Map => "dict[str, ${py_type_expr(d, plan, settings, v.args[1])}]"
+                .List => "${py_builtin_type(plan, "list")}[${py_type_expr(d, plan, settings, v.args[0])}]"
+                .Map => "${py_builtin_type(plan, "dict")}[${py_builtin_type(plan, "str")}, ${py_type_expr(d, plan, settings, v.args[1])}]"
                 .Option => {
                     let inner = py_type_expr(d, plan, settings, v.args[0])
                     if py_is_ambig_option_inner(d, v.args[0]) { "Some[$inner] | None" } else { "$inner | None" }
@@ -113,6 +113,7 @@ pub fn py_new_local_alloc(params: Vec<str>, extra_imports: Vec<str>) -> bridge_c
         "Any", "Awaitable", "BaseException", "Callable", "Protocol", "UNSET",
         "ArgumentError", "ClosedError", "ProtocolError", "ReentrancyError",
         "asyncio", "os", "warnings", "bytes", "bytearray", "callable", "getattr",
+        "_builtins", "_datetime", "_os", "_asyncio", "_warnings",
         "_WireWriter", "_WireReader", "_runtime", "_cb_ctx",
         "_call_quick", "_call_sync_direct", "_call_ordinary_sync", "_call_ordinary_async",
         "_run_call_sync", "_run_call_async", "_close_sync", "_close_async",
@@ -128,15 +129,6 @@ pub fn py_new_local_alloc(params: Vec<str>, extra_imports: Vec<str>) -> bridge_c
 
 pub fn py_claim_local(mut alloc: bridge_core.LocalNameAlloc, base: str) -> str {
     bridge_core.LocalNameAlloc.claim_styled(mut alloc, base, py_local_suffix_style())
-}
-
-/// Allocate a local variable name starting with `base` that is not present in
-/// `used`, and record it in `used` so subsequent locals cannot collide either.
-pub fn py_fresh_local(mut used: Vec<str>, base: str) -> str {
-    let alloc = bridge_core.LocalNameAlloc { used: used.clone() }
-    let chosen = py_claim_local(mut alloc, base)
-    used = alloc.used
-    chosen
 }
 
 /// Named code-generation target for Python wire encoding expressions.
@@ -256,7 +248,7 @@ priv fn py_emit_enum_encoder(mut out: str, d: bridge_core.Description, plan: PyN
     }
     out.push("    w.node(depth)\n")
     if bridge_core.is_plain_enum(v) && !is_fail {
-        out.push("    if not isinstance(val, $cls_name):\n")
+        out.push("    if not _builtins.isinstance(val, $cls_name):\n")
         out.push("        raise ArgumentError(\"Expected $cls_name.\")\n")
         for vi in 0..v.variants.len() {
             let vr = v.variants[vi]
@@ -282,11 +274,11 @@ priv fn py_emit_enum_encoder(mut out: str, d: bridge_core.Description, plan: PyN
             let f_ty = v.variants[vi].fields[0].ty
             let kw = if oi == 0 { "if" } else { "elif" }
             let cond = match py_plain_variant_kind(d, f_ty) {
-                "bool" => "isinstance(val, bool)"
-                "str" => "isinstance(val, str)"
-                "int" => "isinstance(val, int) and not isinstance(val, bool)"
-                "float" => "isinstance(val, (int, float)) and not isinstance(val, bool)"
-                "bytes" => "isinstance(val, (bytes, bytearray))"
+                "bool" => "_builtins.isinstance(val, _builtins.bool)"
+                "str" => "_builtins.isinstance(val, _builtins.str)"
+                "int" => "_builtins.isinstance(val, _builtins.int) and not _builtins.isinstance(val, _builtins.bool)"
+                "float" => "_builtins.isinstance(val, (_builtins.int, _builtins.float)) and not _builtins.isinstance(val, _builtins.bool)"
+                "bytes" => "_builtins.isinstance(val, (_builtins.bytes, _builtins.bytearray))"
                 _ => "False"
             }
             out.push("    $kw $cond:\n")
@@ -302,7 +294,7 @@ priv fn py_emit_enum_encoder(mut out: str, d: bridge_core.Description, plan: PyN
     for vi in 0..v.variants.len() {
         let vr = v.variants[vi]
         let (vr_origin, vr_cls, kw) = py_variant_branch(plan, v.origin, vr.name, vi, is_fail)
-        out.push("        $kw isinstance(val, $vr_cls):\n")
+        out.push("        $kw _builtins.isinstance(val, $vr_cls):\n")
         out.push("            w.raw_u32($vi)\n")
         for f in vr.fields {
             let f_name = py_host_name(plan, "$vr_origin.${f.name}")
@@ -320,11 +312,11 @@ priv fn py_emit_encoder_body(mut out: str, d: bridge_core.Description, plan: PyN
     match v.kind {
         .List => {
             out.push("    w.node(depth)\n")
-            out.push("    if not isinstance(val, list):\n")
+            out.push("    if not _builtins.isinstance(val, _builtins.list):\n")
             out.push("        raise ArgumentError(\"Expected list.\")\n")
             out.push("    oid = w.enter_obj(val)\n")
             out.push("    try:\n")
-            out.push("        w.raw_u32(len(val))\n")
+            out.push("        w.raw_u32(_builtins.len(val))\n")
             out.push("        for item in val:\n")
             out.push("            ${py_encode_expr(d, v.args[0], PyEncSite { expr: "item", depth: "depth + 1", run_val: "run_val" })}\n")
             out.push("    finally:\n")
@@ -332,21 +324,25 @@ priv fn py_emit_encoder_body(mut out: str, d: bridge_core.Description, plan: PyN
         }
         .Map => {
             out.push("    w.node(depth)\n")
-            out.push("    if not isinstance(val, dict):\n")
+            out.push("    if not _builtins.isinstance(val, _builtins.dict):\n")
             out.push("        raise ArgumentError(\"Expected dict.\")\n")
             out.push("    oid = w.enter_obj(val)\n")
             out.push("    try:\n")
-            out.push("        encoded_keys: list[tuple[bytes, str, Any]] = []\n")
+            let list_ty = py_builtin_type(plan, "list")
+            let tuple_ty = py_builtin_type(plan, "tuple")
+            let bytes_ty = py_builtin_type(plan, "bytes")
+            let str_ty = py_builtin_type(plan, "str")
+            out.push("        encoded_keys: $list_ty[$tuple_ty[$bytes_ty, $str_ty, Any]] = []\n")
             out.push("        for k, item in val.items():\n")
-            out.push("            if not isinstance(k, str):\n")
+            out.push("            if not _builtins.isinstance(k, _builtins.str):\n")
             out.push("                raise ArgumentError(\"Map keys must be str.\")\n")
             out.push("            try:\n")
             out.push("                kb = k.encode(\"utf-8\", \"strict\")\n")
-            out.push("            except UnicodeEncodeError as exc:\n")
+            out.push("            except _builtins.UnicodeEncodeError as exc:\n")
             out.push("                raise ArgumentError(\"Map key contains invalid Unicode.\") from exc\n")
             out.push("            encoded_keys.append((kb, k, item))\n")
             out.push("        encoded_keys.sort(key=lambda pair: pair[0])\n")
-            out.push("        w.raw_u32(len(encoded_keys))\n")
+            out.push("        w.raw_u32(_builtins.len(encoded_keys))\n")
             out.push("        for _kb, k, item in encoded_keys:\n")
             out.push("            w.write_str(k, depth + 1)\n")
             out.push("            ${py_encode_expr(d, v.args[1], PyEncSite { expr: "item", depth: "depth + 1", run_val: "run_val" })}\n")
@@ -361,7 +357,7 @@ priv fn py_emit_encoder_body(mut out: str, d: bridge_core.Description, plan: PyN
             out.push("        return\n")
             out.push("    w.raw_u8(1)\n")
             if ambig {
-                out.push("    if not isinstance(val, Some):\n")
+                out.push("    if not _builtins.isinstance(val, Some):\n")
                 out.push("        raise ArgumentError(\"Expected Some(...) or None.\")\n")
                 out.push("    ${py_encode_expr(d, v.args[0], PyEncSite { expr: "val.value", depth: "depth + 1", run_val: "run_val" })}\n\n")
             } else {
@@ -382,10 +378,10 @@ priv fn py_emit_encoder_body(mut out: str, d: bridge_core.Description, plan: PyN
         }
         .Result => {
             out.push("    w.node(depth)\n")
-            out.push("    if isinstance(val, Ok):\n")
+            out.push("    if _builtins.isinstance(val, Ok):\n")
             out.push("        w.raw_u8(0)\n")
             out.push("        ${py_encode_expr(d, v.args[0], PyEncSite { expr: "val.value", depth: "depth + 1", run_val: "run_val" })}\n")
-            out.push("    elif isinstance(val, Err):\n")
+            out.push("    elif _builtins.isinstance(val, Err):\n")
             out.push("        w.raw_u8(1)\n")
             out.push("        ${py_encode_expr(d, v.args[1], PyEncSite { expr: "val.error", depth: "depth + 1", run_val: "run_val" })}\n")
             out.push("    else:\n")
@@ -399,7 +395,7 @@ priv fn py_emit_encoder_body(mut out: str, d: bridge_core.Description, plan: PyN
                 out.push("        w.raw_u8(0)\n")
             }
             out.push("    w.node(depth)\n")
-            out.push("    if not isinstance(val, $cls_name):\n")
+            out.push("    if not _builtins.isinstance(val, $cls_name):\n")
             out.push("        raise ArgumentError(\"Expected $cls_name.\")\n")
             out.push("    oid = w.enter_obj(val)\n")
             out.push("    try:\n")
@@ -469,15 +465,15 @@ priv fn py_emit_decoder_body(mut out: str, d: bridge_core.Description, plan: PyN
             out.push("    n = r.read_len()\n")
             out.push("    if n > MAX_NODES - r.nodes:\n")
             out.push("        raise TooLargeError(f\"List length exceeds {MAX_NODES}.\")\n")
-            out.push("    return [${py_decode_expr(d, v.args[0], "depth + 1")} for _ in range(n)]\n\n")
+            out.push("    return [${py_decode_expr(d, v.args[0], "depth + 1")} for _ in _builtins.range(n)]\n\n")
         }
         .Map => {
             out.push("    r.node(depth)\n")
             out.push("    n = r.read_len()\n")
             out.push("    if n > MAX_NODES - r.nodes:\n")
             out.push("        raise TooLargeError(f\"Map length exceeds {MAX_NODES}.\")\n")
-            out.push("    out: dict[str, Any] = {}\n")
-            out.push("    for _ in range(n):\n")
+            out.push("    out: ${py_builtin_type(plan, "dict")}[${py_builtin_type(plan, "str")}, Any] = {}\n")
+            out.push("    for _ in _builtins.range(n):\n")
             out.push("        k = r.read_str(depth + 1)\n")
             out.push("        if k in out:\n")
             out.push("            raise ProtocolError(\"Duplicate map key in native reply.\")\n")
@@ -553,10 +549,12 @@ priv fn py_variant_branch(plan: PyNaming, enum_origin: str, vr_name: str, vi: u6
 }
 
 priv fn py_emit_codecs(mut out: str, d: bridge_core.Description, plan: PyNaming) {
+    let int_ty = py_builtin_type(plan, "int")
+    let bool_ty = py_builtin_type(plan, "bool")
     for entry in collect_codec_entries(d, plan.shape_models, plan.failure_types) {
-        out.push("def _enc_${entry.idx}(w: _WireWriter, val: Any, depth: int, run_val: bool) -> None:\n")
+        out.push("def _enc_${entry.idx}(w: _WireWriter, val: Any, depth: $int_ty, run_val: $bool_ty) -> None:\n")
         py_emit_encoder_body(mut out, d, plan, entry.value, entry.is_fail, entry.is_shape)
-        out.push("def _dec_${entry.idx}(r: _WireReader, depth: int) -> Any:\n")
+        out.push("def _dec_${entry.idx}(r: _WireReader, depth: $int_ty) -> Any:\n")
         py_emit_decoder_body(mut out, d, plan, entry.value, entry.is_fail)
     }
 }
@@ -565,19 +563,26 @@ priv fn py_emit_codecs(mut out: str, d: bridge_core.Description, plan: PyNaming)
 // Error classes, Dataclasses & Pydantic v2 strict models + validators
 // ---------------------------------------------------------------------------
 
-priv fn py_emit_error_class(mut out: str, cls_name: str, base_cls: str, doc: str,
+priv fn py_emit_error_class(mut out: str, plan: PyNaming, cls_name: str, base_cls: str, doc: str,
         fields: Vec<bridge_core.Field>, field_names: Vec<str>, field_types: Vec<str>) {
+    let str_ty = py_builtin_type(plan, "str")
+    let tuple_ty = py_builtin_type(plan, "tuple")
+    let alloc = py_new_local_alloc(field_names, [])
+    let base_var = py_claim_local(mut alloc, "_base")
     out.push("class $cls_name($base_cls):\n")
     py_push_doc(mut out, "    ", doc)
     if fields.is_empty() {
         out.push("    def __init__(self) -> None:\n")
-        out.push("        super().__init__(\"$cls_name\")\n\n")
-        out.push("    def __str__(self) -> str:\n")
+        out.push("        for $base_var in self.__class__.__mro__:\n")
+        out.push("            if $base_var.__module__ == \"builtins\" and $base_var.__name__ == \"BaseException\":\n")
+        out.push("                $base_var.__init__(self, \"$cls_name\")\n")
+        out.push("                break\n\n")
+        out.push("    def __str__(self) -> $str_ty:\n")
         out.push("        return \"$cls_name\"\n\n")
-        out.push("    def __repr__(self) -> str:\n")
+        out.push("    def __repr__(self) -> $str_ty:\n")
         out.push("        return \"$cls_name()\"\n\n")
-        out.push("    def __reduce__(self) -> tuple[Any, ...]:\n")
-        out.push("        return (_unpickle_error, (type(self), {}))\n\n")
+        out.push("    def __reduce__(self) -> $tuple_ty[Any, ...]:\n")
+        out.push("        return (_unpickle_error, (_builtins.type(self), {}))\n\n")
         return
     }
     let init_params: Vec<str> = ["self", "*"]
@@ -588,16 +593,19 @@ priv fn py_emit_error_class(mut out: str, cls_name: str, base_cls: str, doc: str
     for i in 0..fields.len() {
         out.push("        self.${field_names[i]}: ${field_types[i]} = ${field_names[i]}\n")
     }
-    out.push("        super().__init__(\"$cls_name\")\n\n")
-    out.push("    def __str__(self) -> str:\n")
+    out.push("        for $base_var in self.__class__.__mro__:\n")
+    out.push("            if $base_var.__module__ == \"builtins\" and $base_var.__name__ == \"BaseException\":\n")
+    out.push("                $base_var.__init__(self, \"$cls_name\")\n")
+    out.push("                break\n\n")
+    out.push("    def __str__(self) -> $str_ty:\n")
     out.push("        return \"$cls_name\"\n\n")
-    out.push("    def __repr__(self) -> str:\n")
+    out.push("    def __repr__(self) -> $str_ty:\n")
     out.push("        return \"$cls_name(<redacted>)\"\n\n")
-    out.push("    def __reduce__(self) -> tuple[Any, ...]:\n")
+    out.push("    def __reduce__(self) -> $tuple_ty[Any, ...]:\n")
     let dict_items: Vec<str> = [
         "${std.json.encode(field_names[i])}: self.${field_names[i]}" for i in 0..fields.len()
     ]
-    out.push("        return (_unpickle_error, (type(self), {${std.text.join(dict_items, ", ")}}))\n\n")
+    out.push("        return (_unpickle_error, (_builtins.type(self), {${std.text.join(dict_items, ", ")}}))\n\n")
 }
 
 priv fn py_unwrap_constraint_leaf(d: bridge_core.Description, ty: str) -> str {
@@ -643,35 +651,36 @@ priv fn py_pydantic_field_args(d: bridge_core.Description, ty: str,
     args
 }
 
-priv fn py_emit_pydantic_validators(mut out: str, field_name: str,
+priv fn py_emit_pydantic_validators(mut out: str, plan: PyNaming, field_name: str,
         validations: Vec<bridge_core.Validation>) {
+    let list_ty = py_builtin_type(plan, "list")
     let checks: Vec<str> = []
     for v in validations {
         if v.deferred { continue }
         match v.rule {
             "starts_with" => if v.arguments.get_view(0) is .Some(prefix) {
                 let enc = std.json.encode(prefix)
-                checks.push("        if isinstance(v, str) and not v.startswith($enc):\n            raise ValueError(\"Must start with \" + $enc)")
+                checks.push("        if _builtins.isinstance(v, _builtins.str) and not v.startswith($enc):\n            raise _builtins.ValueError(\"Must start with \" + $enc)")
             }
             "ends_with" => if v.arguments.get_view(0) is .Some(suffix) {
                 let enc = std.json.encode(suffix)
-                checks.push("        if isinstance(v, str) and not v.endswith($enc):\n            raise ValueError(\"Must end with \" + $enc)")
+                checks.push("        if _builtins.isinstance(v, _builtins.str) and not v.endswith($enc):\n            raise _builtins.ValueError(\"Must end with \" + $enc)")
             }
             "unique_items" => {
-                checks.push("        if isinstance(v, list):\n            _seen: list[Any] = []\n            for _item in v:\n                if _item in _seen:\n                    raise ValueError(\"Items must be unique\")\n                _seen.append(_item)")
+                checks.push("        if _builtins.isinstance(v, _builtins.list):\n            _seen: $list_ty[Any] = []\n            for _item in v:\n                if _item in _seen:\n                    raise _builtins.ValueError(\"Items must be unique\")\n                _seen.append(_item)")
             }
             "format" => if v.arguments.get_view(0) is .Some(fmt) {
                 let expr = match fmt {
-                    "email" => "isinstance(v, str) and not _RE_EMAIL.match(v)"
-                    "uuid" => "isinstance(v, str) and not _RE_UUID.match(v)"
-                    "uri" | "url" => "isinstance(v, str) and not _RE_URI.match(v)"
-                    "date" => "isinstance(v, str) and not _is_iso_date(v)"
-                    "datetime" | "date-time" => "isinstance(v, str) and not _is_iso_datetime(v)"
+                    "email" => "_builtins.isinstance(v, _builtins.str) and not _RE_EMAIL.match(v)"
+                    "uuid" => "_builtins.isinstance(v, _builtins.str) and not _RE_UUID.match(v)"
+                    "uri" | "url" => "_builtins.isinstance(v, _builtins.str) and not _RE_URI.match(v)"
+                    "date" => "_builtins.isinstance(v, _builtins.str) and not _is_iso_date(v)"
+                    "datetime" | "date-time" => "_builtins.isinstance(v, _builtins.str) and not _is_iso_datetime(v)"
                     _ => ""
                 }
                 if !expr.is_empty() {
                     let enc = std.json.encode(fmt)
-                    checks.push("        if $expr:\n            raise ValueError(\"Invalid format: \" + $enc)")
+                    checks.push("        if $expr:\n            raise _builtins.ValueError(\"Invalid format: \" + $enc)")
                 }
             }
             _ => ()
@@ -766,7 +775,7 @@ priv fn py_emit_model_class(mut out: str, d: bridge_core.Description, plan: PyNa
         all_vals.push(vals)
     }
     for i in 0..fields.len() {
-        py_emit_pydantic_validators(mut out, field_names[i], all_vals[i])
+        py_emit_pydantic_validators(mut out, plan, field_names[i], all_vals[i])
     }
     out.push("\n")
 }
@@ -800,16 +809,43 @@ pub fn py_op_signature_text(d: bridge_core.Description, plan: PyNaming,
             parts.push("$f_name: $f_ty = UNSET")
         }
     }
-    let ret = py_type_expr(d, plan, settings, op.result)
-    let prefix = if is_async { "async def" } else { "def" }
-    "$prefix $name(${std.text.join(parts, ", ")}) -> $ret"
+    match op.delivery {
+        .Stream { item, .. } => {
+            let it_ty = py_type_expr(d, plan, settings, item)
+            let ret = if is_async { "_AsyncStreamReader[$it_ty]" } else { "_StreamReader[$it_ty]" }
+            "def $name(${std.text.join(parts, ", ")}) -> $ret"
+        }
+        _ => {
+            let ret = py_type_expr(d, plan, settings, op.result)
+            let prefix = if is_async { "async def" } else { "def" }
+            "$prefix $name(${std.text.join(parts, ", ")}) -> $ret"
+        }
+    }
 }
 
-priv fn py_emit_init_header(mut out: str, d: bridge_core.Description, settings: PySettings) {
+priv fn py_has_top_level_stream(d: bridge_core.Description) -> bool {
+    for entry in d.entries {
+        if entry.kind is .Client || entry.kind is .Callback { continue }
+        for op in entry.operations {
+            if op.delivery is .Stream { .. } { return true }
+        }
+    }
+    false
+}
+
+priv fn py_emit_init_header(mut out: str, d: bridge_core.Description, plan: PyNaming, settings: PySettings) {
     let use_pydantic = settings.models == "pydantic"
     out.push("# Generated by bridge (python) for Blood package ${d.package} (${settings.version}).\n")
     out.push("from __future__ import annotations\n\n")
+    out.push("import builtins as _builtins\n")
     out.push("import datetime\n")
+    let top_stream = py_has_top_level_stream(d)
+    if top_stream {
+        out.push("import os as _os\n")
+    }
+    if plan.shadowed_builtins.contains("datetime") {
+        out.push("import datetime as _datetime\n")
+    }
     if use_pydantic {
         out.push("import re\n")
     }
@@ -832,6 +868,9 @@ priv fn py_emit_init_header(mut out: str, d: bridge_core.Description, settings: 
     out.push("    Some,\n    TooLargeError,\n    UnsetType,\n")
     out.push("    ValidationError,\n    ValidationIssue,\n    WrongLibraryError,\n")
     out.push("    _WireReader,\n    _WireWriter,\n")
+    if top_stream {
+        out.push("    _AsyncStreamReader,\n    _StreamReader,\n")
+    }
     out.push("    _call_ordinary_async,\n    _call_ordinary_sync,\n    _call_quick,\n")
     out.push("    _call_sync_direct,\n")
     if !d.callbacks.is_empty() {
@@ -841,13 +880,15 @@ priv fn py_emit_init_header(mut out: str, d: bridge_core.Description, settings: 
     out.push("    _unpickle_error,\n)\n\n")
 
     if use_pydantic {
+        let str_ty = py_builtin_type(plan, "str")
+        let bool_ty = py_builtin_type(plan, "bool")
         out.push("_RE_EMAIL = re.compile(r\"^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$\")\n")
         out.push("_RE_UUID = re.compile(r\"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$\")\n")
         out.push("_RE_URI = re.compile(r\"^[A-Za-z][A-Za-z0-9+.-]*://\\S+$\")\n\n")
-        out.push("def _is_iso_date(v: str) -> bool:\n")
-        out.push("    try:\n        datetime.date.fromisoformat(v)\n        return True\n    except ValueError:\n        return False\n\n")
-        out.push("def _is_iso_datetime(v: str) -> bool:\n")
-        out.push("    try:\n        datetime.datetime.fromisoformat(v)\n        return True\n    except ValueError:\n        return False\n\n")
+        out.push("def _is_iso_date(v: $str_ty) -> $bool_ty:\n")
+        out.push("    try:\n        datetime.date.fromisoformat(v)\n        return True\n    except _builtins.ValueError:\n        return False\n\n")
+        out.push("def _is_iso_datetime(v: $str_ty) -> $bool_ty:\n")
+        out.push("    try:\n        datetime.datetime.fromisoformat(v)\n        return True\n    except _builtins.ValueError:\n        return False\n\n")
     }
 }
 
@@ -878,7 +919,7 @@ priv fn py_emit_all_types(mut out: str, d: bridge_core.Description, plan: PyNami
                 }
             }
             if is_fail {
-                py_emit_error_class(mut out, cls_name, "Exception", doc, v.fields, f_names, f_types)
+                py_emit_error_class(mut out, plan, cls_name, "Exception", doc, v.fields, f_names, f_types)
             } else {
                 py_emit_model_class(mut out, d, plan, settings, v.origin, cls_name, doc,
                     v.fields, f_names, f_types, f_def)
@@ -911,7 +952,7 @@ priv fn py_emit_enum_type(mut out: str, d: bridge_core.Description, plan: PyNami
             exported.push(vr_cls.clone())
             let f_names: Vec<str> = [py_host_name(plan, "$vr_origin.${f.name}") for f in vr.fields]
             let f_types: Vec<str> = [py_type_expr(d, plan, settings, f.ty) for f in vr.fields]
-            py_emit_error_class(mut out, vr_cls, cls_name, vr.doc, vr.fields, f_names, f_types)
+            py_emit_error_class(mut out, plan, vr_cls, cls_name, vr.doc, vr.fields, f_names, f_types)
         }
         let union_name = plan.error_unions.lookup(v.origin) ?? "Any$cls_name"
         exported.push(union_name.clone())
@@ -999,7 +1040,7 @@ pub fn py_emit_op_encoder(mut out: str, d: bridge_core.Description, plan: PyNami
     let internal_params: Vec<str> = ["_a$i" for i in 0..enc_params.len()]
     let alloc = py_new_local_alloc(internal_params, [])
     let writer = py_claim_local(mut alloc, "_w")
-    out.push("def $fn_name(${std.text.join(internal_params, ", ")}) -> bytes:\n")
+    out.push("def $fn_name(${std.text.join(internal_params, ", ")}) -> ${py_builtin_type(plan, "bytes")}:\n")
     out.push("    $writer = _WireWriter()\n")
     for i in 0..vis_count {
         let p = vis[i]
@@ -1018,21 +1059,9 @@ pub fn py_emit_op_encoder(mut out: str, d: bridge_core.Description, plan: PyNami
     enc_params
 }
 
-priv fn py_emit_top_level_op(mut out: str, d: bridge_core.Description, plan: PyNaming,
-        settings: PySettings, op: bridge_core.Operation, is_quick: bool, mut exported: Vec<str>) {
-    let fn_name = py_host_name(plan, op.origin)
-    exported.push(fn_name.clone())
-    let enc_fn = "_encode_op_${op.dispatch}"
-    let enc_params = py_emit_op_encoder(mut out, d, plan, op, enc_fn)
-
-    let dec_ok_fn = "_decode_ok_${op.dispatch}"
-    out.push("def $dec_ok_fn(data: bytes) -> Any:\n")
-    out.push("    r = _WireReader(data)\n")
-    out.push("    val = ${py_decode_expr(d, op.result, "1")}\n")
-    out.push("    r.finish()\n")
-    out.push("    return val\n\n")
-
-    let dec_fail_ref = py_emit_failure_decoder(mut out, d, "_decode_fail_${op.dispatch}", op.failures)
+priv fn py_emit_op_fail_and_doc(mut out: str, d: bridge_core.Description, plan: PyNaming,
+        op: bridge_core.Operation) -> (str, str, str) {
+    let dec_fail_ref = py_emit_failure_decoder(mut out, d, plan, "_decode_fail_${op.dispatch}", op.failures)
     if !op.failures.is_empty() {
         out.push("_register_fail_decoder(${op.dispatch}, $dec_fail_ref)\n\n")
     }
@@ -1043,6 +1072,57 @@ priv fn py_emit_top_level_op(mut out: str, d: bridge_core.Description, plan: PyN
         full_doc.push("Raises: ${std.text.join(fail_names, ", ")}")
     }
     let ut = if op.uses_tasks { "True" } else { "False" }
+    (dec_fail_ref, full_doc, ut)
+}
+
+priv fn py_emit_top_level_op(mut out: str, d: bridge_core.Description, plan: PyNaming,
+        settings: PySettings, op: bridge_core.Operation, is_quick: bool, mut exported: Vec<str>) {
+    let fn_name = py_host_name(plan, op.origin)
+    exported.push(fn_name.clone())
+    let enc_fn = "_encode_op_${op.dispatch}"
+    let enc_params = py_emit_op_encoder(mut out, d, plan, op, enc_fn)
+    if op.delivery is .Stream { item, demand, .. } {
+        let dec_item_fn = "_decode_item_${op.dispatch}"
+        if demand > 1 {
+            out.push("def $dec_item_fn(data: ${py_builtin_type(plan, "bytes")}) -> Any:\n")
+            out.push("    r = _WireReader(data)\n")
+            out.push("    count = r.read_len()\n")
+            out.push("    if count > MAX_NODES - r.nodes:\n")
+            out.push("        raise TooLargeError(\"Stream batch item count exceeds MAX_NODES.\")\n")
+            out.push("    vals = [${py_decode_expr(d, item, "1")} for _ in _builtins.range(count)]\n")
+            out.push("    r.finish()\n")
+            out.push("    return vals\n\n")
+        } else {
+            out.push("def $dec_item_fn(data: ${py_builtin_type(plan, "bytes")}) -> Any:\n")
+            out.push("    r = _WireReader(data)\n")
+            out.push("    val = ${py_decode_expr(d, item, "1")}\n")
+            out.push("    r.finish()\n")
+            out.push("    return val\n\n")
+        }
+        let batched_arg = if demand > 1 { ", batched=True" } else { "" }
+        let (dec_fail_ref, full_doc, ut) = py_emit_op_fail_and_doc(mut out, d, plan, op)
+        let s_alloc = py_new_local_alloc(enc_params, [enc_fn.clone(), dec_item_fn.clone(), dec_fail_ref.clone()])
+        let payload_var = py_claim_local(mut s_alloc, "_payload")
+        out.push("${py_op_signature_text(d, plan, settings, op, false)}:\n")
+        py_push_doc(mut out, "    ", full_doc)
+        out.push("    $payload_var = $enc_fn(${std.text.join(enc_params, ", ")})\n")
+        out.push("    return _StreamReader(_os.getpid(), 0, 0, ${op.dispatch}, $payload_var, $ut, $dec_item_fn, $dec_fail_ref$batched_arg)\n\n")
+        exported.push("${fn_name}_async")
+        out.push("${py_op_signature_text(d, plan, settings, op, true)}:\n")
+        py_push_doc(mut out, "    ", full_doc)
+        out.push("    $payload_var = $enc_fn(${std.text.join(enc_params, ", ")})\n")
+        out.push("    return _AsyncStreamReader(_os.getpid(), 0, 0, ${op.dispatch}, $payload_var, $ut, $dec_item_fn, $dec_fail_ref$batched_arg)\n\n")
+        return
+    }
+
+    let dec_ok_fn = "_decode_ok_${op.dispatch}"
+    out.push("def $dec_ok_fn(data: ${py_builtin_type(plan, "bytes")}) -> Any:\n")
+    out.push("    r = _WireReader(data)\n")
+    out.push("    val = ${py_decode_expr(d, op.result, "1")}\n")
+    out.push("    r.finish()\n")
+    out.push("    return val\n\n")
+
+    let (dec_fail_ref, full_doc, ut) = py_emit_op_fail_and_doc(mut out, d, plan, op)
     let kind: bridge_core.Kind = if is_quick { .Quick } else { .Function }
     let is_direct = py_is_direct_sync_op(kind, op)
     let is_accel_prim = py_is_accel_primitive_op(d, kind, op)
@@ -1096,7 +1176,7 @@ priv fn py_emit_top_level_op(mut out: str, d: bridge_core.Description, plan: PyN
 /// Render the public `<module>/__init__.py` module.
 pub fn py_render_init(d: bridge_core.Description, plan: PyNaming, settings: PySettings) -> str {
     let out = ""
-    py_emit_init_header(mut out, d, settings)
+    py_emit_init_header(mut out, d, plan, settings)
 
     let exported: Vec<str> = [
         "UNSET", "UnsetType", "Some", "Ok", "Err",

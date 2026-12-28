@@ -1,0 +1,177 @@
+namespace bridge_langs
+
+test "rust runtime derives limits, selectors and record offsets from the supplied ABI" {
+    let abi = changed_runtime_abi()
+    let source = rust_render_runtime(abi, docs_test_description(), bridge_core.RuntimeNeeds {})
+    assert source.contains("const SEL_DISPATCH: u32 = 102;")
+    assert source.contains("const ST_DECLARED_FAILURE: u32 = 202;")
+    assert source.contains("const HANDLE_FRAME: u32 = 305;")
+    assert source.contains("const MAX_BYTES: usize = 9001;")
+    assert source.contains("const MAX_DEPTH: usize = 27;")
+    assert source.contains("const MAX_NODES: usize = 701;")
+    assert source.contains("offset_of!(Request, callback) == 88")
+    assert source.contains("offset_of!(Reply, handle) == 24")
+    assert source.contains("#[link_name = \"${abi.invoke}\"]")
+    assert !source.contains("ARROW_TAKE")
+}
+
+// A tiny native peer can return invalid replies that a real Blood library
+// never produces. In particular a failed TAKE must leave no live frame.
+priv const RUST_RUNTIME_PEER: str = r#"
+unsafe extern "C" fn peer(request: *const Request, reply: *mut Reply) -> u32 {
+    let q = &*request;
+    let r = &mut *reply;
+    r.version = VERSION;
+    match q.selector {
+        SEL_DISPATCH => {
+            r.kind = HANDLE_FRAME;
+            r.owner = 91;
+            r.handle = 27;
+            r.size = if q.operation == 1 { MAX_BYTES as u32 + 1 } else { 5000 };
+            ST_DECLARED_FAILURE
+        }
+        SEL_TAKE => { TAKES.fetch_add(1, SeqCst); 16 }
+        SEL_DISCARD if q.owner == 91 && q.handle == 27 && q.kind == HANDLE_FRAME => {
+            DISCARDS.fetch_add(1, SeqCst);
+            ST_SUCCESS
+        }
+        _ => ST_TRAP,
+    }
+}
+
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+static TAKES: AtomicU32 = AtomicU32::new(0);
+static DISCARDS: AtomicU32 = AtomicU32::new(0);
+
+fn main() {
+    assert!(matches!(invoke::<(), String>(1, false, Writer::new()), Err(BridgeError::Protocol(_))));
+    assert_eq!(invoke::<(), String>(2, false, Writer::new()), Err(BridgeError::Status(16)));
+    assert_eq!(TAKES.load(SeqCst), 1);
+    assert_eq!(DISCARDS.load(SeqCst), 2);
+
+    assert!(decode::<bool>(&[2]).is_err());
+    assert!(decode::<String>(&[1, 0, 0, 0, 255]).is_err());
+    assert!(decode::<u32>(&[0; 3]).is_err());
+    assert!(decode::<u32>(&[0; 5]).is_err());
+    assert!(decode::<Vec<()>>(&(MAX_NODES as u32).to_le_bytes()).is_err());
+    assert!(decode::<Vec<u8>>(&u32::MAX.to_le_bytes()).is_err());
+    let mut out = Writer::new();
+    let data = vec![255u8; MAX_NODES + 1];
+    data.encode(&mut out).unwrap();
+    assert_eq!(decode::<Vec<u8>>(&out.bytes).unwrap(), data);
+    assert!(vec![(); MAX_NODES].encode(&mut Writer::new()).is_err());
+    let mut depth = Writer::new();
+    depth.budget.depth = MAX_DEPTH;
+    assert!(1i8.encode(&mut depth).is_err());
+}
+"#
+
+test "rust runtime discards oversized and failed TAKE replies and bounds wire values when rustc is installed" {
+    provide { std.sys.Host } {
+        if !bridge_build.tool_available("rustc") {
+            dbg("rustc unavailable, runtime peer not built")
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("bridge-rust-runtime-")?
+        defer tmp.close_quiet()
+        let abi = docs_test_abi(false)
+        let d = bridge_core.Description { versions: bridge_core.versions(), package: "calc", version: "0.1.0", entries: [] }
+        let src = rust_render_runtime(abi, d, bridge_core.RuntimeNeeds {})
+        src.push("\n#[export_name = ${std.json.encode(abi.invoke)}]\n")
+        src.push(RUST_RUNTIME_PEER)
+        std.sys.write_text(std.path.join(tmp.path(), "peer.rs"), src)?
+        let rustc = bridge_build.run_tool("rustc", ["--edition=2021", "-Dwarnings", "peer.rs"], tmp.path(), [])?
+        if !(rustc.status is .Code { code } && code == 0) {
+            dbg(std.text.from_utf8_lossy(rustc.stderr))
+            assert false
+            return
+        }
+        let peer = bridge_build.run_tool(std.path.join(tmp.path(), "peer"), [], tmp.path(), [])?
+        if !(peer.status is .Code { code } && code == 0) {
+            dbg(std.text.from_utf8_lossy(peer.stderr))
+            assert false
+        }
+    }
+}
+
+priv const RUST_CLOSED_CLIENT_PEER: str = r#"
+unsafe extern "C" fn peer(request: *const Request, reply: *mut Reply) -> u32 {
+    let q = &*request;
+    let r = &mut *reply;
+    r.version = VERSION;
+    match q.selector {
+        SEL_ADMIT if q.kind == 0 => {
+            r.kind = HANDLE_CALL;
+            r.owner = 7;
+            r.handle = 100;
+            ST_ADMITTED
+        }
+        SEL_COMPLETE if q.kind == HANDLE_CALL && q.owner == 7 && q.handle == 100 => {
+            r.kind = HANDLE_CLIENT;
+            r.owner = 7;
+            r.handle = 42;
+            ST_SUCCESS
+        }
+        SEL_CLOSE if q.kind == HANDLE_CLIENT && q.owner == 7 && q.handle == 42 => {
+            CLOSES.fetch_add(1, SeqCst);
+            ST_SUCCESS
+        }
+        SEL_DISPATCH | SEL_ADMIT => {
+            CALLS_AFTER_CLOSE.fetch_add(1, SeqCst);
+            ST_TRAP
+        }
+        _ => ST_TRAP,
+    }
+}
+
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+static CLOSES: AtomicU32 = AtomicU32::new(0);
+static CALLS_AFTER_CLOSE: AtomicU32 = AtomicU32::new(0);
+
+fn main() {
+    let mut open_buf = Writer::new();
+    open_buf.tag(1).unwrap();
+    let _ = vec![1u32].encode(&mut open_buf);
+    let mut client = NativeClient::open::<std::convert::Infallible>(1, open_buf).unwrap();
+    assert_eq!(client.close_now::<std::convert::Infallible>(), Ok(()));
+    assert_eq!(client.close_now::<std::convert::Infallible>(), Ok(()));
+    assert_eq!(CLOSES.load(SeqCst), 1);
+    assert_eq!(
+        client.invoke_sync::<(), std::convert::Infallible>(1, Writer::new()),
+        Err(BridgeError::Status(ST_CLOSED))
+    );
+    assert_eq!(
+        client.invoke::<(), std::convert::Infallible>(1, Writer::new()),
+        Err(BridgeError::Status(ST_CLOSED))
+    );
+    assert_eq!(CALLS_AFTER_CLOSE.load(SeqCst), 0);
+}
+"#
+
+test "rust NativeClient preserves Closed error after close_now and keeps close idempotent" {
+    provide { std.sys.Host } {
+        if !bridge_build.tool_available("rustc") {
+            dbg("rustc unavailable, closed client peer not built")
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("bridge-rust-closed-client-")?
+        defer tmp.close_quiet()
+        let abi = docs_test_abi(false)
+        let d = bridge_core.Description { versions: bridge_core.versions(), package: "calc", version: "0.1.0", entries: [] }
+        let src = rust_render_runtime(abi, d, bridge_core.RuntimeNeeds { has_clients: true })
+        src.push("\n#[export_name = ${std.json.encode(abi.invoke)}]\n")
+        src.push(RUST_CLOSED_CLIENT_PEER)
+        std.sys.write_text(std.path.join(tmp.path(), "peer.rs"), src)?
+        let rustc = bridge_build.run_tool("rustc", ["--edition=2021", "-Dwarnings", "peer.rs"], tmp.path(), [])?
+        if !(rustc.status is .Code { code } && code == 0) {
+            dbg(std.text.from_utf8_lossy(rustc.stderr))
+            assert false
+            return
+        }
+        let peer = bridge_build.run_tool(std.path.join(tmp.path(), "peer"), [], tmp.path(), [])?
+        if !(peer.status is .Code { code } && code == 0) {
+            dbg(std.text.from_utf8_lossy(peer.stderr))
+            assert false
+        }
+    }
+}

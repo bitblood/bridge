@@ -2,7 +2,7 @@ namespace bridge_langs
 
 // ---------------------------------------------------------------------------
 // Node.js / TypeScript SDK orchestrator, package.json & README rendering,
-// Prettier formatting, and N-API C11 `addon.node` compilation
+// N-API C11 `addon.node` compilation and tarball assembly
 // ---------------------------------------------------------------------------
 
 priv enum NodeSample {
@@ -177,12 +177,22 @@ priv fn node_example_for_client_op(d: bridge_core.Description, plan: NodeNaming,
     }
     let call_expr = "c.$m_name(${std.text.join(args, ", ")})"
     let pkg = std.json.encode(settings.package_name)
-    let prefix = "import { $cls_name } from $pkg; await using c = await $cls_name.open(${std.text.join(open_args, ", ")});"
+    let open_call = "$cls_name.open(${std.text.join(open_args, ", ")})"
+    let open_is_result = settings.errors == "result" && node_op_error_union(d, plan, settings, cf.open) != "never"
+    let prefix = if open_is_result {
+        "import { $cls_name } from $pkg; const opened = await $open_call; if (!opened.ok) throw opened.error; await using c = opened.value;"
+    } else {
+        "import { $cls_name } from $pkg; await using c = await $open_call;"
+    }
     let code = match op.delivery {
         .Single => "$prefix const out = await $call_expr;"
         .Page { .. } | .Stream { .. } => "$prefix for await (const item of $call_expr) { void item; break; }"
     }
     .Value { code }
+}
+
+pub fn node_install_dir_display(out_dir: str) -> str {
+    format_install_dir_display(out_dir, bridge_core.TargetId.default_subdir(.Node))
 }
 
 priv fn node_render_package_json(settings: NodeSettings) -> str {
@@ -246,7 +256,7 @@ priv fn node_render_readme(d: bridge_core.Description, plan: NodeNaming,
     if needs.has_arrow {
         sections.push(ReadmeSection {
             heading: "Zero-Copy Arrow Interop",
-            body: "`ArrowBatch` exposes `takeCData()` returning `{ schemaPtr: bigint, arrayPtr: bigint }` for zero-copy Apache Arrow C Data Interface consumption, plus `close()` and `[Symbol.dispose]()`.",
+            body: "`ArrowBatch` exposes `takeCData()` returning `{ schemaPtr: bigint, arrayPtr: bigint }` for zero-copy Apache Arrow C Data Interface consumption (transferring ownership of the heap-allocated `ArrowSchema` and `ArrowArray` structs to the caller, and throwing `BusyError` while the batch is borrowed by an in-flight native call), plus `close()` and `[Symbol.dispose]()`.",
         })
     }
     if settings.types == "native" {
@@ -255,17 +265,22 @@ priv fn node_render_readme(d: bridge_core.Description, plan: NodeNaming,
             body: "In `types = \"native\"` mode, `Timestamp` maps to `Date` and `Duration` maps to whole milliseconds (floor-divided from nanoseconds, including negative values). Use `types = \"exact\"` for signed 64-bit `bigint` nanoseconds.",
         })
     }
-    build_readme_shell(ReadmeSpec {
+    let install_dir = node_install_dir_display(settings.out_dir)
+    let readme = build_readme_shell(ReadmeSpec {
         title: settings.package_name.clone(),
         subtitle: "Generated Node.js / TypeScript SDK for Blood package `${d.package}` (version `${settings.version}`).",
         install_note: "Install locally in Node.js 24+ without Blood or any install-time build:",
-        install_cmd: "npm install --ignore-scripts ./bridge-out/node",
+        install_cmd: node_install_command(install_dir),
         usage_lang: "ts",
         usage_code: if examples.is_empty() { "" } else { examples[0].code.clone() },
         sections,
         capabilities: d.capabilities.clone(),
         deferred: val_plan.deferred.clone(),
     })
+    if needs.has_streams {
+        readme.push("- At most 8 live streams may be open concurrently across the process; opening a ninth rejects with `BusyError`.\n")
+    }
+    readme
 }
 
 priv fn node_collect_metadata(desc: bridge_core.Description, plan: NodeNaming,
@@ -335,13 +350,6 @@ priv fn node_collect_metadata(desc: bridge_core.Description, plan: NodeNaming,
     }
 }
 
-/// Pure, deterministic in-memory renderer for the Node.js / TypeScript SDK.
-pub fn node_render(d: bridge_core.Description, config: bridge_build.TargetConfig,
-        abi: bridge_core.Interface) -> bridge_core.Rendered fails { bridge_core.Problem } {
-    let plan = prepare_target_plan(.Node, d, config)?
-    render_target_plan(plan, abi)?
-}
-
 pub fn node_render_with_settings(d: bridge_core.Description, settings: NodeSettings,
         needs: bridge_core.RuntimeNeeds, abi: bridge_core.Interface)
         -> bridge_core.Rendered fails { bridge_core.Problem } {
@@ -361,33 +369,20 @@ pub fn node_render_with_settings(d: bridge_core.Description, settings: NodeSetti
     bridge_core.canonicalize_rendered_metadata(mut signatures, mut examples, mut omitted_reasons, mut imports)
     let model_style: bridge_core.ModelStyle = if settings.models == "zod" { .Validated } else { .Native }
     let val_plan = bridge_core.plan_validation(desc, .Node, model_style, plan.names)
-    let deferred = val_plan.deferred.clone()
     let readme = node_render_readme(desc, plan, settings, needs, examples, omitted_reasons, val_plan)
 
     let preview = "Node.js / TypeScript SDK: ${settings.package_name}@${settings.version} (models=${settings.models}, types=${settings.types}, errors=${settings.errors})\nImport: import { ${std.text.join(imports, ", ")} } from ${std.json.encode(settings.package_name)};"
-    let val_preview = bridge_core.format_validation_preview(val_plan)
-    if !val_preview.is_empty() {
-        preview.push("\n$val_preview")
-    }
-
     let files: Vec<bridge_core.File> = [
-        bridge_core.File { path: "README.md", bytes: std.bytes.of_str(readme) },
-        bridge_core.File { path: "dist/index.d.ts", bytes: std.bytes.of_str(dts) },
-        bridge_core.File { path: "dist/index.js", bytes: std.bytes.of_str(js) },
-        bridge_core.File { path: "package.json", bytes: std.bytes.of_str(pkg_json) },
+        text_file("README.md", readme),
+        text_file("dist/index.d.ts", dts),
+        text_file("dist/index.js", js),
+        text_file("package.json", pkg_json),
     ]
-    files.sort_by { a, b => std.text.cmp(a.path, b.path) }
-
-    let formatting: Vec<bridge_core.Formatting> = if settings.formatter == "none" {
-        []
-    } else {
-        [bridge_core.Formatting {
-            formatter: settings.formatter.clone(),
-            paths: ["dist/index.js", "dist/index.d.ts", "package.json"],
-        }]
-    }
-
-    bridge_core.Rendered { files, signatures, examples, deferred, formatting, preview }
+    let format_paths: Vec<str> = ["dist/index.js", "dist/index.d.ts", "package.json"]
+    finalize_rendered(
+        move files, move signatures, move examples, move val_plan, settings.formatter,
+        move format_paths, move preview,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -451,17 +446,6 @@ pub struct NodeAddonBuild {
     pub node_inc: str
     pub include_arrow: bool = false
     pub verbose: bool = false
-}
-
-/// Compile `addon.c` + static `libbridge.a` into a platform `addon.node` binary.
-pub fn node_compile_addon(
-    abi: bridge_core.Interface,
-    art: bridge_build.Artifact,
-    options: NodeAddonBuild,
-) -> Vec<u8>
-        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
-    let c_src = node_render_addon_c(abi, options.include_arrow)
-    node_compile_addon_src(c_src, art, options)?
 }
 
 /// Compile `addon.c` with direct typed `fastOp_<dispatch>` entrypoints + static `libbridge.a`.
@@ -562,66 +546,113 @@ priv fn node_compile_addon_src(
     }
 }
 
-priv fn node_prettier_markers() -> Vec<str> {
-    [
-        ".prettierrc", ".prettierrc.json", ".prettierrc.js", ".prettierrc.cjs",
-        ".prettierrc.mjs", "prettier.config.js", "prettier.config.mjs",
-    ]
+priv fn node_tgz_filename(package_name: str, version: str) -> str {
+    let cleaned = if package_name.starts_with("@") { package_name[1..].clone() } else { package_name.clone() }
+    let base = cleaned.replace("/", "-")
+    "$base-$version.tgz"
 }
 
-pub fn node_format_rendered(
+priv fn tar_write_octal(mut hdr: Vec<u8>, offset: u64, width: u64, value: u64) {
+    let digits = width - 1
+    let v = value
+    let i: u64 = 0
+    while i < digits {
+        let pos = offset + digits - 1 - i
+        hdr[pos] = (48 + (v % 8)).to_u8()
+        v = v / 8
+        i += 1
+    }
+    hdr[offset + digits] = 0
+}
+
+priv fn tar_write_str(mut hdr: Vec<u8>, offset: u64, max_len: u64, text: str) {
+    let bytes = std.bytes.of_str(text)
+    let n = std.num.min(bytes.len(), max_len)
+    for i in 0..n { hdr[offset + i] = bytes[i] }
+}
+
+priv fn tar_append_entry(mut tar: std.bytes.Bytes, path: str, data: [u8]) {
+    let hdr = Vec.filled<u8>(512, 0)
+    let name_part = path.clone()
+    let prefix_part = ""
+    if std.bytes.of_str(path).len() > 100 {
+        let slash = path.len()
+        let split_at: u64 = 0
+        for i in 0..slash {
+            if path.byte(i) == 47 && i <= 155 && (slash - i - 1) <= 100 {
+                split_at = i
+            }
+        }
+        if split_at > 0 {
+            prefix_part = path[..split_at].clone()
+            name_part = path[split_at + 1..].clone()
+        }
+    }
+    tar_write_str(mut hdr, 0, 100, name_part)
+    tar_write_octal(mut hdr, 100, 8, 0o644)
+    tar_write_octal(mut hdr, 108, 8, 0)
+    tar_write_octal(mut hdr, 116, 8, 0)
+    tar_write_octal(mut hdr, 124, 12, data.len())
+    tar_write_octal(mut hdr, 136, 12, 0)
+    for i in 148..156 { hdr[i] = 32 }
+    hdr[156] = 48 // '0' regular file
+    tar_write_str(mut hdr, 257, 6, "ustar")
+    hdr[263] = 48
+    hdr[264] = 48
+    if !prefix_part.is_empty() {
+        tar_write_str(mut hdr, 345, 155, prefix_part)
+    }
+    let sum: u64 = 0
+    for b in hdr { sum += b.to_u64() }
+    tar_write_octal(mut hdr, 148, 7, sum)
+    hdr[155] = 32
+    tar.push_bytes(hdr.view_of())
+    tar.push_bytes(data)
+    let rem = data.len() % 512
+    if rem != 0 {
+        let pad = 512 - rem
+        for _ in 0..pad { tar.push_byte(0) }
+    }
+}
+
+priv fn node_build_tgz(rendered: bridge_core.Rendered, addon_path: str, addon_bytes: [u8]) -> Vec<u8> {
+    let entries: Vec<bridge_core.File> = [f.clone() for f in rendered.files]
+    entries.push(bridge_core.File { path: addon_path.clone(), bytes: addon_bytes.to_vec() })
+    entries.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    let tar = std.bytes.Bytes.new()
+    for f in entries {
+        tar_append_entry(mut tar, "package/${f.path}", f.bytes.view_of())
+    }
+    for _ in 0..1024 { tar.push_byte(0) }
+    std.compress.gzip.compress(tar.view_of())
+}
+
+priv fn node_package_artifact(
     p: bridge_build.Project,
+    plan: TargetPlan,
     settings: NodeSettings,
-    mut rendered: bridge_core.Rendered,
+    abi: bridge_core.Interface,
+    rendered: bridge_core.Rendered,
+    mut art: bridge_build.Artifact,
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
-    apply_optional_formatter(
-        p.work, p.folder, "prettier", ["--write"], settings.formatter_mode,
-        node_prettier_markers(), mut rendered,
-    )?
-}
-
-/// Render, optionally format with Prettier, and compile `native/<target>/addon.node`
-/// into a publishable `bridge_build.Generation` using an already-prepared plan.
-pub fn node_pack_plan(
-    p: bridge_build.Project,
-    selected: bridge_core.Description,
-    settings: NodeSettings,
-    needs: bridge_core.RuntimeNeeds,
-    surface: str,
-    built: bridge_build.BuiltLibrary,
-) -> bridge_build.Generation
-        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
-    let rendered = node_render_with_settings(selected, settings, needs, built.interface)?
-    node_format_rendered(p, settings, mut rendered)?
-    let art = built.to_artifact()
     let node_inc = node_check_toolchain(p.work)?
     let addon_bytes = node_compile_addon_for(
-        selected,
-        built.interface,
+        plan.selected,
+        abi,
         settings,
         art,
         NodeAddonBuild {
             work_dir: p.work.clone(),
             node_inc,
-            include_arrow: needs.has_arrow,
+            include_arrow: plan.needs.has_arrow,
             verbose: p.request.verbose,
         },
     )?
-    let final_artifact = bridge_build.Artifact {
-        library: art.library,
-        target: art.target.clone(),
-        identity: art.identity.clone(),
-        files: [bridge_core.File {
-            path: "native/${art.identity.target}/addon.node",
-            bytes: addon_bytes,
-        }],
-    }
-    bridge_build.Generation {
-        language: "node",
-        description: selected.clone(),
-        inputs: p.inputs.clone(),
-        rendered,
-        artifact: final_artifact,
-        surface: surface.clone(),
-    }
+    let addon_path = "native/${art.identity.target}/addon.node"
+    let tgz_name = node_tgz_filename(settings.package_name, settings.version)
+    let tgz_bytes = node_build_tgz(rendered, addon_path, addon_bytes.view_of())
+    art.files = [
+        bridge_core.File { path: addon_path, bytes: addon_bytes },
+        bridge_core.File { path: tgz_name, bytes: tgz_bytes },
+    ]
 }

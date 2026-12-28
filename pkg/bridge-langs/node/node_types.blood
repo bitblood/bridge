@@ -187,7 +187,7 @@ priv fn node_cb_fn_ts_type(d: bridge_core.Description, plan: NodeNaming,
         settings: NodeSettings, cb_op: bridge_core.Operation) -> str {
     let params: Vec<str> = []
     for p in cb_op.params {
-        let p_name = bridge_core.to_camel_case(p.name)
+        let p_name = node_host_name(plan, "${cb_op.origin}.${p.name}")
         let p_ty = node_ts_type(d, plan, settings, p.ty, false)
         params.push("$p_name: $p_ty")
     }
@@ -282,6 +282,16 @@ pub fn node_op_sig(d: bridge_core.Description, plan: NodeNaming,
     let params = node_required_params_ts(d, plan, settings, op)
     if plan.options_types.lookup(op.origin) is .Some(opt_name) {
         params.push("options?: $opt_name")
+    }
+    if op.delivery is .Stream { item, .. } {
+        let item_ts = node_ts_type(d, plan, settings, item, false)
+        let err_union = node_op_error_union(d, plan, settings, op)
+        let ret = if settings.errors == "result" {
+            "AsyncIterableIterator<Result<$item_ts, $err_union>> & AsyncDisposable"
+        } else {
+            "AsyncIterableIterator<$item_ts> & AsyncDisposable"
+        }
+        return "function $fn_name(${std.text.join(params, ", ")}): $ret"
     }
     let wrapped = node_ts_wrapped_return(d, plan, settings, op)
     let ret = if is_quick { wrapped } else { "Promise<$wrapped>" }
@@ -440,10 +450,8 @@ priv fn node_emit_dts_enum(mut out: str, d: bridge_core.Description, plan: NodeN
             if vr.fields.is_empty() {
                 out.push("  constructor(fields?: Record<string, never>);\n")
             } else {
-                let fparts: Vec<str> = [
-                    "readonly ${node_host_name(plan, "$vr_origin.${f.name}")}: ${node_ts_type(d, plan, settings, f.ty, false)}"
-                    for f in vr.fields
-                ]
+                let fparts: Vec<str> = []
+                node_push_dts_variant_fields(mut fparts, d, plan, settings, vr_origin, vr.fields)
                 out.push("  constructor(fields: { ${std.text.join(fparts, "; ")} });\n")
             }
             out.push("}\n\n")
@@ -472,15 +480,20 @@ priv fn node_emit_dts_enum(mut out: str, d: bridge_core.Description, plan: NodeN
         let vr_origin = "${v.origin}.${vr.name}"
         let tag = node_host_name(plan, vr_origin)
         let fparts: Vec<str> = ["readonly type: ${std.json.encode(tag)}"]
-        for f in vr.fields {
-            let fn_m = node_host_name(plan, "$vr_origin.${f.name}")
-            let ft = node_ts_type(d, plan, settings, f.ty, false)
-            let opt = if f.fallback is .Required { "" } else { "?" }
-            fparts.push("readonly $fn_m$opt: $ft")
-        }
+        node_push_dts_variant_fields(mut fparts, d, plan, settings, vr_origin, vr.fields)
         out.push("  | { ${std.text.join(fparts, "; ")} }\n")
     }
     out.push(";\n\n")
+}
+
+priv fn node_push_dts_variant_fields(mut fparts: Vec<str>, d: bridge_core.Description,
+        plan: NodeNaming, settings: NodeSettings, vr_origin: str, fields: Vec<bridge_core.Field>) {
+    for f in fields {
+        let fn_m = node_host_name(plan, "$vr_origin.${f.name}")
+        let ft = node_ts_type(d, plan, settings, f.ty, false)
+        let opt = if f.fallback is .Required { "" } else { "?" }
+        fparts.push("readonly $fn_m$opt: $ft")
+    }
 }
 
 priv fn node_emit_dts_options_fields(mut out: str, d: bridge_core.Description, plan: NodeNaming,
@@ -580,7 +593,7 @@ pub fn node_render_dts(d: bridge_core.Description, plan: NodeNaming, settings: N
     for cls in ["ClosedError", "BusyError", "TooLargeError", "WrongLibraryError", "CrashedError", "ProtocolError", "ReentrancyError"] {
         out.push("export class $cls extends BridgeError {\n")
         out.push("  override readonly name: \"$cls\";\n")
-        out.push("  constructor(message?: string);\n")
+        out.push("  constructor(message?: string, options?: { cause?: unknown });\n")
         out.push("}\n\n")
     }
     if settings.arrow {
@@ -660,6 +673,26 @@ function _hasUniqueItems(items) {
     seen.add(key);
   }
   return true;
+}
+
+function _zodValidate(schema, val) {
+  const res = schema.safeParse(val);
+  if (!res.success) {
+    const rawIssues = res.error && Array.isArray(res.error.issues) ? res.error.issues : [];
+    const issues = rawIssues.map((iss) => {
+      const segs = Array.isArray(iss.path) ? iss.path : [];
+      const path = segs.length === 0 ? "/" : "/" + segs.map((s) => String(s)).join("/");
+      const last = segs.length > 0 ? segs[segs.length - 1] : undefined;
+      const out = {
+        path,
+        code: typeof iss.code === "string" ? iss.code : "validation_error",
+        message: typeof iss.message === "string" ? iss.message : "Validation failed",
+      };
+      if (typeof last === "string") out.field = last;
+      return out;
+    });
+    throw new ValidationError({ issues, truncated: false });
+  }
 }
 
 "#

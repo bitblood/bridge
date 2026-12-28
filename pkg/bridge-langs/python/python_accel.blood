@@ -34,23 +34,9 @@ pub fn py_is_accel_primitive_op(
     py_accel_primitive_signature(d, kind, op).is_some()
 }
 
-priv fn py_accel_c_field_type(f: bridge_core.LayoutField) -> str {
-    match f.kind {
-        .Unsigned | .FloatBits => "uint${f.width * 8}_t "
-        .Signed => "int${f.width * 8}_t "
-        .Pointer => "uint8_t *"
-        .ConstPointer => if f.name == "input" { "const uint8_t *" } else { "const char *" }
-        .Callback => "bridge_callback_v1 "
-    }
-}
-
 priv fn py_accel_emit_layout(mut out: str, layout: bridge_core.Layout) {
     let name = layout.name
-    out.push("struct $name {\n")
-    for f in layout.fields {
-        out.push("    ${py_accel_c_field_type(f)}${f.name};\n")
-    }
-    out.push("};\n")
+    bridge_build.push_c_record(mut out, layout)
     out.push("_Static_assert(sizeof($name) == ${layout.size}, \"$name size\");\n")
     out.push("_Static_assert(_Alignof($name) == ${layout.alignment}, \"$name align\");\n")
     for f in layout.fields {
@@ -283,16 +269,18 @@ pub fn py_render_accel_c(d: bridge_core.Description, abi: bridge_core.Interface)
     py_accel_emit_layout(mut out, abi.request)
     py_accel_emit_layout(mut out, abi.reply)
     if include_arrow {
-        out.push(PY_ACCEL_ARROW_DECLS_C)
+        out.push(bridge_build.arrow_c_header(false))
+        out.push("\n")
+        out.push(c_arrow_enum(abi.protocol, "SEL_"))
     }
 
-    out.push("#define BRIDGE_EXPECTED_VERSION 1u\n")
-    out.push("#define BRIDGE_EXPECTED_TARGET ${std.json.encode(abi.identity.target)}\n")
-    out.push("#define BRIDGE_EXPECTED_API ${std.json.encode(abi.identity.api)}\n")
-    out.push("#define BRIDGE_EXPECTED_IMPL ${std.json.encode(abi.identity.implementation)}\n")
-    out.push("#define BRIDGE_EXPECTED_BUILD ${std.json.encode(abi.identity.build)}\n")
+    push_c_expected_identity(mut out, abi)
     out.push("#define BRIDGE_INVOKE_SYMBOL ${std.json.encode(abi.invoke)}\n\n")
 
+    out.push(c_full_enums(abi.protocol, [
+        "MAX_FRAME_BYTES = ${bridge_build.byte_expression(abi.protocol.limits.frame_bytes, "")}",
+        "INLINE_IN_CAP = 4096", "INLINE_OUT_CAP = 4096",
+    ]))
     out.push(PY_ACCEL_CORE_C)
     out.push(PY_ACCEL_CODECS_C)
     out.push(PY_ACCEL_ENTRYPOINTS_C)
@@ -322,6 +310,7 @@ pub fn py_render_accel_c(d: bridge_core.Description, abi: bridge_core.Interface)
     let rec_dispatches: Vec<u32> = []
     if !rec_ops.is_empty() {
         py_accel_emit_record_key_decls(mut out, rec_keys)
+        out.push(c_enum(["REC_MAX_NODES = ${abi.protocol.limits.nodes}", "REC_INLINE_LIST_CAP = 64"]))
         out.push(PY_ACCEL_RECORD_HELPERS_C)
         for item in rec_ops {
             let (op, is_quick, rsig) = item
@@ -335,6 +324,7 @@ pub fn py_render_accel_c(d: bridge_core.Description, abi: bridge_core.Interface)
     out.push("    {\"on_fork\", py_accel_on_fork, METH_NOARGS, \"Disable accelerator in forked child process.\"},\n")
     out.push("    {\"owner\", py_accel_owner, METH_NOARGS, \"Return observed native owner token.\"},\n")
     out.push("    {\"call_inline\", (PyCFunction)(void (*)(void))py_accel_call_inline, METH_FASTCALL, \"Execute inline wire call.\"},\n")
+    out.push("    {\"call_client_inline\", (PyCFunction)(void (*)(void))py_accel_call_client_inline, METH_FASTCALL, \"Execute direct sync client wire call.\"},\n")
     out.push("    {\"admit_call\", (PyCFunction)(void (*)(void))py_accel_admit_call, METH_FASTCALL, \"Admit an asynchronous or client call.\"},\n")
     out.push("    {\"complete_call\", (PyCFunction)(void (*)(void))py_accel_complete_call, METH_FASTCALL, \"Complete an admitted call with inline buffer.\"},\n")
     out.push("    {\"cancel_call\", (PyCFunction)(void (*)(void))py_accel_cancel_call, METH_FASTCALL, \"Cancel an admitted call.\"},\n")
@@ -372,55 +362,7 @@ pub fn py_render_accel_c(d: bridge_core.Description, abi: bridge_core.Interface)
     out
 }
 
-priv const PY_ACCEL_CORE_C: str = r#"enum {
-    SEL_IDENTITY = 1,
-    SEL_DISPATCH = 2,
-    SEL_QUICK = 3,
-    SEL_TAKE = 5,
-    SEL_DISCARD = 6,
-    SEL_ADMIT = 8,
-    SEL_COMPLETE = 9,
-    SEL_CANCEL = 10,
-    SEL_CLOSE = 11,
-    SEL_CALLBACK_COMPLETE = 13,
-    SEL_STREAM_START = 16,
-    SEL_STREAM_DEMAND = 17,
-    SEL_STREAM_COMMIT = 19,
-    SEL_STREAM_STOP = 21,
-    SEL_STREAM_RELEASE = 22
-};
-
-enum {
-    ST_TRAP = 0,
-    ST_SUCCESS = 1,
-    ST_DECLARED_FAILURE = 2,
-    ST_VALIDATION_FAILURE = 3,
-    ST_TOO_LARGE = 8,
-    ST_CRASHED = 10,
-    ST_PROTOCOL_ERROR = 11,
-    ST_HOST_ERROR = 13,
-    ST_INVALID_HANDLE = 15,
-    ST_SHORT_BUFFER = 16,
-    ST_ALLOCATION_FAILED = 17,
-    ST_QUEUED = 18,
-    ST_ADMITTED = 19,
-    ST_STREAM_ITEM = 21,
-    ST_STREAM_END = 22
-};
-
-enum {
-    HANDLE_CLIENT = 1,
-    HANDLE_CALL = 2,
-    HANDLE_STREAM = 3,
-    HANDLE_CALLBACK = 4,
-    HANDLE_FRAME = 5,
-    HANDLE_HOST_ERROR = 6,
-    MAX_FRAME_BYTES = 16 * 1024 * 1024,
-    INLINE_IN_CAP = 4096,
-    INLINE_OUT_CAP = 4096
-};
-
-static const uint8_t k_empty_payload_sentinel = 0;
+priv const PY_ACCEL_CORE_C: str = r#"static const uint8_t k_empty_payload_sentinel = 0;
 
 static void *g_dl_handle = NULL;
 static bridge_invoke_fn g_invoke = NULL;

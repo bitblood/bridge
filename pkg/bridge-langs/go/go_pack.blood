@@ -2,7 +2,7 @@ namespace bridge_langs
 
 // ---------------------------------------------------------------------------
 // Go module SDK orchestrator (`go.mod`, `README.md`, per-namespace `.go`,
-// `internal/bridgeabi/*.go`), optional `gofmt`, and `libbridge.a` packaging
+// `internal/bridgeabi/*.go`) and `libbridge.a` packaging
 // ---------------------------------------------------------------------------
 
 priv fn go_render_mod(settings: GoSettings) -> str {
@@ -22,22 +22,29 @@ priv fn go_record_sdk_dir(mut sdk_dirs: Vec<str>, dir: str) {
     }
 }
 
-priv fn go_sdk_import_paths(settings: GoSettings, sdk_dirs: Vec<str>) -> Vec<str> {
-    let paths: Vec<str> = []
+priv fn go_sdk_import_lines(plan: GoNaming, settings: GoSettings, sdk_dirs: Vec<str>) -> Vec<str> {
+    let lines: Vec<str> = []
     for d in sdk_dirs {
-        let p = if d.is_empty() { settings.module_path.clone() } else { "${settings.module_path}/$d" }
-        if !paths.contains(p) {
-            paths.push(p)
+        let p = if d.is_empty() { settings.module_path } else { "${settings.module_path}/$d" }
+        let pkg_name = go_pkg_name_for_dir(plan, d)
+        let alias = go_pkg_import_alias(pkg_name)
+        let line = if !pkg_name.is_empty() && alias != pkg_name {
+            "$alias \"$p\""
+        } else {
+            "\"$p\""
+        }
+        if !lines.contains(line) {
+            lines.push(line)
         }
     }
-    paths.sort()
-    paths
+    lines.sort()
+    lines
 }
 
-priv fn go_render_main_program(std_imports: Vec<str>, sdk_imports: Vec<str>, body_lines: Vec<str>) -> str {
+priv fn go_render_main_program(std_imports: Vec<str>, sdk_import_lines: Vec<str>, body_lines: Vec<str>) -> str {
     let std_sorted = std_imports.clone()
     std_sorted.sort()
-    let sdk_sorted = sdk_imports.clone()
+    let sdk_sorted = sdk_import_lines.clone()
     sdk_sorted.sort()
 
     let lines: Vec<str> = ["package main", "", "import ("]
@@ -48,7 +55,7 @@ priv fn go_render_main_program(std_imports: Vec<str>, sdk_imports: Vec<str>, bod
         lines.push("")
     }
     for imp in sdk_sorted {
-        lines.push("\t\"$imp\"")
+        lines.push("\t$imp")
     }
     lines.push(")")
     lines.push("")
@@ -62,7 +69,8 @@ priv fn go_render_main_program(std_imports: Vec<str>, sdk_imports: Vec<str>, bod
 
 priv fn go_root_pkg_name(plan: GoNaming, settings: GoSettings) -> str {
     let name = go_pkg_name_for_dir(plan, "")
-    if name.is_empty() { settings.package_name.clone() } else { name }
+    let raw = if name.is_empty() { settings.package_name.clone() } else { name }
+    go_pkg_import_alias(raw)
 }
 
 priv fn go_render_sample_type(d: bridge_core.Description, plan: GoNaming, settings: GoSettings,
@@ -194,7 +202,7 @@ priv fn go_render_sample_value(d: bridge_core.Description, plan: GoNaming, setti
                 ?? to_go_exported(variant, settings.initialisms)
             let pkg_dir = go_pkg_dir(plan, origin)
             go_record_sdk_dir(mut sdk_dirs, pkg_dir)
-            let prefix = if pkg_dir == current_dir { "" } else { "${go_pkg_name_for_dir(plan, pkg_dir)}." }
+            let prefix = if pkg_dir == current_dir { "" } else { "${go_pkg_import_alias(go_pkg_name_for_dir(plan, pkg_dir))}." }
             let inner = go_render_sample_value(d, plan, settings, current_dir, value, mut uses_time, mut sdk_dirs)
             "${prefix}${ctor}($inner)"
         }
@@ -221,6 +229,11 @@ priv fn go_render_call_args(d: bridge_core.Description, plan: GoNaming, settings
             let inner_go = go_render_sample_type(d, plan, settings, dir, inner_ty, mut uses_time, mut sdk_dirs)
             go_record_sdk_dir(mut sdk_dirs, "")
             args.push("${root_pkg}.Change[$inner_go]{}")
+        } else if go_defaulted_non_none_option(d, vp[i]) is .Some(inner_ty) {
+            let root_pkg = go_root_pkg_name(plan, settings)
+            let inner_go = go_render_sample_type(d, plan, settings, dir, inner_ty, mut uses_time, mut sdk_dirs)
+            go_record_sdk_dir(mut sdk_dirs, "")
+            args.push("${root_pkg}.Change[$inner_go]{}")
         } else {
             let ft = go_field_type(d, plan, settings, dir, vp[i])
             let zero = if ft.starts_with("*") || ft.starts_with("[]") || ft.starts_with("map[") {
@@ -240,10 +253,13 @@ priv fn go_op_signature(d: bridge_core.Description, plan: GoNaming, settings: Go
     let dir = go_pkg_dir(plan, op.origin)
     let fn_name = go_host_name(plan, op.origin)
     let params: Vec<str> = []
-    if op.uses_tasks { params.push("ctx context.Context") }
+    if op.uses_tasks || op.delivery is .Stream { .. } { params.push("ctx context.Context") }
     for p in op.params {
         let pname = go_host_name(plan, "${op.origin}.${p.name}")
         params.push("$pname ${go_field_type(d, plan, settings, dir, p)}")
+    }
+    if op.delivery is .Stream { item, .. } {
+        return "func $fn_name(${std.text.join(params, ", ")}) iter.Seq2[${go_type(d, plan, settings, dir, item)}, error]"
     }
     let ret = if op.result == "()" { "error" } else { "(${go_type(d, plan, settings, dir, op.result)}, error)" }
     "func $fn_name(${std.text.join(params, ", ")}) $ret"
@@ -256,7 +272,7 @@ priv fn go_example_for_op(d: bridge_core.Description, plan: GoNaming, settings: 
         .Omit { reason } => return .Omit { reason }
     }
     let dir = go_pkg_dir(plan, op.origin)
-    let pkg_name = go_pkg_name_for_dir(plan, dir)
+    let pkg_name = go_pkg_import_alias(go_pkg_name_for_dir(plan, dir))
     let fn_name = go_host_name(plan, op.origin)
     let uses_time = false
     let sdk_dirs: Vec<str> = []
@@ -267,10 +283,26 @@ priv fn go_example_for_op(d: bridge_core.Description, plan: GoNaming, settings: 
         args.push(a.clone())
     }
     let std_imps: Vec<str> = ["log"]
-    if call.uses_tasks { std_imps.push("context") }
+    if call.uses_tasks || op.delivery is .Stream { .. } { std_imps.push("context") }
     if uses_time { std_imps.push("time") }
+    if op.delivery is .Stream { .. } && !call.uses_tasks {
+        let stream_args: Vec<str> = ["context.Background()"]
+        for a in args { stream_args.push(a.clone()) }
+        args = stream_args
+    }
     let call_expr = "$pkg_name.$fn_name(${std.text.join(args, ", ")})"
-    let body: Vec<str> = if op.result == "()" {
+    let body: Vec<str> = if op.delivery is .Stream { .. } {
+        std_imps.push("fmt")
+        [
+            "for item, err := range $call_expr {",
+            "\tif err != nil {",
+            "\t\tlog.Fatal(err)",
+            "\t}",
+            "\tfmt.Println(item)",
+            "\tbreak",
+            "}",
+        ]
+    } else if op.result == "()" {
         [
             "if err := $call_expr; err != nil {",
             "\tlog.Fatal(err)",
@@ -286,7 +318,7 @@ priv fn go_example_for_op(d: bridge_core.Description, plan: GoNaming, settings: 
             "fmt.Println(out)",
         ]
     }
-    let sdk_imps = go_sdk_import_paths(settings, sdk_dirs)
+    let sdk_imps = go_sdk_import_lines(plan, settings, sdk_dirs)
     .Value { code: go_render_main_program(std_imps, sdk_imps, body) }
 }
 
@@ -340,6 +372,7 @@ priv fn go_collect_client_metadata(desc: bridge_core.Description, plan: GoNaming
         mut examples: Vec<bridge_core.Example>, mut omitted_reasons: Vec<str>) {
     let dir = go_pkg_dir(plan, entry.origin)
     let pkg_name = go_pkg_name_for_dir(plan, dir)
+    let pkg_ref = go_pkg_import_alias(pkg_name)
     let client_name = go_host_name(plan, entry.origin)
     let open_name = go_host_name(plan, "${entry.origin}#open")
     let disp_client = if dir.is_empty() { client_name.clone() } else { "$pkg_name.$client_name" }
@@ -367,7 +400,7 @@ priv fn go_collect_client_metadata(desc: bridge_core.Description, plan: GoNaming
     if entry.client is .Some(b) && !b.callbacks.is_empty() {
         let cb_struct = go_host_name(plan, "${entry.origin}#callbacks")
         open_params.push("callbacks $cb_struct")
-        open_args.push("$pkg_name.$cb_struct{}")
+        open_args.push("$pkg_ref.$cb_struct{}")
     }
     signatures.push(bridge_core.Signature {
         origin: entry.origin.clone(),
@@ -378,10 +411,10 @@ priv fn go_collect_client_metadata(desc: bridge_core.Description, plan: GoNaming
     if open_omit.is_empty() {
         let std_imps: Vec<str> = ["context", "log"]
         if open_uses_time { std_imps.push("time") }
-        let sdk_imps = go_sdk_import_paths(settings, open_sdk_dirs)
+        let sdk_imps = go_sdk_import_lines(plan, settings, open_sdk_dirs)
         let body: Vec<str> = [
             "ctx := context.Background()",
-            "c, err := $pkg_name.$open_name(${std.text.join(open_args, ", ")})",
+            "c, err := $pkg_ref.$open_name(${std.text.join(open_args, ", ")})",
             "if err != nil {",
             "\tlog.Fatal(err)",
             "}",
@@ -459,6 +492,11 @@ priv fn go_collect_metadata(desc: bridge_core.Description, plan: GoNaming, setti
     go_collect_value_metadata(desc, plan, mut signatures)
 }
 
+/// Format the configured or overridden Go SDK directory for README install commands.
+pub fn go_install_dir_display(out_dir: str) -> str {
+    format_install_dir_display(out_dir, bridge_core.TargetId.default_subdir(.Go))
+}
+
 priv fn go_render_readme(d: bridge_core.Description, plan: GoNaming, settings: GoSettings,
         needs: bridge_core.RuntimeNeeds, examples: Vec<bridge_core.Example>,
         omitted_reasons: Vec<str>, val_plan: bridge_core.ValidationPlan) -> str {
@@ -495,11 +533,12 @@ priv fn go_render_readme(d: bridge_core.Description, plan: GoNaming, settings: G
             body: "`ArrowBatch` exposes `TakeCData(schemaPtr, arrayPtr uintptr) error` (compatible with `apache/arrow-go/arrow/cdata`) and `Close() error` for zero-copy Apache Arrow C Data Interface transfer.",
         })
     }
+    let install_dir = go_install_dir_display(settings.out_dir)
     build_readme_shell(ReadmeSpec {
         title: settings.module_path.clone(),
         subtitle: "Generated Go module SDK for Blood package `${d.package}` (version `${settings.version}`).",
         install_note: "Requires Go 1.26+ with cgo enabled (`CGO_ENABLED=1`) and a C compiler. No Blood installation is needed:",
-        install_cmd: "go mod edit -replace=${settings.module_path}=./bridge-out/go",
+        install_cmd: go_install_command(install_dir, settings.module_path),
         usage_lang: "go",
         usage_code: if examples.is_empty() { "" } else { examples[0].code.clone() },
         sections,
@@ -516,10 +555,10 @@ pub fn go_render_with_settings(d: bridge_core.Description, settings: GoSettings,
 
     let plan = go_plan_names(desc, settings)?
     let files: Vec<bridge_core.File> = [
-        bridge_core.File { path: "go.mod", bytes: std.bytes.of_str(go_render_mod(settings)) },
-        bridge_core.File { path: "internal/bridgeabi/abi.go", bytes: std.bytes.of_str(go_render_abi(abi, needs)) },
-        bridge_core.File { path: "internal/bridgeabi/types.go", bytes: std.bytes.of_str(go_render_types(needs.has_arrow)) },
-        bridge_core.File { path: "internal/bridgeabi/wire.go", bytes: std.bytes.of_str(go_render_wire(needs)) },
+        text_file("go.mod", go_render_mod(settings)),
+        text_file("internal/bridgeabi/abi.go", go_render_abi(abi, needs)),
+        text_file("internal/bridgeabi/types.go", go_render_types(needs.has_arrow)),
+        text_file("internal/bridgeabi/wire.go", go_render_wire(needs, .Some(abi.protocol.limits.clone()))),
     ]
     let format_paths: Vec<str> = [
         "internal/bridgeabi/abi.go",
@@ -527,24 +566,18 @@ pub fn go_render_with_settings(d: bridge_core.Description, settings: GoSettings,
         "internal/bridgeabi/wire.go",
     ]
     if needs.has_callbacks {
-        files.push(bridge_core.File {
-            path: "internal/bridgeabi/callback_export.go",
-            bytes: std.bytes.of_str(go_render_callback_export()),
-        })
+        files.push(text_file("internal/bridgeabi/callback_export.go", go_render_callback_export()))
         format_paths.push("internal/bridgeabi/callback_export.go")
     }
     if go_needs_admitted(needs) {
-        files.push(bridge_core.File {
-            path: "internal/bridgeabi/runtime.go",
-            bytes: std.bytes.of_str(go_render_runtime(needs)),
-        })
+        files.push(text_file("internal/bridgeabi/runtime.go", go_render_runtime(needs)))
         format_paths.push("internal/bridgeabi/runtime.go")
     }
     let import_lines: Vec<str> = []
     for pkg in plan.packages {
         let rel = if pkg.dir.is_empty() { "${pkg.pkg_name}.go" } else { "${pkg.dir}/${pkg.pkg_name}.go" }
         let src = go_render_package_file(desc, plan, settings, pkg)
-        files.push(bridge_core.File { path: rel.clone(), bytes: std.bytes.of_str(src) })
+        files.push(text_file(rel, src))
         format_paths.push(rel)
         import_lines.push("\"${pkg.import_path}\"")
     }
@@ -558,73 +591,10 @@ pub fn go_render_with_settings(d: bridge_core.Description, settings: GoSettings,
 
     let model_style: bridge_core.ModelStyle = if settings.models == "validate" { .Validated } else { .Native }
     let val_plan = bridge_core.plan_validation(desc, .Go, model_style, plan.names)
-    let deferred = val_plan.deferred.clone()
     let readme = go_render_readme(desc, plan, settings, needs, examples, omitted_reasons, val_plan)
-    files.push(bridge_core.File { path: "README.md", bytes: std.bytes.of_str(readme) })
-    files.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    files.push(text_file("README.md", readme))
     format_paths.sort()
 
     let preview = "Go module SDK: ${settings.module_path}@${settings.version} (package=${settings.package_name}, models=${settings.models}, types=${settings.types}, formatter=${settings.formatter})\nImports: ${std.text.join(import_lines, ", ")}"
-    let val_preview = bridge_core.format_validation_preview(val_plan)
-    if !val_preview.is_empty() {
-        preview.push("\n$val_preview")
-    }
-    let formatting: Vec<bridge_core.Formatting> = if settings.formatter == "none" {
-        []
-    } else {
-        [bridge_core.Formatting { formatter: settings.formatter.clone(), paths: format_paths }]
-    }
-
-    bridge_core.Rendered { files, signatures, examples, deferred, formatting, preview }
-}
-
-pub fn go_format_rendered(
-    p: bridge_build.Project,
-    settings: GoSettings,
-    mut rendered: bridge_core.Rendered,
-) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
-    apply_optional_formatter(
-        p.work, p.folder, "gofmt", ["-w"], settings.formatter_mode, [], mut rendered,
-    )?
-}
-
-/// Render, optionally format with `gofmt`, and package static `libbridge.a`
-/// at `internal/bridgeabi/native/<target>/libbridge.a` using an already-prepared plan.
-pub fn go_pack_plan(
-    p: bridge_build.Project,
-    selected: bridge_core.Description,
-    settings: GoSettings,
-    needs: bridge_core.RuntimeNeeds,
-    surface: str,
-    built: bridge_build.BuiltLibrary,
-) -> bridge_build.Generation
-        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
-    let rendered = go_render_with_settings(selected, settings, needs, built.interface)?
-    go_format_rendered(p, settings, mut rendered)?
-    let art = built.to_artifact()
-    if art.files.is_empty() {
-        fail langs_error(LangIssue {
-            code: "missing_artifact",
-            location: art.identity.target.clone(),
-            message: "Expected a compiled static library for Go cgo linking.",
-            fix: "Rerun bridge generate --target go.",
-        })
-    }
-    let final_artifact = bridge_build.Artifact {
-        library: art.library,
-        target: art.target.clone(),
-        identity: art.identity.clone(),
-        files: [bridge_core.File {
-            path: "internal/bridgeabi/native/${art.identity.target}/libbridge.a",
-            bytes: art.files[0].bytes.clone(),
-        }],
-    }
-    bridge_build.Generation {
-        language: "go",
-        description: selected.clone(),
-        inputs: p.inputs.clone(),
-        rendered,
-        artifact: final_artifact,
-        surface: surface.clone(),
-    }
+    finalize_rendered(move files, move signatures, move examples, move val_plan, settings.formatter, move format_paths, move preview)
 }

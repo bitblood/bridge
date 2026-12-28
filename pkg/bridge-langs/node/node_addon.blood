@@ -5,13 +5,6 @@ namespace bridge_langs
 // identity, quick call, async call admission & cancellation
 // ---------------------------------------------------------------------------
 
-/// Emit the self-contained N-API v8 C11 addon source linking static `libbridge.a`.
-/// Uses only `abi.declarations`, `abi.invoke`, `abi.identity`, and frozen v1 protocol codes.
-/// Emits Arrow C Data Interface bindings (`arrowTake`/`arrowRelease`) ONLY when `include_arrow` is true.
-pub fn node_render_addon_c(abi: bridge_core.Interface, include_arrow: bool) -> str {
-    node_render_addon_c_impl(abi, include_arrow, "", [])
-}
-
 /// Emit the N-API v8 C11 addon source with direct typed `fastOp_<dispatch>` entrypoints
 /// for all qualifying pure primitive operations in `d`.
 pub fn node_render_addon_c_for(
@@ -40,9 +33,16 @@ priv fn node_render_addon_c_impl(
     out.push("#include <stdbool.h>\n")
     push_c_abi_header(mut out, abi)
 
-    out.push(NODE_ADDON_ENUMS)
+    out.push(c_full_enums(abi.protocol, []))
+    let limits = abi.protocol.limits
+    out.push(c_enum([
+        "LIMIT_FRAME_BYTES = ${bridge_build.byte_expression(limits.frame_bytes, "")}",
+        "LIMIT_ORDINARY_THREADS = ${limits.ordinary_calls}",
+        "LIMIT_NESTED_THREADS = ${limits.nested_calls}",
+        "INLINE_IN_CAP = 4096", "INLINE_OUT_CAP = 4096", "SMALL_INLINE_CAP = 256",
+    ]))
     if include_arrow {
-        out.push(NODE_ADDON_ARROW_ENUMS)
+        out.push(c_arrow_enum(abi.protocol, "CMD_"))
     }
     out.push(NODE_ADDON_CORE_RUNTIME)
     out.push(NODE_ADDON_FAST_HELPERS)
@@ -59,86 +59,6 @@ priv fn node_render_addon_c_impl(
     out.push(node_render_addon_init(include_arrow, fast_exports))
     out
 }
-
-priv const NODE_ADDON_ENUMS: str = r#"enum {
-    SEL_IDENTITY = 1,
-    SEL_DISPATCH = 2,
-    SEL_QUICK = 3,
-    SEL_SIZE = 4,
-    SEL_TAKE = 5,
-    SEL_DISCARD = 6,
-    SEL_OPEN = 7,
-    SEL_ADMIT = 8,
-    SEL_COMPLETE = 9,
-    SEL_CANCEL = 10,
-    SEL_CLOSE = 11,
-    SEL_CALLBACK = 12,
-    SEL_CALLBACK_COMPLETE = 13,
-    SEL_CALLBACK_CANCEL = 14,
-    SEL_PAGE = 15,
-    SEL_STREAM_START = 16,
-    SEL_STREAM_DEMAND = 17,
-    SEL_STREAM_ITEM = 18,
-    SEL_STREAM_COMMIT = 19,
-    SEL_STREAM_TERMINAL = 20,
-    SEL_STREAM_STOP = 21,
-    SEL_STREAM_RELEASE = 22
-};
-
-enum {
-    ST_TRAP = 0,
-    ST_SUCCESS = 1,
-    ST_DECLARED_FAILURE = 2,
-    ST_VALIDATION_FAILURE = 3,
-    ST_ARGUMENT_ERROR = 4,
-    ST_CANCELLED = 5,
-    ST_CLOSED = 6,
-    ST_BUSY = 7,
-    ST_TOO_LARGE = 8,
-    ST_WRONG_LIBRARY = 9,
-    ST_CRASHED = 10,
-    ST_PROTOCOL_ERROR = 11,
-    ST_REENTRANT = 12,
-    ST_HOST_ERROR = 13,
-    ST_UNSUPPORTED = 14,
-    ST_INVALID_HANDLE = 15,
-    ST_SHORT_BUFFER = 16,
-    ST_ALLOCATION_FAILED = 17,
-    ST_QUEUED = 18,
-    ST_ADMITTED = 19,
-    ST_PENDING = 20,
-    ST_STREAM_ITEM = 21,
-    ST_STREAM_END = 22,
-    ST_STREAM_STOPPED = 23
-};
-
-enum {
-    HANDLE_CLIENT = 1,
-    HANDLE_CALL = 2,
-    HANDLE_STREAM = 3,
-    HANDLE_CALLBACK = 4,
-    HANDLE_FRAME = 5,
-    HANDLE_HOST_ERROR = 6
-};
-
-enum {
-    LIMIT_FRAME_BYTES = 16 * 1024 * 1024,
-    LIMIT_ORDINARY_THREADS = 32,
-    LIMIT_NESTED_THREADS = 8,
-    INLINE_IN_CAP = 4096,
-    INLINE_OUT_CAP = 4096,
-    SMALL_INLINE_CAP = 256
-};
-
-"#
-
-priv const NODE_ADDON_ARROW_ENUMS: str = r#"enum {
-    CMD_ARROW_TAKE = 23,
-    CMD_ARROW_RELEASE = 24,
-    HANDLE_ARROW_BATCH = 7
-};
-
-"#
 
 priv const NODE_ADDON_CORE_RUNTIME: str = r#"static _Atomic uint64_t g_owner = 0;
 static const char *g_target = BRIDGE_EXPECTED_TARGET;

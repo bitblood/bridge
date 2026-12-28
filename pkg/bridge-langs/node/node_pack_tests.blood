@@ -93,7 +93,8 @@ test "node README sample synthesizes records, enums, bigints, dates, patches, an
         values,
     }
     let cfg = bridge_build.TargetConfig { target: .Node }
-    let rendered = node_render(d, cfg, node_pack_test_abi(false)) catch { _ => { assert false; return } }
+    let plan = prepare_target_plan(.Node, d, cfg) catch { _ => { assert false; return } }
+    let rendered = render_target_plan(plan, node_pack_test_abi(false)) catch { _ => { assert false; return } }
     assert rendered.examples.len() == 1
     let code = rendered.examples[0].code
     assert code.starts_with("import { submit } from \"demo-pkg\"; const out = await submit({ ")
@@ -132,7 +133,8 @@ test "node README omits unsynthesizable ArrowBatch example with a reason" {
         target: .Node,
         common: bridge_core.CommonSettings { arrow: true },
     }
-    let rendered = node_render(d, cfg, node_pack_test_abi(true)) catch { _ => { assert false; return } }
+    let plan = prepare_target_plan(.Node, d, cfg) catch { _ => { assert false; return } }
+    let rendered = render_target_plan(plan, node_pack_test_abi(true)) catch { _ => { assert false; return } }
     assert rendered.examples.is_empty()
     let readme = node_pack_test_find_file(rendered, "README.md")
     assert !readme.contains("```ts")
@@ -164,10 +166,75 @@ test "node README omits recursive required record example with a reason" {
         ],
     }
     let cfg = bridge_build.TargetConfig { target: .Node }
-    let rendered = node_render(d, cfg, node_pack_test_abi(false)) catch { _ => { assert false; return } }
+    let plan = prepare_target_plan(.Node, d, cfg) catch { _ => { assert false; return } }
+    let rendered = render_target_plan(plan, node_pack_test_abi(false)) catch { _ => { assert false; return } }
     assert rendered.examples.is_empty()
     let readme = node_pack_test_find_file(rendered, "README.md")
     assert !readme.contains("```ts")
     assert readme.contains("## Usage\n\nUsage example omitted:")
     assert readme.contains("recursive type `Node`")
+}
+
+test "node README unwraps Result on fallible open, respects out_dir, and documents 8-stream limit" {
+    let d = bridge_core.Description {
+        versions: node_pack_test_versions(["clients", "streams"]),
+        package: "feed_pkg",
+        version: "0.1.0",
+        entries: [bridge_core.Declaration {
+            origin: "feed_pkg.Feed",
+            kind: .Client,
+            client: .Some(bridge_core.Binding {
+                open: "feed_pkg.open_feed",
+                layer: "feed_pkg.FeedLayer",
+                close: "",
+                callbacks: [],
+            }),
+            operations: [bridge_core.Operation {
+                origin: "feed_pkg.Feed.watch",
+                params: [bridge_core.Field { name: "topic", ty: "str" }],
+                result: "()",
+                delivery: .Stream { sink: "feed_pkg.Sink", item: "str", stop: "", demand: 16 },
+                dispatch: 2,
+            }],
+        }],
+        clients: [bridge_core.ClientFacts {
+            origin: "feed_pkg.Feed",
+            layer: "feed_pkg.FeedLayer",
+            state: "feed_pkg.FeedState",
+            by_view: false,
+            shareable: true,
+            needs_cleanup: true,
+            open: bridge_core.Operation {
+                origin: "feed_pkg.open_feed",
+                params: [bridge_core.Field { name: "dsn", ty: "str" }],
+                result: "()",
+                failures: ["feed_pkg.FeedError"],
+                dispatch: 1,
+            },
+            close: .None,
+        }],
+        values: [
+            bridge_core.Value {
+                origin: "feed_pkg.FeedError",
+                kind: .Record,
+                fields: [bridge_core.Field { name: "detail", ty: "str" }],
+            },
+        ],
+    }
+
+    let cfg = bridge_build.TargetConfig {
+        target: .Node,
+        out_dir: "custom-out/node",
+        errors: .Result,
+    }
+    let plan = prepare_target_plan(.Node, d, cfg) catch { _ => { assert false; return } }
+    let rendered = render_target_plan(plan, node_pack_test_abi(false)) catch { _ => { assert false; return } }
+    let readme = node_pack_test_find_file(rendered, "README.md")
+
+    assert readme.contains("npm install --ignore-scripts ./custom-out/node/*.tgz")
+    assert !readme.contains("./.bridge-out/node")
+    assert readme.contains("const opened = await Feed.open(\"Ada\"); if (!opened.ok) throw opened.error; await using c = opened.value;")
+    assert !readme.contains("await using c = await Feed.open(")
+    assert readme.contains("At most 8 live streams may be open concurrently")
+    assert readme.contains("`BusyError`")
 }

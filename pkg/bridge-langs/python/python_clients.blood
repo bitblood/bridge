@@ -12,10 +12,10 @@ priv fn py_callback_sig(d: bridge_core.Description, plan: PyNaming, settings: Py
     "Callable[[${std.text.join(arg_tys, ", ")}], $ret_part]"
 }
 
-pub fn py_emit_failure_decoder(mut out: str, d: bridge_core.Description, fn_name: str,
+pub fn py_emit_failure_decoder(mut out: str, d: bridge_core.Description, plan: PyNaming, fn_name: str,
         failures: Vec<str>) -> str {
     if failures.is_empty() { return "None" }
-    out.push("def $fn_name(data: bytes) -> BaseException:\n")
+    out.push("def $fn_name(data: ${py_builtin_type(plan, "bytes")}) -> BaseException:\n")
     out.push("    r = _WireReader(data)\n")
     if failures.len() == 1 {
         out.push("    err = ${py_decode_expr(d, failures[0], "1")}\n")
@@ -65,10 +65,13 @@ priv fn py_emit_callback_protocols(mut out: str, d: bridge_core.Description, pla
 }
 
 priv fn py_emit_callback_codecs(mut out: str, d: bridge_core.Description, plan: PyNaming) {
+    let bytes_ty = py_builtin_type(plan, "bytes")
+    let tuple_ty = py_builtin_type(plan, "tuple")
+    let type_ty = py_builtin_type(plan, "type")
     for cb in d.callbacks {
         for op in cb.operations {
             let disp = op.dispatch
-            out.push("def _cb_dec_args_$disp(data: bytes) -> tuple[Any, ...]:\n")
+            out.push("def _cb_dec_args_$disp(data: $bytes_ty) -> $tuple_ty[Any, ...]:\n")
             out.push("    r = _WireReader(data)\n")
             let vals: Vec<str> = []
             for i in 0..op.params.len() {
@@ -84,22 +87,22 @@ priv fn py_emit_callback_codecs(mut out: str, d: bridge_core.Description, plan: 
                 out.push("    return (${std.text.join(vals, ", ")})\n\n")
             }
 
-            out.push("def _cb_enc_res_$disp(val: Any) -> bytes:\n")
+            out.push("def _cb_enc_res_$disp(val: Any) -> $bytes_ty:\n")
             out.push("    w = _WireWriter()\n")
             out.push("    ${py_encode_expr(d, op.result, PyEncSite { expr: "val", depth: "1", run_val: "True" })}\n")
             out.push("    return w.finish()\n\n")
 
             if !op.failures.is_empty() {
                 let f_cls: Vec<str> = [py_host_type(plan, f) for f in op.failures]
-                out.push("_cb_fail_types_$disp: tuple[type[BaseException], ...] = (${std.text.join(f_cls, ", ")},)\n")
-                out.push("def _cb_enc_fail_$disp(exc: BaseException) -> bytes:\n")
+                out.push("_cb_fail_types_$disp: $tuple_ty[$type_ty[BaseException], ...] = (${std.text.join(f_cls, ", ")},)\n")
+                out.push("def _cb_enc_fail_$disp(exc: BaseException) -> $bytes_ty:\n")
                 out.push("    w = _WireWriter()\n")
                 if op.failures.len() == 1 {
                     out.push("    ${py_encode_expr(d, op.failures[0], PyEncSite { expr: "exc", depth: "1", run_val: "False" })}\n")
                 } else {
                     for fi in 0..op.failures.len() {
                         let kw = if fi == 0 { "if" } else { "elif" }
-                        out.push("    $kw isinstance(exc, ${f_cls[fi]}):\n")
+                        out.push("    $kw _builtins.isinstance(exc, ${f_cls[fi]}):\n")
                         out.push("        w.raw_u32($fi)\n")
                         out.push("        ${py_encode_expr(d, op.failures[fi], PyEncSite { expr: "exc", depth: "1", run_val: "False" })}\n")
                     }
@@ -119,7 +122,9 @@ priv fn py_emit_page_builder(mut out: str, d: bridge_core.Description, plan: PyN
     let enc_params = py_collect_op_enc_params(d, plan, op)
     let internal_params: Vec<str> = ["_a$i" for i in 0..enc_params.len()]
     let trailing_name = if trailing.is_some() { vis[vis.len() - 1].name.clone() } else { "" }
-    out.push("def $fn_name(${std.text.join(internal_params, ", ")}) -> Callable[[int | None, int], bytes]:\n")
+    let int_ty = py_builtin_type(plan, "int")
+    let bytes_ty = py_builtin_type(plan, "bytes")
+    out.push("def $fn_name(${std.text.join(internal_params, ", ")}) -> Callable[[$int_ty | None, $int_ty], $bytes_ty]:\n")
     let arg_idx: u64 = 0
     for i in 0..op.params.len() {
         let p = op.params[i]
@@ -143,8 +148,8 @@ priv fn py_emit_page_builder(mut out: str, d: bridge_core.Description, plan: PyN
         }
         out.push("    _snap_$i = $w_var.finish()\n")
     }
-    out.push("    def _build(_after: int | None, _limit: int) -> bytes:\n")
-    out.push("        _buf = bytearray()\n")
+    out.push("    def _build(_after: $int_ty | None, _limit: $int_ty) -> $bytes_ty:\n")
+    out.push("        _buf = _builtins.bytearray()\n")
     for i in 0..op.params.len() {
         let p = op.params[i]
         if p.name == after_param {
@@ -158,7 +163,7 @@ priv fn py_emit_page_builder(mut out: str, d: bridge_core.Description, plan: PyN
             out.push("        _buf.extend(_snap_$i)\n")
         }
     }
-    out.push("        return bytes(_buf)\n")
+    out.push("        return _builtins.bytes(_buf)\n")
     out.push("    return _build\n\n")
     enc_params
 }
@@ -235,21 +240,28 @@ priv fn py_emit_client_lifecycle(mut out: str, plan: PyNaming, cls_name: str, is
         close_fail_ref: str, open_uses_tasks: str, client_cb_ops: Vec<bridge_core.Operation>) {
     let has_client_cbs = !client_cb_ops.is_empty()
     let has_cb_str = if has_client_cbs { "True" } else { "False" }
+    let tuple_ty = py_builtin_type(plan, "tuple")
+    let dict_ty = py_builtin_type(plan, "dict")
+    let int_ty = py_builtin_type(plan, "int")
     if is_async {
         let trailing_comma = if open_enc_params.len() == 1 { "," } else { "" }
-        out.push("        self._loop: asyncio.AbstractEventLoop | None = None\n")
-        out.push("        self._open_args: tuple[Any, ...] = (${std.text.join(open_enc_params, ", ")}$trailing_comma)\n")
+        out.push("        self._loop: _asyncio.AbstractEventLoop | None = None\n")
+        out.push("        self._open_args: $tuple_ty[Any, ...] = (${std.text.join(open_enc_params, ", ")}$trailing_comma)\n")
         if has_client_cbs {
             let cb_names = [py_host_name(plan, cb_op.origin) for cb_op in client_cb_ops]
             let cb_comma = if cb_names.len() == 1 { "," } else { "" }
-            out.push("        self._cb_fns: tuple[Any, ...] = (${std.text.join(cb_names, ", ")}$cb_comma)\n")
+            out.push("        self._cb_fns: $tuple_ty[Any, ...] = (${std.text.join(cb_names, ", ")}$cb_comma)\n")
         }
         out.push("\n    async def __aenter__(self) -> $cls_name:\n")
         out.push("        _check_fork_pid(self._pid)\n")
-        out.push("        _loop = asyncio.get_running_loop()\n")
+        out.push("        if self._handle != 0 and not self._closed:\n")
+        out.push("            raise ReentrancyError(\"$cls_name is already open; nested 'async with' is not supported.\")\n")
+        out.push("        if self._closed:\n")
+        out.push("            raise ClosedError(\"$cls_name is already closed.\")\n")
+        out.push("        _loop = _asyncio.get_running_loop()\n")
         if has_client_cbs {
             out.push("        for _fn in self._cb_fns:\n")
-            out.push("            if not callable(_fn):\n                raise ArgumentError(\"Client callback must be callable.\")\n")
+            out.push("            if not _builtins.callable(_fn):\n                raise ArgumentError(\"Client callback must be callable.\")\n")
         }
         out.push("        _payload = $open_enc(*self._open_args)\n")
         out.push("        _owner, _handle = await _run_call_async(\n")
@@ -257,26 +269,26 @@ priv fn py_emit_client_lifecycle(mut out: str, plan: PyNaming, cls_name: str, is
         out.push("            is_open=True, uses_tasks=$open_uses_tasks, has_cb=$has_cb_str,\n        )\n")
         out.push("        try:\n            self._owner = _owner\n            self._handle = _handle\n            self._loop = _loop\n            self._closed = False\n")
         if has_client_cbs {
-            out.push("            _ops: dict[int, _CbOpSpec] = {\n")
+            out.push("            _ops: $dict_ty[$int_ty, _CbOpSpec] = {\n")
             for ci in 0..client_cb_ops.len() {
                 py_emit_cb_spec_entry(mut out, client_cb_ops[ci], "self._cb_fns[$ci]", "                ")
             }
             out.push("            }\n            with _cb_lock:\n                _client_callbacks[_handle] = _CallbackHandler(\"async\", _loop, _ops, _handle)\n")
         }
-        out.push("        except BaseException:\n            _run_daemon(_close_and_unregister_raw, _owner, _handle)\n            raise\n        return self\n\n")
+        out.push("        except _builtins.BaseException:\n            _run_daemon(_close_and_unregister_raw, _owner, _handle)\n            raise\n        return self\n\n")
         out.push("    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:\n")
-        out.push("        try:\n            await self.close()\n        except BaseException as _close_exc:\n            _combine_exit_errors(exc_val, _close_exc)\n\n")
+        out.push("        try:\n            await self.close()\n        except _builtins.BaseException as _close_exc:\n            _combine_exit_errors(exc_val, _close_exc)\n\n")
         out.push("    async def close(self) -> None:\n")
         out.push("        _check_fork_pid(self._pid)\n        if self._handle == 0:\n            self._closed = True\n            return\n")
         out.push("        try:\n            await _close_async(self._owner, self._handle, $close_fail_ref)\n")
-        out.push("        except ReentrancyError:\n            raise\n        except BaseException:\n            self._closed = True\n            raise\n        else:\n            self._closed = True\n\n")
+        out.push("        except ReentrancyError:\n            raise\n        except _builtins.BaseException:\n            self._closed = True\n            raise\n        else:\n            self._closed = True\n\n")
     } else {
         let init_params = open_enc_params.clone()
         init_params.push("self")
         for cb_op in client_cb_ops {
             let cb_name = py_host_name(plan, cb_op.origin)
             init_params.push(cb_name.clone())
-            out.push("        if not callable($cb_name):\n            raise ArgumentError(\"Client callback '$cb_name' must be callable.\")\n")
+            out.push("        if not _builtins.callable($cb_name):\n            raise ArgumentError(\"Client callback '$cb_name' must be callable.\")\n")
         }
         let alloc = py_new_local_alloc(init_params, [open_enc.clone(), open_fail_ref.clone()])
         let payload_var = py_claim_local(mut alloc, "_payload")
@@ -289,25 +301,25 @@ priv fn py_emit_client_lifecycle(mut out: str, plan: PyNaming, cls_name: str, is
         out.push("            is_open=True, uses_tasks=$open_uses_tasks, has_cb=$has_cb_str,\n        )\n")
         out.push("        try:\n            self._owner = $owner_var\n            self._handle = $handle_var\n            self._closed = False\n")
         if has_client_cbs {
-            out.push("            $ops_var: dict[int, _CbOpSpec] = {\n")
+            out.push("            $ops_var: $dict_ty[$int_ty, _CbOpSpec] = {\n")
             for cb_op in client_cb_ops {
                 py_emit_cb_spec_entry(mut out, cb_op, py_host_name(plan, cb_op.origin), "                ")
             }
             out.push("            }\n            with _cb_lock:\n                _client_callbacks[$handle_var] = _CallbackHandler(\"sync\", None, $ops_var, $handle_var)\n")
         }
-        out.push("        except BaseException:\n            _close_and_unregister_raw($owner_var, $handle_var)\n            raise\n\n")
+        out.push("        except _builtins.BaseException:\n            _close_and_unregister_raw($owner_var, $handle_var)\n            raise\n\n")
         out.push("    def __enter__(self) -> $cls_name:\n        _check_fork_pid(self._pid)\n        return self\n\n")
         out.push("    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:\n")
-        out.push("        try:\n            self.close()\n        except BaseException as _close_exc:\n            _combine_exit_errors(exc_val, _close_exc)\n\n")
+        out.push("        try:\n            self.close()\n        except _builtins.BaseException as _close_exc:\n            _combine_exit_errors(exc_val, _close_exc)\n\n")
         out.push("    def close(self) -> None:\n")
         out.push("        _check_fork_pid(self._pid)\n        if self._handle == 0:\n            self._closed = True\n            return\n")
         out.push("        try:\n            _close_sync(self._owner, self._handle, $close_fail_ref)\n")
-        out.push("        except ReentrancyError:\n            raise\n        except BaseException:\n            self._closed = True\n            raise\n        else:\n            self._closed = True\n\n")
+        out.push("        except ReentrancyError:\n            raise\n        except _builtins.BaseException:\n            self._closed = True\n            raise\n        else:\n            self._closed = True\n\n")
     }
     out.push("    def __del__(self) -> None:\n")
-    out.push("        if getattr(self, \"_pid\", 0) != os.getpid():\n            return\n")
-    out.push("        if getattr(self, \"_handle\", 0) and not getattr(self, \"_closed\", True):\n")
-    out.push("            warnings.warn(\n                \"Unclosed Bridge $cls_name; close it explicitly or use a context manager.\",\n                ResourceWarning,\n                stacklevel=2,\n            )\n")
+    out.push("        if _builtins.getattr(self, \"_pid\", 0) != _os.getpid():\n            return\n")
+    out.push("        if _builtins.getattr(self, \"_handle\", 0) and not _builtins.getattr(self, \"_closed\", True):\n")
+    out.push("            _warnings.warn(\n                \"Unclosed Bridge $cls_name; close it explicitly or use a context manager.\",\n                _builtins.ResourceWarning,\n                stacklevel=2,\n            )\n")
     out.push("            self._closed = True\n            _run_daemon(_close_and_unregister_raw, self._owner, self._handle)\n\n")
 }
 
@@ -329,6 +341,7 @@ priv fn py_emit_client_method(mut out: str, d: bridge_core.Description, plan: Py
     if is_async {
         out.push("        if self._handle == 0:\n            raise ClosedError(\"$cls_name is not open; enter it with 'async with'.\")\n")
     }
+    out.push("        if self._closed:\n            raise ClosedError(\"$cls_name is closed.\")\n")
     let method_params = ep.clone()
     method_params.push("self")
     let cb_ops_all = bridge_core.collect_callback_ops(d, op.callbacks)
@@ -352,20 +365,20 @@ priv fn py_emit_client_method(mut out: str, d: bridge_core.Description, plan: Py
                 let call = if is_async { "await _run_call_async" } else { "_run_call_sync" }
                 out.push("        return $call(\n            $disp, $payload_var, _decode_ok_$disp, $fref,\n            client_owner=self._owner, client_handle=self._handle, uses_tasks=$ut,\n        )\n\n")
             } else {
-                out.push("        $cb_ops_var: dict[int, _CbOpSpec] = {}\n")
+                out.push("        $cb_ops_var: ${py_builtin_type(plan, "dict")}[${py_builtin_type(plan, "int")}, _CbOpSpec] = {}\n")
                 for cb_op in cb_ops {
                     let p_cb = "on_${py_host_name(plan, cb_op.origin)}"
                     let cdisp = cb_op.dispatch
                     let ft = if cb_op.failures.is_empty() { "()" } else { "_cb_fail_types_$cdisp" }
                     let ef = if cb_op.failures.is_empty() { "None" } else { "_cb_enc_fail_$cdisp" }
                     if op.optional {
-                        out.push("        if $p_cb is not None:\n            if not callable($p_cb):\n                raise ArgumentError(\"Callback '$p_cb' must be callable.\")\n            $cb_ops_var[$cdisp] = _CbOpSpec($p_cb, _cb_dec_args_$cdisp, _cb_enc_res_$cdisp, $ft, $ef)\n")
+                        out.push("        if $p_cb is not None:\n            if not _builtins.callable($p_cb):\n                raise ArgumentError(\"Callback '$p_cb' must be callable.\")\n            $cb_ops_var[$cdisp] = _CbOpSpec($p_cb, _cb_dec_args_$cdisp, _cb_enc_res_$cdisp, $ft, $ef)\n")
                     } else {
-                        out.push("        if not callable($p_cb):\n            raise ArgumentError(\"Callback '$p_cb' must be callable.\")\n        $cb_ops_var[$cdisp] = _CbOpSpec($p_cb, _cb_dec_args_$cdisp, _cb_enc_res_$cdisp, $ft, $ef)\n")
+                        out.push("        if not _builtins.callable($p_cb):\n            raise ArgumentError(\"Callback '$p_cb' must be callable.\")\n        $cb_ops_var[$cdisp] = _CbOpSpec($p_cb, _cb_dec_args_$cdisp, _cb_enc_res_$cdisp, $ft, $ef)\n")
                     }
                 }
                 if is_async {
-                    out.push("        $cb_handler_var = _CallbackHandler(\"async\", self._loop or asyncio.get_running_loop(), $cb_ops_var, self._handle) if $cb_ops_var else None\n")
+                    out.push("        $cb_handler_var = _CallbackHandler(\"async\", self._loop or _asyncio.get_running_loop(), $cb_ops_var, self._handle) if $cb_ops_var else None\n")
                     out.push("        return await _run_call_async(\n            $disp, $payload_var, _decode_ok_$disp, $fref,\n            client_owner=self._owner, client_handle=self._handle, uses_tasks=$ut, call_cb_handler=$cb_handler_var,\n        )\n\n")
                 } else {
                     out.push("        $cb_handler_var = _CallbackHandler(\"sync\", None, $cb_ops_var, self._handle) if $cb_ops_var else None\n")
@@ -378,12 +391,54 @@ priv fn py_emit_client_method(mut out: str, d: bridge_core.Description, plan: Py
             out.push("        $build_var = _encode_page_$disp(${std.text.join(ep, ", ")})\n")
             out.push("        return $page_cls(\n            self._pid, self._owner, self._handle, $disp, $size,\n            $ut, $build_var, _decode_page_$disp, $fref,\n        )\n\n")
         }
-        .Stream { .. } => {
+        .Stream { demand, .. } => {
             let stream_cls = if is_async { "_AsyncStreamReader" } else { "_StreamReader" }
+            let batched_arg = if demand > 1 { ", batched=True" } else { "" }
             out.push("        $payload_var = _encode_op_$disp(${std.text.join(ep, ", ")})\n")
-            out.push("        return $stream_cls(\n            self._pid, self._owner, self._handle, $disp, $payload_var,\n            $ut, _decode_item_$disp, $fref,\n        )\n\n")
+            out.push("        return $stream_cls(\n            self._pid, self._owner, self._handle, $disp, $payload_var,\n            $ut, _decode_item_$disp, $fref$batched_arg,\n        )\n\n")
         }
     }
+}
+
+priv fn py_emit_client_op_codecs(mut out: str, d: bridge_core.Description, plan: PyNaming,
+        entry: bridge_core.Declaration) -> (Map<u32, Vec<str>>, Map<u32, str>) {
+    let bytes_ty = py_builtin_type(plan, "bytes")
+    let tuple_ty = py_builtin_type(plan, "tuple")
+    let list_ty = py_builtin_type(plan, "list")
+    let int_ty = py_builtin_type(plan, "int")
+    let method_enc_params: Map<u32, Vec<str>> = Map.new()
+    let method_fail_refs: Map<u32, str> = Map.new()
+    for op in entry.operations {
+        let disp = op.dispatch
+        method_fail_refs.insert(disp, py_emit_failure_decoder(mut out, d, plan, "_decode_fail_$disp", op.failures))
+        match op.delivery {
+            .Single => {
+                method_enc_params.insert(disp, py_emit_op_encoder(mut out, d, plan, op, "_encode_op_$disp"))
+                out.push("def _decode_ok_$disp(data: $bytes_ty) -> Any:\n    r = _WireReader(data)\n    val = ${py_decode_expr(d, op.result, "1")}\n    r.finish()\n    return val\n\n")
+            }
+            .Page { after, limit, .. } => {
+                method_enc_params.insert(disp, py_emit_page_builder(mut out, d, plan, op, after, limit, "_encode_page_$disp"))
+                let items_field = "items"
+                let next_field = "next"
+                if bridge_core.find_value(d, op.result) is .Some(pv) {
+                    for f in pv.fields {
+                        if f.name == "items" { items_field = py_host_name(plan, "${pv.origin}.${f.name}") }
+                        if f.name == "next" { next_field = py_host_name(plan, "${pv.origin}.${f.name}") }
+                    }
+                }
+                out.push("def _decode_page_$disp(data: $bytes_ty) -> $tuple_ty[$list_ty[Any], $int_ty | None]:\n    r = _WireReader(data)\n    page = ${py_decode_expr(d, op.result, "1")}\n    r.finish()\n    return (page.$items_field, page.$next_field)\n\n")
+            }
+            .Stream { item, demand, .. } => {
+                method_enc_params.insert(disp, py_emit_op_encoder(mut out, d, plan, op, "_encode_op_$disp"))
+                if demand > 1 {
+                    out.push("def _decode_item_$disp(data: $bytes_ty) -> Any:\n    r = _WireReader(data)\n    count = r.read_len()\n    if count > MAX_NODES - r.nodes:\n        raise TooLargeError(\"Stream batch item count exceeds MAX_NODES.\")\n    vals = [${py_decode_expr(d, item, "1")} for _ in _builtins.range(count)]\n    r.finish()\n    return vals\n\n")
+                } else {
+                    out.push("def _decode_item_$disp(data: $bytes_ty) -> Any:\n    r = _WireReader(data)\n    val = ${py_decode_expr(d, item, "1")}\n    r.finish()\n    return val\n\n")
+                }
+            }
+        }
+    }
+    (method_enc_params, method_fail_refs)
 }
 
 priv fn py_emit_one_client(mut out: str, d: bridge_core.Description, plan: PyNaming,
@@ -396,40 +451,14 @@ priv fn py_emit_one_client(mut out: str, d: bridge_core.Description, plan: PyNam
     let open_disp = cf.open.dispatch
     let open_enc = "_encode_open_$open_disp"
     let open_enc_params = py_emit_op_encoder(mut out, d, plan, cf.open, open_enc)
-    let open_fail_ref = py_emit_failure_decoder(mut out, d, "_decode_open_fail_$open_disp", cf.open.failures)
+    let int_ty = py_builtin_type(plan, "int")
+    let bool_ty = py_builtin_type(plan, "bool")
+    let open_fail_ref = py_emit_failure_decoder(mut out, d, plan, "_decode_open_fail_$open_disp", cf.open.failures)
     let close_fail_ref = if cf.close is .Some(cl) {
-        py_emit_failure_decoder(mut out, d, "_decode_close_fail_$open_disp", cl.failures)
+        py_emit_failure_decoder(mut out, d, plan, "_decode_close_fail_$open_disp", cl.failures)
     } else { "None" }
     let open_uses_tasks = if cf.open.uses_tasks { "True" } else { "False" }
-
-    let method_enc_params: Map<u32, Vec<str>> = Map.new()
-    let method_fail_refs: Map<u32, str> = Map.new()
-    for op in entry.operations {
-        let disp = op.dispatch
-        method_fail_refs.insert(disp, py_emit_failure_decoder(mut out, d, "_decode_fail_$disp", op.failures))
-        match op.delivery {
-            .Single => {
-                method_enc_params.insert(disp, py_emit_op_encoder(mut out, d, plan, op, "_encode_op_$disp"))
-                out.push("def _decode_ok_$disp(data: bytes) -> Any:\n    r = _WireReader(data)\n    val = ${py_decode_expr(d, op.result, "1")}\n    r.finish()\n    return val\n\n")
-            }
-            .Page { after, limit, .. } => {
-                method_enc_params.insert(disp, py_emit_page_builder(mut out, d, plan, op, after, limit, "_encode_page_$disp"))
-                let items_field = "items"
-                let next_field = "next"
-                if bridge_core.find_value(d, op.result) is .Some(pv) {
-                    for f in pv.fields {
-                        if f.name == "items" { items_field = py_host_name(plan, "${pv.origin}.${f.name}") }
-                        if f.name == "next" { next_field = py_host_name(plan, "${pv.origin}.${f.name}") }
-                    }
-                }
-                out.push("def _decode_page_$disp(data: bytes) -> tuple[list[Any], int | None]:\n    r = _WireReader(data)\n    page = ${py_decode_expr(d, op.result, "1")}\n    r.finish()\n    return (page.$items_field, page.$next_field)\n\n")
-            }
-            .Stream { item, .. } => {
-                method_enc_params.insert(disp, py_emit_op_encoder(mut out, d, plan, op, "_encode_op_$disp"))
-                out.push("def _decode_item_$disp(data: bytes) -> Any:\n    r = _WireReader(data)\n    val = ${py_decode_expr(d, item, "1")}\n    r.finish()\n    return val\n\n")
-            }
-        }
-    }
+    let (method_enc_params, method_fail_refs) = py_emit_client_op_codecs(mut out, d, plan, entry)
 
     let open_vis = bridge_core.visible_params(cf.open)
     let open_trailing = bridge_core.trailing_defaulted_record(d, cf.open)
@@ -464,7 +493,7 @@ priv fn py_emit_one_client(mut out: str, d: bridge_core.Description, plan: PyNam
             }
         }
         out.push("    def __init__(${std.text.join(init_parts, ", ")}) -> None:\n")
-        out.push("        self._pid: int = os.getpid()\n        self._owner: int = 0\n        self._handle: int = 0\n        self._closed: bool = False\n")
+        out.push("        self._pid: $int_ty = _os.getpid()\n        self._owner: $int_ty = 0\n        self._handle: $int_ty = 0\n        self._closed: $bool_ty = False\n")
         py_emit_client_lifecycle(mut out, plan, cls_name, is_async, open_disp, open_enc,
             open_enc_params, open_fail_ref, close_fail_ref, open_uses_tasks, client_cb_ops)
         for op in entry.operations {
@@ -481,7 +510,11 @@ pub fn py_render_clients(d: bridge_core.Description, plan: PyNaming, settings: P
     let needs = bridge_core.derive_runtime_needs(d, settings.arrow)
     let out = "# Generated by bridge (python) — stateful client wrappers.\n"
     out.push("from __future__ import annotations\n\n")
-    out.push("import asyncio\nimport datetime\nimport os\nimport warnings\n")
+    out.push("import asyncio as _asyncio\nimport builtins as _builtins\nimport datetime\n")
+    if plan.shadowed_builtins.contains("datetime") {
+        out.push("import datetime as _datetime\n")
+    }
+    out.push("import os as _os\nimport warnings as _warnings\n")
     out.push("from typing import Any, Awaitable, Callable, Protocol\n\n")
     out.push("from ._runtime import (\n")
     out.push("    UNSET,\n    ArgumentError,\n")
@@ -492,7 +525,7 @@ pub fn py_render_clients(d: bridge_core.Description, plan: PyNaming, settings: P
         out.push("    _AsyncPageIterator,\n    _PageIterator,\n")
     }
     if needs.has_streams {
-        out.push("    _AsyncStreamReader,\n    _StreamReader,\n")
+        out.push("    MAX_NODES,\n    TooLargeError,\n    _AsyncStreamReader,\n    _StreamReader,\n")
     }
     if needs.has_callbacks {
         out.push("    _CallbackHandler,\n    _CbOpSpec,\n    _cb_lock,\n    _client_callbacks,\n")

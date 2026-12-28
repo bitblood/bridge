@@ -1,0 +1,398 @@
+namespace bridge_langs
+
+priv fn rust_host(names: Map<str, str>, origin: str) -> str {
+    names.lookup(origin) ?? bridge_core.last_segment(origin)
+}
+
+priv fn rust_type(d: bridge_core.Description, names: Map<str, str>, ty: str) -> str fails { bridge_core.Problem } {
+    match ty {
+        "str" => return "String"
+        "()" | "bool" | "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64" => return ty.clone()
+        _ => ()
+    }
+    let .Some(v) = bridge_core.find_value(d, ty) else { fail rust_unsupported(ty, ty) }
+    match v.kind {
+        .Record | .Enum => rust_host(names, ty)
+        .Bytes => "Vec<u8>"
+        .ArrowBatch => "ArrowBatch"
+        .List => "Vec<${rust_type(d, names, v.args[0])?}>"
+        .Option => "Option<${rust_type(d, names, v.args[0])?}>"
+        .Map => "std::collections::BTreeMap<String, ${rust_type(d, names, v.args[1])?}>"
+        .Result => "Result<${rust_type(d, names, v.args[0])?}, ${rust_type(d, names, v.args[1])?}>"
+        _ => fail rust_unsupported(ty, ty)
+    }
+}
+
+// Use the same field order for the public type, its encoder and its decoder.
+// Synthetic bindings avoid shadowing the writer with a payload field named out.
+priv struct RustMembers {
+    declaration: str
+    binding: str
+    encode: str
+    decode: str
+}
+
+priv fn rust_members(d: bridge_core.Description, names: Map<str, str>, owner: str,
+        fields: Vec<bridge_core.Field>, record: bool, positional: bool)
+        -> RustMembers fails { bridge_core.Problem } {
+    let declarations: Vec<str> = []
+    let bindings: Vec<str> = []
+    let reads: Vec<str> = []
+    let encode = ""
+    let indent = if record { "        " } else { "                " }
+    for i in 0..fields.len() {
+        let f = fields[i]
+        let name = rust_host(names, "$owner.${f.name}")
+        let ty = rust_type(d, names, f.ty)?
+        let label = if positional { "" } else { "$name: " }
+        let access = if record { "pub " } else { "" }
+        declarations.push("$access$label$ty")
+        bindings.push("${label}f$i")
+        reads.push("${label}Wire::decode(input)?")
+        if !(f.fallback is .Required) { encode.push("${indent}out.supplied()?;\n") }
+        let expr = if record { "self.$name" } else { "f$i" }
+        encode.push("$indent$expr.encode(out)?;\n")
+    }
+    let (left, right) = if fields.is_empty() && !record { ("", "") }
+        else if positional { ("(", ")") }
+        else { (" { ", " }") }
+    RustMembers {
+        declaration: "$left${std.text.join(declarations, ", ")}$right",
+        binding: "$left${std.text.join(bindings, ", ")}$right",
+        encode,
+        decode: "$left${std.text.join(reads, ", ")}$right",
+    }
+}
+
+priv fn rust_emit_model(mut src: str, d: bridge_core.Description, names: Map<str, str>,
+        shape: Vec<str>, v: bridge_core.Value, mut signatures: Vec<bridge_core.Signature>)
+        fails { bridge_core.Problem } {
+    let name = rust_host(names, v.origin)
+    let kind = if v.kind is .Record { "struct" } else { "enum" }
+    let header = "pub $kind $name"
+    signatures.push(bridge_core.Signature {
+        origin: v.origin.clone(), name: name.clone(), signature: header.clone(),
+        docs: doc_of(d, v.origin, v.doc),
+    })
+    let encode = ""
+    let decode = ""
+    let is_arrow_owner = rust_ty_contains_arrow(d, v.origin)
+    let derives = if is_arrow_owner { "#[derive(Debug)]" } else { "#[derive(Debug, Clone, PartialEq)]" }
+    src.push("\n$derives\n$header")
+    if v.kind is .Record {
+        let m = rust_members(d, names, v.origin, v.fields, true, false)?
+        src.push("${m.declaration}\n")
+        encode.push(m.encode)
+        decode.push("        Ok(Self${m.decode})\n")
+    } else {
+        src.push(" {\n")
+        encode.push("        match self {\n")
+        decode.push("        match input.tag()? {\n")
+        for i in 0..v.variants.len() {
+            let vr = v.variants[i]
+            let key = "${v.origin}.${vr.name}"
+            let label = rust_host(names, key)
+            let m = rust_members(d, names, key, vr.fields, false, vr.positional)?
+            src.push("    $label${m.declaration},\n")
+            encode.push("            Self::$label${m.binding} => {\n                out.tag($i)?;\n${m.encode}            }\n")
+            decode.push("            $i => Ok(Self::$label${m.decode}),\n")
+        }
+        src.push("}\n")
+        encode.push("        }\n")
+        decode.push("            _ => Err(\"invalid enum variant\"),\n        }\n")
+    }
+    let empty = v.kind is .Record && v.fields.is_empty()
+    let w = if empty && !shape.contains(v.origin) { "_out" } else { "out" }
+    let r = if empty { "_input" } else { "input" }
+    src.push("\nimpl Wire for $name {\n")
+    src.push("    fn encode_value(&self, $w: &mut Writer) -> Result<(), &'static str> {\n")
+    if shape.contains(v.origin) { src.push("        out.begin_shape()?;\n") }
+    src.push(encode)
+    if shape.contains(v.origin) { src.push("        out.end_shape();\n") }
+    src.push("        Ok(())\n    }\n")
+    src.push("    fn decode_value($r: &mut Reader<'_>) -> Result<Self, &'static str> {\n")
+    src.push(decode)
+    src.push("    }\n}\n")
+}
+
+priv fn rust_ty_contains_arrow(d: bridge_core.Description, ty: str) -> bool {
+    let seen: Vec<str> = []
+    rust_ty_contains_arrow_walk(d, ty, mut seen)
+}
+
+priv fn rust_ty_contains_arrow_walk(d: bridge_core.Description, ty: str, mut seen: Vec<str>) -> bool {
+    if seen.contains(ty) { return false }
+    seen.push(ty.clone())
+    let .Some(v) = bridge_core.find_value(d, ty) else { return false }
+    if v.kind is .ArrowBatch { return true }
+    for a in v.args { if rust_ty_contains_arrow_walk(d, a, mut seen) { return true } }
+    for f in v.fields { if rust_ty_contains_arrow_walk(d, f.ty, mut seen) { return true } }
+    for vr in v.variants {
+        for f in vr.fields { if rust_ty_contains_arrow_walk(d, f.ty, mut seen) { return true } }
+    }
+    false
+}
+
+priv fn rust_err_type(d: bridge_core.Description, names: Map<str, str>, failures: Vec<str>) -> str fails { bridge_core.Problem } {
+    if failures.is_empty() { "Error" } else { "Error<${rust_type(d, names, failures[0])?}>" }
+}
+
+priv fn rust_emit_stream_payload(mut src: str, args: Vec<str>, indent: str) {
+    let locals = bridge_core.LocalNameAlloc.with_reserved(args)
+    let w = bridge_core.LocalNameAlloc.claim(mut locals, "buf")
+    let mut_kw = if args.is_empty() { "" } else { "mut " }
+    src.push("${indent}let payload = (|| -> Result<Vec<u8>, &'static str> {\n")
+    src.push("$indent    let $mut_kw$w = Writer::new();\n")
+    for a in args { src.push("$indent    $a.encode(&mut $w)?;\n") }
+    src.push("$indent    Ok($w.into_bytes())\n$indent})();\n")
+}
+
+priv fn rust_emit_op_header(d: bridge_core.Description,
+        op: bridge_core.Operation, mut signatures: Vec<bridge_core.Signature>,
+        sig: str, host_name: str, indent: str, mut src: str) {
+    signatures.push(bridge_core.Signature {
+        origin: op.origin.clone(), name: host_name.clone(), signature: sig.clone(),
+        docs: doc_of(d, op.origin, op.doc),
+    })
+    src.push("\n$indent$sig {\n")
+}
+
+priv fn rust_emit_op(mut src: str, d: bridge_core.Description, names: Map<str, str>,
+        validated: Vec<str>, op: bridge_core.Operation, quick: bool,
+        mut signatures: Vec<bridge_core.Signature>) fails { bridge_core.Problem } {
+    let params: Vec<str> = []
+    let args: Vec<str> = []
+    for p in op.params {
+        let param = rust_host(names, "${op.origin}.${p.name}")
+        params.push("$param: ${rust_type(d, names, p.ty)?}")
+        args.push(param)
+    }
+    let name = rust_host(names, op.origin)
+    if op.delivery is .Stream { item, demand, .. } {
+        let item_ty = rust_type(d, names, item)?
+        let err_ty = if op.failures.is_empty() { "" } else { ", ${rust_type(d, names, op.failures[0])?}" }
+        let signature = "pub fn $name(${std.text.join(params, ", ")}) -> StreamIter<'static, $item_ty$err_ty>"
+        rust_emit_op_header(d, op, mut signatures, signature, name, "", mut src)
+        rust_emit_stream_payload(mut src, args, "    ")
+        let batched = if demand > 1 { "true" } else { "false" }
+        src.push("    StreamIter::new(0, 0, ${op.dispatch}, payload, $batched)\n}\n")
+        return
+    }
+    let result_ty = rust_type(d, names, op.result)?
+    let err = rust_err_type(d, names, op.failures)?
+    let signature = "pub fn $name(${std.text.join(params, ", ")}) -> Result<$result_ty, $err>"
+    rust_emit_op_header(d, op, mut signatures, signature, name, "", mut src)
+    for p in op.params {
+        if validated.contains(p.ty) {
+            let param = rust_host(names, "${op.origin}.${p.name}")
+            src.push("    $param.validate().map_err(|issues| Error::Validation { issues, truncated: false })?;\n")
+        }
+    }
+    let locals = bridge_core.LocalNameAlloc.with_reserved(args)
+    let writer = bridge_core.LocalNameAlloc.claim(mut locals, "buf")
+    src.push("    let mut $writer = Writer::new();\n")
+    // The Rust empty tuple represents the empty parameter list and writes zero bytes.
+    if args.is_empty() { args.push("()") }
+    for arg in args {
+        src.push("    $arg.encode(&mut $writer).map_err(Error::Protocol)?;\n")
+    }
+    src.push("    runtime::invoke(${op.dispatch}, $quick, $writer)\n}\n")
+}
+
+priv fn rust_emit_client_page(mut src: str, d: bridge_core.Description, names: Map<str, str>,
+        cname: str, op: bridge_core.Operation, mname: str, mparams: Vec<str>,
+        after: str, limit: str, size: u32, item: str, mut signatures: Vec<bridge_core.Signature>)
+        fails { bridge_core.Problem } {
+    let ity = rust_type(d, names, item)?
+    let ety = if op.failures.is_empty() { "" } else { ", ${rust_type(d, names, op.failures[0])?}" }
+    let sig = "pub fn $mname(${std.text.join(mparams, ", ")}) -> PageIter<'_, $ity$ety>"
+    let page_ty = rust_type(d, names, op.result)?
+    let items_f = "items"
+    let next_f = "next"
+    if bridge_core.find_value(d, op.result) is .Some(pv) {
+        for pf in pv.fields {
+            if pf.name == "items" { items_f = rust_host(names, "${pv.origin}.${pf.name}") }
+            if pf.name == "next" { next_f = rust_host(names, "${pv.origin}.${pf.name}") }
+        }
+    }
+    rust_emit_op_header(d, op, mut signatures, sig, "$cname.$mname", "    ", mut src)
+    src.push("        PageIter::new(&self.inner, ${op.dispatch}, $size, Box::new(move |_after, _limit| {\n")
+    src.push("            let mut _buf = Writer::new();\n")
+    for p in op.params {
+        if p.name == after {
+            src.push("            _after.encode(&mut _buf)?;\n")
+        } else if p.name == limit {
+            src.push("            _limit.encode(&mut _buf)?;\n")
+        } else {
+            let pn = rust_host(names, "${op.origin}.${p.name}")
+            src.push("            $pn.encode(&mut _buf)?;\n")
+        }
+    }
+    src.push("            Ok(_buf)\n        }), |_raw| {\n")
+    src.push("            let mut _r = Reader::from_slice(_raw);\n")
+    src.push("            let _p = $page_ty::decode(&mut _r)?;\n")
+    src.push("            _r.check_end()?;\n")
+    src.push("            Ok((_p.$items_f, _p.$next_f))\n        })\n    }\n")
+}
+
+priv fn rust_emit_client_method(mut src: str, d: bridge_core.Description, names: Map<str, str>,
+        validated: Vec<str>, has_callbacks: bool, client_has_cbs: bool, cname: str,
+        op: bridge_core.Operation, mut signatures: Vec<bridge_core.Signature>)
+        fails { bridge_core.Problem } {
+    let mname = rust_host(names, op.origin)
+    let vis = bridge_core.visible_params(op)
+    let mparams: Vec<str> = ["&self"]
+    let margs: Vec<str> = []
+    for p in vis {
+        let pn = rust_host(names, "${op.origin}.${p.name}")
+        mparams.push("$pn: ${rust_type(d, names, p.ty)?}")
+        margs.push(pn)
+    }
+    for cb_origin in op.callbacks {
+        let cb_var = rust_cb_param_name(names, cb_origin)
+        let cb_trait = rust_host(names, cb_origin)
+        if op.optional {
+            mparams.push("$cb_var: Option<Box<dyn $cb_trait>>")
+        } else {
+            mparams.push("$cb_var: impl $cb_trait + 'static")
+        }
+    }
+    match op.delivery {
+        .Single => {
+            let rty = rust_type(d, names, op.result)?
+            let err = rust_err_type(d, names, op.failures)?
+            let sig = "pub fn $mname(${std.text.join(mparams, ", ")}) -> Result<$rty, $err>"
+            rust_emit_op_header(d, op, mut signatures, sig, "$cname.$mname", "    ", mut src)
+            for p in vis {
+                if validated.contains(p.ty) {
+                    let pn = rust_host(names, "${op.origin}.${p.name}")
+                    src.push("        $pn.validate().map_err(|issues| Error::Validation { issues, truncated: false })?;\n")
+                }
+            }
+            let locs = bridge_core.LocalNameAlloc.with_reserved(margs)
+            let w = bridge_core.LocalNameAlloc.claim(mut locs, "buf")
+            let m_mut = if margs.is_empty() { "" } else { "mut " }
+            src.push("        let $m_mut$w = Writer::new();\n")
+            for a in margs { src.push("        $a.encode(&mut $w).map_err(Error::Protocol)?;\n") }
+            let direct_sync = !op.uses_tasks && op.callbacks.is_empty() && !op.host_error && !client_has_cbs
+            if direct_sync {
+                src.push("        self.inner.invoke_sync(${op.dispatch}, $w)\n    }\n")
+            } else if has_callbacks {
+                rust_emit_cb_handler_expr(mut src, d, names, op.callbacks, op.optional, "        ")?
+                src.push("        self.inner.invoke(${op.dispatch}, $w, _cb)\n    }\n")
+            } else {
+                src.push("        self.inner.invoke(${op.dispatch}, $w)\n    }\n")
+            }
+        }
+        .Page { after, limit, size, item } => {
+            rust_emit_client_page(mut src, d, names, cname, op, mname, mparams, after, limit, size, item, mut signatures)?
+        }
+        .Stream { item, demand, .. } => {
+            let ity = rust_type(d, names, item)?
+            let ety = if op.failures.is_empty() { "" } else { ", ${rust_type(d, names, op.failures[0])?}" }
+            let sig = "pub fn $mname(${std.text.join(mparams, ", ")}) -> StreamIter<'_, $ity$ety>"
+            rust_emit_op_header(d, op, mut signatures, sig, "$cname.$mname", "    ", mut src)
+            rust_emit_stream_payload(mut src, margs, "        ")
+            let batched = if demand > 1 { "true" } else { "false" }
+            src.push("        StreamIter::new(self.inner.owner, self.inner.handle, ${op.dispatch}, payload, $batched)\n    }\n")
+        }
+    }
+}
+
+priv fn rust_emit_client(mut src: str, d: bridge_core.Description, names: Map<str, str>,
+        validated: Vec<str>, has_callbacks: bool, decl: bridge_core.Declaration,
+        mut signatures: Vec<bridge_core.Signature>) fails { bridge_core.Problem } {
+    let cname = rust_host(names, decl.origin)
+    let .Some(cf) = bridge_core.find_client_facts(d, decl.origin) else { return }
+    let client_cbs: Vec<str> = if decl.client is .Some(b) { b.callbacks.clone() } else { [] }
+    signatures.push(bridge_core.Signature {
+        origin: decl.origin.clone(), name: cname.clone(), signature: "pub struct $cname",
+        docs: doc_of(d, decl.origin, decl.doc),
+    })
+    src.push("\npub struct $cname {\n    inner: runtime::NativeClient,\n}\n\nimpl $cname {\n")
+
+    let open_params: Vec<str> = []
+    let open_args: Vec<str> = []
+    for p in cf.open.params {
+        let pn = rust_host(names, "${cf.open.origin}.${p.name}")
+        open_params.push("$pn: ${rust_type(d, names, p.ty)?}")
+        open_args.push(pn)
+    }
+    for cb_origin in client_cbs {
+        let cb_var = rust_cb_param_name(names, cb_origin)
+        let cb_trait = rust_host(names, cb_origin)
+        open_params.push("$cb_var: impl $cb_trait + 'static")
+    }
+    let open_err = rust_err_type(d, names, cf.open.failures)?
+    src.push("    pub fn open(${std.text.join(open_params, ", ")}) -> Result<Self, $open_err> {\n")
+    for p in cf.open.params {
+        if validated.contains(p.ty) {
+            let pn = rust_host(names, "${cf.open.origin}.${p.name}")
+            src.push("        $pn.validate().map_err(|issues| Error::Validation { issues, truncated: false })?;\n")
+        }
+    }
+    let open_locals = bridge_core.LocalNameAlloc.with_reserved(open_args)
+    let ow = bridge_core.LocalNameAlloc.claim(mut open_locals, "buf")
+    let open_mut = if open_args.is_empty() { "" } else { "mut " }
+    src.push("        let $open_mut$ow = Writer::new();\n")
+    for a in open_args { src.push("        $a.encode(&mut $ow).map_err(Error::Protocol)?;\n") }
+    if has_callbacks {
+        rust_emit_cb_handler_expr(mut src, d, names, client_cbs, false, "        ")?
+        src.push("        Ok(Self { inner: runtime::NativeClient::open(${cf.open.dispatch}, $ow, _cb)? })\n    }\n")
+    } else {
+        src.push("        Ok(Self { inner: runtime::NativeClient::open(${cf.open.dispatch}, $ow)? })\n    }\n")
+    }
+
+    let close_failures: Vec<str> = if cf.close is .Some(cl) { cl.failures.clone() } else { [] }
+    let close_err = rust_err_type(d, names, close_failures)?
+    src.push("\n    pub fn close(mut self) -> Result<(), $close_err> {\n        self.inner.close_now()\n    }\n")
+
+    for op in decl.operations {
+        rust_emit_client_method(mut src, d, names, validated, has_callbacks, !client_cbs.is_empty(), cname, op, mut signatures)?
+    }
+    src.push("}\n")
+}
+
+priv fn rust_render_lib(d: bridge_core.Description, names: Map<str, str>,
+        needs: bridge_core.RuntimeNeeds, validation: bridge_core.ValidationPlan,
+        mut signatures: Vec<bridge_core.Signature>) -> str fails { bridge_core.Problem } {
+    let shape = bridge_core.collect_shape_models(d)
+    let validated = rust_validated_records(d, validation)
+    let uses_fmt = false
+    let src = "// Generated by Bridge.\nmod runtime;\n"
+    let exports: Vec<str> = ["BridgeError as Error", "ValidationIssue"]
+    if needs.has_pages { exports.push("PageIter") }
+    if needs.has_streams { exports.push("StreamIter") }
+    if needs.has_arrow {
+        exports.push("ArrowBatch")
+        exports.push("ArrowSchema")
+        exports.push("ArrowArray")
+    }
+    src.push("pub use runtime::{${std.text.join(exports, ", ")}};\n")
+    src.push("#[doc(hidden)]\npub use runtime::__bridge_verify;\n")
+    let models = for v in d.values { if v.kind is .Record || v.kind is .Enum { break true } } else { false }
+    if models || needs.has_pages || needs.has_callbacks {
+        src.push("use runtime::Reader;\n")
+    }
+    src.push("#[allow(unused_imports)]\nuse runtime::{Wire, Writer};\n")
+    for v in d.values {
+        if v.kind is .Record || v.kind is .Enum {
+            rust_emit_model(mut src, d, names, shape, v, mut signatures)?
+            rust_emit_model_validate(mut src, d, names, validation, validated, v, mut uses_fmt)
+        }
+    }
+    for cb in d.callbacks {
+        rust_emit_callback_trait(mut src, d, names, cb, mut signatures)?
+    }
+    for decl in d.entries {
+        if decl.kind is .Client {
+            rust_emit_client(mut src, d, names, validated, needs.has_callbacks, decl, mut signatures)?
+            continue
+        }
+        for op in decl.operations {
+            rust_emit_op(mut src, d, names, validated, op, decl.kind is .Quick, mut signatures)?
+        }
+    }
+    if uses_fmt { src.push(rust_format_helper()) }
+    src
+}

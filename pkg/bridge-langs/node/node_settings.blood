@@ -17,6 +17,7 @@ pub struct NodeSettings {
     pub renames: Vec<bridge_core.Rename> = []
     pub exclude: Vec<str> = []
     pub arrow: bool = false
+    pub out_dir: str = ""
 }
 
 /// Resolved JS/TS host names for every reachable symbol in the selected API.
@@ -116,13 +117,15 @@ pub fn js_hard_keywords() -> Vec<str> {
     ]
 }
 
-priv fn js_reserved_module_words(arrow: bool) -> Vec<str> {
+priv fn js_reserved_module_words(arrow: bool, is_zod: bool) -> Vec<str> {
     let out = js_hard_keywords()
     for w in [
         "async", "type", "namespace", "declare", "abstract", "unknown", "never", "any",
         "string", "number", "boolean", "bigint", "symbol", "object", "undefined",
-        "NaN", "Infinity",
-        "Error", "Promise", "Uint8Array", "Date", "AbortSignal", "AbortError",
+        "NaN", "Infinity", "then",
+        "Error", "TypeError", "Promise", "Uint8Array", "Date", "AbortSignal", "AbortError",
+        "AbortController", "DOMException", "FinalizationRegistry", "DataView",
+        "TextEncoder", "TextDecoder", "RegExp", "Number", "Math", "String", "Boolean", "JSON",
         "Array", "Record", "Map", "Set", "Object", "Function", "Symbol", "BigInt",
         "BridgeError", "ValidationError", "ValidationIssue", "ClosedError", "BusyError",
         "TooLargeError", "WrongLibraryError", "CrashedError", "ProtocolError",
@@ -134,6 +137,9 @@ priv fn js_reserved_module_words(arrow: bool) -> Vec<str> {
     if arrow {
         out.push("ArrowBatch")
         out.push("ArrowCDataPointers")
+    }
+    if is_zod {
+        out.push("z")
     }
     out
 }
@@ -181,19 +187,11 @@ priv fn node_configure_with_plan(
         config.common.package_name.clone()
     }
 
-    let models = match config.common.models {
-        .Native => "types"
-        .Validated => "zod"
-    }
-    let types = match config.common.types {
-        .Native => "native"
-        .Exact => "exact"
-    }
+    let (models, types, formatter) = resolve_styles(.Node, config.common, loc)?
     let errors = match config.errors {
         .Throw => "throw"
         .Result => "result"
     }
-    let formatter = validate_formatter_mode(.Node, config.common.formatter, loc)?
     let renames = node_validate_renames(sel_plan.selected, config.common.renames, loc)?
     let version = if sel_plan.selected.version.is_empty() { "0.0.0" } else { sel_plan.selected.version.clone() }
 
@@ -208,15 +206,8 @@ priv fn node_configure_with_plan(
         renames,
         exclude: sel_plan.selection.exclude.clone(),
         arrow: sel_plan.arrow,
+        out_dir: config.out_dir.clone(),
     }
-}
-
-/// Validate a `TargetConfig` for Node.js / TypeScript against `d` and produce normalized `NodeSettings`.
-pub fn node_configure(d: bridge_core.Description, config: bridge_build.TargetConfig)
-        -> NodeSettings fails { bridge_core.Problem } {
-    let loc = if config.location.is_empty() { "bridge.toml" } else { config.location.clone() }
-    let sel_plan = bridge_core.prepare_selection(d, config.common.exclude, config.common.arrow, loc)?
-    node_configure_with_plan(sel_plan, config, loc)?
 }
 
 /// Prepare Node selection, settings, and full host naming plan in one pass.
@@ -241,13 +232,7 @@ pub fn node_settings_surface(settings: NodeSettings) -> str {
 // ---------------------------------------------------------------------------
 
 pub fn node_default_error_variant_class(group_name: str, variant_name: str) -> str {
-    let vp = bridge_core.to_pascal_case(variant_name)
-    if group_name.ends_with("Error") && group_name.len() > 5 {
-        let stem = group_name[..group_name.len() - 5].clone()
-        "${stem}${vp}Error"
-    } else {
-        "${group_name}${vp}Error"
-    }
+    default_error_variant_name(group_name, bridge_core.to_pascal_case(variant_name))
 }
 
 pub fn node_op_has_options(d: bridge_core.Description, op: bridge_core.Operation, is_quick: bool) -> bool {
@@ -329,7 +314,7 @@ priv fn node_plan_client_entry(
     checks.push(bridge_core.Name { origin: entry.origin.clone(), scope: "module", spelling: cls_name.clone() })
 
     let method_scope = "methods:${entry.origin}"
-    push_reserved_names(mut checks, method_scope, "Client", ["close", "constructor", "open"])
+    push_reserved_names(mut checks, method_scope, "Client", ["close", "constructor", "open", "then"])
 
     if bridge_core.find_client_facts(d, entry.origin) is .Some(cf) {
         let open_opt = "${cls_name}OpenOptions"
@@ -424,6 +409,29 @@ priv fn node_plan_enum_value(
     }
 }
 
+priv fn node_plan_callback_entry(
+    settings: NodeSettings,
+    entry: bridge_core.Declaration,
+    mut names: Map<str, str>,
+    mut checks: Vec<bridge_core.Name>,
+    mut seen_cb_ops: Vec<str>,
+) {
+    for op in entry.operations {
+        if seen_cb_ops.contains(op.origin) { continue }
+        seen_cb_ops.push(op.origin.clone())
+        let param_scope = "params:${op.origin}"
+        push_reserved_names(mut checks, param_scope, "typescript", js_hard_keywords())
+        push_reserved_names(mut checks, param_scope, "typescript", ["options"])
+        for p in op.params {
+            let p_origin = "${op.origin}.${p.name}"
+            let p_name = bridge_core.lookup_rename(settings.renames, p_origin)
+                ?? bridge_core.to_camel_case(p.name)
+            names.insert(p_origin.clone(), p_name.clone())
+            checks.push(bridge_core.Name { origin: p_origin, scope: param_scope.clone(), spelling: p_name })
+        }
+    }
+}
+
 /// Build and validate the complete collision-free Node.js / TypeScript naming plan.
 pub fn node_plan_names(d: bridge_core.Description, settings: NodeSettings) -> NodeNaming fails { bridge_core.Problem } {
     let failure_types = bridge_core.collect_failure_types(d)
@@ -432,8 +440,9 @@ pub fn node_plan_names(d: bridge_core.Description, settings: NodeSettings) -> No
     let error_variants: Map<str, str> = Map.new()
     let options_types: Map<str, str> = Map.new()
     let checks: Vec<bridge_core.Name> = []
+    let seen_cb_ops: Vec<str> = []
 
-    push_reserved_names(mut checks, "module", "typescript", js_reserved_module_words(settings.arrow))
+    push_reserved_names(mut checks, "module", "typescript", js_reserved_module_words(settings.arrow, settings.models == "zod"))
     for path in ["package.json", "README.md", "dist/index.js", "dist/index.d.ts"] {
         checks.push(bridge_core.Name {
             origin: "sdk.$path",
@@ -449,7 +458,10 @@ pub fn node_plan_names(d: bridge_core.Description, settings: NodeSettings) -> No
             node_plan_client_entry(d, settings, entry, mut names, mut options_types, mut checks)
             continue
         }
-        if entry.kind is .Callback { continue }
+        if entry.kind is .Callback {
+            node_plan_callback_entry(settings, entry, mut names, mut checks, mut seen_cb_ops)
+            continue
+        }
         let is_quick = entry.kind is .Quick
         for op in entry.operations {
             let fn_name = bridge_core.lookup_rename(settings.renames, op.origin)
@@ -469,6 +481,10 @@ pub fn node_plan_names(d: bridge_core.Description, settings: NodeSettings) -> No
             }
             node_plan_op_params(d, settings, op, has_opt, !is_quick, mut names, mut checks)
         }
+    }
+
+    for cb in d.callbacks {
+        node_plan_callback_entry(settings, cb, mut names, mut checks, mut seen_cb_ops)
     }
 
     for v in d.values {

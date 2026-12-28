@@ -1,0 +1,89 @@
+namespace bridge_langs
+
+test "catalog backend metadata preserves public descriptions and formatter commands" {
+    let ids = bridge_core.TargetId.all()
+    let infos = available_targets()
+    assert infos.len() == ids.len()
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let entry = backend(id)
+        let spec = bridge_core.TargetId.spec(id)
+        let info = infos[i]
+        assert info.formatter_tool == entry.formatter_tool
+        assert info.id == id
+        assert info.default_subdir == spec.name
+        assert info.default_models == spec.default_models
+        assert info.validated_models == spec.validated_models
+        assert !info.formatter_tool.is_empty()
+        assert !entry.formatter_args.is_empty()
+    }
+    assert backend(.Python).formatter_args == ["format"]
+    assert backend(.Python).formatter_markers.contains("pyproject.toml:[tool.ruff")
+    assert backend(.Node).formatter_args == ["--write"]
+    assert backend(.Node).formatter_markers.contains("prettier.config.mjs")
+    assert backend(.Go).formatter_args == ["-w"]
+    assert backend(.Go).formatter_markers.is_empty()
+}
+
+test "catalog install commands preserve package-specific flags and local paths" {
+    assert py_install_command("./build/sdk", true) == "python3 -m pip install --no-index --no-deps ./build/sdk/*.whl"
+    assert py_install_command("./.bridge-out/python", false) == target_info(.Python).install_hint
+    assert node_install_command("./.bridge-out/node") == target_info(.Node).install_hint
+    assert go_install_command("./dist/host", "example.com/greeter") == "go mod edit -replace=example.com/greeter=./dist/host && go mod tidy"
+    assert target_info(.Go).install_hint == "go get <module>"
+}
+
+test "target render overrides only the install path and preserves the prepared plan" {
+    let d = docs_test_description()
+    let abi = docs_test_abi(true)
+    for info in available_targets() {
+        let config = docs_test_config(info.id, .Validated)
+        config.out_dir = "configured/${info.default_subdir}"
+        let plan = prepare_target_plan(info.id, d, config)?
+        let preview = render_target_plan(plan, abi)?
+        let original = find_rendered_text(preview, "README.md")
+        assert original.contains("./${config.out_dir}")
+
+        let path = "override/${info.default_subdir}"
+        let overridden = render_target_at(plan, abi, .Some(path.clone()))?
+        let expected = preview.clone()
+        for file in mut expected.files {
+            if file.path == "README.md" {
+                file.bytes = std.bytes.of_str(original.replace("./${config.out_dir}", "./$path"))
+            }
+        }
+        assert overridden == expected
+        assert render_target_plan(plan, abi)? == preview
+    }
+}
+
+test "catalog model names are the resolved settings for both model styles" {
+    let d = docs_test_description()
+    for info in available_targets() {
+        for style in [bridge_core.ModelStyle.Native, bridge_core.ModelStyle.Validated] {
+            let config = docs_test_config(info.id, style)
+            let plan = prepare_target_plan(info.id, d, config)?
+            assert plan_target_validation(plan)?.models == style
+            let model = match plan.settings {
+                .Python { settings } => settings.models
+                .Node { settings } => settings.models
+                .Go { settings } => settings.models
+                .Rust { settings } => settings.models
+            }
+            if style is .Native {
+                assert model == info.default_models
+            } else {
+                assert model == info.validated_models
+            }
+        }
+    }
+}
+
+test "static module packers reject shared libraries before relabeling" {
+    let identity = sample_abi(false).identity
+    let art = bridge_build.expected_artifact(identity, .Shared)
+    art.files = [bridge_core.File { path: "wrong.so", bytes: std.bytes.of_str("native") }]
+    let .Err(problem) = try place_module_archive(mut art, "libbridge.a") else { assert false; return }
+    assert problem.diagnostics[0].code == "missing_artifact"
+    assert art.files[0].path == "wrong.so"
+}

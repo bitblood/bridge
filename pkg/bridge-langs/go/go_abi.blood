@@ -11,22 +11,34 @@ pub fn go_needs_admitted(needs: bridge_core.RuntimeNeeds) -> bool {
     needs.has_async_or_tasks || needs.has_clients || needs.has_callbacks || needs.has_streams || needs.has_pages
 }
 
-priv fn go_push_abi_c_enums(mut out: str, needs: bridge_core.RuntimeNeeds, need_admitted: bool) {
-    out.push(GO_ABI_C_CORE_ENUMS)
+priv fn go_c_group(p: bridge_core.Protocol, group: RuntimeGroup,
+        handles: Vec<bridge_core.HandleKind>) -> str {
+    let defs = selector_defs(p, group)
+    for def in status_defs(p, group) { defs.push(def.clone()) }
+    for def in handle_defs(p, handles) { defs.push(def.clone()) }
+    c_enum(defs)
+}
+
+priv fn go_push_abi_c_enums(mut out: str, p: bridge_core.Protocol, needs: bridge_core.RuntimeNeeds, need_admitted: bool) {
+    out.push(c_enum(selector_defs(p, .Core)))
+    out.push(c_enum(status_defs(p, .Core)))
+    let frames = handle_defs(p, [.Frame])
+    frames.push("LIMIT_FRAME_BYTES = ${bridge_build.byte_expression(p.limits.frame_bytes, "")}")
+    out.push(c_enum(frames))
     if need_admitted {
-        out.push(GO_ABI_C_ADMIT_ENUMS)
+        out.push(go_c_group(p, .Admission, [.Call]))
     }
     if needs.has_clients {
-        out.push(GO_ABI_C_CLIENT_ENUMS)
+        out.push(go_c_group(p, .Clients, [.Client]))
     }
     if needs.has_callbacks {
-        out.push(GO_ABI_C_CALLBACK_ENUMS)
+        out.push(go_c_group(p, .Callbacks, [.Callback, .HostError]))
     }
     if needs.has_streams {
-        out.push(GO_ABI_C_STREAM_ENUMS)
+        out.push(go_c_group(p, .Streams, [.Stream]))
     }
     if needs.has_arrow {
-        out.push(GO_ABI_C_ARROW_ENUMS)
+        out.push(c_arrow_enum(p, "CMD_"))
     }
 }
 
@@ -64,9 +76,20 @@ priv fn go_push_abi_c_admitted(mut out: str, needs: bridge_core.RuntimeNeeds) {
     out.push(GO_ABI_C_COMPLETE_TAIL)
 }
 
-priv fn go_push_abi_c_streams(mut out: str, has_callbacks: bool) {
+priv fn go_push_abi_c_streams(mut out: str, needs: bridge_core.RuntimeNeeds) {
     out.push(GO_ABI_C_STREAM_START_HEAD)
-    if has_callbacks {
+    if needs.has_clients {
+        out.push(r#"    if (client_handle != 0) {
+        q.kind = HANDLE_CLIENT;
+        q.owner = client_owner;
+        q.handle = client_handle;
+    }
+"#)
+    } else {
+        out.push("    (void)client_owner;\n    (void)client_handle;\n")
+    }
+    out.push(GO_ABI_C_STREAM_START_MID)
+    if needs.has_callbacks {
         out.push(r#"    if (with_cb != 0) {
         q.callback = bridge_go_callback_trampoline;
     }
@@ -76,31 +99,51 @@ priv fn go_push_abi_c_streams(mut out: str, has_callbacks: bool) {
     }
     out.push(GO_ABI_C_STREAM_START_TAIL)
     out.push(GO_ABI_C_STREAM_DEMAND_HEAD)
-    if has_callbacks {
+    if needs.has_callbacks {
         out.push(GO_ABI_C_HOST_ERROR_BRANCH)
     }
     out.push(GO_ABI_C_STREAM_DEMAND_TAIL)
     out.push(GO_ABI_C_STREAM_COMMIT_HEAD)
-    if has_callbacks {
+    if needs.has_callbacks {
         out.push(GO_ABI_C_HOST_ERROR_BRANCH)
     }
     out.push(GO_ABI_C_STREAM_COMMIT_TAIL)
 }
 
-priv fn go_push_abi_go_wrappers(mut out: str, needs: bridge_core.RuntimeNeeds, need_admitted: bool) {
+priv fn go_push_code(mut out: str, name: str, width: u64, code: u32) {
+    out.push("\t$name")
+    for _ in name.len()..width { out.push(" ") }
+    out.push(" uint32 = $code\n")
+}
+
+priv fn go_push_abi_go_wrappers(mut out: str, p: bridge_core.Protocol,
+        needs: bridge_core.RuntimeNeeds, need_admitted: bool) {
     out.push(GO_ABI_GO_CORE_CONSTS_HEAD)
-    if needs.has_callbacks {
-        out.push("\tStatusHostError         uint32 = 13\n")
-    }
-    if need_admitted {
-        out.push("\tStatusQueued            uint32 = 18\n\tStatusAdmitted          uint32 = 19\n\tStatusPending           uint32 = 20\n")
-    }
-    if needs.has_streams {
-        out.push("\tStatusStreamItem        uint32 = 21\n\tStatusStreamEnd         uint32 = 22\n\tStatusStreamStopped     uint32 = 23\n")
+    for st in p.statuses {
+        let emit = match st.name {
+            .Unsupported | .InvalidHandle | .ShortBuffer | .AllocationFailed => false
+            .HostError => needs.has_callbacks
+            _ => match status_group(st.name) {
+                .Admission => need_admitted
+                .Streams => needs.has_streams
+                _ => true
+            }
+        }
+        if emit {
+            let name = bridge_core.to_pascal_case(bridge_build.status_symbol(st.name))
+            go_push_code(mut out, "Status$name", 23, st.code)
+        }
     }
     out.push(")\n\n")
     if needs.has_callbacks {
-        out.push(GO_ABI_GO_CALLBACK_SELECTORS)
+        out.push("const (\n")
+        for sel in p.selectors {
+            if sel.name == .Callback || sel.name == .CallbackCancel {
+                let name = bridge_core.to_pascal_case(bridge_build.command_symbol(sel.name))
+                go_push_code(mut out, "selector$name", 22, sel.code)
+            }
+        }
+        out.push(")\n\n")
     }
     out.push(GO_ABI_GO_CORE_HELPERS)
     if need_admitted {
@@ -141,7 +184,7 @@ pub fn go_render_abi(abi: bridge_core.Interface, needs: bridge_core.RuntimeNeeds
     out.push("#include <stdbool.h>\n")
     out.push("#include <stddef.h>\n")
     push_c_abi_header(mut out, abi)
-    go_push_abi_c_enums(mut out, needs, need_admitted)
+    go_push_abi_c_enums(mut out, abi.protocol, needs, need_admitted)
     out.push(GO_ABI_C_CORE)
     if needs.has_callbacks {
         out.push(GO_ABI_C_CALLBACK_HELPERS)
@@ -153,106 +196,15 @@ pub fn go_render_abi(abi: bridge_core.Interface, needs: bridge_core.RuntimeNeeds
         out.push(GO_ABI_C_CLOSE_CLIENT)
     }
     if needs.has_streams {
-        go_push_abi_c_streams(mut out, needs.has_callbacks)
+        go_push_abi_c_streams(mut out, needs)
     }
     if needs.has_arrow {
         out.push(GO_ABI_C_ARROW_HELPERS)
     }
     out.push("*/\nimport \"C\"\n\n")
-    go_push_abi_go_wrappers(mut out, needs, need_admitted)
+    go_push_abi_go_wrappers(mut out, abi.protocol, needs, need_admitted)
     out
 }
-
-priv const GO_ABI_C_CORE_ENUMS: str = r#"enum {
-    SEL_IDENTITY = 1,
-    SEL_DISPATCH = 2,
-    SEL_QUICK = 3,
-    SEL_SIZE = 4,
-    SEL_TAKE = 5,
-    SEL_DISCARD = 6
-};
-
-enum {
-    ST_TRAP = 0,
-    ST_SUCCESS = 1,
-    ST_DECLARED_FAILURE = 2,
-    ST_VALIDATION_FAILURE = 3,
-    ST_ARGUMENT_ERROR = 4,
-    ST_CANCELLED = 5,
-    ST_CLOSED = 6,
-    ST_BUSY = 7,
-    ST_TOO_LARGE = 8,
-    ST_WRONG_LIBRARY = 9,
-    ST_CRASHED = 10,
-    ST_PROTOCOL_ERROR = 11,
-    ST_REENTRANT = 12,
-    ST_HOST_ERROR = 13,
-    ST_UNSUPPORTED = 14,
-    ST_INVALID_HANDLE = 15,
-    ST_SHORT_BUFFER = 16,
-    ST_ALLOCATION_FAILED = 17
-};
-
-enum {
-    HANDLE_FRAME = 5,
-    LIMIT_FRAME_BYTES = 16 * 1024 * 1024
-};
-
-"#
-
-priv const GO_ABI_C_ADMIT_ENUMS: str = r#"enum {
-    SEL_ADMIT = 8,
-    SEL_COMPLETE = 9,
-    SEL_CANCEL = 10,
-    ST_QUEUED = 18,
-    ST_ADMITTED = 19,
-    ST_PENDING = 20,
-    HANDLE_CALL = 2
-};
-
-"#
-
-priv const GO_ABI_C_CLIENT_ENUMS: str = r#"enum {
-    SEL_OPEN = 7,
-    SEL_CLOSE = 11,
-    HANDLE_CLIENT = 1
-};
-
-"#
-
-priv const GO_ABI_C_CALLBACK_ENUMS: str = r#"enum {
-    SEL_CALLBACK = 12,
-    SEL_CALLBACK_COMPLETE = 13,
-    SEL_CALLBACK_CANCEL = 14,
-    HANDLE_CALLBACK = 4,
-    HANDLE_HOST_ERROR = 6
-};
-
-"#
-
-priv const GO_ABI_C_STREAM_ENUMS: str = r#"enum {
-    SEL_STREAM_START = 16,
-    SEL_STREAM_DEMAND = 17,
-    SEL_STREAM_ITEM = 18,
-    SEL_STREAM_COMMIT = 19,
-    SEL_STREAM_TERMINAL = 20,
-    SEL_STREAM_STOP = 21,
-    SEL_STREAM_RELEASE = 22,
-    ST_STREAM_ITEM = 21,
-    ST_STREAM_END = 22,
-    ST_STREAM_STOPPED = 23,
-    HANDLE_STREAM = 3
-};
-
-"#
-
-priv const GO_ABI_C_ARROW_ENUMS: str = r#"enum {
-    CMD_ARROW_TAKE = 23,
-    CMD_ARROW_RELEASE = 24,
-    HANDLE_ARROW_BATCH = 7
-};
-
-"#
 
 priv const GO_ABI_C_CORE: str = r#"static _Atomic uint64_t g_bridge_owner = 0;
 static const char *g_target = BRIDGE_EXPECTED_TARGET;
@@ -649,6 +601,49 @@ static void bridge_close_client_inline(
     }
     out->status = st;
 }
+
+static void bridge_call_client_inline(
+    uint32_t operation,
+    uint64_t client_owner,
+    uint64_t client_handle,
+    const uint8_t *input,
+    size_t input_len,
+    uint8_t *out_buf,
+    uint32_t out_cap,
+    bridge_call_result_t *out
+) {
+    memset(out, 0, sizeof(*out));
+    if (input_len > LIMIT_FRAME_BYTES) {
+        out->status = ST_TOO_LARGE;
+        return;
+    }
+    bridge_request_v1 q = bridge_make_request(SEL_DISPATCH);
+    q.operation = operation;
+    q.kind = HANDLE_CLIENT;
+    q.owner = client_owner;
+    q.handle = client_handle;
+    if (input_len > 0) {
+        q.input = input;
+        q.input_size = (uint32_t)input_len;
+    }
+    if (out_buf != NULL && out_cap > 0) {
+        q.destination = out_buf;
+        q.capacity = out_cap;
+    }
+    bridge_reply_v1 r;
+    memset(&r, 0, sizeof(r));
+    uint32_t st = BRIDGE_INVOKE_FN(&q, &r);
+    if (st == ST_TRAP) {
+        out->status = ST_TRAP;
+        out->trap_code = r.trap_code;
+        return;
+    }
+    if (st == ST_SUCCESS || st == ST_DECLARED_FAILURE || st == ST_VALIDATION_FAILURE) {
+        bridge_finish_inline_or_frame(st, &r, out_buf, out_cap, out);
+        return;
+    }
+    out->status = st;
+}
 "#
 
 priv const GO_ABI_C_STREAM_START_HEAD: str = r#"
@@ -669,10 +664,9 @@ static void bridge_stream_start(
     }
     bridge_request_v1 q = bridge_make_request(SEL_STREAM_START);
     q.operation = operation;
-    q.kind = HANDLE_CLIENT;
-    q.owner = client_owner;
-    q.handle = client_handle;
-    q.capacity = depth;
+"#
+
+priv const GO_ABI_C_STREAM_START_MID: str = r#"    q.capacity = depth;
     if (input_len > 0) {
         q.input = input;
         q.input_size = (uint32_t)input_len;
@@ -809,26 +803,6 @@ priv const GO_ABI_GO_CORE_CONSTS_HEAD: str = r#"import (
 )
 
 const (
-	StatusTrap              uint32 = 0
-	StatusSuccess           uint32 = 1
-	StatusDeclaredFailure   uint32 = 2
-	StatusValidationFailure uint32 = 3
-	StatusArgumentError     uint32 = 4
-	StatusCancelled         uint32 = 5
-	StatusClosed            uint32 = 6
-	StatusBusy              uint32 = 7
-	StatusTooLarge          uint32 = 8
-	StatusWrongLibrary      uint32 = 9
-	StatusCrashed           uint32 = 10
-	StatusProtocolError     uint32 = 11
-	StatusReentrant         uint32 = 12
-"#
-
-priv const GO_ABI_GO_CALLBACK_SELECTORS: str = r#"const (
-	selectorCallback       uint32 = 12
-	selectorCallbackCancel uint32 = 14
-)
-
 "#
 
 priv const GO_ABI_GO_CORE_HELPERS: str = r#"var (
@@ -934,6 +908,31 @@ func cgoCancel(callOwner uint64, callHandle uint64) uint32 {
 "#
 
 priv const GO_ABI_GO_CLIENT_WRAPPERS: str = r#"
+// CallClientDirectInto invokes a non-task, non-callback client method directly
+// via SEL_DISPATCH in a single cgo call when ctx has no cancellation channel.
+func CallClientDirectInto(client ClientHandle, opName string, opID uint32, payload []byte, outBuf []byte) (uint32, []byte, error) {
+	if len(payload) > MaxBytes {
+		return 0, nil, ErrTooLarge
+	}
+	inPtr, inLen := byteSlicePtr(payload)
+	outPtr, outCap := outBufPtr(outBuf)
+
+	var res C.bridge_call_result_t
+	C.bridge_call_client_inline(C.uint32_t(opID), C.uint64_t(client.Owner), C.uint64_t(client.Handle), inPtr, inLen, outPtr, outCap, &res)
+	runtime.KeepAlive(payload)
+	runtime.KeepAlive(outBuf)
+	unpacked := unpackCallResult(&res, outBuf)
+
+	switch unpacked.status {
+	case StatusSuccess, StatusDeclaredFailure, StatusValidationFailure:
+		return unpacked.status, unpacked.bytes, nil
+	case StatusTrap:
+		return 0, nil, &CrashedError{Operation: opName, TrapCode: unpacked.trapCode}
+	default:
+		return 0, nil, StatusToError(opName, unpacked.status, unpacked.trapCode)
+	}
+}
+
 func cgoCloseClientInline(clientOwner uint64, clientHandle uint64, explicitCB uint64, outBuf []byte) nativeResult {
 	outPtr, outCap := outBufPtr(outBuf)
 	var res C.bridge_call_result_t

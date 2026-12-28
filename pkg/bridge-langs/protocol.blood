@@ -1,0 +1,76 @@
+namespace bridge_langs
+
+// Python and cgo trim different groups from the same ABI vocabulary.
+// The native extensions use complete v1 tables with Arrow kept separate.
+@derive(Copy, std.Eq)
+priv enum RuntimeGroup { Core, Admission, Clients, Callbacks, Pages, Streams, Arrow, AllStandard }
+
+priv fn command_group(name: bridge_core.Command) -> RuntimeGroup {
+    match name {
+        .Identity | .Dispatch | .Quick | .Size | .Take | .Discard => .Core
+        .Admit | .Complete | .Cancel => .Admission
+        .Open | .Close => .Clients
+        .Callback | .CallbackComplete | .CallbackCancel => .Callbacks
+        .Page => .Pages
+        .StreamStart | .StreamDemand | .StreamItem | .StreamCommit | .StreamTerminal
+        | .StreamStop | .StreamRelease => .Streams
+        .ArrowTake | .ArrowRelease => .Arrow
+    }
+}
+
+priv fn status_group(name: bridge_core.Outcome) -> RuntimeGroup {
+    match name {
+        .Queued | .Admitted | .Pending => .Admission
+        .StreamItem | .StreamEnd | .StreamStopped => .Streams
+        _ => .Core
+    }
+}
+
+priv fn selector_defs(p: bridge_core.Protocol, group: RuntimeGroup, prefix: str = "SEL_") -> Vec<str> {
+    let defs: Vec<str> = []
+    for sel in p.selectors {
+        let kind = command_group(sel.name)
+        if kind == group || (group == .AllStandard && kind != .Arrow) {
+            defs.push("$prefix${bridge_build.command_symbol(sel.name)} = ${sel.code}")
+        }
+    }
+    defs
+}
+
+priv fn status_defs(p: bridge_core.Protocol, group: RuntimeGroup) -> Vec<str> {
+    let defs: Vec<str> = []
+    for st in p.statuses {
+        if group == .AllStandard || status_group(st.name) == group {
+            defs.push("ST_${bridge_build.status_symbol(st.name)} = ${st.code}")
+        }
+    }
+    defs
+}
+
+priv fn handle_defs(p: bridge_core.Protocol, names: Vec<bridge_core.HandleKind>) -> Vec<str> {
+    let defs: Vec<str> = []
+    for h in p.handles {
+        if names.contains(h.name) {
+            defs.push("HANDLE_${bridge_build.handle_symbol(h.name)} = ${h.code}")
+        }
+    }
+    defs
+}
+
+priv fn c_enum(defs: Vec<str>) -> str {
+    "enum {\n    ${std.text.join(defs, ",\n    ")}\n};\n\n"
+}
+
+priv fn c_full_enums(p: bridge_core.Protocol, extras: Vec<str>) -> str {
+    let commands = selector_defs(p, .AllStandard)
+    let statuses = status_defs(p, .AllStandard)
+    let handles = handle_defs(p, [.Client, .Call, .Stream, .Callback, .Frame, .HostError])
+    for extra in extras { handles.push(extra.clone()) }
+    "${c_enum(commands)}${c_enum(statuses)}${c_enum(handles)}"
+}
+
+priv fn c_arrow_enum(p: bridge_core.Protocol, prefix: str) -> str {
+    let defs = selector_defs(p, .Arrow, prefix)
+    for def in handle_defs(p, [.ArrowBatch]) { defs.push(def.clone()) }
+    c_enum(defs)
+}

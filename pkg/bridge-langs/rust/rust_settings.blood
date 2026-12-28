@@ -1,0 +1,254 @@
+namespace bridge_langs
+
+/// A dependency-free Cargo package with native Rust models.
+@derive(std.Json, std.Eq)
+pub struct RustSettings {
+    pub package_name: str
+    pub version: str
+    pub models: str
+    pub types: str
+    pub formatter: str
+    pub out_dir: str
+    pub renames: Vec<bridge_core.Rename>
+    pub exclude: Vec<str>
+}
+
+priv fn rust_keyword(word: str) -> bool {
+    let keywords: Vec<str> = [
+        "_", "as", "break", "const", "continue", "crate", "else", "enum", "extern",
+        "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod",
+        "move", "mut", "pub", "ref", "return", "self", "Self", "static", "struct",
+        "super", "trait", "true", "type", "unsafe", "use", "where", "while", "async",
+        "await", "dyn", "abstract", "become", "box", "do", "final", "macro",
+        "override", "priv", "typeof", "unsized", "virtual", "yield", "try", "gen",
+    ]
+    keywords.contains(word)
+}
+
+priv fn rust_version_parts(parts: str, numbers: bool, leading_zero: bool) -> bool {
+    for part in parts.split(".") {
+        if part.is_empty() { return false }
+        let digits = true
+        for c in part.chars() {
+            if !is_ascii_alnum(c) && c != 45 { return false }
+            if !bridge_core.is_ascii_digit(c) { digits = false }
+        }
+        if digits && !leading_zero && part.len() > 1 && part.starts_with("0") { return false }
+        if numbers {
+            let number: Option<u64> = try std.num.parse_u64(part)
+            if !digits || number.is_none() { return false }
+        }
+    }
+    true
+}
+
+priv fn rust_semver(version: str) -> bool {
+    let chunks = version.split("+")
+    if chunks.is_empty() || chunks.len() > 2 { return false }
+    if chunks.len() == 2 && !rust_version_parts(chunks[1], false, true) { return false }
+    let base = chunks[0].clone()
+    if (try base.find("-")) is .Ok(pos) {
+        if !rust_version_parts(base[pos + 1..], false, false) { return false }
+        base = base[0..pos].clone()
+    }
+    base.split(".").len() == 3 && rust_version_parts(base, true, false)
+}
+
+priv fn rust_unsupported(origin: str, feature: str) -> bridge_core.Problem {
+    langs_error(LangIssue {
+        code: "unsupported_feature",
+        location: origin.clone(),
+        message: "The experimental Rust target does not support $feature.",
+        fix: "Use synchronous functions with native Rust models. Exclude unsupported exports under [targets.rust].",
+    })
+}
+
+// Only inline edges participate in layout cycles. Vec and BTreeMap keep
+// their children behind pointers, so trees with lists of children are valid.
+priv fn rust_check_layout(d: bridge_core.Description, ty: str, mut state: Map<str, u8>)
+        fails { bridge_core.Problem } {
+    if state.lookup(ty) is .Some(mark) {
+        if mark == 1 { fail rust_unsupported(ty, "recursive inline types") }
+        return
+    }
+    let .Some(v) = bridge_core.find_value(d, ty) else { return }
+    state.insert(ty.clone(), 1)
+    if v.kind is .Option || v.kind is .Result {
+        for arg in v.args { rust_check_layout(d, arg, mut state)? }
+    }
+    for f in v.fields { rust_check_layout(d, f.ty, mut state)? }
+    for vr in v.variants {
+        for f in vr.fields { rust_check_layout(d, f.ty, mut state)? }
+    }
+    state.insert(ty.clone(), 2)
+}
+
+priv fn rust_check_op_common(op: bridge_core.Operation) fails { bridge_core.Problem } {
+    if op.failures.len() > 1 {
+        fail rust_unsupported(op.origin, "multiple declared failure types on one function")
+    }
+    for p in op.params {
+        if !(p.fallback is .Required) || !p.refinement.is_empty() {
+            fail rust_unsupported(op.origin, "defaulted or refined parameters")
+        }
+    }
+}
+
+priv fn rust_check_surface(d: bridge_core.Description) fails { bridge_core.Problem } {
+    for cb in d.callbacks {
+        for op in cb.operations {
+            rust_check_op_common(op)?
+        }
+    }
+    for entry in d.entries {
+        if entry.kind is .Client {
+            if bridge_core.find_client_facts(d, entry.origin) is .Some(cf) {
+                rust_check_op_common(cf.open)?
+                if cf.close is .Some(cl) {
+                    if cl.failures.len() > 1 {
+                        fail rust_unsupported(cl.origin, "multiple declared failure types on close")
+                    }
+                }
+            }
+        }
+        for op in entry.operations {
+            rust_check_op_common(op)?
+        }
+    }
+    let state: Map<str, u8> = Map.new()
+    for v in d.values {
+        rust_check_layout(d, v.origin, mut state)?
+        match v.kind {
+            .Patch | .Timestamp | .Duration => fail rust_unsupported(v.origin, v.origin)
+            .Enum => if v.variants.is_empty() { fail rust_unsupported(v.origin, "empty enums") }
+            _ => ()
+        }
+    }
+}
+
+priv fn rust_prepare(d: bridge_core.Description, config: bridge_build.TargetConfig)
+        -> (bridge_core.SelectionPlan, RustSettings) fails { bridge_core.Problem } {
+    let loc = if config.location.is_empty() { "bridge.toml" } else { config.location.clone() }
+    let sel = bridge_core.prepare_selection(d, config.common.exclude, config.common.arrow, loc)?
+    rust_check_surface(sel.selected)?
+    let name = if config.common.package_name.is_empty() {
+        bridge_core.to_snake_case(d.package)
+    } else { config.common.package_name.clone() }
+    let ident = name.replace("-", "_")
+    let reserved: Vec<str> = ["std", "core", "alloc", "test", "proc_macro", "build_script_build"]
+    if !is_ascii_ident(ident) || rust_keyword(ident) || name.starts_with("-")
+            || reserved.contains(ident) {
+        fail langs_error(LangIssue {
+            code: "invalid_package_name",
+            location: loc.clone(),
+            message: "Invalid Rust crate name '$name'.",
+            fix: "Set package to a Rust identifier or a hyphenated Cargo name in [targets.rust].",
+        })
+    }
+    let version = if d.version.is_empty() { "0.0.0" } else { d.version.clone() }
+    if !rust_semver(version) {
+        fail langs_error(LangIssue {
+            code: "invalid_version",
+            location: d.package.clone(),
+            message: "Invalid Cargo package version '$version'.",
+            fix: "Use a semantic version such as 1.0.0 in package.blood.",
+        })
+    }
+    let (models, types, formatter) = resolve_styles(.Rust, config.common, loc)?
+    let renames = config.common.renames.clone()
+    renames.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
+    for r in renames { check_rename_origin(sel.selected, r, loc)? }
+    let settings = RustSettings {
+        package_name: name, version, models, types, formatter, out_dir: config.out_dir.clone(),
+        renames, exclude: sel.selection.exclude.clone(),
+    }
+    let _ = rust_plan_names(sel.selected, settings)?
+    (sel, settings)
+}
+
+priv fn rust_settings_surface(settings: RustSettings) -> str {
+    let clean = settings.clone()
+    for r in mut clean.renames { r.location = "" }
+    settings_surface_digest(clean)
+}
+
+priv fn rust_name(mut names: Map<str, str>, mut checks: Vec<bridge_core.Name>,
+        s: RustSettings, scope: str, origin: str, fallback: str) fails { bridge_core.Problem } {
+    let default_name = if rust_keyword(fallback) { "${fallback}_" } else { fallback.clone() }
+    let spelling = bridge_core.lookup_rename(s.renames, origin) ?? default_name
+    if !is_ascii_ident(spelling) || rust_keyword(spelling) {
+        fail langs_error(LangIssue {
+            code: "invalid_rename",
+            location: origin.clone(),
+            message: "'$spelling' is not a valid Rust identifier.",
+            fix: "Use a Rust identifier that is not a keyword in renames.",
+        })
+    }
+    names.insert(origin.clone(), spelling.clone())
+    checks.push(bridge_core.Name { origin: origin.clone(), scope: scope.clone(), spelling })
+}
+
+priv fn rust_field_names(mut names: Map<str, str>, mut checks: Vec<bridge_core.Name>,
+        s: RustSettings, origin: str, fields: Vec<bridge_core.Field>) fails { bridge_core.Problem } {
+    for f in fields {
+        rust_name(mut names, mut checks, s, origin, "$origin.${f.name}", bridge_core.to_snake_case(f.name))?
+    }
+}
+
+/// Map host names once per rendering pass. Reserve the generated module and prelude symbols.
+pub fn rust_plan_names(d: bridge_core.Description, settings: RustSettings)
+        -> Map<str, str> fails { bridge_core.Problem } {
+    let names: Map<str, str> = Map.new()
+    let checks: Vec<bridge_core.Name> = []
+    push_reserved_names(mut checks, "crate", "rust", [
+        "runtime", "__bridge_verify", "ValidationIssue", "Wire", "Writer", "Reader", "Error",
+        "PageIter", "StreamIter", "ArrowBatch", "ArrowSchema", "ArrowArray",
+        "String", "Vec", "Option", "Result", "Ok", "Err", "Some", "None", "std", "bool", "str",
+        "u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "f32", "f64",
+    ])
+    for cb in d.callbacks {
+        let tname = bridge_core.to_pascal_case(bridge_core.last_segment(cb.origin))
+        rust_name(mut names, mut checks, settings, "crate", cb.origin, tname)?
+        for op in cb.operations {
+            let mname = bridge_core.to_snake_case(bridge_core.last_segment(op.origin))
+            rust_name(mut names, mut checks, settings, cb.origin, op.origin, mname)?
+            rust_field_names(mut names, mut checks, settings, op.origin, op.params)?
+        }
+    }
+    for decl in d.entries {
+        if decl.kind is .Client {
+            let cname = bridge_core.to_pascal_case(bridge_core.last_segment(decl.origin))
+            rust_name(mut names, mut checks, settings, "crate", decl.origin, cname)?
+            push_reserved_names(mut checks, decl.origin, "rust", ["open", "close"])
+            if bridge_core.find_client_facts(d, decl.origin) is .Some(cf) {
+                rust_field_names(mut names, mut checks, settings, cf.open.origin, cf.open.params)?
+            }
+            for op in decl.operations {
+                let mname = bridge_core.to_snake_case(bridge_core.last_segment(op.origin))
+                rust_name(mut names, mut checks, settings, decl.origin, op.origin, mname)?
+                rust_field_names(mut names, mut checks, settings, op.origin, bridge_core.visible_params(op))?
+            }
+            continue
+        }
+        for op in decl.operations {
+            let name = bridge_core.to_snake_case(bridge_core.default_fn_stem(op.origin))
+            rust_name(mut names, mut checks, settings, "crate", op.origin, name)?
+            rust_field_names(mut names, mut checks, settings, op.origin, op.params)?
+        }
+    }
+    for v in d.values {
+        if !(v.kind is .Record || v.kind is .Enum) { continue }
+        rust_name(mut names, mut checks, settings, "crate", v.origin, bridge_core.default_failure_type_name(v.origin))?
+        rust_field_names(mut names, mut checks, settings, v.origin, v.fields)?
+        for variant in v.variants {
+            let origin = "${v.origin}.${variant.name}"
+            rust_name(mut names, mut checks, settings, v.origin, origin, bridge_core.to_pascal_case(variant.name))?
+            if !variant.positional { rust_field_names(mut names, mut checks, settings, origin, variant.fields)? }
+        }
+    }
+    for r in settings.renames {
+        if !names.contains(r.origin) { fail rust_unsupported(r.origin, "renaming unnamed values") }
+    }
+    bridge_core.validate_names(checks)?
+    names
+}

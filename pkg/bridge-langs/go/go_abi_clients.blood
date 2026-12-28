@@ -76,6 +76,10 @@ priv fn go_push_runtime_streams(mut out: str, has_callbacks: bool) {
     } else {
         out.push("\tvar depth uint32\n")
     }
+    out.push("\tres := cgoStreamStart(opID, client.Owner, client.Handle, depth, false, payload)\n\tif res.status == StatusSuccess {\n")
+    if has_callbacks {
+        out.push("\t\tregisterStreamClient(res.handle, client.Handle)\n")
+    }
     out.push(GO_RUNTIME_STREAM_START_TAIL)
     out.push(GO_RUNTIME_STREAM_DEMAND_HEAD)
     if has_callbacks {
@@ -93,6 +97,10 @@ priv fn go_push_runtime_streams(mut out: str, has_callbacks: bool) {
         out.push("\tcase StatusHostError:\n\t\treturn 0, nil, reproduceHostOutcome(opName, res.handle, nil)\n")
     }
     out.push(GO_RUNTIME_STREAM_COMMIT_TAIL)
+    if has_callbacks {
+        out.push("\tunregisterStreamClient(stream.Handle)\n")
+    }
+    out.push("\t_ = cgoStreamRelease(stream.Owner, stream.Handle)\n}\n")
 }
 
 /// Render `internal/bridgeabi/runtime.go` with only the admitted-call,
@@ -106,6 +114,8 @@ pub fn go_render_runtime(needs: bridge_core.RuntimeNeeds) -> str {
     }
     if needs.has_callbacks {
         out.push(GO_RUNTIME_CALLBACKS)
+    } else {
+        out.push("// InCallback reports whether the caller is currently executing inside a host callback.\nfunc InCallback(_ context.Context) bool {\n\treturn false\n}\n\n")
     }
     if needs.has_clients {
         go_push_runtime_open_client(mut out, needs.has_callbacks)
@@ -291,6 +301,11 @@ func currentCallbackInfo(ctx context.Context) *callbackContextInfo {
 	return info
 }
 
+// InCallback reports whether the caller is currently executing inside a host callback.
+func InCallback(ctx context.Context) bool {
+	return currentCallbackInfo(ctx) != nil
+}
+
 func appendUniqueClient(ancestors []uint64, clientID uint64) []uint64 {
 	if clientID == 0 {
 		return ancestors
@@ -332,6 +347,7 @@ func unregisterClientCallbacks(handle uint64) {
 	runtimeMu.Lock()
 	delete(clientCallbacks, handle)
 	runtimeMu.Unlock()
+	cleanupClientHostOutcomes(handle)
 }
 
 func dispatchNativeCallback(
@@ -440,7 +456,11 @@ func dispatchNativeCallback(
 					panicVal: panicVal,
 					isGoexit: !panicked,
 				}
-				completeHostErrorLocked(cbOwner, cbHandle, callEntry, out)
+				cbClientID := uint64(0)
+				if !isPerCall {
+					cbClientID = ownerID
+				}
+				completeHostErrorLocked(cbOwner, cbHandle, callEntry, cbClientID, out)
 			}
 		}()
 
@@ -448,7 +468,11 @@ func dispatchNativeCallback(
 		normalReturn = true
 
 		if hostErr != nil {
-			completeHostErrorLocked(cbOwner, cbHandle, callEntry, cbOutcome{err: hostErr})
+			cbClientID := uint64(0)
+			if !isPerCall {
+				cbClientID = ownerID
+			}
+			completeHostErrorLocked(cbOwner, cbHandle, callEntry, cbClientID, cbOutcome{err: hostErr})
 			return
 		}
 		if st == 0 {
@@ -461,11 +485,83 @@ func dispatchNativeCallback(
 }
 
 var (
-	hostOutcomeMu sync.Mutex
-	hostOutcomes  = make(map[uint64]cbOutcome)
+	hostOutcomeMu      sync.Mutex
+	hostOutcomes       = make(map[uint64]cbOutcome)
+	clientHostOutcomes = make(map[uint64][]uint64)
+	clientInFlight     = make(map[uint64]int)
+	streamClients      = make(map[uint64]uint64)
 )
 
-func completeHostErrorLocked(cbOwner uint64, cbHandle uint64, callEntry *activeCall, out cbOutcome) {
+func enterClientCall(clientID uint64) {
+	if clientID == 0 {
+		return
+	}
+	hostOutcomeMu.Lock()
+	clientInFlight[clientID]++
+	hostOutcomeMu.Unlock()
+}
+
+func exitClientCall(clientID uint64) {
+	if clientID == 0 {
+		return
+	}
+	hostOutcomeMu.Lock()
+	n := clientInFlight[clientID] - 1
+	if n <= 0 {
+		delete(clientInFlight, clientID)
+		if toks, ok := clientHostOutcomes[clientID]; ok {
+			delete(clientHostOutcomes, clientID)
+			for _, tok := range toks {
+				delete(hostOutcomes, tok)
+			}
+		}
+	} else {
+		clientInFlight[clientID] = n
+	}
+	hostOutcomeMu.Unlock()
+}
+
+func cleanupClientHostOutcomes(clientID uint64) {
+	if clientID == 0 {
+		return
+	}
+	hostOutcomeMu.Lock()
+	delete(clientInFlight, clientID)
+	if toks, ok := clientHostOutcomes[clientID]; ok {
+		delete(clientHostOutcomes, clientID)
+		for _, tok := range toks {
+			delete(hostOutcomes, tok)
+		}
+	}
+	hostOutcomeMu.Unlock()
+}
+
+func registerStreamClient(streamID, clientID uint64) {
+	if streamID == 0 || clientID == 0 {
+		return
+	}
+	hostOutcomeMu.Lock()
+	streamClients[streamID] = clientID
+	clientInFlight[clientID]++
+	hostOutcomeMu.Unlock()
+}
+
+func unregisterStreamClient(streamID uint64) {
+	if streamID == 0 {
+		return
+	}
+	hostOutcomeMu.Lock()
+	clientID, ok := streamClients[streamID]
+	if ok {
+		delete(streamClients, streamID)
+	}
+	hostOutcomeMu.Unlock()
+	if ok {
+		exitClientCall(clientID)
+	}
+}
+
+func completeHostErrorLocked(cbOwner uint64, cbHandle uint64, callEntry *activeCall, clientID uint64, out cbOutcome) {
 	hostOutcomeMu.Lock()
 	st, tok := cgoCallbackComplete(cbOwner, cbHandle, StatusHostError, nil)
 	if st == StatusSuccess && tok != 0 {
@@ -473,6 +569,8 @@ func completeHostErrorLocked(cbOwner uint64, cbHandle uint64, callEntry *activeC
 			hostOutcomes[tok] = out
 			if callEntry != nil {
 				callEntry.storeHostError(tok, out)
+			} else if clientID != 0 {
+				clientHostOutcomes[clientID] = append(clientHostOutcomes[clientID], tok)
 			}
 		}
 	}
@@ -737,6 +835,8 @@ func CallAdmittedInto(ctx context.Context, client ClientHandle, opName string, o
 
 	callOwner := admitRes.owner
 	callHandle := admitRes.handle
+	enterClientCall(client.Handle)
+	defer exitClientCall(client.Handle)
 
 	if ctx == nil || ctx.Done() == nil {
 		if perCallCB == nil {
@@ -927,9 +1027,7 @@ func StreamStart(ctx context.Context, client ClientHandle, opName string, opID u
 	}
 "#
 
-priv const GO_RUNTIME_STREAM_START_TAIL: str = r#"	res := cgoStreamStart(opID, client.Owner, client.Handle, depth, false, payload)
-	if res.status == StatusSuccess {
-		return StreamHandle{Owner: res.owner, Handle: res.handle}, nil
+priv const GO_RUNTIME_STREAM_START_TAIL: str = r#"		return StreamHandle{Owner: res.owner, Handle: res.handle}, nil
 	}
 	if res.status == StatusTrap {
 		return StreamHandle{}, &CrashedError{Operation: opName, TrapCode: res.trapCode}
@@ -1008,6 +1106,4 @@ func StreamRelease(stream StreamHandle) {
 	if stream.Handle == 0 {
 		return
 	}
-	_ = cgoStreamRelease(stream.Owner, stream.Handle)
-}
 "#

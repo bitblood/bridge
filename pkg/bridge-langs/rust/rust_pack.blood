@@ -1,0 +1,213 @@
+namespace bridge_langs
+
+priv fn rust_manifest(s: RustSettings) -> str {
+    let source = "[package]\nname = \"${s.package_name}\"\nversion = \"${s.version}\"\n"
+    source.push("edition = \"2021\"\nrust-version = \"1.77\"\npublish = false\n")
+    source.push("\n[lib]\npath = \"src/lib.rs\"\n")
+    source
+}
+
+priv fn rust_build_script(target: str) -> str {
+    let os = if target.starts_with("darwin-") { "macos" } else { "linux" }
+    let arch = if target.ends_with("-arm64") { "aarch64" } else { "x86_64" }
+    let script = "fn main() {\n"
+    script.push("    assert_eq!(std::env::var(\"CARGO_CFG_TARGET_OS\").unwrap(), \"$os\", \"wrong Bridge SDK OS\");\n")
+    script.push("    assert_eq!(std::env::var(\"CARGO_CFG_TARGET_ARCH\").unwrap(), \"$arch\", \"wrong Bridge SDK CPU\");\n")
+    script.push(r#"    let root = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    println!("cargo:rerun-if-changed=libbridge.a");
+    println!("cargo:rustc-link-search=native={root}");
+    println!("cargo:rustc-link-lib=static=bridge");
+    println!("cargo:rustc-link-lib=pthread");
+"#)
+    if os == "linux" {
+        script.push("    println!(\"cargo:rustc-link-lib=m\");\n    println!(\"cargo:rustc-link-lib=dl\");\n")
+    }
+    script.push("}\n")
+    script
+}
+
+priv fn rust_readme(d: bridge_core.Description, settings: RustSettings,
+        examples: Vec<bridge_core.Example>, validation: bridge_core.ValidationPlan) -> str {
+    let sections: Vec<ReadmeSection> = [ReadmeSection {
+        heading: "Calling conventions",
+        body: "Pass owned arguments, including every field of a record. Each call returns a `Result`. Match `Error::Declared(value)` for a declared Blood failure and `Error::Validation { .. }` for Shape violations.",
+    }]
+    let notes = bridge_core.format_validation_markdown(validation)
+    if !notes.is_empty() { sections.push(ReadmeSection { heading: "Validation", body: notes }) }
+    let dir = format_install_dir_display(settings.out_dir, "rust")
+    build_readme_shell(ReadmeSpec {
+        title: settings.package_name.clone(),
+        subtitle: "Generated Rust crate for Blood package `${d.package}` (version `${settings.version}`).",
+        install_note: "Run this in your consumer project with Rust 1.77+ and Cargo. Adjust the path to the generated crate for your platform. Blood is not required.",
+        install_cmd: rust_install_command(dir),
+        usage_lang: "rust",
+        usage_code: if examples.is_empty() { "" } else { examples[0].code.clone() },
+        sections,
+        capabilities: d.capabilities.clone(),
+        deferred: validation.deferred.clone(),
+    })
+}
+
+priv fn rust_render_with_settings(d: bridge_core.Description, settings: RustSettings,
+        needs: bridge_core.RuntimeNeeds, abi: bridge_core.Interface)
+        -> bridge_core.Rendered fails { bridge_core.Problem } {
+    let desc = prepare_render_description(d, abi)?
+    let names = rust_plan_names(desc, settings)?
+    let signatures: Vec<bridge_core.Signature> = []
+    let style = if settings.models == "validate" {
+        bridge_core.ModelStyle.Validated
+    } else {
+        bridge_core.ModelStyle.Native
+    }
+    let validation = bridge_core.plan_validation(desc, .Rust, style, names)
+    let lib = rust_render_lib(desc, names, needs, validation, mut signatures)?
+    let examples = rust_examples(desc, names, settings)
+    let files: Vec<bridge_core.File> = [
+        text_file("Cargo.toml", rust_manifest(settings)),
+        text_file("build.rs", rust_build_script(abi.identity.target)),
+        text_file("src/lib.rs", lib),
+        text_file("src/runtime.rs", rust_render_runtime(abi, desc, needs)),
+        text_file("README.md", rust_readme(desc, settings, examples, validation)),
+    ]
+    signatures.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
+    let preview = "Rust crate ${settings.package_name}@${settings.version} (models=${settings.models}, types=${settings.types}, formatter=${settings.formatter})"
+    let paths: Vec<str> = ["build.rs", "src/lib.rs", "src/runtime.rs"]
+    finalize_rendered(move files, move signatures, move examples, move validation, settings.formatter, move paths, move preview)
+}
+
+// Both preview and generated docs use the same typed call. Omit an example if
+// a sample lacks fields (Rust struct literals require explicit defaults).
+priv fn rust_sample_fields(d: bridge_core.Description, names: Map<str, str>,
+        fields: Vec<bridge_core.SampleField>, expected: u64, positional: bool) -> Option<str> {
+    if fields.len() != expected { return .None }
+    let parts: Vec<str> = []
+    for field in fields {
+        let .Some(s) = rust_sample(d, names, field.value) else { return .None }
+        parts.push(if positional { s.clone() } else { "${rust_host(names, field.origin)}: $s" })
+    }
+    let text = std.text.join(parts, ", ")
+    if positional { .Some("($text)") } else { .Some(" { $text }") }
+}
+
+priv fn rust_sample(d: bridge_core.Description, names: Map<str, str>,
+        sample: bridge_core.SampleValue) -> Option<str> {
+    match sample {
+        .Unit => .Some("()")
+        .Bool { value } => .Some("$value")
+        .Int { value, .. } => .Some("$value")
+        .Float { value, ty } => .Some("$value$ty")
+        .Str { value } => .Some(rust_string_literal(value))
+        .Bytes { values } => .Some("vec!${std.json.encode(values)}")
+        .EmptyList { .. } => .Some("vec![]")
+        .EmptyMap { .. } => .Some("std::collections::BTreeMap::new()")
+        .OptionNone { .. } => .Some("None")
+        .ResultOk { value, .. } => {
+            let .Some(s) = rust_sample(d, names, value) else { return .None }
+            .Some("Ok($s)")
+        }
+        .Record { origin, fields } => {
+            let .Some(v) = bridge_core.find_value(d, origin) else { return .None }
+            let .Some(s) = rust_sample_fields(d, names, fields, v.fields.len(), false) else { return .None }
+            .Some("sdk::${rust_host(names, origin)}$s")
+        }
+        .PlainEnum { origin, variant } => .Some("sdk::${rust_host(names, origin)}::${rust_host(names, "$origin.$variant")}")
+        .TaggedEnum { origin, variant, fields } => {
+            let .Some(v) = bridge_core.find_value(d, origin) else { return .None }
+            for vr in v.variants {
+                if vr.name != variant { continue }
+                let ctor = "sdk::${rust_host(names, origin)}::${rust_host(names, "$origin.$variant")}"
+                if vr.fields.is_empty() { return .Some(ctor) }
+                let .Some(s) = rust_sample_fields(d, names, fields, vr.fields.len(), vr.positional) else { return .None }
+                return .Some("$ctor$s")
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn rust_examples(d: bridge_core.Description, names: Map<str, str>,
+        settings: RustSettings) -> Vec<bridge_core.Example> {
+    let crate_name = settings.package_name.replace("-", "_")
+    let examples: Vec<bridge_core.Example> = []
+    for decl in d.entries {
+        if decl.kind is .Client {
+            let cname = rust_host(names, decl.origin)
+            let .Some(cf) = bridge_core.find_client_facts(d, decl.origin) else { continue }
+            let open_args: Vec<str> = []
+            for p in cf.open.params {
+                let .Value { value } = bridge_core.build_sample_value(d, p.ty) else { break }
+                let .Some(s) = rust_sample(d, names, value) else { break }
+                open_args.push(s.clone())
+            }
+            if open_args.len() != cf.open.params.len() { continue }
+            let open_call = "sdk::$cname::open(${std.text.join(open_args, ", ")})?"
+            for op in decl.operations {
+                let vis = bridge_core.visible_params(op)
+                let args: Vec<str> = []
+                for p in vis {
+                    let .Value { value } = bridge_core.build_sample_value(d, p.ty) else { break }
+                    let .Some(s) = rust_sample(d, names, value) else { break }
+                    args.push(s.clone())
+                }
+                if args.len() != vis.len() { continue }
+                let mname = rust_host(names, op.origin)
+                let call = "client.$mname(${std.text.join(args, ", ")})"
+                let body = if op.delivery is .Single {
+                    "    let result = $call?;\n    println!(\"{result:?}\");\n"
+                } else {
+                    "    for item in $call {\n        println!(\"{:?}\", item?);\n    }\n"
+                }
+                examples.push(bridge_core.Example {
+                    origin: op.origin.clone(),
+                    code: "use $crate_name as sdk;\n\nfn main() -> Result<(), Box<dyn std::error::Error>> {\n    let client = $open_call;\n$body    client.close()?;\n    Ok(())\n}",
+                })
+            }
+            continue
+        }
+        for op in decl.operations {
+            let args: Vec<str> = []
+            for p in op.params {
+                let .Value { value } = bridge_core.build_sample_value(d, p.ty) else { break }
+                let .Some(s) = rust_sample(d, names, value) else { break }
+                args.push(s.clone())
+            }
+            if args.len() != op.params.len() { continue }
+            let call = "sdk::${rust_host(names, op.origin)}(${std.text.join(args, ", ")})"
+            let code = if op.delivery is .Stream { .. } {
+                "use $crate_name as sdk;\n\nfn main() -> Result<(), Box<dyn std::error::Error>> {\n    for item in $call {\n        println!(\"{:?}\", item?);\n    }\n    Ok(())\n}"
+            } else {
+                "use $crate_name as sdk;\n\nfn main() {\n    let result = $call;\n    println!(\"{result:?}\");\n}"
+            }
+            examples.push(bridge_core.Example {
+                origin: op.origin.clone(),
+                code,
+            })
+        }
+    }
+    examples.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
+    examples
+}
+
+/// Ready-to-use Rust expression for examples and authored consumer cases.
+/// Rust lacks JSON's backspace, form feed and four-digit Unicode escapes.
+pub fn rust_string_literal(value: str) -> str {
+    let literal = "String::from(\""
+    for ch in value.chars() {
+        let c: u32 = ch
+        if c == 34 || c == 92 {
+            literal.push("\\")
+        } else if c < 32 || c == 127 {
+            literal.push("\\x")
+            std.enc.push_hex(mut literal, [c.to_u8()], 1)
+            continue
+        } else if (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) {
+            let code = std.enc.hex_str([(c / 256).to_u8(), (c % 256).to_u8()])
+            literal.push("\\u{$code}")
+            continue
+        }
+        std.text.push_char(mut literal, ch)
+    }
+    literal.push("\")")
+    literal
+}

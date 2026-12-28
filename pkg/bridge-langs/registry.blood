@@ -4,43 +4,115 @@ namespace bridge_langs
 // Central language target registry & dispatch
 // ---------------------------------------------------------------------------
 
-/// Return static descriptor metadata for a host language target.
-pub fn target_info(id: bridge_core.TargetId) -> TargetInfo {
+/// Tool-specific policy stays separate from the public, serializable description.
+priv struct Backend {
+    display_name: str
+    library_kind: bridge_build.Library
+    install_hint: str
+    formatter_tool: str
+    formatter_args: Vec<str>
+    formatter_markers: Vec<str> = []
+}
+
+priv fn backend(id: bridge_core.TargetId) -> Backend {
+    let out = "./.bridge-out/${bridge_core.TargetId.default_subdir(id)}"
     match id {
-        .Python => TargetInfo {
-            id: .Python,
+        .Python => Backend {
             display_name: "Python",
-            default_subdir: "python",
             library_kind: .Shared,
-            default_models: "dataclass",
-            validated_models: "pydantic",
+            install_hint: py_install_command(out, false),
             formatter_tool: "ruff",
-            install_hint: "python3 -m pip install ./bridge-out/python/*.whl",
+            formatter_args: ["format"],
+            formatter_markers: ["ruff.toml", ".ruff.toml", "pyproject.toml:[tool.ruff"],
         }
-        .Node => TargetInfo {
-            id: .Node,
+        .Node => Backend {
             display_name: "Node.js / TypeScript",
-            default_subdir: "node",
             library_kind: .Static,
-            default_models: "types",
-            validated_models: "zod",
+            install_hint: node_install_command(out),
             formatter_tool: "prettier",
-            install_hint: "npm install --ignore-scripts ./bridge-out/node",
+            formatter_args: ["--write"],
+            formatter_markers: [
+                ".prettierrc", ".prettierrc.json", ".prettierrc.js", ".prettierrc.cjs",
+                ".prettierrc.mjs", "prettier.config.js", "prettier.config.mjs",
+            ],
         }
-        .Go => TargetInfo {
-            id: .Go,
-            display_name: "Go",
-            default_subdir: "go",
+        .Rust => Backend {
+            display_name: "Rust (opt-in)",
             library_kind: .Static,
-            default_models: "struct",
-            validated_models: "validate",
-            formatter_tool: "gofmt",
+            install_hint: rust_install_command(out),
+            formatter_tool: "rustfmt",
+            formatter_args: ["--edition", "2021", "--config", "skip_children=true"],
+            formatter_markers: ["rustfmt.toml", ".rustfmt.toml"],
+        }
+        .Go => Backend {
+            display_name: "Go",
+            library_kind: .Static,
             install_hint: "go get <module>",
+            formatter_tool: "gofmt",
+            formatter_args: ["-w"],
         }
     }
 }
 
-/// Return descriptor metadata for every registered host language target.
+/// Return static descriptor metadata for a host language target.
+pub fn target_info(id: bridge_core.TargetId) -> TargetInfo {
+    let spec = bridge_core.TargetId.spec(id)
+    let target = backend(id)
+    TargetInfo {
+        id,
+        display_name: target.display_name,
+        default_subdir: bridge_core.TargetId.default_subdir(id),
+        library_kind: target.library_kind,
+        default_models: spec.default_models,
+        validated_models: spec.validated_models,
+        formatter_tool: target.formatter_tool,
+        install_hint: target.install_hint,
+    }
+}
+
+// Host settings use the same style names presented by `bridge targets`.
+priv fn resolve_styles(id: bridge_core.TargetId, common: bridge_core.CommonSettings, loc: str)
+        -> (str, str, str) fails { bridge_core.Problem } {
+    let spec = bridge_core.TargetId.spec(id)
+    let models = match common.models {
+        .Native => spec.default_models
+        .Validated => spec.validated_models
+    }
+    let types = match common.types {
+        .Native => "native"
+        .Exact => "exact"
+    }
+    (models, types, validate_formatter_mode(id, common.formatter, loc)?)
+}
+
+priv fn py_install_command(dir: str, offline: bool) -> str {
+    let flags = if offline { " --no-index --no-deps" } else { "" }
+    "python3 -m pip install$flags $dir/*.whl"
+}
+
+priv fn node_install_command(dir: str) -> str {
+    "npm install --ignore-scripts $dir/*.tgz"
+}
+
+priv fn rust_install_command(dir: str) -> str {
+    "cargo add --path $dir"
+}
+
+priv fn go_install_command(dir: str, module_path: str) -> str {
+    "go mod edit -replace=$module_path=$dir && go mod tidy"
+}
+
+/// Installation command for generated artifacts, using the actual output path.
+pub fn target_install_hint(plan: TargetPlan, dir: str) -> str {
+    match plan.settings {
+        .Python { .. } => py_install_command(dir, false)
+        .Node { .. } => node_install_command(dir)
+        .Rust { .. } => rust_install_command(dir)
+        .Go { settings } => go_install_command(dir, settings.module_path)
+    }
+}
+
+/// Return descriptors for the default targets included in `--target all`.
 pub fn available_targets() -> Vec<TargetInfo> {
     [target_info(id) for id in bridge_core.TargetId.all()]
 }
@@ -50,6 +122,7 @@ pub fn available_targets() -> Vec<TargetInfo> {
 pub enum ResolvedSettings {
     Python { settings: PySettings }
     Node { settings: NodeSettings }
+    Rust { settings: RustSettings }
     Go { settings: GoSettings }
 }
 
@@ -75,120 +148,126 @@ pub fn prepare_target_plan(
     d: bridge_core.Description,
     config: bridge_build.TargetConfig,
 ) -> TargetPlan fails { bridge_core.Problem } {
-    let info = target_info(id)
-    match id {
+    let (sel, renames, surface, settings) = match id {
         .Python => {
-            let (sel_plan, settings) = py_prepare(d, config)?
-            let surface = py_settings_surface(settings)
-            let renames = settings.renames.clone()
-            TargetPlan {
-                info,
-                config: config.clone(),
-                selection: sel_plan.selection,
-                selected: sel_plan.selected,
-                selected_origins: sel_plan.selected_origins,
-                dispatch_ids: sel_plan.dispatch_ids,
-                needs: sel_plan.needs,
-                renames,
-                settings: .Python { settings },
-                surface,
-            }
+            let (selection, settings) = py_prepare(d, config)?
+            (selection, settings.renames.clone(), py_settings_surface(settings), ResolvedSettings.Python { settings })
         }
         .Node => {
-            let (sel_plan, settings) = node_prepare(d, config)?
-            let surface = node_settings_surface(settings)
-            let renames = settings.renames.clone()
-            TargetPlan {
-                info,
-                config: config.clone(),
-                selection: sel_plan.selection,
-                selected: sel_plan.selected,
-                selected_origins: sel_plan.selected_origins,
-                dispatch_ids: sel_plan.dispatch_ids,
-                needs: sel_plan.needs,
-                renames,
-                settings: .Node { settings },
-                surface,
-            }
+            let (selection, settings) = node_prepare(d, config)?
+            (selection, settings.renames.clone(), node_settings_surface(settings), ResolvedSettings.Node { settings })
+        }
+        .Rust => {
+            let (selection, settings) = rust_prepare(d, config)?
+            (selection, settings.renames.clone(), rust_settings_surface(settings), ResolvedSettings.Rust { settings })
         }
         .Go => {
-            let (sel_plan, settings) = go_prepare(d, config)?
-            let surface = go_settings_surface(settings)
-            let renames = settings.renames.clone()
-            TargetPlan {
-                info,
-                config: config.clone(),
-                selection: sel_plan.selection,
-                selected: sel_plan.selected,
-                selected_origins: sel_plan.selected_origins,
-                dispatch_ids: sel_plan.dispatch_ids,
-                needs: sel_plan.needs,
-                renames,
-                settings: .Go { settings },
-                surface,
-            }
+            let (selection, settings) = go_prepare(d, config)?
+            (selection, settings.renames.clone(), go_settings_surface(settings), ResolvedSettings.Go { settings })
         }
+    }
+    TargetPlan {
+        info: target_info(id),
+        config: config.clone(),
+        selection: sel.selection,
+        selected: sel.selected,
+        selected_origins: sel.selected_origins,
+        dispatch_ids: sel.dispatch_ids,
+        needs: sel.needs,
+        renames,
+        settings,
+        surface,
     }
 }
 
-/// Render all in-memory SDK source files, signatures, examples, deferred
-/// validation notes, formatting instructions, and preview text from a prepared `TargetPlan`.
+/// Render preview sources without touching the filesystem or running formatters.
 pub fn render_target_plan(
     plan: TargetPlan,
     abi: bridge_core.Interface,
 ) -> bridge_core.Rendered fails { bridge_core.Problem } {
-    match plan.settings {
-        .Python { settings } => py_render_with_settings(plan.selected, settings, plan.needs, abi)?
-        .Node { settings } => node_render_with_settings(plan.selected, settings, plan.needs, abi)?
-        .Go { settings } => go_render_with_settings(plan.selected, settings, plan.needs, abi)?
+    render_target_at(plan, abi, .None)?
+}
+
+// Output overrides affect installation instructions only. Keep the validated
+// settings and their surface digest intact for repeated renders of the plan.
+priv fn render_target_at(plan: TargetPlan, abi: bridge_core.Interface, out_dir: Option<str>)
+        -> bridge_core.Rendered fails { bridge_core.Problem } {
+    match move plan.settings.clone() {
+        .Python { settings } => {
+            if out_dir is .Some(dir) { settings.out_dir = dir.clone() }
+            py_render_with_settings(plan.selected, settings, plan.needs, abi)?
+        }
+        .Node { settings } => {
+            if out_dir is .Some(dir) { settings.out_dir = dir.clone() }
+            node_render_with_settings(plan.selected, settings, plan.needs, abi)?
+        }
+        .Rust { settings } => {
+            if out_dir is .Some(dir) { settings.out_dir = dir.clone() }
+            rust_render_with_settings(plan.selected, settings, plan.needs, abi)?
+        }
+        .Go { settings } => {
+            if out_dir is .Some(dir) { settings.out_dir = dir.clone() }
+            go_render_with_settings(plan.selected, settings, plan.needs, abi)?
+        }
     }
 }
 
-priv fn format_target_plan(
-    p: bridge_build.Project,
-    plan: TargetPlan,
-    mut rendered: bridge_core.Rendered,
-) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
-    match plan.settings {
-        .Python { settings } => py_format_rendered(p, settings, mut rendered)?
-        .Node { settings } => node_format_rendered(p, settings, mut rendered)?
-        .Go { settings } => go_format_rendered(p, settings, mut rendered)?
+priv fn render_project(p: bridge_build.Project, plan: TargetPlan, abi: bridge_core.Interface)
+        -> bridge_core.Rendered
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let dir = effective_install_out_dir(p, plan.info.default_subdir)
+    let rendered = render_target_at(plan, abi, dir)?
+    let spec = backend(plan.info.id)
+    apply_optional_formatter(
+        p.work, p.folder, plan.info.formatter_tool, spec.formatter_args,
+        plan.config.common.formatter, spec.formatter_markers, mut rendered,
+    )?
+    rendered
+}
+
+priv fn assemble_generation(p: bridge_build.Project, plan: TargetPlan,
+        move rendered: bridge_core.Rendered, move artifact: bridge_build.Artifact) -> bridge_build.Generation {
+    bridge_build.Generation {
+        language: bridge_core.TargetId.as_str(plan.info.id),
+        description: plan.selected.clone(),
+        inputs: p.inputs.clone(),
+        rendered,
+        artifact,
+        surface: plan.surface.clone(),
     }
 }
 
-/// Render, optionally format, and package a prepared `TargetPlan` together with
-/// a compiled native library into a publishable `bridge_build.Generation`.
+/// Complete the same sources used by `bridge check` with native package files.
 pub fn pack_target_plan(
     p: bridge_build.Project,
     plan: TargetPlan,
     built: bridge_build.BuiltLibrary,
 ) -> bridge_build.Generation
         needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let rendered = render_project(p, plan, built.interface)?
+    let art = built.to_artifact()
     match plan.settings {
-        .Python { settings } => py_pack_plan(p, plan.selected, settings, plan.needs, plan.surface, built)?
-        .Node { settings } => node_pack_plan(p, plan.selected, settings, plan.needs, plan.surface, built)?
-        .Go { settings } => go_pack_plan(p, plan.selected, settings, plan.needs, plan.surface, built)?
+        .Python { settings } => py_package_artifact(p, plan, settings, built.interface, rendered, mut art)?
+        .Node { settings } => node_package_artifact(p, plan, settings, built.interface, rendered, mut art)?
+        .Rust { .. } => place_module_archive(mut art, "libbridge.a")?
+        .Go { .. } => {
+            let path = "internal/bridgeabi/native/${art.identity.target}/libbridge.a"
+            place_module_archive(mut art, path)?
+        }
     }
+    assemble_generation(p, plan, move rendered, move art)
 }
 
-/// Render and assemble an expected `bridge_build.Generation` for `bridge check`
-/// from a prepared `TargetPlan` without requiring a compiled native library.
+/// Construct the expected generation without compiling a native library or packaging it.
 pub fn pack_target_plan_check(
     p: bridge_build.Project,
     plan: TargetPlan,
     abi: bridge_core.Interface,
 ) -> bridge_build.Generation
         needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
-    let rendered = render_target_plan(plan, abi)?
-    format_target_plan(p, plan, mut rendered)?
-    bridge_build.Generation {
-        language: bridge_core.TargetId.as_str(plan.info.id),
-        description: plan.selected.clone(),
-        inputs: p.inputs.clone(),
-        rendered,
-        artifact: bridge_build.expected_artifact(abi.identity, plan.info.library_kind),
-        surface: plan.surface.clone(),
-    }
+    let rendered = render_project(p, plan, abi)?
+    let art = bridge_build.expected_artifact(abi.identity, plan.info.library_kind)
+    assemble_generation(p, plan, move rendered, move art)
 }
 
 /// Validate target-specific settings, exclusions, renames, and host naming
@@ -225,18 +304,4 @@ pub fn pack_target(
         needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
     let plan = prepare_target_plan(id, d, config)?
     pack_target_plan(p, plan, built)?
-}
-
-/// Render and assemble an expected `bridge_build.Generation` for `bridge check`
-/// without requiring a freshly compiled native library.
-pub fn pack_target_check(
-    id: bridge_core.TargetId,
-    p: bridge_build.Project,
-    d: bridge_core.Description,
-    config: bridge_build.TargetConfig,
-    abi: bridge_core.Interface,
-) -> bridge_build.Generation
-        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
-    let plan = prepare_target_plan(id, d, config)?
-    pack_target_plan_check(p, plan, abi)?
 }

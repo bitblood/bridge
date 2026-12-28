@@ -63,9 +63,29 @@ priv fn node_addon_c_syntax_check_src(c_src: str, label: str)
     }
 }
 
+priv fn node_render_empty_addon_c(abi: bridge_core.Interface, include_arrow: bool) -> str {
+    let empty_d = bridge_core.Description {
+        versions: base_versions([]),
+        package: "empty",
+        version: "0.1.0",
+        entries: [],
+    }
+    let settings = NodeSettings {
+        package_name: "empty",
+        version: "0.1.0",
+        models: "types",
+        types: "native",
+        errors: "throw",
+        formatter: "none",
+        formatter_mode: .None,
+        arrow: include_arrow,
+    }
+    node_render_addon_c_for(empty_d, abi, settings)
+}
+
 priv fn node_addon_c_syntax_check(abi: bridge_core.Interface, include_arrow: bool, label: str)
         needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
-    node_addon_c_syntax_check_src(node_render_addon_c(abi, include_arrow), label)?
+    node_addon_c_syntax_check_src(node_render_empty_addon_c(abi, include_arrow), label)?
 }
 
 test "node default types mode has zero deps, no zod or arrow, and passes node --check" {
@@ -310,8 +330,8 @@ priv fn run_node_arrow_and_addon_test() needs { std.sys.Fs, std.sys.Process, std
 
     // Verify N-API addon.c conditional Arrow emission
     let abi_plain = sample_abi(false)
-    let c_plain = node_render_addon_c(abi_plain, false)
-    let c_arrow = node_render_addon_c(abi_arrow, true)
+    let c_plain = node_render_empty_addon_c(abi_plain, false)
+    let c_arrow = node_render_empty_addon_c(abi_arrow, true)
 
     assert !c_plain.contains("CMD_ARROW_TAKE")
     assert !c_plain.contains("CMD_ARROW_RELEASE")
@@ -416,7 +436,7 @@ priv fn run_node_fast_path_test() needs { std.sys.Fs, std.sys.Process, std.sys.E
     let selected = bridge_core.select(d, bridge_core.Selection {}) catch { _ => { assert false; return } }
     let abi = sample_abi(false)
     let cfg_throw = bridge_build.TargetConfig { target: .Node, errors: .Throw }
-    let settings_throw = node_configure(selected, cfg_throw) catch { _ => { assert false; return } }
+    let (_, settings_throw) = node_prepare(selected, cfg_throw) catch { _ => { assert false; return } }
     let c_throw = node_render_addon_c_for(selected, abi, settings_throw)
 
     // Pointer-cached identity, persistent done_tsfn, Tier A fastOp_*, Tier B callSyncInline, direct dispatchAsync
@@ -438,7 +458,7 @@ priv fn run_node_fast_path_test() needs { std.sys.Fs, std.sys.Process, std.sys.E
 
     // Result mode with declared failure primitive op emits wrap_ok_result
     let cfg_res = bridge_build.TargetConfig { target: .Node, errors: .Result }
-    let settings_res = node_configure(selected, cfg_res) catch { _ => { assert false; return } }
+    let (_, settings_res) = node_prepare(selected, cfg_res) catch { _ => { assert false; return } }
     let c_res = node_render_addon_c_for(selected, abi, settings_res)
     assert c_res.contains("fastOp_3")
     assert c_res.contains("wrap_ok_result(env, ret)")
@@ -472,4 +492,308 @@ priv fn run_node_fast_path_test() needs { std.sys.Fs, std.sys.Process, std.sys.E
     assert dts_res.contains("export declare function addSync(a: number | bigint, b: number | bigint): Result<bigint, DemoNotFoundError | DemoForbiddenError>;")
     let js_res_ok = try node_esm_syntax_check(rendered_res, "fast-path-result")
     assert js_res_ok is .Ok(_)
+}
+
+test "node runtime TextDecoder preserves leading UTF-8 BOM with ignoreBOM: true" {
+    provide { std.sys.Host } {
+        run_node_text_decoder_bom_test()
+    }
+}
+
+priv fn run_node_text_decoder_bom_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let d = sample_rich_description(false, false)
+    let cfg = bridge_build.TargetConfig { target: .Node }
+    let rendered = render_target(.Node, d, cfg, sample_abi(false)) catch { _ => { assert false; return } }
+    let js = find_rendered_text(rendered, "dist/index.js")
+
+    assert js.contains("new TextDecoder(\"utf-8\", { fatal: true, ignoreBOM: true })")
+    assert !js.contains("new TextDecoder(\"utf-8\", { fatal: true })")
+
+    let js_ok = try node_esm_syntax_check(rendered, "bom-ignore")
+    assert js_ok is .Ok(_)
+}
+
+test "node rejects un-renamed then at module and client scope and accepts renamed then" {
+    provide { std.sys.Host } {
+        run_node_then_collision_test()
+    }
+}
+
+priv fn run_node_then_collision_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let d_mod = bridge_core.Description {
+        versions: base_versions([]),
+        package: "edge_then",
+        version: "0.1.0",
+        entries: [
+            bridge_core.Declaration {
+                origin: "edge_then.then",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "edge_then.then",
+                    params: [bridge_core.Field { name: "s", ty: "str" }],
+                    result: "str",
+                    dispatch: 1,
+                }],
+            },
+        ],
+    }
+
+    // Un-renamed `then` at module scope fails cleanly with name_collision.
+    let unrenamed = try validate_target(.Node, d_mod, bridge_build.TargetConfig { target: .Node })
+    assert unrenamed is .Err(p) && p.diagnostics[0].code == "name_collision"
+
+    // Renamed `then` succeeds, emits renamed function, passes node --check, and README uses ./.bridge-out/node.
+    let renamed_cfg = bridge_build.TargetConfig {
+        target: .Node,
+        common: bridge_core.CommonSettings {
+            renames: [bridge_core.Rename { origin: "edge_then.then", name: "thenValue" }],
+        },
+    }
+    let rendered = render_target(.Node, d_mod, renamed_cfg, sample_abi(false)) catch { _ => { assert false; return } }
+    let js = find_rendered_text(rendered, "dist/index.js")
+    let readme = find_rendered_text(rendered, "README.md")
+    assert js.contains("export async function thenValue(")
+    assert !js.contains("export async function then(")
+    assert readme.contains("./.bridge-out/node")
+    let js_ok = try node_esm_syntax_check(rendered, "renamed-then")
+    assert js_ok is .Ok(_)
+
+    // Un-renamed `then` method on Client fails cleanly with name_collision.
+    let d_cli = sample_client_description()
+    let bad_cli_cfg = bridge_build.TargetConfig {
+        target: .Node,
+        common: bridge_core.CommonSettings {
+            renames: [bridge_core.Rename { origin: "svc.Store.get", name: "then" }],
+        },
+    }
+    let bad_cli = try validate_target(.Node, d_cli, bad_cli_cfg)
+    assert bad_cli is .Err(p) && p.diagnostics[0].code == "name_collision"
+}
+
+test "node exports join, dirname, create_require, process without shadowing and reserves z only in zod mode" {
+    provide { std.sys.Host } {
+        run_node_import_alias_test()
+    }
+}
+
+priv fn run_node_import_alias_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let entries: Vec<bridge_core.Declaration> = []
+    let names = ["join", "dirname", "create_require", "process", "z"]
+    for i in 0..names.len() {
+        let nm = names[i]
+        entries.push(bridge_core.Declaration {
+            origin: "clash.$nm",
+            kind: .Function,
+            operations: [bridge_core.Operation {
+                origin: "clash.$nm",
+                params: [bridge_core.Field { name: "x", ty: "str" }],
+                result: "str",
+                dispatch: (i + 1).to_u32(),
+            }],
+        })
+    }
+    let d = bridge_core.Description {
+        versions: base_versions([]),
+        package: "clash",
+        version: "0.1.0",
+        entries,
+    }
+
+    // Native mode: all 5 names (including join, dirname, createRequire, process, z) render and pass node --check.
+    let cfg_native = bridge_build.TargetConfig { target: .Node }
+    let r_native = render_target(.Node, d, cfg_native, sample_abi(false)) catch { _ => { assert false; return } }
+    let js = find_rendered_text(r_native, "dist/index.js")
+    assert js.contains("import { dirname as _dirname, join as _join } from \"node:path\";")
+    assert js.contains("import { createRequire as _createRequire } from \"node:module\";")
+    assert js.contains("import _process from \"node:process\";")
+    assert js.contains("export async function join(")
+    assert js.contains("export async function dirname(")
+    assert js.contains("export async function createRequire(")
+    assert js.contains("export async function process(")
+    assert js.contains("export async function z(")
+    let ok_native = try node_esm_syntax_check(r_native, "import-alias-native")
+    assert ok_native is .Ok(_)
+
+    // Zod mode: un-renamed `z` collides cleanly, renamed `z` succeeds.
+    let cfg_zod = bridge_build.TargetConfig {
+        target: .Node,
+        common: bridge_core.CommonSettings { models: .Validated },
+    }
+    let bad_zod = try validate_target(.Node, d, cfg_zod)
+    assert bad_zod is .Err(p) && p.diagnostics[0].code == "name_collision"
+
+    let cfg_zod_renamed = bridge_build.TargetConfig {
+        target: .Node,
+        common: bridge_core.CommonSettings {
+            models: .Validated,
+            renames: [bridge_core.Rename { origin: "clash.z", name: "zVal" }],
+        },
+    }
+    let r_zod = render_target(.Node, d, cfg_zod_renamed, sample_abi(false)) catch { _ => { assert false; return } }
+    let ok_zod = try node_esm_syntax_check(r_zod, "import-alias-zod")
+    assert ok_zod is .Ok(_)
+}
+
+test "node encodes defaulted error-enum fields with presence bytes, checks callback params, plain maps, loader cause, arrow take, zod validation, and multi-collision errors" {
+    provide { std.sys.Host } {
+        run_node_f5_to_f10_and_a4_test()
+    }
+}
+
+priv fn node_f5_error_description() -> bridge_core.Description {
+    bridge_core.Description {
+        versions: base_versions([]),
+        package: "api_err",
+        version: "0.1.0",
+        entries: [
+            bridge_core.Declaration {
+                origin: "api_err.describe",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "api_err.describe",
+                    params: [bridge_core.Field { name: "e", ty: "api_err.ApiError" }],
+                    result: "str",
+                    failures: ["api_err.ApiError"],
+                    dispatch: 1,
+                }],
+            },
+            bridge_core.Declaration {
+                origin: "api_err.wrap_res",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "api_err.wrap_res",
+                    params: [bridge_core.Field { name: "r", ty: "res<i32, api_err.ApiError>" }],
+                    result: "i32",
+                    dispatch: 2,
+                }],
+            },
+            bridge_core.Declaration {
+                origin: "api_err.echo_map",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "api_err.echo_map",
+                    params: [bridge_core.Field { name: "m", ty: "map<str, i32>" }],
+                    result: "map<str, i32>",
+                    dispatch: 3,
+                }],
+            },
+        ],
+        values: [
+            bridge_core.Value {
+                origin: "api_err.ApiError",
+                kind: .Enum,
+                variants: [
+                    bridge_core.Variant {
+                        name: "Timeout",
+                        fields: [
+                            bridge_core.Field { name: "why", ty: "str" },
+                            bridge_core.Field {
+                                name: "after_ms",
+                                ty: "u32",
+                                fallback: .Literal { kind: "int", value: "1000" },
+                            },
+                        ],
+                        positional: false,
+                        doc: "",
+                    },
+                ],
+            },
+            bridge_core.Value {
+                origin: "res<i32, api_err.ApiError>",
+                kind: .Result,
+                args: ["i32", "api_err.ApiError"],
+            },
+            bridge_core.Value {
+                origin: "map<str, i32>",
+                kind: .Map,
+                args: ["str", "i32"],
+            },
+        ],
+    }
+}
+
+priv fn run_node_f5_to_f10_and_a4_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    // F5: Error-enum variant with defaulted field + Result<i32, ApiError> + F7 Map<str, i32>
+    let d_err = node_f5_error_description()
+    let r_err = render_target(.Node, d_err, bridge_build.TargetConfig { target: .Node }, sample_abi(false)) catch { _ => { assert false; return } }
+    let js_err = find_rendered_text(r_err, "dist/index.js")
+    let dts_err = find_rendered_text(r_err, "dist/index.d.ts")
+    // F5: presence byte for defaulted field on error-enum variant & optional ctor field in .d.ts
+    assert js_err.contains("case \"ApiTimeoutError\": {")
+    assert js_err.contains("if (!Object.prototype.hasOwnProperty.call(val, \"afterMs\") || val[\"afterMs\"] === undefined)")
+    assert dts_err.contains("readonly afterMs?: number")
+    // F7: plain object prototype guard for Map
+    assert js_err.contains("const _proto = Object.getPrototypeOf(val);")
+    assert js_err.contains("if (_proto !== Object.prototype && _proto !== null) throw new ArgumentError(\"Expected plain object map\");")
+    // F9: WrongLibraryError forwards options and distinguishes missing vs unloadable addon
+    assert js_err.contains("constructor(message = \"Incompatible or missing native library\", options)")
+    assert js_err.contains("super(\"wrong_library\", message, options);")
+    assert js_err.contains(r#"Failed to load native addon for ${target}: ${detail}"#)
+    assert js_err.contains("{ cause: err }")
+    let ok_err = try node_esm_syntax_check(r_err, "f5-f7-f9")
+    assert ok_err is .Ok(_)
+
+    // F6: Callback params named `class` and `new` rejected without rename and renamed cleanly with renames
+    let d_cb = sample_client_description()
+    d_cb.callbacks[0].operations[0].params = [
+        bridge_core.Field { name: "class", ty: "str" },
+        bridge_core.Field { name: "new", ty: "str" },
+    ]
+    let bad_cb = try validate_target(.Node, d_cb, bridge_build.TargetConfig { target: .Node })
+    assert bad_cb is .Err(p) && p.diagnostics.len() == 2 && p.diagnostics[0].code == "name_collision" && p.diagnostics[1].code == "name_collision"
+
+    let ok_cb_cfg = bridge_build.TargetConfig {
+        target: .Node,
+        common: bridge_core.CommonSettings {
+            renames: [
+                bridge_core.Rename { origin: "svc.Hooks.on_event.class", name: "cls" },
+                bridge_core.Rename { origin: "svc.Hooks.on_event.new", name: "fresh" },
+            ],
+        },
+    }
+    let r_cb = render_target(.Node, d_cb, ok_cb_cfg, sample_abi(false)) catch { _ => { assert false; return } }
+    let dts_cb = find_rendered_text(r_cb, "dist/index.d.ts")
+    let js_cb = find_rendered_text(r_cb, "dist/index.js")
+    assert dts_cb.contains("readonly onEvent: (cls: string, fresh: string, options: { readonly signal: AbortSignal })")
+    // F3: Page and stream iterators retain `this` as `keepClient`
+    assert js_cb.contains("return _createPageIterable(this, this.#handle,")
+    assert js_cb.contains("return _createStreamIterator(this, this.#handle,")
+    // F8: Callback host error tokens are tracked per-call/per-client/per-stream and purged on completion
+    assert js_cb.contains("const _callHostTokens = new Map();")
+    assert js_cb.contains("const _clientHostTokens = new Map();")
+    assert js_cb.contains("function _purgeHostErrorTokens(map, key, keepToken)")
+    assert js_cb.contains("_purgeHostErrorTokens(_callHostTokens, callId, keepTok);")
+    assert js_cb.contains("purgeStreamTokens(reply.status === 13 ? reply.handleOrToken : 0n);")
+    let ok_cb = try node_esm_syntax_check(r_cb, "f6-callback-renames")
+    assert ok_cb is .Ok(_)
+
+    // F10: Multiple colliding Error fields (`message` and `cause`) reported in one pass
+    let d_multi = d_err.clone()
+    d_multi.values[0].variants[0].fields = [
+        bridge_core.Field { name: "message", ty: "str" },
+        bridge_core.Field { name: "cause", ty: "str" },
+    ]
+    let bad_multi = try validate_target(.Node, d_multi, bridge_build.TargetConfig { target: .Node })
+    assert bad_multi is .Err(p) && p.diagnostics.len() == 2 && p.diagnostics[0].code == "name_collision" && p.diagnostics[1].code == "name_collision"
+
+    // Arrow takeCData calls arrowTake BEFORE mutating #consumed/#handle
+    let d_arrow = sample_rich_description(false, true)
+    let r_arrow = render_target(.Node, d_arrow, bridge_build.TargetConfig { target: .Node }, sample_abi(true)) catch { _ => { assert false; return } }
+    let js_arrow = find_rendered_text(r_arrow, "dist/index.js")
+    assert js_arrow.contains("const reply = _loader.get().arrowTake(handle);\n    if (!reply || reply.status !== 1 || reply.schemaPtr === 0n || reply.arrayPtr === 0n) {\n      throw _statusToError(reply ? reply.status : 11);\n    }\n    this.#consumed = true;")
+
+    // A4: Zod validated mode calls _zodValidate before encoding and wraps ValidationError in errors = "result"
+    let d_shape = sample_rich_description(true, false)
+    let cfg_zod_res = bridge_build.TargetConfig {
+        target: .Node,
+        common: bridge_core.CommonSettings { models: .Validated },
+        errors: .Result,
+    }
+    let r_zod_res = render_target(.Node, d_shape, cfg_zod_res, sample_abi(false)) catch { _ => { assert false; return } }
+    let js_zod_res = find_rendered_text(r_zod_res, "dist/index.js")
+    assert js_zod_res.contains("function _zodValidate(schema, val)")
+    assert js_zod_res.contains("if (runVal) { _zodValidate(UserSchema, val); _bw.rawU8(0); }")
+    assert js_zod_res.contains("if (_bVErr instanceof ValidationError) return { ok: false, error: _bVErr };")
+    let ok_zod_res = try node_esm_syntax_check(r_zod_res, "a4-zod-result")
+    assert ok_zod_res is .Ok(_)
 }

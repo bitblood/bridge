@@ -18,6 +18,7 @@ pub struct GoSettings {
     pub renames: Vec<bridge_core.Rename> = []
     pub exclude: Vec<str> = []
     pub arrow: bool = false
+    pub out_dir: str = ""
 }
 
 /// One generated Go package corresponding to a Blood namespace.
@@ -185,7 +186,7 @@ pub fn to_go_unexported(raw: str, extra_initialisms: Vec<str>) -> str {
             }
         }
     }
-    if is_go_keyword(out) {
+    if is_go_keyword(out) || go_param_reserved_names().contains(out) {
         out.push("Val")
     }
     out
@@ -211,6 +212,22 @@ priv fn go_validate_initialisms(raw_list: Vec<str>, loc: str) -> Vec<str> fails 
     out
 }
 
+priv fn go_origin_is_param(selected: bridge_core.Description, origin: str) -> bool {
+    for entry in selected.entries {
+        if entry.kind is .Client && bridge_core.find_client_facts(selected, entry.origin) is .Some(cf) {
+            for p in cf.open.params {
+                if "${cf.open.origin}.${p.name}" == origin { return true }
+            }
+        }
+        for op in entry.operations {
+            for p in op.params {
+                if "${op.origin}.${p.name}" == origin { return true }
+            }
+        }
+    }
+    false
+}
+
 priv fn go_validate_renames(selected: bridge_core.Description,
         renames: Vec<bridge_core.Rename>, fallback_loc: str) -> Vec<bridge_core.Rename> fails { bridge_core.Problem } {
     let out: Vec<bridge_core.Rename> = []
@@ -225,6 +242,18 @@ priv fn go_validate_renames(selected: bridge_core.Description,
             })
         }
         check_rename_origin(selected, r, loc)?
+        if !go_origin_is_param(selected, r.origin) {
+            let first: u32 = r.name.byte(0).to_u32()
+            if !bridge_core.is_ascii_upper(first) {
+                let suggested = to_go_exported(r.name, [])
+                fail langs_error(LangIssue {
+                    code: "invalid_rename",
+                    location: loc.clone(),
+                    message: "Go rename '${r.name}' for exported symbol '${r.origin}' must start with an uppercase ASCII letter.",
+                    fix: "Use an exported PascalCase Go identifier such as '$suggested'.",
+                })
+            }
+        }
         out.push(r.clone())
     }
     out.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
@@ -264,15 +293,7 @@ priv fn go_configure_with_plan(
         config.module_path.clone()
     }
 
-    let models = match config.common.models {
-        .Native => "struct"
-        .Validated => "validate"
-    }
-    let types = match config.common.types {
-        .Native => "native"
-        .Exact => "exact"
-    }
-    let formatter = validate_formatter_mode(.Go, config.common.formatter, loc)?
+    let (models, types, formatter) = resolve_styles(.Go, config.common, loc)?
     let initialisms = go_validate_initialisms(config.initialisms, loc)?
     let renames = go_validate_renames(sel_plan.selected, config.common.renames, loc)?
     let version = if sel_plan.selected.version.is_empty() { "0.0.0" } else { sel_plan.selected.version.clone() }
@@ -289,15 +310,8 @@ priv fn go_configure_with_plan(
         renames,
         exclude: sel_plan.selection.exclude.clone(),
         arrow: sel_plan.arrow,
+        out_dir: config.out_dir.clone(),
     }
-}
-
-/// Validate a `TargetConfig` for Go against `d` and produce normalized `GoSettings`.
-pub fn go_configure(d: bridge_core.Description, config: bridge_build.TargetConfig)
-        -> GoSettings fails { bridge_core.Problem } {
-    let loc = if config.location.is_empty() { "bridge.toml" } else { config.location.clone() }
-    let sel_plan = bridge_core.prepare_selection(d, config.common.exclude, config.common.arrow, loc)?
-    go_configure_with_plan(sel_plan, config, loc)?
 }
 
 /// Prepare Go selection, settings, and full multi-package naming & import graph in one pass.
@@ -394,6 +408,14 @@ priv fn go_predeclared_names() -> Vec<str> {
     out
 }
 
+priv fn go_param_reserved_names() -> Vec<str> {
+    let out = go_predeclared_names()
+    for w in ["bridgeabi", "context", "iter", "runtime", "atomic", "time", "errors"] {
+        out.push(w.clone())
+    }
+    out
+}
+
 priv fn go_reserved_root_names(arrow: bool) -> Vec<str> {
     let out = go_predeclared_names()
     for w in [
@@ -416,12 +438,7 @@ pub fn go_default_error_variant_struct(group_name: str, variant_name: str, extra
     if group_name == "Error" {
         return "${vp}Error"
     }
-    if group_name.ends_with("Error") && group_name.len() > 5 {
-        let stem = group_name[..group_name.len() - 5].clone()
-        "${stem}${vp}Error"
-    } else {
-        "${group_name}${vp}Error"
-    }
+    default_error_variant_name(group_name, vp)
 }
 
 priv fn go_discover_packages(d: bridge_core.Description, settings: GoSettings) -> Vec<GoPackage> {
@@ -517,13 +534,7 @@ priv fn go_plan_client_entry(
     if cf_opt is .Some(cf) {
         let open_scope = "params:${entry.origin}#open"
         push_reserved_names(mut checks, open_scope, "go", if has_cbs { ["ctx", "callbacks"] } else { ["ctx"] })
-        for p in cf.open.params {
-            let p_origin = "${cf.open.origin}.${p.name}"
-            let p_name = bridge_core.lookup_rename(settings.renames, p_origin)
-                ?? to_go_unexported(p.name, settings.initialisms)
-            names.insert(p_origin.clone(), p_name.clone())
-            checks.push(bridge_core.Name { origin: p_origin, scope: open_scope.clone(), spelling: p_name })
-        }
+        go_plan_param_list(settings, cf.open.origin, cf.open.params, open_scope, mut names, mut checks)
     }
 
     if entry.client is .Some(binding) && !binding.callbacks.is_empty() {
@@ -588,6 +599,7 @@ priv fn go_plan_param_list(
     mut names: Map<str, str>,
     mut checks: Vec<bridge_core.Name>,
 ) {
+    push_reserved_names(mut checks, param_scope, "go", go_param_reserved_names())
     for p in params {
         let p_origin = "$op_origin.${p.name}"
         let p_name = bridge_core.lookup_rename(settings.renames, p_origin)
@@ -600,9 +612,11 @@ priv fn go_plan_param_list(
 priv fn go_plan_enum_value(
     settings: GoSettings,
     v: bridge_core.Value,
+    dir: str,
     pkg_scope: str,
     type_name: str,
     is_failure: bool,
+    mut origin_pkg: Map<str, str>,
     mut names: Map<str, str>,
     mut error_variants: Map<str, str>,
     mut plain_constructors: Map<str, str>,
@@ -613,6 +627,7 @@ priv fn go_plan_enum_value(
             let vr_origin = "${v.origin}.${vr.name}"
             let vr_name = bridge_core.lookup_rename(settings.renames, vr_origin)
                 ?? "${type_name}${to_go_exported(vr.name, settings.initialisms)}"
+            origin_pkg.insert(vr_origin.clone(), dir.clone())
             names.insert(vr_origin.clone(), vr_name.clone())
             checks.push(bridge_core.Name { origin: vr_origin, scope: pkg_scope.clone(), spelling: vr_name })
         }
@@ -629,6 +644,7 @@ priv fn go_plan_enum_value(
             bridge_core.lookup_rename(settings.renames, vr_origin)
                 ?? "${type_name}${to_go_exported(vr.name, settings.initialisms)}"
         }
+        origin_pkg.insert(vr_origin.clone(), dir.clone())
         names.insert(vr_origin.clone(), vr_struct.clone())
         checks.push(bridge_core.Name { origin: vr_origin.clone(), scope: pkg_scope.clone(), spelling: vr_struct })
         if !is_failure && bridge_core.is_plain_value_enum(v) {
@@ -796,6 +812,18 @@ pub fn go_plan_names(d: bridge_core.Description, settings: GoSettings) -> GoNami
         checks.push(bridge_core.Name { origin: "sdk.$path", scope: "path", spelling: path.clone(), reserved: true, path: true })
     }
     for pkg in packages {
+        if !pkg.dir.is_empty() {
+            for seg in pkg.dir.split("/") {
+                if seg == "internal" {
+                    fail langs_error(LangIssue {
+                        code: "invalid_package_name",
+                        location: pkg.namespace_name.clone(),
+                        message: "Blood namespace '${pkg.namespace_name}' maps to Go sub-package '${pkg.dir}', which uses Go's reserved 'internal' directory segment and cannot be imported by external Go modules.",
+                        fix: "Rename or move the Blood namespace out of 'internal', or exclude its symbols under [targets.go].",
+                    })
+                }
+            }
+        }
         let file_path = if pkg.dir.is_empty() { "${pkg.pkg_name}.go" } else { "${pkg.dir}/${pkg.pkg_name}.go" }
         checks.push(bridge_core.Name { origin: "package.${pkg.namespace_name}", scope: "path", spelling: file_path, path: true })
         let reserved = if pkg.dir.is_empty() { go_reserved_root_names(settings.arrow) } else { go_predeclared_names() }
@@ -839,8 +867,8 @@ pub fn go_plan_names(d: bridge_core.Description, settings: GoSettings) -> GoNami
             let reserve_val = settings.models == "validate" && !is_failure
             go_plan_fields(settings, v.origin, v.fields, is_failure, reserve_val, mut names, mut checks)
         } else {
-            go_plan_enum_value(settings, v, pkg_scope, type_name, is_failure,
-                mut names, mut error_variants, mut plain_constructors, mut checks)
+            go_plan_enum_value(settings, v, dir, pkg_scope, type_name, is_failure,
+                mut origin_pkg, mut names, mut error_variants, mut plain_constructors, mut checks)
         }
     }
 
@@ -874,12 +902,28 @@ pub fn go_pkg_name_for_dir(plan: GoNaming, dir: str) -> str {
     ""
 }
 
+/// True when `pkg_name` collides with a stdlib or internal import identifier
+/// used in generated Go files or README examples.
+pub fn go_is_reserved_import_name(pkg_name: str) -> bool {
+    match pkg_name {
+        "bridgeabi" | "context" | "errors" | "fmt" | "iter" | "log"
+        | "runtime" | "strings" | "atomic" | "time" | "utf8" | "unsafe" => true
+        _ => false
+    }
+}
+
+/// Return the Go import identifier for a sibling/root SDK package, aliasing it
+/// when its package name collides with a stdlib or internal import name.
+pub fn go_pkg_import_alias(pkg_name: str) -> str {
+    if go_is_reserved_import_name(pkg_name) { "ns_$pkg_name" } else { pkg_name.clone() }
+}
+
 pub fn go_qualified_type(plan: GoNaming, current_dir: str, origin: str) -> str {
     let name = go_host_name(plan, origin)
     let dir = go_pkg_dir(plan, origin)
     if dir == current_dir {
         name
     } else {
-        "${go_pkg_name_for_dir(plan, dir)}.$name"
+        "${go_pkg_import_alias(go_pkg_name_for_dir(plan, dir))}.$name"
     }
 }

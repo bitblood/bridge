@@ -1,7 +1,7 @@
 namespace bridge_langs
 
 // ---------------------------------------------------------------------------
-// Python SDK orchestrator, pyproject/README generation, formatting &
+// Python SDK orchestrator, pyproject/README generation &
 // deterministic PEP 427 platform wheel (.whl) writer
 // ---------------------------------------------------------------------------
 
@@ -76,13 +76,17 @@ priv fn py_render_sample_value(plan: PyNaming, settings: PySettings,
     }
 }
 
-priv fn py_example_for_op(d: bridge_core.Description, plan: PyNaming,
-        settings: PySettings, op: bridge_core.Operation) -> PySample {
+priv enum PySampleArgs {
+    Ready { prefix: str, args_str: str }
+    Omit { reason: str }
+}
+
+priv fn py_render_sample_call_parts(d: bridge_core.Description, plan: PyNaming,
+        settings: PySettings, op: bridge_core.Operation) -> PySampleArgs {
     let call = match bridge_core.build_sample_call(d, op) {
         .Call { call } => call
         .Omit { reason } => return .Omit { reason }
     }
-    let fn_name = py_host_name(plan, op.origin)
     let args: Vec<str> = []
     let uses_dt = false
     for arg in call.args {
@@ -96,7 +100,41 @@ priv fn py_example_for_op(d: bridge_core.Description, plan: PyNaming,
     } else {
         "import ${settings.module_name}\n"
     }
-    .Value { code: "${prefix}out = ${settings.module_name}.$fn_name(${std.text.join(args, ", ")})" }
+    .Ready { prefix, args_str: std.text.join(args, ", ") }
+}
+
+priv fn py_example_for_op(d: bridge_core.Description, plan: PyNaming,
+        settings: PySettings, op: bridge_core.Operation) -> PySample {
+    let fn_name = py_host_name(plan, op.origin)
+    match py_render_sample_call_parts(d, plan, settings, op) {
+        .Ready { prefix, args_str } => if op.delivery is .Stream { .. } {
+            .Value { code: "${prefix}with ${settings.module_name}.$fn_name($args_str) as it:\n    for item in it:\n        break" }
+        } else {
+            .Value { code: "${prefix}out = ${settings.module_name}.$fn_name($args_str)" }
+        }
+        .Omit { reason } => .Omit { reason }
+    }
+}
+
+priv fn py_example_for_client(d: bridge_core.Description, plan: PyNaming,
+        settings: PySettings, entry: bridge_core.Declaration) -> PySample {
+    let sync_cls = py_host_type(plan, entry.origin)
+    let .Some(cf) = bridge_core.find_client_facts(d, entry.origin) else {
+        return .Omit { reason: "missing client facts" }
+    }
+    if entry.client is .Some(binding) && !binding.callbacks.is_empty() {
+        return .Omit { reason: "client requires callback arguments" }
+    }
+    match py_render_sample_call_parts(d, plan, settings, cf.open) {
+        .Ready { prefix, args_str } => .Value {
+            code: "${prefix}with ${settings.module_name}.$sync_cls($args_str) as c:\n    pass",
+        }
+        .Omit { reason } => .Omit { reason }
+    }
+}
+
+pub fn py_install_dir_display(out_dir: str) -> str {
+    format_install_dir_display(out_dir, bridge_core.TargetId.default_subdir(.Python))
 }
 
 priv fn py_render_pyproject(settings: PySettings) -> str {
@@ -115,11 +153,8 @@ priv fn py_render_pyproject(settings: PySettings) -> str {
 priv fn py_render_readme(d: bridge_core.Description, plan: PyNaming, settings: PySettings,
         needs: bridge_core.RuntimeNeeds, examples: Vec<bridge_core.Example>,
         omitted_reasons: Vec<str>, val_plan: bridge_core.ValidationPlan) -> str {
-    let install_cmd = if settings.models == "pydantic" {
-        "python3 -m pip install ./bridge-out/python/*.whl"
-    } else {
-        "python3 -m pip install --no-index --no-deps ./bridge-out/python/*.whl"
-    }
+    let install_dir = py_install_dir_display(settings.out_dir)
+    let install_cmd = py_install_command(install_dir, settings.models != "pydantic")
     let sections: Vec<ReadmeSection> = []
     if examples.is_empty() && !omitted_reasons.is_empty() {
         sections.push(ReadmeSection {
@@ -144,6 +179,12 @@ priv fn py_render_readme(d: bridge_core.Description, plan: PyNaming, settings: P
         sections.push(ReadmeSection {
             heading: "Zero-Copy Arrow Interop",
             body: "`ArrowBatch` implements the Arrow PyCapsule Interface (`__arrow_c_array__`), so PyArrow, Polars, DuckDB, and pandas can consume batches directly without copying.",
+        })
+    }
+    if needs.has_callbacks {
+        sections.push(ReadmeSection {
+            heading: "Callbacks and Threading",
+            body: "Synchronous callbacks execute on the SDK's internal `blood-bridge` worker thread rather than the calling Python thread. `contextvars.ContextVar` values and `threading.local` state from the calling thread are not inherited; pass state explicitly or use the async client (`Async*`) to run callbacks on the caller's asyncio event loop.",
         })
     }
     if settings.types == "native" {
@@ -201,10 +242,13 @@ priv fn py_collect_metadata(desc: bridge_core.Description, plan: PyNaming, setti
                     })
                 }
             }
-            examples.push(bridge_core.Example {
-                origin: entry.origin.clone(),
-                code: "with ${settings.module_name}.$sync_cls(...) as c:\n    pass",
-            })
+            match py_example_for_client(desc, plan, settings, entry) {
+                .Value { code } => examples.push(bridge_core.Example {
+                    origin: entry.origin.clone(),
+                    code,
+                })
+                .Omit { reason } => omitted_reasons.push("${entry.origin}: $reason")
+            }
             continue
         }
         if entry.kind is .Callback { continue }
@@ -259,13 +303,6 @@ priv fn py_collect_value_metadata(desc: bridge_core.Description, plan: PyNaming,
     }
 }
 
-/// Pure, deterministic in-memory renderer for the Python SDK.
-pub fn py_render(d: bridge_core.Description, config: bridge_build.TargetConfig,
-        abi: bridge_core.Interface) -> bridge_core.Rendered fails { bridge_core.Problem } {
-    let plan = prepare_target_plan(.Python, d, config)?
-    render_target_plan(plan, abi)?
-}
-
 pub fn py_render_with_settings(d: bridge_core.Description, settings: PySettings,
         needs: bridge_core.RuntimeNeeds, abi: bridge_core.Interface)
         -> bridge_core.Rendered fails { bridge_core.Problem } {
@@ -285,38 +322,24 @@ pub fn py_render_with_settings(d: bridge_core.Description, settings: PySettings,
     bridge_core.canonicalize_rendered_metadata(mut signatures, mut examples, mut omitted_reasons, mut imports)
     let model_style: bridge_core.ModelStyle = if settings.models == "pydantic" { .Validated } else { .Native }
     let val_plan = bridge_core.plan_validation(desc, .Python, model_style, plan.names)
-    let deferred = val_plan.deferred.clone()
     let readme = py_render_readme(desc, plan, settings, needs, examples, omitted_reasons, val_plan)
 
     let m = settings.module_name
     let preview = "Python SDK: ${settings.package_name}==${settings.version} (module=$m, models=${settings.models}, types=${settings.types})\nImport: from $m import ${std.text.join(imports, ", ")}"
-    let val_preview = bridge_core.format_validation_preview(val_plan)
-    if !val_preview.is_empty() {
-        preview.push("\n$val_preview")
-    }
-
     let py_paths: Vec<str> = ["$m/__init__.py", "$m/_runtime.py"]
     let files: Vec<bridge_core.File> = [
-        bridge_core.File { path: "README.md", bytes: std.bytes.of_str(readme) },
-        bridge_core.File { path: "pyproject.toml", bytes: std.bytes.of_str(pyproject) },
-        bridge_core.File { path: "$m/__init__.py", bytes: std.bytes.of_str(init_py) },
-        bridge_core.File { path: "$m/_runtime.py", bytes: std.bytes.of_str(runtime_py) },
+        text_file("README.md", readme),
+        text_file("pyproject.toml", pyproject),
+        text_file("$m/__init__.py", init_py),
+        text_file("$m/_runtime.py", runtime_py),
         bridge_core.File { path: "$m/py.typed", bytes: [] },
     ]
     if needs.has_clients {
         let clients_py = py_render_clients(desc, plan, settings)
-        files.push(bridge_core.File { path: "$m/_clients.py", bytes: std.bytes.of_str(clients_py) })
+        files.push(text_file("$m/_clients.py", clients_py))
         py_paths.push("$m/_clients.py")
     }
-    files.sort_by { a, b => std.text.cmp(a.path, b.path) }
-
-    let formatting: Vec<bridge_core.Formatting> = if settings.formatter == "none" {
-        []
-    } else {
-        [bridge_core.Formatting { formatter: settings.formatter.clone(), paths: py_paths }]
-    }
-
-    bridge_core.Rendered { files, signatures, examples, deferred, formatting, preview }
+    finalize_rendered(move files, move signatures, move examples, move val_plan, settings.formatter, move py_paths, move preview)
 }
 
 // ---------------------------------------------------------------------------
@@ -362,6 +385,55 @@ pub fn py_wheel_platform_tag(target: bridge_build.Target) -> str {
     "manylinux_${major}_${minor}_${arch}"
 }
 
+priv fn py_is_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for ch in s.chars() {
+        let code: u32 = ch
+        if !bridge_core.is_ascii_digit(code) { return false }
+    }
+    true
+}
+
+priv fn py_pep440_local(raw: str) -> str {
+    let out = ""
+    let last_dot = false
+    for ch in raw.chars() {
+        let lower = bridge_core.to_ascii_lower(ch)
+        if bridge_core.is_ascii_lower(lower) || bridge_core.is_ascii_digit(lower) {
+            py_push_char(mut out, lower)
+            last_dot = false
+        } else if !out.is_empty() && !last_dot {
+            out.push(".")
+            last_dot = true
+        }
+    }
+    while out.ends_with(".") {
+        out = out[..out.len() - 1].clone()
+    }
+    if out.is_empty() { "0" } else { out }
+}
+
+priv struct PyPep440Pre {
+    rel: str
+    tag: str
+    rest: str
+    pre: str
+    allow_post: bool
+}
+
+priv fn py_format_pep440_pre(spec: PyPep440Pre) -> str {
+    if py_is_ascii_digits(spec.rest) {
+        return "${spec.rel}${spec.tag}${spec.rest}"
+    }
+    if (try spec.rest.split_once(".")) is .Ok(pair) && py_is_ascii_digits(pair.before) && !pair.after.is_empty() {
+        if spec.allow_post && py_is_ascii_digits(pair.after) {
+            return "${spec.rel}${spec.tag}${pair.before}.post${pair.after}"
+        }
+        return "${spec.rel}${spec.tag}${pair.before}+${py_pep440_local(pair.after)}"
+    }
+    "${spec.rel}.dev0+${py_pep440_local(spec.pre)}"
+}
+
 /// Normalize a Blood/SemVer version string to a PEP 440 / PEP 427-safe wheel version.
 pub fn py_wheel_version(raw: str) -> str {
     let trimmed = raw.trim()
@@ -371,13 +443,22 @@ pub fn py_wheel_version(raw: str) -> str {
         let rel = pair.before
         let pre = pair.after
         if pre == "dev" { return "${rel}.dev0" }
-        if (try pre.strip_prefix("dev.")) is .Ok(n) && !n.is_empty() { return "${rel}.dev$n" }
-        if (try pre.strip_prefix("rc.")) is .Ok(n) && !n.is_empty() { return "${rel}rc$n" }
-        if (try pre.strip_prefix("rc")) is .Ok(n) && !n.is_empty() { return "${rel}rc$n" }
-        if (try pre.strip_prefix("alpha.")) is .Ok(n) && !n.is_empty() { return "${rel}a$n" }
-        if (try pre.strip_prefix("beta.")) is .Ok(n) && !n.is_empty() { return "${rel}b$n" }
-        let safe_pre = pre.replace("-", ".").replace("_", ".")
-        return "${rel}.dev0+$safe_pre"
+        if (try pre.strip_prefix("dev.")) is .Ok(n) && !n.is_empty() {
+            return py_format_pep440_pre(PyPep440Pre { rel, tag: ".dev", rest: n, pre, allow_post: false })
+        }
+        if (try pre.strip_prefix("rc.")) is .Ok(n) && !n.is_empty() {
+            return py_format_pep440_pre(PyPep440Pre { rel, tag: "rc", rest: n, pre, allow_post: true })
+        }
+        if (try pre.strip_prefix("rc")) is .Ok(n) && !n.is_empty() {
+            return py_format_pep440_pre(PyPep440Pre { rel, tag: "rc", rest: n, pre, allow_post: true })
+        }
+        if (try pre.strip_prefix("alpha.")) is .Ok(n) && !n.is_empty() {
+            return py_format_pep440_pre(PyPep440Pre { rel, tag: "a", rest: n, pre, allow_post: true })
+        }
+        if (try pre.strip_prefix("beta.")) is .Ok(n) && !n.is_empty() {
+            return py_format_pep440_pre(PyPep440Pre { rel, tag: "b", rest: n, pre, allow_post: true })
+        }
+        return "${rel}.dev0+${py_pep440_local(pre)}"
     }
     base
 }
@@ -539,59 +620,21 @@ pub fn py_build_wheel_with_accel(settings: PySettings, rendered_files: Vec<bridg
     bridge_core.File { path: py_wheel_filename(settings, art.target), bytes: py_build_zip(entries) }
 }
 
-/// Assemble a complete deterministic PEP 427 platform wheel without an `abi3` accelerator.
-pub fn py_build_wheel(settings: PySettings, rendered_files: Vec<bridge_core.File>,
-        art: bridge_build.Artifact) -> bridge_core.File fails { bridge_core.Problem } {
-    py_build_wheel_with_accel(settings, rendered_files, art, .None)?
-}
-
-pub fn py_format_rendered(
+priv fn py_package_artifact(
     p: bridge_build.Project,
+    plan: TargetPlan,
     settings: PySettings,
-    mut rendered: bridge_core.Rendered,
+    abi: bridge_core.Interface,
+    rendered: bridge_core.Rendered,
+    mut art: bridge_build.Artifact,
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
-    apply_optional_formatter(
-        p.work, p.folder, "ruff", ["format"], settings.formatter_mode,
-        ["ruff.toml", ".ruff.toml", "pyproject.toml:[tool.ruff"],
-        mut rendered,
-    )?
-}
-
-/// Render, optionally format with `ruff`, compile the optional `abi3` native
-/// accelerator, and package the Python SDK + wheel into a `bridge_build.Generation`
-/// using an already-prepared selection and settings plan.
-pub fn py_pack_plan(
-    p: bridge_build.Project,
-    selected: bridge_core.Description,
-    settings: PySettings,
-    needs: bridge_core.RuntimeNeeds,
-    surface: str,
-    built: bridge_build.BuiltLibrary,
-) -> bridge_build.Generation
-        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
-    let rendered = py_render_with_settings(selected, settings, needs, built.interface)?
-    py_format_rendered(p, settings, mut rendered)?
-    let art = built.to_artifact()
     let accel_so = py_try_compile_accel(
-        selected,
-        built.interface,
+        plan.selected,
+        abi,
         art.target,
         p.work,
         p.request.verbose,
     )
     let wheel_file = py_build_wheel_with_accel(settings, rendered.files, art, accel_so)?
-    let final_artifact = bridge_build.Artifact {
-        library: art.library,
-        target: art.target.clone(),
-        identity: art.identity.clone(),
-        files: [wheel_file],
-    }
-    bridge_build.Generation {
-        language: "python",
-        description: selected.clone(),
-        inputs: p.inputs.clone(),
-        rendered,
-        artifact: final_artifact,
-        surface: surface.clone(),
-    }
+    art.files = [wheel_file]
 }

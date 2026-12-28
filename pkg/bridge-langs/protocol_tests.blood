@@ -1,0 +1,113 @@
+namespace bridge_langs
+
+priv fn changed_runtime_abi() -> bridge_core.Interface {
+    let abi = docs_test_abi(true)
+    for sel in mut abi.protocol.selectors {
+        if sel.name == .Dispatch { sel.code = 102 }
+        if sel.name == .ArrowTake { sel.code = 123 }
+    }
+    for status in mut abi.protocol.statuses {
+        if status.name == .DeclaredFailure { status.code = 202 }
+        if status.name == .StreamItem { status.code = 221 }
+    }
+    for handle in mut abi.protocol.handles {
+        if handle.name == .Frame { handle.code = 305 }
+    }
+    abi.protocol.limits.frame_bytes = 9001
+    abi.protocol.limits.nodes = 701
+    abi.protocol.limits.value_depth = 27
+    abi
+}
+
+test "runtime protocol tables use interface codes across C adapters and Python" {
+    let abi = changed_runtime_abi()
+    let d = docs_test_description()
+    let needs = bridge_core.RuntimeNeeds { has_streams: true, has_arrow: true }
+    let go = go_render_abi(abi, needs)
+    let addon = node_render_empty_addon_c(abi, true)
+    let accel = py_render_accel_c(d, abi)
+    for src in [go.clone(), addon, accel] {
+        assert src.contains("SEL_DISPATCH = 102,")
+        assert src.contains("ST_DECLARED_FAILURE = 202,")
+        assert src.contains("ST_STREAM_ITEM = 221,")
+        assert src.contains("HANDLE_FRAME = 305,")
+        assert src.contains("ARROW_TAKE = 123,")
+        assert src.contains("FRAME_BYTES = 9001")
+    }
+    assert go.contains("StatusDeclaredFailure   uint32 = 202")
+    assert go.contains("StatusStreamItem        uint32 = 221")
+    let (_, settings) = py_prepare(d, docs_test_config(.Python, .Native))?
+    let py = py_render_runtime(settings, needs, abi)
+    assert py.contains("_SEL_DISPATCH = 102\n")
+    assert py.contains("_SEL_ARROW_TAKE = 123\n")
+    assert py.contains("_ST_DECLARED_FAILURE = 202\n")
+    assert py.contains("_ST_STREAM_ITEM = 221\n")
+    assert py.contains("_HANDLE_FRAME = 305\n")
+}
+
+test "runtime protocol limits are consistent across rendered SDKs" {
+    let abi = changed_runtime_abi()
+    let d = docs_test_description()
+    let go = render_target(.Go, d, docs_test_config(.Go, .Native), abi)?
+    let wire = find_rendered_text(go, "internal/bridgeabi/wire.go")
+    assert wire.contains("MaxBytes = 9001\n")
+    assert wire.contains("MaxDepth = 27\n")
+    assert wire.contains("MaxNodes = 701\n")
+
+    let py = render_target(.Python, d, docs_test_config(.Python, .Native), abi)?
+    let runtime = find_rendered_text(py, "catalog/_runtime.py")
+    assert runtime.contains("MAX_FRAME_BYTES = 9001\n")
+    assert runtime.contains("MAX_DEPTH = 27\n")
+    assert runtime.contains("MAX_NODES = 701\n")
+
+    let node = render_target(.Node, d, docs_test_config(.Node, .Native), abi)?
+    let js = find_rendered_text(node, "dist/index.js")
+    assert js.contains("_MAX_BYTES = 9001;")
+    assert js.contains("_MAX_DEPTH = 27;")
+    assert js.contains("_MAX_NODES = 701;")
+}
+
+test "runtime protocol wire helper defaults to the current v1 limits" {
+    let needs = bridge_core.RuntimeNeeds {}
+    assert go_render_wire(needs) == go_render_wire(needs, .Some(bridge_core.protocol().limits))
+}
+
+// JS and Go inline these v1 numbers in error switches. Verify both mappings
+// against the wire contract independently of the generated C declarations.
+test "runtime protocol v1 inline error switches match the declared outcomes" {
+    let abi = docs_test_abi(true)
+    let d = docs_test_description()
+    let node = render_target(.Node, d, docs_test_config(.Node, .Native), abi)?
+    let js = find_rendered_text(node, "dist/index.js")
+    let go = go_render_types(false)
+    for st in abi.protocol.statuses {
+        let (js_error, go_error) = match st.name {
+            .Trap => ("new CrashedError", "&CrashedError")
+            .ArgumentError => ("new ArgumentError", "&ArgumentError")
+            .Cancelled => ("_makeAbortError()", "errors.New")
+            .Closed => ("new ClosedError", "ErrClosed")
+            .Busy => ("new BusyError", "ErrBusy")
+            .TooLarge => ("new TooLargeError", "ErrTooLarge")
+            .WrongLibrary => ("new WrongLibraryError", "ErrWrongLibrary")
+            .Crashed => ("new CrashedError", "&CrashedError")
+            .ProtocolError => ("new ProtocolError", "&ProtocolError")
+            .Reentrant => ("new ReentrancyError", "ErrReentrant")
+            _ => continue
+        }
+        assert js.contains("case ${st.code}: return $js_error")
+        assert go.contains("case ${st.code}:\n\t\treturn $go_error")
+    }
+}
+
+test "runtime protocol native and accelerator share record and arrow struct declarations" {
+    let abi = docs_test_abi(true)
+    let c = py_render_accel_c(docs_test_description(), abi)
+    for layout in [abi.request, abi.reply] {
+        let record = ""
+        bridge_build.push_c_record(mut record, layout)
+        assert c.contains(record)
+        assert abi.declarations.contains(record)
+    }
+    assert c.contains(bridge_build.arrow_c_header(false))
+    assert abi.declarations.contains(bridge_build.arrow_c_header(true))
+}
