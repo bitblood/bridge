@@ -6,31 +6,55 @@ pub enum TargetId {
     Python
     Node
     Go
+    Rust
+}
+
+/// Names shared by the configuration parser and the language registry.
+/// Inventory names are canonical. CLI and TOML may additionally use aliases.
+pub struct TargetSpec {
+    pub name: str
+    pub alias: str = ""
+    pub default_models: str
+    pub validated_models: str
+    pub opt_in: bool = false
+}
+
+pub fn TargetId.spec(t: TargetId) -> TargetSpec {
+    match t {
+        .Python => TargetSpec { name: "python", default_models: "dataclass", validated_models: "pydantic" }
+        .Node => TargetSpec { name: "node", alias: "typescript", default_models: "types", validated_models: "zod" }
+        .Rust => TargetSpec { name: "rust", default_models: "struct", validated_models: "validate", opt_in: true }
+        .Go => TargetSpec { name: "go", default_models: "struct", validated_models: "validate" }
+    }
 }
 
 pub fn TargetId.from_str(raw: str) -> Option<TargetId> {
-    match raw {
-        "python" => .Some(.Python)
-        "node" => .Some(.Node)
-        "go" => .Some(.Go)
-        _ => .None
+    for id in TargetId.catalog() {
+        if TargetId.as_str(id) == raw { return .Some(id) }
     }
+    .None
 }
 
 pub fn TargetId.as_str(t: TargetId) -> str {
-    match t {
-        .Python => "python"
-        .Node => "node"
-        .Go => "go"
-    }
+    TargetId.spec(t).name
 }
 
 pub fn TargetId.default_subdir(t: TargetId) -> str {
     TargetId.as_str(t)
 }
 
+/// Every recognized target, including backends that require explicit selection.
+pub fn TargetId.catalog() -> Vec<TargetId> {
+    [.Python, .Node, .Go, .Rust]
+}
+
+/// Default targets for `--target all`, starter configs and shared contracts.
 pub fn TargetId.all() -> Vec<TargetId> {
-    [.Python, .Node, .Go]
+    TargetId.catalog().filter { id => !TargetId.spec(id).opt_in }
+}
+
+pub fn TargetId.names() -> Vec<str> {
+    [TargetId.as_str(id) for id in TargetId.all()]
 }
 
 /// Generated data model representation style (e.g., dataclass vs pydantic, plain TS vs zod).
@@ -340,6 +364,11 @@ pub fn prepare_selection(
     let dispatch_ids = collect_dispatch_entries(selected)
     let needs = derive_runtime_needs(selected, arrow_flag)
     let arrow = needs.has_arrow
+    if arrow && !selected.versions.features.contains("arrow") {
+        selected.versions.features.push("arrow")
+        selected.versions.features.sort()
+    }
+    check_validation_bounds(selected)?
     SelectionPlan {
         selection,
         selected,
@@ -357,13 +386,6 @@ pub fn prepare_selection(
 pub fn find_value(d: Description, origin: str) -> Option<Value> {
     for v in d.values {
         if v.origin == origin { return .Some(v.clone()) }
-    }
-    .None
-}
-
-pub fn find_source(d: Description, origin: str) -> Option<Source> {
-    for s in d.sources {
-        if s.origin == origin { return .Some(s.clone()) }
     }
     .None
 }
@@ -487,23 +509,6 @@ priv fn value_list_has_origin(values: Vec<Value>, origin: str) -> bool {
         }
     }
     false
-}
-
-pub fn collect_deferred_rules(d: Description) -> Vec<DeferredRule> {
-    let out: Vec<DeferredRule> = []
-    for s in d.sources {
-        for v in s.validation {
-            if v.deferred {
-                let origin = if v.field.is_empty() { s.origin.clone() } else { "${s.origin}.${v.field}" }
-                out.push(DeferredRule { origin, rule: v.rule.clone() })
-            }
-        }
-    }
-    out.sort_by { a, b =>
-        let c = std.text.cmp(a.origin, b.origin)
-        if !(c is .Equal) { c } else { std.text.cmp(a.rule, b.rule) }
-    }
-    out
 }
 
 pub fn collect_failure_types(d: Description) -> Vec<str> {
@@ -762,13 +767,6 @@ pub fn primitive_int_bounds(key: str) -> Option<IntBounds> {
     }
 }
 
-/// Narrow a primitive integer type's bounds by one Shape `Validation` rule
-/// (`min`, `gt`, `max`, `lt`, or `range`). Non-integer keys return `None`.
-pub fn effective_int_bounds(key: str, v: Validation) -> Option<IntBounds> {
-    let .Some(base) = primitive_int_bounds(key) else { return .None }
-    .Some(narrow_int_bounds(base, v))
-}
-
 /// Narrow a primitive integer type's bounds across all Shape `Validation` rules.
 pub fn effective_int_bounds_all(key: str, validations: Vec<Validation>) -> Option<IntBounds> {
     let .Some(bounds) = primitive_int_bounds(key) else { return .None }
@@ -777,6 +775,16 @@ pub fn effective_int_bounds_all(key: str, validations: Vec<Validation>) -> Optio
         cur = narrow_int_bounds(cur, v)
     }
     .Some(cur)
+}
+
+/// True iff `b.min <= b.max` in exact signed decimal comparison.
+pub fn int_bounds_satisfiable(b: IntBounds) -> bool {
+    !(cmp_dec(b.min, b.max) is .Greater)
+}
+
+/// True iff `raw` parses as a non-zero decimal integer.
+pub fn is_nonzero_dec(raw: str) -> bool {
+    normalize_dec(raw) is .Some(norm) && norm != "0"
 }
 
 priv fn narrow_int_bounds(base: IntBounds, v: Validation) -> IntBounds {
@@ -1097,14 +1105,6 @@ pub struct LocalSuffixStyle {
     pub start: u64 = 1
 }
 
-/// One public parameter or field binding with its qualified Blood origin
-/// and its resolved host spelling.
-@derive(std.Json, std.Eq)
-pub struct PublicBinding {
-    pub origin: str
-    pub spelling: str
-}
-
 /// Pure, per-function local variable name allocator.
 /// Reserves public parameter spellings, host keywords, and imported/runtime symbols
 /// before claiming fresh temporary local names without shadowing.
@@ -1137,65 +1137,6 @@ pub fn LocalNameAlloc.reserve(mut alloc: LocalNameAlloc, name: str) {
 pub fn LocalNameAlloc.reserve_all(mut alloc: LocalNameAlloc, names: Vec<str>) {
     for name in names {
         LocalNameAlloc.reserve(mut alloc, name)
-    }
-}
-
-/// True when `name` is already reserved or claimed in this function's scope.
-pub fn LocalNameAlloc.is_taken(alloc: LocalNameAlloc, name: str) -> bool {
-    alloc.used.contains(name)
-}
-
-/// Validate that public parameter/field bindings have nonempty, non-keyword,
-/// pairwise-distinct host spellings, reporting any conflict with its Blood origin.
-pub fn check_public_rename_conflicts(
-    bindings: Vec<PublicBinding>,
-    keywords: Vec<str>,
-) fails { Problem } {
-    let seen_origins: Vec<str> = []
-    let seen_names: Vec<str> = []
-    for b in bindings {
-        if b.spelling.is_empty() {
-            fail Problem.one(Diagnostic {
-                code: "empty_name",
-                location: b.origin.clone(),
-                message: "The public binding ${b.origin} has an empty host name.",
-                fix: "Supply a nonempty rename for ${b.origin}.",
-            })
-        }
-        if keywords.contains(b.spelling) {
-            fail Problem.one(Diagnostic {
-                code: "name_collision",
-                location: b.origin.clone(),
-                message: "${b.origin} (${b.spelling}) conflicts with host keyword ${b.spelling}.",
-                fix: "Choose a non-keyword spelling in renames for ${b.origin}.",
-            })
-        }
-        for i in 0..seen_names.len() {
-            if seen_names[i] == b.spelling {
-                let first = seen_origins[i]
-                fail Problem.one(Diagnostic {
-                    code: "name_collision",
-                    location: b.origin.clone(),
-                    message: "${b.origin} (${b.spelling}) conflicts with $first (${b.spelling}).",
-                    fix: "Choose a unique spelling in renames for ${b.origin} or $first.",
-                })
-            }
-        }
-        seen_origins.push(b.origin.clone())
-        seen_names.push(b.spelling.clone())
-    }
-}
-
-/// Validate and reserve public parameter/field spellings in this function's scope,
-/// preserving their exact public spelling and reporting any conflict with its origin.
-pub fn LocalNameAlloc.reserve_public_bindings(
-    mut alloc: LocalNameAlloc,
-    bindings: Vec<PublicBinding>,
-    keywords: Vec<str>,
-) fails { Problem } {
-    check_public_rename_conflicts(bindings, keywords)?
-    for b in bindings {
-        LocalNameAlloc.reserve(mut alloc, b.spelling)
     }
 }
 
@@ -1342,7 +1283,8 @@ priv fn build_sample_fields(d: Description, owner_origin: str, fields: Vec<Field
     let out: Vec<SampleField> = []
     for f in fields {
         if !(f.fallback is .Required) { continue }
-        match build_sample_value_inner(d, f.ty, visiting, depth) {
+        let vals = sample_field_validations(d, owner_origin, f.name)
+        match build_sample_value_with_rules(d, f.ty, vals, visiting, depth) {
             .Value { value } => out.push(SampleField { origin: "$owner_origin.${f.name}", name: f.name.clone(), value })
             .Omit { reason } => return .Err(reason)
         }

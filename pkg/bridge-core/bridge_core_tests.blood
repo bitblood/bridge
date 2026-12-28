@@ -58,15 +58,35 @@ pub service SampleClient {
 
     @bridge_core.Stream(sink: "bridge_core.SampleSink")
     fn watch() -> () fails { StreamStopped }
+
+    @bridge_core.Stream
+    fn watch_simple(prefix: str, emit: (str) -> bool) -> () fails { SampleError }
+
+    @bridge_core.Stream(batch: 16)
+    fn watch_batched(prefix: str, emit: (str) -> bool) -> () fails { SampleError }
+}
+
+@derive(bridge_core.Api)
+pub fn sample_stream_fn(count: u32, emit: (str) -> () fails E) -> () fails { SampleError, E } {
+    for i in 0..count.to_u64() {
+        emit("item-$i")?
+    }
+}
+
+@derive(bridge_core.Api)
+pub fn sample_stream_bool_fn(count: u32, emit: (u64) -> bool) -> () {
+    for i in 0..count.to_u64() {
+        if !emit(i) { return }
+    }
 }
 
 // ---------------------------------------------------------------------------
 // 1. IR & Versions tests
 // ---------------------------------------------------------------------------
 
-test "versions advertises Blood 0.0.23, producer 0.2.0, schema 1, abi 1, and arrow" {
+test "versions advertises Blood 0.0.25, producer 0.2.0, schema 1, abi 1, and arrow" {
     let v = versions()
-    assert v.blood == "0.0.23"
+    assert v.blood == "0.0.25"
     assert v.producer == "0.2.0"
     assert v.schema == 1
     assert v.abi == 1
@@ -268,11 +288,13 @@ test "derive Api and QuickApi emit valid JSON fragments with ArrowBatch, plain e
 
     let client_frag = std.json.decode<Fragment>(SampleClient.bridge_metadata())?
     assert client_frag.entry.kind == .Client
-    assert client_frag.entry.operations.len() == 3
+    assert client_frag.entry.operations.len() == 5
     assert client_frag.entry.operations[0].delivery is .Page { size: 100, item: "str", .. }
     assert client_frag.entry.operations[1].callbacks == ["bridge_core.SampleProgress"]
     assert client_frag.entry.operations[1].optional
-    assert client_frag.entry.operations[2].delivery is .Stream { sink: "bridge_core.SampleSink", .. }
+    assert client_frag.entry.operations[2].delivery is .Stream { sink: "bridge_core.SampleSink", demand: 1, .. }
+    assert client_frag.entry.operations[3].delivery is .Stream { sink: "", item: "str", stop: "closure:bool", demand: 1 }
+    assert client_frag.entry.operations[4].delivery is .Stream { sink: "", item: "str", stop: "closure:bool", demand: 16 }
 
     // Resolve all four derived fragments together into a closed Description.
     let info = PackageInfo {
@@ -434,7 +456,9 @@ test "TargetId, settings enums, and CommonSettings round-trip" {
         assert TargetId.from_str(s) == .Some(tid)
         assert TargetId.default_subdir(tid) == s
     }
-    assert TargetId.from_str("rust").is_none()
+    assert TargetId.from_str("rusty").is_none()
+    assert TargetId.from_str("rust") == .Some(.Rust)
+    assert TargetId.spec(.Rust).opt_in
 
     let cfg = CommonSettings {
         package_name: "my-sdk",
@@ -600,7 +624,7 @@ test "Target SDK IR query helpers inspect pages, callbacks, records, enums, and 
     assert collect_failure_types(d) == ["demo.Error"]
     assert collect_shape_models(d) == ["demo.ListOpts"]
 
-    let deferred = collect_deferred_rules(d)
+    let deferred = plan_validation(d, .Python, .Validated, Map.new()).deferred
     assert deferred.len() == 1
     assert deferred[0].origin == "demo.ListOpts.tag"
     assert deferred[0].rule == "field_check"
@@ -615,30 +639,321 @@ test "Target SDK integer constraint normalization handles full i64/u64 and Shape
 
     // Primitive bounds win when Shape bound is looser than primitive type.
     let loose_min = Validation { field: "x", rule: "min", arguments: ["-10"] }
-    assert effective_int_bounds("u8", loose_min) == .Some(IntBounds { min: "0", max: "255" })
+    assert effective_int_bounds_all("u8", [loose_min]) == .Some(IntBounds { min: "0", max: "255" })
 
     let loose_max = Validation { field: "x", rule: "max", arguments: ["999"] }
-    assert effective_int_bounds("u8", loose_max) == .Some(IntBounds { min: "0", max: "255" })
+    assert effective_int_bounds_all("u8", [loose_max]) == .Some(IntBounds { min: "0", max: "255" })
 
     // Tighter inclusive and exclusive bounds narrow cleanly.
     let gt_zero = Validation { field: "x", rule: "gt", arguments: ["0"] }
-    assert effective_int_bounds("u64", gt_zero) == .Some(IntBounds { min: "1", max: "18446744073709551615" })
+    assert effective_int_bounds_all("u64", [gt_zero]) == .Some(IntBounds { min: "1", max: "18446744073709551615" })
 
     let lt_zero = Validation { field: "x", rule: "lt", arguments: ["0"] }
-    assert effective_int_bounds("i8", lt_zero) == .Some(IntBounds { min: "-128", max: "-1" })
+    assert effective_int_bounds_all("i8", [lt_zero]) == .Some(IntBounds { min: "-128", max: "-1" })
 
     let lt_max_u64 = Validation { field: "x", rule: "lt", arguments: ["18446744073709551615"] }
-    assert effective_int_bounds("u64", lt_max_u64) == .Some(IntBounds { min: "0", max: "18446744073709551614" })
+    assert effective_int_bounds_all("u64", [lt_max_u64]) == .Some(IntBounds { min: "0", max: "18446744073709551614" })
 
     let gt_min_i64 = Validation { field: "x", rule: "gt", arguments: ["-9223372036854775808"] }
-    assert effective_int_bounds("i64", gt_min_i64) == .Some(IntBounds { min: "-9223372036854775807", max: "9223372036854775807" })
+    assert effective_int_bounds_all("i64", [gt_min_i64]) == .Some(IntBounds { min: "-9223372036854775807", max: "9223372036854775807" })
 
     let range_rule = Validation { field: "x", rule: "range", arguments: ["10", "500"] }
-    assert effective_int_bounds("u8", range_rule) == .Some(IntBounds { min: "10", max: "255" })
+    assert effective_int_bounds_all("u8", [range_rule]) == .Some(IntBounds { min: "10", max: "255" })
 
     let combined = effective_int_bounds_all("i32", [
         Validation { field: "port", rule: "gt", arguments: ["0"] },
         Validation { field: "port", rule: "max", arguments: ["65535"] },
     ])
     assert combined == .Some(IntBounds { min: "1", max: "65535" })
+}
+
+test "validate_names rejects digit-starting identifiers and formats collision hints per target casing" {
+    let digit_name = Name { scope: "rec", origin: "rec.Rec._2fa", spelling: "2fa" }
+    let .Err(p_digit) = try validate_names([digit_name]) else { assert false; return }
+    assert p_digit.diagnostics[0].code == "invalid_identifier"
+    assert p_digit.diagnostics[0].location == "rec.Rec._2fa"
+
+    let go_a = Name { scope: "names.Rec", origin: "names.Rec.user_id", spelling: "UserID" }
+    let go_b = Name { scope: "names.Rec", origin: "names.Rec.userId", spelling: "UserID" }
+    let .Err(p_go) = try validate_names([go_a, go_b]) else { assert false; return }
+    assert p_go.diagnostics[0].code == "name_collision"
+    assert p_go.diagnostics[0].fix.contains("UserIdValue")
+
+    let py_a = Name { scope: "names.Rec", origin: "names.Rec.user_id", spelling: "user_id" }
+    let py_b = Name { scope: "names.Rec", origin: "names.Rec.userId", spelling: "user_id" }
+    let .Err(p_py) = try validate_names([py_a, py_b]) else { assert false; return }
+    assert p_py.diagnostics[0].fix.contains("user_id_value")
+}
+
+test "prepare_selection reconciles arrow=true with uses_arrow and rejects unsatisfiable int bounds" {
+    let d = Description {
+        versions: versions(),
+        package: "greeter",
+        version: "0.1.0",
+        entries: [Declaration {
+            origin: "greeter.hello",
+            kind: .Function,
+            operations: [Operation {
+                origin: "greeter.hello",
+                params: [Field { name: "name", ty: "str" }],
+                result: "str",
+                dispatch: 1,
+            }],
+        }],
+    }
+    let plain = prepare_selection(d, [], false, "bridge.toml") catch { _ => { assert false; return } }
+    assert !plain.arrow
+    assert !uses_arrow(plain.selected)
+
+    let forced = prepare_selection(d, [], true, "bridge.toml") catch { _ => { assert false; return } }
+    assert forced.arrow
+    assert uses_arrow(forced.selected)
+
+    let bad_bounds = Description {
+        versions: versions(),
+        package: "bad",
+        version: "0.1.0",
+        entries: [Declaration {
+            origin: "bad.run",
+            kind: .Function,
+            operations: [Operation {
+                origin: "bad.run",
+                params: [Field { name: "r", ty: "bad.Rec" }],
+                result: "()",
+                dispatch: 1,
+            }],
+        }],
+        values: [Value {
+            origin: "bad.Rec",
+            kind: .Record,
+            fields: [Field { name: "x", ty: "u64" }],
+        }],
+        sources: [Source {
+            origin: "bad.Rec.x",
+            validation: [Validation { field: "x", rule: "lt", arguments: ["0"] }],
+        }],
+    }
+    match (try check(bad_bounds, versions())) {
+        .Err(p) => {
+            assert p.diagnostics[0].code == "unsatisfiable_bounds"
+            assert p.diagnostics[0].location == "bad.Rec.x"
+        }
+        .Ok(_) => { dbg("expected unsatisfiable_bounds"); assert false }
+    }
+    assert !is_nonzero_dec("0")
+    assert !is_nonzero_dec("-0")
+    assert is_nonzero_dec("5")
+}
+
+test "format_default_value decodes derive int/float transport encodings" {
+    assert format_default_value(.Literal { kind: "int", value: "0:25" }) == "25"
+    assert format_default_value(.Literal { kind: "int", value: "-1:18446744073709551611" }) == "-5"
+    assert format_default_value(.Literal { kind: "f64", value: "4602678819172646912" }) == "0.5"
+    assert format_default_value(.Literal { kind: "f64", value: "0.5" }) == "0.5"
+    assert format_default_value(.Literal { kind: "unit", value: "" }) == "()"
+}
+
+test "plan_validation excludes Shape metadata from deferred rules and build_sample_value respects Shape constraints" {
+    let d = Description {
+        versions: versions(),
+        package: "signup",
+        version: "0.1.0",
+        entries: [Declaration {
+            origin: "signup.register",
+            kind: .Function,
+            operations: [Operation {
+                origin: "signup.register",
+                params: [Field { name: "member", ty: "signup.Member" }],
+                result: "bool",
+                dispatch: 1,
+            }],
+        }],
+        values: [Value {
+            origin: "signup.Member",
+            kind: .Record,
+            fields: [
+                Field { name: "age", ty: "u8" },
+                Field { name: "email", ty: "str" },
+                Field { name: "code", ty: "str" },
+            ],
+        }],
+        sources: [
+            Source {
+                origin: "signup.Member",
+                shape: true,
+                validation: [
+                    Validation { field: "", rule: "model_check", deferred: true },
+                    Validation { field: "", rule: "deny_unknown_fields" },
+                ],
+            },
+            Source {
+                origin: "signup.Member.age",
+                validation: [
+                    Validation { field: "age", rule: "wire_name", arguments: ["age"] },
+                    Validation { field: "age", rule: "presence", arguments: ["required"] },
+                    Validation { field: "age", rule: "min", arguments: ["18"] },
+                ],
+            },
+            Source {
+                origin: "signup.Member.email",
+                validation: [
+                    Validation { field: "email", rule: "format", arguments: ["email"] },
+                ],
+            },
+            Source {
+                origin: "signup.Member.code",
+                validation: [
+                    Validation { field: "code", rule: "min_len", arguments: ["6"] },
+                ],
+            },
+        ],
+    }
+    let vp = plan_validation(d, .Go, .Validated, Map.new())
+    assert vp.deferred.len() == 1
+    assert vp.deferred[0].rule == "model_check"
+
+    match build_sample_value(d, "signup.Member") {
+        .Value { value: .Record { fields, .. } } => {
+            assert fields.len() == 3
+            assert fields[0].value == .Int { ty: "u8", value: 18 }
+            assert fields[1].value == .Str { value: "ada@example.com" }
+            match fields[2].value {
+                .Str { value: s } => assert s.len() >= 6
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "derive Api supports sinkless closure streams on clients and standalone functions" {
+    let cli_frag = std.json.decode<Fragment>(SampleClient.bridge_metadata())?
+    let simple_op = for op in cli_frag.entry.operations {
+        if op.origin == "bridge_core.SampleClient.watch_simple" { break op }
+    } else {
+        assert false
+        return
+    }
+    assert simple_op.params.len() == 1
+    assert simple_op.params[0].name == "prefix"
+    assert simple_op.result == "()"
+    assert simple_op.failures == ["bridge_core.SampleError"]
+    assert simple_op.delivery == .Stream { sink: "", item: "str", stop: "closure:bool", demand: 1 }
+
+    let fn_frag = std.json.decode<Fragment>(sample_stream_fn.bridge_metadata())?
+    assert fn_frag.entry.kind == .Function
+    let fn_op = fn_frag.entry.operations[0]
+    assert fn_op.params.len() == 1
+    assert fn_op.params[0].name == "count"
+    assert fn_op.failures == ["bridge_core.SampleError"]
+    assert fn_op.delivery == .Stream { sink: "", item: "str", stop: "closure:fails", demand: 1 }
+
+    let bool_frag = std.json.decode<Fragment>(sample_stream_bool_fn.bridge_metadata())?
+    let bool_op = bool_frag.entry.operations[0]
+    assert bool_op.params.len() == 1
+    assert bool_op.failures.is_empty()
+    assert bool_op.delivery == .Stream { sink: "", item: "u64", stop: "closure:bool", demand: 1 }
+
+    let batch_op = for op in cli_frag.entry.operations {
+        if op.origin == "bridge_core.SampleClient.watch_batched" { break op }
+    } else {
+        assert false
+        return
+    }
+    assert batch_op.delivery == .Stream { sink: "", item: "str", stop: "closure:bool", demand: 16 }
+}
+
+test "resolve supports per-operation provider overrides and rich ambiguity diagnostics" {
+    let op_local = Operation {
+        origin: "profiles.display_local",
+        params: [Field { name: "id", ty: "u32" }],
+        result: "str",
+        services: ["profiles.Users"],
+        providers: [Provider { service: "profiles.Users", layer: "profiles.LocalUsers" }],
+    }
+    let op_remote = Operation {
+        origin: "profiles.display_remote",
+        params: [Field { name: "id", ty: "u32" }],
+        result: "str",
+        services: ["profiles.Users"],
+        providers: [
+            Provider {
+                service: "profiles.Users",
+                layer: "profiles.RemoteUsers",
+                services: ["std.tasks.Tasks"],
+            },
+        ],
+    }
+    let parts: Vec<Fragment> = [
+        Fragment {
+            versions: versions(),
+            entry: Declaration { origin: "profiles.display_local", kind: .Function, operations: [op_local] },
+            values: [],
+        },
+        Fragment {
+            versions: versions(),
+            entry: Declaration { origin: "profiles.display_remote", kind: .Function, operations: [op_remote] },
+            values: [],
+        },
+    ]
+    let info = PackageInfo {
+        name: "profiles",
+        version: "0.1.0",
+        public_origins: ["profiles.display_local", "profiles.display_remote"],
+        providers: [
+            Provider { service: "std.tasks.Tasks", layer: "std.tasks.PoolTasks" },
+            Provider { service: "profiles.Users", layer: "profiles.LocalUsers" },
+            Provider { service: "profiles.Users", layer: "profiles.RemoteUsers", services: ["std.tasks.Tasks"] },
+        ],
+    }
+    let desc = resolve(parts, info)?
+    assert desc.entries.len() == 2
+    assert !desc.entries[0].operations[0].uses_tasks
+    assert desc.entries[0].operations[0].providers.len() == 1
+    assert desc.entries[0].operations[0].providers[0].layer == "profiles.LocalUsers"
+    assert desc.entries[1].operations[0].uses_tasks
+    assert desc.entries[1].operations[0].providers.len() == 1
+    assert desc.entries[1].operations[0].providers[0].layer == "profiles.RemoteUsers"
+    // Global providers only retains std.tasks.Tasks, not the overridden profiles.Users entries.
+    assert desc.providers.len() == 1
+    assert desc.providers[0].service == "std.tasks.Tasks"
+
+    // Without per-operation override, multiple providers fail with a TOML fix hint.
+    let ambig_part = Fragment {
+        versions: versions(),
+        entry: Declaration {
+            origin: "profiles.display_name",
+            kind: .Function,
+            operations: [Operation {
+                origin: "profiles.display_name",
+                params: [Field { name: "id", ty: "u32" }],
+                result: "str",
+                services: ["profiles.Users"],
+            }],
+        },
+        values: [],
+    }
+    let ambig_info = PackageInfo {
+        name: "profiles",
+        version: "0.1.0",
+        public_origins: ["profiles.display_name"],
+        providers: [
+            Provider { service: "profiles.Users", layer: "profiles.RemoteUsers" },
+            Provider { service: "profiles.Users", layer: "profiles.LocalUsers" },
+        ],
+    }
+    match (try resolve([ambig_part], ambig_info)) {
+        .Err(p) => {
+            assert p.diagnostics.len() == 1
+            let d = p.diagnostics[0]
+            assert d.code == "duplicate_provider"
+            assert d.location == "profiles.display_name"
+            assert d.message.contains("Multiple providers for profiles.Users")
+            assert d.message.contains("profiles.LocalUsers")
+            assert d.message.contains("profiles.RemoteUsers")
+            assert d.fix.contains("[bindings.\"profiles.display_name\"]")
+            assert d.fix.contains("providers = [\"profiles.LocalUsers\"]")
+        }
+        .Ok(_) => assert false
+    }
 }

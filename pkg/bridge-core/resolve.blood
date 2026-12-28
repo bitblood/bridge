@@ -55,6 +55,11 @@ priv fn sort_description(mut d: Description) {
     d.values.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
     d.sources.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
     d.providers.sort_by { a, b => std.text.cmp(a.service, b.service) }
+    for entry in mut d.entries {
+        for op in mut entry.operations {
+            op.providers.sort_by { a, b => std.text.cmp(a.service, b.service) }
+        }
+    }
     d.capabilities.sort()
 }
 
@@ -73,7 +78,16 @@ priv fn resolve_entries(info: PackageInfo, mut d: Description) fails { Problem }
                     fix: "Use @derive(bridge_core.Api).",
                 })
             }
-            op.uses_tasks = uses_tasks(op.services, info.providers, [], op.origin)?
+            if op.delivery is .Stream { demand, .. } && (demand == 0 || demand > 65536) {
+                fail Problem.one(Diagnostic {
+                    code: "invalid_batch_size",
+                    location: op.origin.clone(),
+                    message: "Stream batch size $demand is out of range (must be 1..=65536).",
+                    fix: "Set batch to a positive integer up to 65536.",
+                })
+            }
+            let eff = effective_providers(op.providers, info.providers)
+            op.uses_tasks = uses_tasks(op.services, eff, [], op.origin)?
         }
     }
 }
@@ -202,10 +216,29 @@ priv fn resolve_client_ops(mut operations: Vec<Operation>, binding: Binding, cal
             }
         }
         bind_callbacks(op.callbacks, op.optional, callbacks, op.origin, mut supplied)?
-        if op.delivery.clone() is .Stream { sink, stop, demand, .. } {
-            let item = sink_item(sink, sinks, op.origin)?
-            if !supplied.contains(sink) { supplied.push(sink.clone()) }
-            op.delivery = .Stream { sink: sink.clone(), item, stop: stop.clone(), demand }
+        if op.delivery.clone() is .Stream { sink, item, stop, demand } {
+            if demand == 0 || demand > 65536 {
+                fail Problem.one(Diagnostic {
+                    code: "invalid_batch_size",
+                    location: op.origin.clone(),
+                    message: "Stream batch size $demand is out of range (must be 1..=65536).",
+                    fix: "Set batch to a positive integer up to 65536.",
+                })
+            }
+            if sink.is_empty() {
+                if item.is_empty() || (stop != "closure:bool" && stop != "closure:fails") {
+                    fail Problem.one(Diagnostic {
+                        code: "stream_sink",
+                        location: op.origin.clone(),
+                        message: "Missing item type or emitter mode on sinkless stream ${op.origin}.",
+                        fix: "Use a trailing emit: (T) -> bool or emit: (T) -> () fails E closure parameter.",
+                    })
+                }
+            } else {
+                let resolved_item = sink_item(sink, sinks, op.origin)?
+                if !supplied.contains(sink) { supplied.push(sink.clone()) }
+                op.delivery = .Stream { sink: sink.clone(), item: resolved_item, stop: stop.clone(), demand }
+            }
         }
     }
 }
@@ -257,6 +290,16 @@ priv fn sink_item(sink: str, sinks: Vec<Sink>, origin: str) -> str fails { Probl
     })
 }
 
+priv fn effective_providers(op_providers: Vec<Provider>, global_providers: Vec<Provider>) -> Vec<Provider> {
+    if op_providers.is_empty() { return global_providers.clone() }
+    let out = op_providers.clone()
+    let overridden: Vec<str> = [p.service.clone() for p in op_providers]
+    for p in global_providers {
+        if !overridden.contains(p.service) { out.push(p.clone()) }
+    }
+    out
+}
+
 priv fn uses_tasks(roots: Vec<str>, providers: Vec<Provider>, supplied: Vec<str>, origin: str) -> bool fails { Problem } {
     let done: Vec<str> = []
     let path: Vec<str> = []
@@ -288,11 +331,19 @@ priv fn visit_service(name: str, providers: Vec<Provider>, supplied: Vec<str>, o
     let found = [p.clone() for p in providers if p.service == name]
     let bound = supplied.contains(name)
     if found.len() > 1 || (bound && !found.is_empty()) {
+        found.sort_by { a, b => std.text.cmp(a.layer, b.layer) }
+        let layers = std.text.join(["  ${p.layer}" for p in found], "\n")
+        let first = found[0].layer
+        let fix = if bound {
+            "Bind exactly one provider for $name."
+        } else {
+            "Add to bridge.toml:\n\n[bindings.\"$origin\"]\nproviders = [\"$first\"]"
+        }
         fail Problem.one(Diagnostic {
             code: "duplicate_provider",
             location: origin.clone(),
-            message: "Multiple providers for $name.",
-            fix: "Bind exactly one provider.",
+            message: "Multiple providers for $name.\nAvailable providers:\n$layers",
+            fix,
         })
     }
     if !bound {
@@ -343,7 +394,17 @@ priv fn dispatch(mut r: Reachable, mut op: Operation) {
     r.next_id += 1
     include(mut r.origins, op.origin)
     for field in op.params { include(mut r.origins, "${op.origin}.${field.name}") }
-    for service in op.services { include(mut r.services, service) }
+    let local_svcs: Vec<str> = [p.service.clone() for p in op.providers]
+    for service in op.services {
+        if !local_svcs.contains(service) { include(mut r.services, service) }
+    }
+    for p in op.providers {
+        include(mut r.origins, p.service)
+        include(mut r.origins, p.layer)
+        for child in p.services {
+            if !local_svcs.contains(child) { include(mut r.services, child) }
+        }
+    }
     for error in op.failures { add_type(mut r, error) }
     if !op.failures.is_empty() { include(mut r.features, "failures") }
 }
@@ -361,9 +422,11 @@ priv fn visit_op(mut r: Reachable, mut op: Operation) {
         }
         .Stream { item, sink, .. } => {
             include(mut r.features, "streams")
-            include(mut r.origins, sink)
-            include(mut r.origins, "$sink.emit")
-            include(mut r.origins, "$sink.emit.item")
+            if !sink.is_empty() {
+                include(mut r.origins, sink)
+                include(mut r.origins, "$sink.emit")
+                include(mut r.origins, "$sink.emit.item")
+            }
             add_type(mut r, item)
         }
     }
@@ -540,19 +603,31 @@ priv fn invalid_path(path: str) -> bool {
     false
 }
 
+priv fn collision_choice_base(base: str, colliding: str) -> str {
+    if !colliding.is_empty() && is_ascii_upper(colliding.byte(0).to_u32()) {
+        return "${to_pascal_case(base)}Value"
+    }
+    if colliding.contains("_") {
+        return "${to_snake_case(base)}_value"
+    }
+    "${to_camel_case(base)}Value"
+}
+
 priv fn collision(a: Name, b: Name, names: Vec<Name>) -> Problem {
     let candidate = if a.reserved { b.origin.clone() } else { a.origin.clone() }
+    let colliding = if a.reserved { b.spelling.clone() } else { a.spelling.clone() }
     let parts = candidate.split(".")
     let base = parts.get_cloned(parts.len() - 1) ?? "entry"
+    let stem = collision_choice_base(base, colliding)
     let suffix: u64 = 1
-    let choice = "${base}Value"
+    let choice = stem.clone()
     loop {
         let used = for other in names {
             if std.text.eq_fold(other.spelling, choice) { break true }
         } else { false }
         if !used { break }
         suffix += 1
-        choice = "${base}Value$suffix"
+        choice = "$stem$suffix"
     }
     Problem.one(Diagnostic {
         code: "name_collision",
@@ -601,6 +676,14 @@ pub fn validate_names(names: Vec<Name>) fails { Problem } {
             }
             paths.push(OutputPath { key: path_key(n.spelling), index: i })
         } else {
+            if !n.reserved && is_ascii_digit(n.spelling.byte(0).to_u32()) {
+                fail Problem.one(Diagnostic {
+                    code: "invalid_identifier",
+                    location: n.origin.clone(),
+                    message: "Generated identifier '${n.spelling}' for '${n.origin}' starts with a digit and is not a valid host identifier.",
+                    fix: "Supply a valid identifier in renames, for example renames = { \"${n.origin}\" = \"v_${n.spelling}\" }.",
+                })
+            }
             symbols.push(i)
         }
     }
@@ -613,12 +696,19 @@ priv fn check_symbol_collisions(names: Vec<Name>, mut symbols: Vec<u64>) fails {
         let order = std.text.cmp(names[i].scope, names[j].scope)
         if names[i].scope == names[j].scope { std.text.cmp(names[i].spelling, names[j].spelling) } else { order }
     }
+    let diags: Vec<Diagnostic> = []
     for i in 1..symbols.len() {
         let a = names[symbols[i]]
         let b = names[symbols[i - 1]]
         if a.scope == b.scope && a.spelling == b.spelling {
-            fail collision(a, b, names)
+            let prob = collision(a, b, names)
+            for d in prob.diagnostics {
+                diags.push(d.clone())
+            }
         }
+    }
+    if !diags.is_empty() {
+        fail Problem { diagnostics: diags }
     }
 }
 

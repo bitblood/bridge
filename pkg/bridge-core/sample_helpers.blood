@@ -1,0 +1,239 @@
+namespace bridge_core
+
+// ---------------------------------------------------------------------------
+// Human-readable default value formatting (A6)
+// ---------------------------------------------------------------------------
+
+priv fn is_all_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for ch in s.chars() {
+        if !is_ascii_digit(ch) { return false }
+    }
+    true
+}
+
+priv fn decode_derive_int_default(raw: str) -> str {
+    let .Ok(colon) = try raw.find(":") else { return raw.clone() }
+    let hi_s = raw[..colon]
+    let lo_s = raw[colon + 1..]
+    let hi_opt: Option<i64> = try std.num.parse_i64(hi_s)
+    let .Some(hi) = hi_opt else { return raw.clone() }
+    let lo_opt: Option<u64> = try std.num.parse_u64(lo_s)
+    let .Some(lo) = lo_opt else { return raw.clone() }
+    if hi == 0 {
+        return "$lo"
+    }
+    if hi == -1 {
+        if lo == 0 { return "0" }
+        let mag = (18446744073709551615 - lo) + 1
+        return "-$mag"
+    }
+    raw.clone()
+}
+
+priv fn decode_derive_f32_default(raw: str) -> str {
+    if !is_all_ascii_digits(raw) { return raw.clone() }
+    let bits_opt: Option<u32> = try std.num.parse_u32(raw)
+    let .Some(bits) = bits_opt else { return raw.clone() }
+    let val = std.f32.from_bits(bits)
+    "$val"
+}
+
+priv fn decode_derive_f64_default(raw: str) -> str {
+    if !is_all_ascii_digits(raw) { return raw.clone() }
+    let bits_opt: Option<u64> = try std.num.parse_u64(raw)
+    let .Some(bits) = bits_opt else { return raw.clone() }
+    let val = std.f64.from_bits(bits)
+    "$val"
+}
+
+/// Format a `DefaultValue` into a human-readable literal string for documentation,
+/// decoding `@derive(bridge_core.Api)` transport encodings (`high:low` ints and
+/// IEEE-754 float bit patterns) back to decimal values.
+pub fn format_default_value(fb: DefaultValue) -> str {
+    match fb {
+        .Required => ""
+        .Computed => ""
+        .Literal { kind, value } => match kind {
+            "unit" => "()"
+            "int" => decode_derive_int_default(value)
+            "f32" => decode_derive_f32_default(value)
+            "f64" | "float" => decode_derive_f64_default(value)
+            "char" => {
+                if is_all_ascii_digits(value) {
+                    let parsed: Option<u32> = try std.num.parse_u32(value)
+                    if parsed is .Some(code) {
+                        if std.text.Char.check(code) is .Some(ch) {
+                            let out = "'"
+                            std.text.push_char(mut out, ch)
+                            out.push("'")
+                            return out
+                        }
+                    }
+                }
+                value.clone()
+            }
+            _ => value.clone()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Constraint-aware sample value synthesis (A3)
+// ---------------------------------------------------------------------------
+
+priv fn sample_field_validations(d: Description, owner_origin: str, field_name: str) -> Vec<Validation> {
+    let dummy: Vec<str> = []
+    collect_matching_validations(d, owner_origin, field_name, mut dummy)
+}
+
+priv fn build_sample_value_with_rules(d: Description, ty: str, vals: Vec<Validation>,
+        visiting: Vec<str>, depth: u64) -> SampleValueResult {
+    if vals.is_empty() {
+        return build_sample_value_inner(d, ty, visiting, depth)
+    }
+    if primitive_int_bounds(ty).is_some() {
+        return .Value { value: .Int { ty: ty.clone(), value: sample_int_for_rules(ty, vals) } }
+    }
+    if ty == "f32" || ty == "f64" {
+        return .Value { value: .Float { ty: ty.clone(), value: sample_float_for_rules(vals) } }
+    }
+    if ty == "str" {
+        return .Value { value: .Str { value: sample_str_for_rules(vals) } }
+    }
+    build_sample_value_inner(d, ty, visiting, depth)
+}
+
+priv fn sample_int_for_rules(ty: str, vals: Vec<Validation>) -> i64 {
+    let .Some(eff) = effective_int_bounds_all(ty, vals) else { return 1 }
+    let lo_opt: Option<i64> = try std.num.parse_i64(eff.min)
+    let lo = lo_opt ?? 0
+    let hi_opt: Option<i64> = try std.num.parse_i64(eff.max)
+    let hi = hi_opt ?? 9223372036854775807
+    let cand: i64 = if 1 >= lo && 1 <= hi {
+        1
+    } else if lo <= hi {
+        lo
+    } else {
+        1
+    }
+    for v in vals {
+        if v.deferred || v.rule != "multiple_of" { continue }
+        let .Some(raw) = v.arguments.get_view(0) else { continue }
+        let m_opt: Option<i64> = try std.num.parse_i64(raw)
+        let .Some(m) = m_opt else { continue }
+        if m <= 0 { continue }
+        let rem = cand % m
+        if rem != 0 {
+            let adj = if rem > 0 { cand + (m - rem) } else { cand - rem }
+            if adj >= lo && adj <= hi {
+                cand = adj
+            } else if adj - m >= lo && adj - m <= hi {
+                cand = adj - m
+            }
+        }
+    }
+    cand
+}
+
+priv fn sample_float_for_rules(vals: Vec<Validation>) -> f64 {
+    let has_lo = false
+    let lo: f64 = 0.0
+    let strict_lo = false
+    let has_hi = false
+    let hi: f64 = 0.0
+    let strict_hi = false
+    for v in vals {
+        if v.deferred { continue }
+        let .Some(raw) = v.arguments.get_view(0) else { continue }
+        let .Ok(n) = try std.num.parse_f64(raw) else { continue }
+        match v.rule {
+            "min" => if !has_lo || n > lo { lo = n; has_lo = true; strict_lo = false }
+            "gt" => if !has_lo || n >= lo { lo = n; has_lo = true; strict_lo = true }
+            "max" => if !has_hi || n < hi { hi = n; has_hi = true; strict_hi = false }
+            "lt" => if !has_hi || n <= hi { hi = n; has_hi = true; strict_hi = true }
+            _ => ()
+        }
+    }
+    let cand: f64 = 1.5
+    let ok_lo = !has_lo || (if strict_lo { cand > lo } else { cand >= lo })
+    let ok_hi = !has_hi || (if strict_hi { cand < hi } else { cand <= hi })
+    if ok_lo && ok_hi { return cand }
+    if has_lo && has_hi { return (lo + hi) / 2.0 }
+    if has_lo { return if strict_lo { lo + 1.0 } else { lo } }
+    if has_hi { return if strict_hi { hi - 1.0 } else { hi } }
+    cand
+}
+
+priv fn sample_str_for_format(fmt: str) -> Option<str> {
+    match fmt {
+        "email" => .Some("ada@example.com")
+        "uuid" => .Some("00000000-0000-4000-8000-000000000000")
+        "uri" | "url" => .Some("https://example.com")
+        "date" => .Some("2026-01-01")
+        "date-time" | "datetime" => .Some("2026-01-01T00:00:00Z")
+        "ipv4" => .Some("127.0.0.1")
+        "ipv6" => .Some("::1")
+        "hostname" => .Some("example.com")
+        _ => .None
+    }
+}
+
+priv struct StrSampleRules {
+    min_len: u64 = 0
+    max_len: Option<u64> = .None
+    prefix: str = ""
+    suffix: str = ""
+    formatted: Option<str> = .None
+}
+
+priv fn apply_str_sample_rule(mut r: StrSampleRules, v: Validation) {
+    if v.deferred { return }
+    match v.rule {
+        "format" => {
+            if v.arguments.get_view(0) is .Some(fmt) { r.formatted = sample_str_for_format(fmt) }
+        }
+        "min_len" => {
+            if v.arguments.get_view(0) is .Some(raw) {
+                let parsed: Option<u64> = try std.num.parse_u64(raw)
+                if parsed is .Some(n) && n > r.min_len { r.min_len = n }
+            }
+        }
+        "non_empty" => if r.min_len < 1 { r.min_len = 1 }
+        "max_len" => {
+            if v.arguments.get_view(0) is .Some(raw) {
+                let parsed: Option<u64> = try std.num.parse_u64(raw)
+                if parsed is .Some(n) {
+                    r.max_len = match r.max_len {
+                        .Some(prev) => .Some(if n < prev { n } else { prev })
+                        .None => .Some(n)
+                    }
+                }
+            }
+        }
+        "starts_with" => if v.arguments.get_cloned(0) is .Some(p) { r.prefix = p }
+        "ends_with" => if v.arguments.get_cloned(0) is .Some(s) { r.suffix = s }
+        _ => ()
+    }
+}
+
+priv fn sample_str_for_rules(vals: Vec<Validation>) -> str {
+    let r = StrSampleRules {}
+    for v in vals { apply_str_sample_rule(mut r, v) }
+    if r.formatted is .Some(f) { return f }
+    let s = if !r.prefix.is_empty() || !r.suffix.is_empty() {
+        let mid = ""
+        let base_len = r.prefix.len() + r.suffix.len()
+        if base_len < r.min_len {
+            for _ in 0..(r.min_len - base_len) { mid.push("a") }
+        }
+        "${r.prefix}$mid${r.suffix}"
+    } else {
+        "Ada"
+    }
+    while s.len() < r.min_len { s.push("a") }
+    if r.max_len is .Some(mx) && s.len() > mx {
+        return s[..mx].clone()
+    }
+    s
+}

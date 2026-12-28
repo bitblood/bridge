@@ -93,6 +93,16 @@ priv fn is_supported_format(fmt: str) -> bool {
     }
 }
 
+priv fn is_non_constraint_metadata(rule: str) -> bool {
+    match rule {
+        "wire_name" | "presence" | "nullable" | "omit_empty"
+            | "default" | "computed_default"
+            | "deprecated" | "read_only" | "write_only"
+            | "deny_unknown_fields" => true
+        _ => false
+    }
+}
+
 priv fn is_int_rule_host_enforced(v: Validation) -> bool {
     match v.rule {
         "min" | "max" | "gt" | "lt" =>
@@ -103,9 +113,7 @@ priv fn is_int_rule_host_enforced(v: Validation) -> bool {
                 && normalize_dec(lo).is_some()
                 && normalize_dec(hi).is_some()
         "multiple_of" =>
-            v.arguments.get_view(0) is .Some(a)
-                && normalize_dec(a) is .Some(norm)
-                && norm != "0"
+            v.arguments.get_view(0) is .Some(a) && is_nonzero_dec(a)
         _ => false
     }
 }
@@ -115,7 +123,7 @@ priv fn is_float_rule_host_enforced(target: TargetId, v: Validation) -> bool {
     if arg.is_empty() { return false }
     match v.rule {
         "min" | "max" | "gt" | "lt" => true
-        "multiple_of" => !(target is .Go)
+        "multiple_of" => !(target is .Go || target is .Rust)
         _ => false
     }
 }
@@ -125,7 +133,7 @@ priv fn is_str_rule_host_enforced(target: TargetId, v: Validation) -> bool {
     if arg.is_empty() { return false }
     match v.rule {
         "min_len" | "max_len" | "starts_with" | "ends_with" => true
-        "pattern" => !(target is .Go)
+        "pattern" => !(target is .Go || target is .Rust)
         "format" => is_supported_format(arg)
         _ => false
     }
@@ -136,9 +144,9 @@ priv fn is_list_rule_host_enforced(d: Description, target: TargetId, elem_ty: st
         "min_items" | "max_items" =>
             v.arguments.get_view(0) is .Some(a) && !a.is_empty()
         "min_len" | "max_len" =>
-            !(target is .Go) && v.arguments.get_view(0) is .Some(a) && !a.is_empty()
+            !(target is .Go || target is .Rust) && v.arguments.get_view(0) is .Some(a) && !a.is_empty()
         "unique_items" => match target {
-            .Go => is_go_comparable_elem(d, elem_ty)
+            .Go | .Rust => is_go_comparable_elem(d, elem_ty)
             .Python | .Node => true
         }
         _ => false
@@ -157,7 +165,7 @@ priv fn is_rule_host_enforced(
     v: Validation,
 ) -> bool {
     if !(models is .Validated) || is_failure || v.deferred { return false }
-    if (target is .Go) && !is_record { return false }
+    if (target is .Go || target is .Rust) && !is_record { return false }
     if primitive_int_bounds(leaf_ty).is_some() {
         return is_int_rule_host_enforced(v)
     }
@@ -179,11 +187,12 @@ priv fn resolve_host_type_name(target: TargetId, host_names: Map<str, str>, orig
     to_pascal_case(last_segment(origin))
 }
 
-priv fn resolve_host_field_name(target: TargetId, host_names: Map<str, str>,
+/// Explicit mappings take precedence over the target's default field casing.
+pub fn resolve_host_field_name(target: TargetId, host_names: Map<str, str>,
         field_origin: str, blood_field: str) -> str {
     if host_names.lookup(field_origin) is .Some(name) { return name }
     match target {
-        .Python => to_snake_case(blood_field)
+        .Python | .Rust => to_snake_case(blood_field)
         .Node => to_camel_case(blood_field)
         .Go => to_pascal_case(blood_field)
     }
@@ -203,21 +212,61 @@ priv fn collect_matching_validations(
             for vi in 0..s.validation.len() {
                 let v = s.validation[vi]
                 if v.field == field_name {
-                    out.push(v.clone())
                     consumed.push("$si:$vi")
+                    if !is_non_constraint_metadata(v.rule) {
+                        out.push(v.clone())
+                    }
                 }
             }
         } else if !field_origin.is_empty() && s.origin == field_origin {
             for vi in 0..s.validation.len() {
                 let v = s.validation[vi]
                 if v.field == field_name || v.field.is_empty() {
-                    out.push(v.clone())
                     consumed.push("$si:$vi")
+                    if !is_non_constraint_metadata(v.rule) {
+                        out.push(v.clone())
+                    }
                 }
             }
         }
     }
     out
+}
+
+/// Reject unsatisfiable integer bounds (e.g. `u64` with `lt(0)`, or `min(10)` + `max(5)`).
+pub fn check_validation_bounds(d: Description) fails { Problem } {
+    let dummy: Vec<str> = []
+    for v in d.values {
+        if v.kind is .Record {
+            for f in v.fields {
+                check_field_int_bounds(d, v.origin, f, mut dummy)?
+            }
+        } else if v.kind is .Enum {
+            for vr in v.variants {
+                for f in vr.fields {
+                    check_field_int_bounds(d, "${v.origin}.${vr.name}", f, mut dummy)?
+                }
+            }
+        }
+    }
+}
+
+priv fn check_field_int_bounds(d: Description, owner_origin: str, f: Field,
+        mut consumed: Vec<str>) fails { Problem } {
+    let leaf_ty = unwrap_constraint_leaf(d, f.ty)
+    if primitive_int_bounds(leaf_ty).is_none() { return }
+    let vals = collect_matching_validations(d, owner_origin, f.name, mut consumed)
+    if vals.is_empty() { return }
+    let .Some(eff) = effective_int_bounds_all(leaf_ty, vals) else { return }
+    if !int_bounds_satisfiable(eff) {
+        let loc = "$owner_origin.${f.name}"
+        fail Problem.one(Diagnostic {
+            code: "unsatisfiable_bounds",
+            location: loc.clone(),
+            message: "Integer constraints on $loc ($leaf_ty) are unsatisfiable: effective min (${eff.min}) exceeds max (${eff.max}).",
+            fix: "Adjust the min/max/gt/lt/range constraints on $loc so at least one $leaf_ty value is valid.",
+        })
+    }
 }
 
 priv fn compute_narrowed_bounds(
@@ -349,6 +398,7 @@ priv fn collect_unconsumed_source_rules(
         for vi in 0..s.validation.len() {
             if consumed.contains("$si:$vi") { continue }
             let v = s.validation[vi]
+            if is_non_constraint_metadata(v.rule) { continue }
             let field_origin = if v.field.is_empty() { s.origin.clone() } else { "${s.origin}.${v.field}" }
             let label = format_validation_rule(v.rule, v.arguments)
             push_deferred_unique(mut deferred_out, field_origin, label)

@@ -228,17 +228,12 @@ test "target_sdk LocalNameAlloc avoids params, renamed bindings, host keywords, 
     let imports: Vec<str> = ["_WireOut", "context", "bridgeabi"]
     let scoped = LocalNameAlloc.with_reserved(keywords)
     LocalNameAlloc.reserve_all(mut scoped, imports)
-    let bindings: Vec<PublicBinding> = [
-        PublicBinding { origin: "geom.area.w", spelling: "w" },
-        PublicBinding { origin: "geom.area.renamed_w", spelling: "_w" },
-        PublicBinding { origin: "geom.Box.payload", spelling: "_payload" },
-    ]
-    LocalNameAlloc.reserve_public_bindings(mut scoped, bindings, keywords) catch { _ => { assert false; return } }
+    LocalNameAlloc.reserve_all(mut scoped, ["w", "_w", "_payload"])
 
     // Public spellings are reserved and never overwritten by claimed temporaries.
-    assert LocalNameAlloc.is_taken(scoped, "w")
-    assert LocalNameAlloc.is_taken(scoped, "_w")
-    assert LocalNameAlloc.is_taken(scoped, "_payload")
+    assert scoped.used.contains("w")
+    assert scoped.used.contains("_w")
+    assert scoped.used.contains("_payload")
     assert LocalNameAlloc.claim(mut scoped, "w") == "_w_1"
     assert LocalNameAlloc.claim(mut scoped, "w") == "_w_2"
     assert LocalNameAlloc.claim(mut scoped, "_payload") == "_payload_1"
@@ -297,14 +292,12 @@ test "target_sdk LocalNameAlloc supports Go and Python suffix styles and scratch
 }
 
 test "target_sdk reports conflicting public renames and keyword collisions with origin" {
-    let keywords: Vec<str> = ["return", "class"]
-
     // Two parameters in the same operation renamed to the same host name.
-    let dup_params: Vec<PublicBinding> = [
-        PublicBinding { origin: "geom.scale.width", spelling: "size" },
-        PublicBinding { origin: "geom.scale.height", spelling: "size" },
+    let dup_params: Vec<Name> = [
+        Name { scope: "params:geom.scale", origin: "geom.scale.width", spelling: "size" },
+        Name { scope: "params:geom.scale", origin: "geom.scale.height", spelling: "size" },
     ]
-    let dup_err = check_public_rename_conflicts(dup_params, keywords) catch { e => {
+    let dup_err = validate_names(dup_params) catch { e => {
         assert e.diagnostics.len() == 1
         let diag = e.diagnostics[0]
         assert diag.code == "name_collision"
@@ -319,15 +312,13 @@ test "target_sdk reports conflicting public renames and keyword collisions with 
 }
 
 test "target_sdk reports conflicting renamed record fields and host keyword bindings with origin" {
-    let keywords: Vec<str> = ["return", "class"]
-
     // Two fields in the same record renamed to the same host identifier.
-    let dup_fields: Vec<PublicBinding> = [
-        PublicBinding { origin: "geom.Box.w", spelling: "dim" },
-        PublicBinding { origin: "geom.Box.h", spelling: "dim" },
+    let dup_fields: Vec<Name> = [
+        Name { scope: "fields:geom.Box", origin: "geom.Box.w", spelling: "dim" },
+        Name { scope: "fields:geom.Box", origin: "geom.Box.h", spelling: "dim" },
     ]
     let hit_dup = false
-    let _ = check_public_rename_conflicts(dup_fields, keywords) catch { e => {
+    let _ = validate_names(dup_fields) catch { e => {
         assert e.diagnostics[0].code == "name_collision"
         assert e.diagnostics[0].location == "geom.Box.h"
         assert e.diagnostics[0].message.contains("geom.Box.w")
@@ -337,11 +328,12 @@ test "target_sdk reports conflicting renamed record fields and host keyword bind
     assert hit_dup
 
     // Parameter renamed to a host keyword.
-    let kw_params: Vec<PublicBinding> = [
-        PublicBinding { origin: "geom.scale.ret", spelling: "return" },
+    let kw_params: Vec<Name> = [
+        Name { scope: "params:geom.scale", origin: "host keyword return", spelling: "return", reserved: true },
+        Name { scope: "params:geom.scale", origin: "geom.scale.ret", spelling: "return" },
     ]
     let hit_kw = false
-    let _ = check_public_rename_conflicts(kw_params, keywords) catch { e => {
+    let _ = validate_names(kw_params) catch { e => {
         assert e.diagnostics[0].code == "name_collision"
         assert e.diagnostics[0].location == "geom.scale.ret"
         assert e.diagnostics[0].message.contains("geom.scale.ret")
@@ -351,11 +343,11 @@ test "target_sdk reports conflicting renamed record fields and host keyword bind
     assert hit_kw
 
     // Empty public binding name.
-    let empty_params: Vec<PublicBinding> = [
-        PublicBinding { origin: "geom.scale.bad", spelling: "" },
+    let empty_params: Vec<Name> = [
+        Name { scope: "params:geom.scale", origin: "geom.scale.bad", spelling: "" },
     ]
     let hit_empty = false
-    let _ = check_public_rename_conflicts(empty_params, keywords) catch { e => {
+    let _ = validate_names(empty_params) catch { e => {
         assert e.diagnostics[0].code == "empty_name"
         assert e.diagnostics[0].location == "geom.scale.bad"
         hit_empty = true
@@ -955,7 +947,7 @@ test "target_sdk build_sample_value omits recursive required inputs, ArrowBatch,
 test "target_sdk narrow_int_bounds skips deferred validations and LocalNameAlloc normalizes empty names" {
     let deferred_min = Validation { field: "age", rule: "min", arguments: ["18"], deferred: true }
     let active_max = Validation { field: "age", rule: "max", arguments: ["100"], deferred: false }
-    assert effective_int_bounds("u8", deferred_min) == .Some(IntBounds { min: "0", max: "255" })
+    assert effective_int_bounds_all("u8", [deferred_min.clone()]) == .Some(IntBounds { min: "0", max: "255" })
     assert effective_int_bounds_all("u8", [deferred_min, active_max]) == .Some(IntBounds { min: "0", max: "100" })
 
     let alloc = LocalNameAlloc.new()
