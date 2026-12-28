@@ -1,0 +1,29 @@
+namespace bridge
+
+test "rust consumer cases select only named operations and typed declared errors" {
+    provide { std.sys.Host } {
+        let root = create_test_cmd_project("bridge-test-rust")?
+        defer remove_dir_quiet(root)
+        let req = bridge_build.parse_cli(["test", "--target", "rust"], root)?
+        let project = bridge_build.open_project(req)?
+        defer project.close()
+        let plans = prepare_target_plans(req.targets, project)?
+        let .Rust { settings } = plans[0].settings else { assert false; return }
+        let authored = parse_authored_cases(SHARED_PASSING_CASES_JSON, "cases.json")?
+        let cases = resolve_cases_for_plan(authored, plans[0], "cases.json")?
+        let src = render_rust_cases(plans[0].selected, settings, cases)?
+        assert src.contains("sdk::add(9007199254740992i64, 5i64)")
+        assert src.contains("sdk::safe_div(-9007199254740993i64, 2i64)")
+        assert src.contains("sdk::CalcError::DivideByZero")
+        assert src.contains("sdk::CalcError::NegativeInput")
+        assert !src.contains("boom_unlisted")
+        let tag_only = cases.clone()
+        tag_only[3].authored.expect = .Error { err: AuthoredExpectError { variant: "NegativeInput", fields_json: "{}" } }
+        let subset = render_rust_cases(plans[0].selected, settings, tag_only)?
+        assert subset.contains("sdk::CalcError::NegativeInput { .. }")
+        let invalid = cases.clone()
+        invalid[0].authored.args_json = r#"{"a":"1);panic!();(","b":2}"#
+        let .Err(p) = try render_rust_cases(plans[0].selected, settings, invalid) else { assert false; return }
+        assert p.diagnostics[0].code == "invalid_cases"
+    }
+}

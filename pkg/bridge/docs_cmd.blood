@@ -74,6 +74,32 @@ priv fn resolve_docs_root(req: bridge_build.CliRequest, project: bridge_build.Pr
     std.path.normalize(std.path.join(project.config_root(), "docs/bridge"))
 }
 
+priv fn prune_stale_doc_pages(out_dir: str, rel_dir: str, kept: Set<str>)
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let full_dir = if rel_dir.is_empty() { out_dir.clone() } else { std.path.join(out_dir, rel_dir) }
+    let entries = std.sys.Fs.list(full_dir) catch { std.sys.IoError { .. } => return }
+    for entry in entries {
+        let rel = if rel_dir.is_empty() { entry.name.clone() } else { "$rel_dir/${entry.name}" }
+        let full = std.path.join(out_dir, rel)
+        match entry.kind {
+            .Dir => prune_stale_doc_pages(out_dir, rel, kept)?
+            .File => {
+                if entry.name.ends_with(".md") && !kept.contains(rel) {
+                    std.sys.Fs.remove(full) catch {
+                        std.sys.IoError { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                            code: "output_io",
+                            location: full,
+                            message: "Could not remove stale documentation page '$rel'.",
+                            fix: "Check permissions for --out and retry.",
+                        })
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 priv fn docs_one_target(
     plan: bridge_langs.TargetPlan,
     docs_root: str,
@@ -81,12 +107,14 @@ priv fn docs_one_target(
     let docs = bridge_langs.generate_reference_docs(plan)?
     let out_dir = std.path.normalize(std.path.join(docs_root, plan.info.default_subdir))
     let pages: Vec<DocsPageSummary> = []
+    let kept = Set.new<str>()
     let total_bytes: u64 = 0
 
     for page in docs.pages {
         let bytes = std.bytes.of_str(page.markdown)
         let dest = std.path.join(out_dir, page.path)
         write_atomic_file(dest, bytes.view_of())?
+        kept.insert(page.path.clone())
         total_bytes += bytes.len()
         pages.push(DocsPageSummary {
             path: page.path.clone(),
@@ -94,6 +122,7 @@ priv fn docs_one_target(
             bytes: bytes.len(),
         })
     }
+    prune_stale_doc_pages(out_dir, "", kept)?
     pages.sort_by { a, b => std.text.cmp(a.path, b.path) }
 
     DocsTargetSummary {

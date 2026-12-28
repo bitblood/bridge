@@ -52,7 +52,7 @@ test "docs_package cli parsing supports docs, package, dist and validates comman
     assert dreq.json
 
     let .Ok(preq) = try bridge_build.parse_cli(
-        ["package", "--target", "go", "--sdk-dir", "sdk-out", "--out", "stage-out", "--json"], "/ws",
+        ["package", "--target", "go", "--sdk-dir", "sdk-out", "--out", "stage-out", "--verify", "--json"], "/ws",
     ) else {
         assert false
         return
@@ -62,6 +62,7 @@ test "docs_package cli parsing supports docs, package, dist and validates comman
     assert preq.targets == [.Go]
     assert preq.sdk_dir == .Some("sdk-out")
     assert preq.out_dir == .Some("stage-out")
+    assert preq.verify
 
     let .Ok(dist_req) = try bridge_build.parse_cli(
         ["dist", "--stage-dir", "stage-out", "--out", "dist/report.json", "--strict-platforms", "--json"], "/ws",
@@ -83,6 +84,9 @@ test "docs_package cli parsing supports docs, package, dist and validates comman
 
     let bad_strict = try bridge_build.parse_cli(["docs", "--strict-platforms"], "/ws")
     assert bad_strict is .Err(p) && p.diagnostics[0].code == "strict_platforms_command"
+
+    let bad_verify = try bridge_build.parse_cli(["dist", "--verify"], "/ws")
+    assert bad_verify is .Err(p) && p.diagnostics[0].code == "verify_command"
 }
 
 test "docs_package bridge docs writes deterministic markdown pages in human and json modes" {
@@ -229,7 +233,8 @@ formatter = "none"
         assert out.contains("sha256:")
     }
 
-    // 4. Rehearse distribution via `bridge dist` in human and `--json` modes with `--out`
+    // 4a. Rehearse distribution via `bridge dist` WITHOUT consumer-verification.json:
+    // MUST NOT fabricate consumer_verified: true or status: "verified".
     let report_dir = std.path.join(root, "dist/reports")
     provide { std.sys.Stdio.Capture } {
         let code = run_cli_in(
@@ -242,10 +247,16 @@ formatter = "none"
         assert resp.command == "dist"
         assert resp.report.dry_run
         assert !resp.report.publish_performed
+        assert !resp.report.complete
         assert resp.report.package == "doc_calc"
         assert resp.report.version == "0.1.0"
-        assert resp.report.entries.len() == 1
-        assert resp.report.entries[0].target == "go"
+        assert resp.report.targets == ["go"]
+        assert resp.report.entries.is_empty()
+        assert resp.report.unverified_platforms.len() == 3
+        for cell in resp.report.platform_matrix {
+            assert !cell.consumer_verified
+            assert cell.status == "unverified"
+        }
         assert resp.report_path.ends_with(bridge_build.DISTRIBUTION_REPORT_FILE)
     }
 
@@ -255,7 +266,64 @@ formatter = "none"
         _ => { assert false; return }
     }
     assert parsed_report.dry_run && !parsed_report.publish_performed
-    assert parsed_report.entries.len() == 1
+    assert parsed_report.entries.is_empty()
+
+    // Strict platforms fails cleanly when consumer verification is missing
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["dist", "--stage-dir", stage_out.clone(), "--strict-platforms"], root)
+        assert code == 2
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err.contains("missing_platform")
+    }
+
+    run_dist_consumer_verification_cases(root, sdk_out, stage_out, report_dir)
+}
+
+priv fn run_dist_consumer_verification_cases(root: str, sdk_out: str, stage_out: str, report_dir: str)
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    // 4b. With a valid passing consumer-verification.json, host slot is verified.
+    let go_stage_dir = std.path.join(stage_out, "go")
+    let staged_inv = bridge_build.verify_staged_package(go_stage_dir) catch {
+        _ => { assert false; return }
+    }
+    let inv_digest = bridge_build.package_inventory_digest(staged_inv)
+    let passing_consumer = bridge_build.ConsumerVerification {
+        target: staged_inv.target.clone(),
+        platform: staged_inv.platform.clone(),
+        host_os: staged_inv.os.clone(),
+        host_arch: staged_inv.arch.clone(),
+        runtime: "go",
+        command: "go test ./...",
+        passed: true,
+        summary: "go consumer tests passed",
+        inventory_sha256: inv_digest.clone(),
+    }
+    let consumer_path = std.path.join(go_stage_dir, CONSUMER_VERIFICATION_FILE)
+    std.sys.write_text(consumer_path, std.json.encode(passing_consumer)) catch {
+        _ => { assert false; return }
+    }
+
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(
+            ["dist", "--stage-dir", stage_out.clone(), "--out", report_dir.clone(), "--json"], root,
+        )
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let resp = std.json.decode<DistResponse>(out) catch { _ => { assert false; return } }
+        assert resp.status == 0
+        assert resp.report.entries.len() == 1
+        assert resp.report.entries[0].target == "go"
+        assert resp.report.entries[0].platform == staged_inv.platform
+        let found_verified = false
+        for cell in resp.report.platform_matrix {
+            if cell.target == "go" && cell.platform == staged_inv.platform {
+                assert cell.consumer_verified
+                assert cell.status == "verified"
+                found_verified = true
+            }
+        }
+        assert found_verified
+    }
 
     // Human mode and custom .json file output
     let custom_report = std.path.join(root, "dist/custom-dry-run.json")
@@ -269,12 +337,34 @@ formatter = "none"
     }
     assert (try std.sys.Fs.exists(custom_report)) is .Ok(true)
 
-    // Strict platforms fails cleanly when only the current host platform is staged
+    // Strict platforms still fails when only the current host platform is verified
     provide { std.sys.Stdio.Capture } {
         let code = run_cli_in(["dist", "--stage-dir", stage_out.clone(), "--strict-platforms"], root)
         assert code == 2
         let err = std.sys.Stdio.Capture.stderr_text() ?? ""
         assert err.contains("missing_platform")
+    }
+
+    // 4c. With a failing consumer-verification.json (`passed: false`), `bridge dist` fails.
+    let failing_consumer = bridge_build.ConsumerVerification {
+        target: staged_inv.target.clone(),
+        platform: staged_inv.platform.clone(),
+        host_os: staged_inv.os.clone(),
+        host_arch: staged_inv.arch.clone(),
+        runtime: "go",
+        command: "go test ./...",
+        passed: false,
+        summary: "go consumer test failed",
+        inventory_sha256: inv_digest,
+    }
+    std.sys.write_text(consumer_path, std.json.encode(failing_consumer)) catch {
+        _ => { assert false; return }
+    }
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["dist", "--stage-dir", stage_out.clone()], root)
+        assert code == 2
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err.contains("consumer_verification_failed")
     }
 
     // 5. Tamper with generated SDK -> `bridge package` MUST reject stale/edited output
@@ -318,5 +408,194 @@ formatter = "none"
         let expected = std.path.normalize(std.path.join(project.out, info.default_subdir))
         assert resolved == expected
         assert resolved.ends_with("custom-out/go")
+    }
+}
+
+test "docs_package dist consults bridge.toml targets, supports --platforms, rejects symlinked verification, and docs prunes stale md" {
+    provide { std.sys.Host } {
+        run_dist_config_platforms_symlink_and_docs_prune_test()
+    }
+}
+
+priv fn run_dist_config_platforms_symlink_and_docs_prune_test()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let toml = """
+exports = ["doc_calc.add"]
+
+[targets.python]
+package = "doc_calc"
+models = "native"
+formatter = "none"
+
+[targets.go]
+module = "example.com/doc-calc"
+models = "native"
+formatter = "none"
+"""
+    let root = create_docs_pkg_project("bridge-dist-m4", toml) catch { _ => { assert false; return } }
+    defer remove_dir_quiet(root)
+
+    // 1. Docs pruning: stale .md file in out_dir is removed on `bridge docs`
+    let docs_out = std.path.join(root, "docs-out")
+    let stale_md = std.path.join(docs_out, "python/stale_old_page.md")
+    std.sys.Fs.make_dir_all(std.path.join(docs_out, "python")) catch { _ => { assert false; return } }
+    std.sys.write_text(stale_md, "# stale\n") catch { _ => { assert false; return } }
+    provide { std.sys.Stdio.Capture } {
+        assert run_cli_in(["docs", "-t", "python", "--out", docs_out.clone()], root) == 0
+    }
+    assert !((try std.sys.Fs.exists(stale_md)) is .Ok(true))
+
+    // 2. Generate & package only Go with --verify
+    let stage_out = std.path.join(root, "dist/m4-stage")
+    provide { std.sys.Stdio.Capture } {
+        assert run_cli_in(["generate", "-t", "go"], root) == 0
+    }
+    let host_platform = ""
+    provide { std.sys.Stdio.Capture } {
+        assert run_cli_in(["package", "-t", "go", "--verify", "--out", stage_out.clone(), "--json"], root) == 0
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let resp = std.json.decode<PackageResponse>(out) catch { _ => { assert false; return } }
+        host_platform = resp.targets[0].platform.clone()
+    }
+
+    // 3. D5: `bridge dist --stage-dir <dir> --platforms <host> --strict-platforms` WITHOUT `-t`
+    // MUST consult bridge.toml (python + go) and fail because python is missing!
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(
+            ["dist", "--stage-dir", stage_out.clone(), "--platforms", host_platform.clone(), "--strict-platforms"],
+            root,
+        )
+        assert code == 2
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err.contains("missing_platform")
+        assert err.contains("python/")
+    }
+
+    // 4. D4: With explicit `-t go --platforms <host> --strict-platforms`, single-host rehearsal succeeds!
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(
+            ["dist", "-t", "go", "--stage-dir", stage_out.clone(), "--platforms", host_platform.clone(), "--strict-platforms", "--json"],
+            root,
+        )
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let resp = std.json.decode<DistResponse>(out) catch { _ => { assert false; return } }
+        assert resp.report.complete
+        assert resp.report.required_platforms == [host_platform.clone()]
+    }
+
+    // 5. D9: Symlinked consumer-verification.json MUST be rejected by `bridge dist`
+    let go_stage = std.path.join(stage_out, "go")
+    let cv_path = std.path.join(go_stage, CONSUMER_VERIFICATION_FILE)
+    let ext_cv = std.path.join(root, "external-cv.json")
+    let cv_text = std.sys.Fs.read_text(cv_path) catch { _ => { assert false; return } }
+    std.sys.write_text(ext_cv, cv_text) catch { _ => { assert false; return } }
+    let _ = try std.sys.Fs.remove(cv_path)
+    assert (try std.sys.Fs.symlink(ext_cv, cv_path)) is .Ok(_)
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["dist", "-t", "go", "--stage-dir", stage_out.clone()], root)
+        assert code == 2
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err.contains("invalid_consumer_verification")
+    }
+}
+
+test "docs_package dist -p resolves workspace member for default stage dir and configured targets" {
+    provide { std.sys.Host } {
+        run_dist_workspace_member_regression_test()
+    }
+}
+
+priv fn run_dist_workspace_member_regression_test()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-dist-ws-") catch { _ => { assert false; return } }
+    defer tmp.close_quiet()
+    let ws_root = tmp.path()
+    let member_dir = std.path.join(ws_root, "pkg/greeter")
+    std.sys.Fs.make_dir_all(member_dir) catch { _ => { assert false; return } }
+
+    std.sys.write_text(
+        std.path.join(ws_root, "workspace.blood"),
+        "Workspace {\n    members: [\"pkg/*\"]\n}\n",
+    ) catch { _ => { assert false; return } }
+    std.sys.write_text(
+        std.path.join(member_dir, "package.blood"),
+        "Package {\n    name: \"greeter\"\n    version: \"0.1.0\"\n}\n",
+    ) catch { _ => { assert false; return } }
+    std.sys.write_text(
+        std.path.join(member_dir, "greeter.blood"),
+        "namespace greeter\npub fn add(a: i64, b: i64) -> i64 { a + b }\n",
+    ) catch { _ => { assert false; return } }
+    let member_toml = """
+exports = ["greeter.add"]
+
+[targets.python]
+package = "greeter"
+models = "native"
+formatter = "none"
+
+[targets.go]
+module = "example.com/greeter"
+models = "native"
+formatter = "none"
+"""
+    std.sys.write_text(std.path.join(member_dir, "bridge.toml"), member_toml) catch {
+        _ => { assert false; return }
+    }
+
+    // Generate and package ONLY Go from the workspace root using `-p greeter`
+    provide { std.sys.Stdio.Capture } {
+        assert run_cli_in(["generate", "-p", "greeter", "-t", "go"], ws_root) == 0
+    }
+    let host_platform = ""
+    provide { std.sys.Stdio.Capture } {
+        assert run_cli_in(["package", "-p", "greeter", "-t", "go", "--verify", "--json"], ws_root) == 0
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let resp = std.json.decode<PackageResponse>(out) catch { _ => { assert false; return } }
+        host_platform = resp.targets[0].platform.clone()
+    }
+
+    // 1. Default stage dir from workspace root with `-p greeter --strict-platforms`:
+    // MUST find pkg/greeter/dist/packages AND fail for missing python target!
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(
+            ["dist", "-p", "greeter", "--strict-platforms", "--platforms", host_platform.clone()],
+            ws_root,
+        )
+        assert code == 2
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert !err.contains("missing_stage_dir")
+        assert err.contains("missing_platform")
+        assert err.contains("python/")
+    }
+
+    // 2. Explicit `--stage-dir pkg/greeter/dist/packages` with `-p greeter --strict-platforms`:
+    // MUST still read pkg/greeter/bridge.toml and fail for missing python target!
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(
+            [
+                "dist", "-p", "greeter",
+                "--stage-dir", "pkg/greeter/dist/packages",
+                "--strict-platforms", "--platforms", host_platform.clone(),
+            ],
+            ws_root,
+        )
+        assert code == 2
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err.contains("missing_platform")
+        assert err.contains("python/")
+    }
+
+    // 3. Explicit `-t go` with `-p greeter` (default stage dir) succeeds!
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(
+            ["dist", "-p", "greeter", "-t", "go", "--strict-platforms", "--platforms", host_platform.clone(), "--json"],
+            ws_root,
+        )
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let resp = std.json.decode<DistResponse>(out) catch { _ => { assert false; return } }
+        assert resp.report.complete
+        assert resp.stage_dir == std.path.normalize(std.path.join(member_dir, "dist/packages"))
     }
 }

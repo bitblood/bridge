@@ -326,3 +326,61 @@ test "doctor writes failing human output to stderr and surfaces unreadable bridg
         }
     }
 }
+
+test "doctor reports NOT READY when blood version mismatches expected toolchain" {
+    assert parse_blood_version_output("{\"version\":\"0.0.22\"}") == .Some("0.0.22")
+    assert parse_blood_version_output("blood 0.0.22 (abc123)\n") == .Some("0.0.22")
+    assert parse_blood_version_output("blood v0.0.23\n") == .Some("0.0.23")
+
+    let bad_probe = full_probe(true)
+    bad_probe.blood_version = .Some("0.0.22")
+    let resp = evaluate_doctor([.Go], bad_probe)
+    assert resp.status == 1
+    assert !resp.ready_to_generate
+    assert resp.core[0].name == "blood"
+    assert resp.core[0].status == "mismatch"
+    assert resp.core[0].detail.contains("0.0.22")
+    let human = render_doctor_human(resp)
+    assert human.contains("generate: MISSING PREREQUISITES")
+    assert human.contains("[MISMATCH]")
+
+    let ok_probe = full_probe(true)
+    ok_probe.blood_version = .Some(bridge_core.BLOOD_VERSION)
+    let ok_resp = evaluate_doctor([.Go], ok_probe)
+    assert ok_resp.status == 0
+    assert ok_resp.ready_to_generate
+    assert ok_resp.core[0].status == "ok"
+}
+
+test "catalog CLI help, starter config, probe and consumer checks use every backend" {
+    let ids = bridge_core.TargetId.all()
+    let starter = bridge_build.parse_config(render_generic_bridge_toml(ids))?
+    assert starter.configured_targets() == ids
+    let names = std.text.join(bridge_core.TargetId.names(), ", ")
+    assert help_text().contains("Target(s): $names, or all")
+    for info in bridge_langs.available_targets() {
+        let tools = tools_to_probe(true, [info.id])
+        let runner = host_tools(info.id).runner
+        assert tools.contains(runner)
+        assert tools.contains(info.formatter_tool)
+        assert tools.contains("ar") == (info.library_kind is .Static)
+        let checks = evaluate_target_checks(info.id, full_probe(true))
+        assert find_check(checks, runner).is_some()
+        assert find_check(checks, info.formatter_tool).is_some()
+    }
+}
+
+test "rust opt in probes Cargo and rustc without requiring either to generate" {
+    let targets = bridge_build.parse_cli(["doctor", "--target", "rust"], ".")?.targets
+    let probe = full_probe(true)
+    let report = evaluate_doctor(targets, probe)
+    assert report.ready_to_generate && !report.ready_to_test
+    assert find_check(report.targets[0].checks, "cargo").is_some()
+    assert find_check(report.targets[0].checks, "rustc").is_some()
+    probe.tools.insert("cargo", "/bin/cargo")
+    assert !evaluate_doctor(targets, probe).ready_to_test
+    probe.tools.insert("rustc", "/bin/rustc")
+    assert evaluate_doctor(targets, probe).ready_to_test
+    let starter = bridge_build.parse_config(render_generic_bridge_toml(targets))?
+    assert starter.configured_targets() == targets
+}

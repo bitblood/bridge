@@ -1,0 +1,399 @@
+namespace bridge
+
+// ---------------------------------------------------------------------------
+// Regression & E2E tests for `bridge package --verify`, default `.bridge-out`
+// staging without `--sdk-dir`, and `bridge dist` filtering/required targets.
+// ---------------------------------------------------------------------------
+
+test "package_verify bridge package without --sdk-dir stages default .bridge-out into custom --out" {
+    provide { std.sys.Host } {
+        run_package_default_out_without_sdk_dir_test()
+    }
+}
+
+priv fn run_package_default_out_without_sdk_dir_test()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let toml = """
+exports = ["doc_calc.add"]
+
+[targets.python]
+package = "doc_calc"
+models = "native"
+formatter = "none"
+"""
+    let root = create_docs_pkg_project("bridge-pkg-default-out", toml) catch { _ => { assert false; return } }
+    defer remove_dir_quiet(root)
+
+    // 1. Default `bridge generate -t python` writes to `./.bridge-out/python`
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["generate", "-t", "python"], root)
+        assert code == 0
+    }
+
+    // 2. `bridge package -t python --out ./publish` WITHOUT `--sdk-dir` MUST succeed!
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["package", "-t", "python", "--out", "./publish", "--json"], root)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let resp = std.json.decode<PackageResponse>(out) catch { _ => { assert false; return } }
+        assert resp.status == 0
+        assert resp.package == "doc_calc"
+        assert resp.targets.len() == 1
+        assert resp.targets[0].target == "python"
+        assert resp.targets[0].stage_dir == std.path.normalize(std.path.join(root, "publish/python"))
+        assert resp.targets[0].verification.is_none()
+        assert resp.targets[0].verification_path.is_empty()
+        assert !resp.targets[0].artifacts.is_empty()
+    }
+}
+
+test "package_verify bridge dist enforces required_targets and ignores corrupted unselected targets" {
+    provide { std.sys.Host } {
+        run_dist_required_targets_and_corrupt_filter_test()
+    }
+}
+
+priv fn run_dist_required_targets_and_corrupt_filter_test()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let toml = """
+exports = ["doc_calc.add"]
+
+[targets.python]
+package = "doc_calc"
+models = "native"
+formatter = "none"
+
+[targets.go]
+module = "example.com/doc-calc"
+models = "native"
+formatter = "none"
+"""
+    let root = create_docs_pkg_project("bridge-dist-req-targets", toml) catch { _ => { assert false; return } }
+    defer remove_dir_quiet(root)
+
+    let stage_py_only = std.path.join(root, "stage-py-only")
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["generate", "-t", "python,go"], root)
+        assert code == 0
+    }
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["package", "-t", "python", "--out", stage_py_only.clone()], root)
+        assert code == 0
+    }
+
+    // 1. With only Python staged, `-t all` and `-t python,go` report missing targets (`complete: false`)
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(
+            ["dist", "-t", "all", "--stage-dir", stage_py_only.clone(), "--json"], root,
+        )
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let resp = std.json.decode<DistResponse>(out) catch { _ => { assert false; return } }
+        assert !resp.report.complete
+        assert resp.report.targets == ["go", "node", "python"]
+        assert resp.report.unverified_platforms.len() == 9
+    }
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(
+            ["dist", "-t", "all", "--stage-dir", stage_py_only.clone(), "--strict-platforms"], root,
+        )
+        assert code == 2
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err.contains("missing_platform")
+        assert err.contains("go/")
+        assert err.contains("node/")
+    }
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(
+            ["dist", "-t", "python,go", "--stage-dir", stage_py_only.clone(), "--strict-platforms"], root,
+        )
+        assert code == 2
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err.contains("missing_platform")
+        assert err.contains("go/")
+    }
+    // Zero matching submissions with explicit `-t go --strict-platforms` reports exact `go/*` cells
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(
+            ["dist", "-t", "go", "--stage-dir", stage_py_only.clone(), "--strict-platforms"], root,
+        )
+        assert code == 2
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err.contains("missing_platform")
+        assert err.contains("go/darwin-arm64")
+    }
+
+    // 2. Stage Go alongside Python, then corrupt a Go artifact file.
+    let stage_both = std.path.join(root, "stage-both")
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["package", "-t", "python,go", "--out", stage_both.clone()], root)
+        assert code == 0
+    }
+    let go_stage = std.path.join(stage_both, "go")
+    let go_inv = bridge_build.read_staged_package_inventory(go_stage) catch {
+        _ => { assert false; return }
+    }
+    let victim_path = std.path.join(go_stage, go_inv.artifacts[0].relative_path)
+    std.sys.write_text(victim_path, "corrupted bytes") catch { _ => { assert false; return } }
+
+    // Filtering to `-t python` ignores the corrupted unselected `go` target (header-only read)
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["dist", "-t", "python", "--stage-dir", stage_both.clone(), "--json"], root)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let resp = std.json.decode<DistResponse>(out) catch { _ => { assert false; return } }
+        assert resp.report.targets == ["python"]
+    }
+
+    // Selecting `-t go` still rejects the corrupted artifact with `checksum_mismatch`
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["dist", "-t", "go", "--stage-dir", stage_both.clone()], root)
+        assert code == 2
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err.contains("checksum_mismatch")
+    }
+}
+
+test "package_verify bridge package --verify runs isolated python, node, and go consumer checks for bridge dist" {
+    provide { std.sys.Host } {
+        run_package_verify_all_targets_e2e_test()
+    }
+}
+
+priv fn run_package_verify_all_targets_e2e_test()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let toml = """
+exports = ["doc_calc.add", "doc_calc.make_item"]
+
+[targets.python]
+package = "doc_calc"
+models = "native"
+formatter = "none"
+
+[targets.node]
+package = "doc-calc"
+models = "native"
+errors = "throw"
+formatter = "none"
+
+[targets.go]
+module = "example.com/doc-calc"
+models = "native"
+formatter = "none"
+"""
+    let root = create_docs_pkg_project("bridge-pkg-verify-e2e", toml) catch { _ => { assert false; return } }
+    defer remove_dir_quiet(root)
+
+    // 1. Generate all three targets to default `.bridge-out`
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["generate", "-t", "all"], root)
+        assert code == 0
+    }
+
+    // 2. Stage and verify all three targets in isolated consumers via `bridge package -t all --verify`
+    let stage_out = std.path.join(root, "dist/verified")
+    let host_platform = ""
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(
+            ["package", "-t", "all", "--verify", "--out", stage_out.clone(), "--json"], root,
+        )
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        if code != 0 {
+            dbg("package --verify failed (code=$code)\nstdout: $out\nstderr: $err")
+        }
+        assert code == 0
+        let resp = std.json.decode<PackageResponse>(out) catch { _ => { assert false; return } }
+        assert resp.status == 0
+        assert resp.package == "doc_calc"
+        assert resp.targets.len() == 3
+
+        let expected_runtimes: Vec<str> = ["python3", "node", "go"]
+        for i in 0..3 {
+            let t = resp.targets[i]
+            host_platform = t.platform.clone()
+            let .Some(ver) = t.verification else {
+                dbg("missing verification for ${t.target}")
+                assert false
+                return
+            }
+            assert ver.passed
+            assert ver.target == t.target
+            assert ver.platform == t.platform
+            assert ver.runtime == expected_runtimes[i]
+            assert ver.inventory_sha256.len() == 64
+            assert t.verification_path.ends_with(CONSUMER_VERIFICATION_FILE)
+            assert (try std.sys.Fs.exists(t.verification_path)) is .Ok(true)
+
+            let inv = bridge_build.verify_staged_package(t.stage_dir) catch {
+                _ => { assert false; return }
+            }
+            assert ver.inventory_sha256 == bridge_build.package_inventory_digest(inv)
+        }
+    }
+
+    // Also verify human output includes verification line
+    let stage_human = std.path.join(root, "dist/verified-human")
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["package", "-t", "python", "--verify", "--out", stage_human.clone()], root)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out.contains("verification: passed (python3")
+        assert out.contains(CONSUMER_VERIFICATION_FILE)
+    }
+
+    // 3. Run `bridge dist -t all` against `stage_out`: all 3 targets MUST have verified host entries!
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(
+            ["dist", "-t", "all", "--stage-dir", stage_out.clone(), "--json"], root,
+        )
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        if code != 0 {
+            dbg("dist after verify failed (code=$code)\nstdout: $out\nstderr: $err")
+        }
+        assert code == 0
+        let resp = std.json.decode<DistResponse>(out) catch { _ => { assert false; return } }
+        assert resp.report.dry_run
+        assert !resp.report.publish_performed
+        assert resp.report.targets == ["go", "node", "python"]
+        assert resp.report.entries.len() == 3
+        for target in ["go", "node", "python"] {
+            let found = false
+            for cell in resp.report.platform_matrix {
+                if cell.target == target && cell.platform == host_platform {
+                    assert cell.consumer_verified
+                    assert cell.status == "verified"
+                    found = true
+                }
+            }
+            assert found
+        }
+    }
+}
+
+test "package_verify supports Go v2+ modules, Python prerelease versions, and rejects uv wheel errors" {
+    assert go_require_version("example.com/acme/greeter") == "v0.0.0"
+    assert go_require_version("example.com/acme/greeter/v2") == "v2.0.0"
+    assert go_require_version("example.com/acme/greeter/v12") == "v12.0.0"
+    assert bridge_langs.py_wheel_version("1.2.0-rc.1") == "1.2.0rc1"
+
+    provide { std.sys.Host } {
+        run_package_verify_v2_prerelease_and_uv_reject_test()
+    }
+}
+
+priv fn run_package_verify_v2_prerelease_and_uv_reject_test()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    // 1. E2E: Python prerelease 1.2.0-rc.1 + Go v2 module 2.1.0 with --verify
+    let tmp = std.r#test.TempDir.with_prefix("bridge-verify-v2-") catch { _ => { assert false; return } }
+    defer tmp.close_quiet()
+    let py_root = std.path.join(tmp.path(), "py-rc")
+    std.sys.Fs.make_dir_all(py_root) catch { _ => { assert false; return } }
+    std.sys.write_text(
+        std.path.join(py_root, "package.blood"),
+        "Package {\n    name: \"rc_calc\"\n    version: \"1.2.0-rc.1\"\n}\n",
+    ) catch { _ => { assert false; return } }
+    std.sys.write_text(
+        std.path.join(py_root, "rc_calc.blood"),
+        "namespace rc_calc\npub fn add(a: i64, b: i64) -> i64 { a + b }\n",
+    ) catch { _ => { assert false; return } }
+    std.sys.write_text(
+        std.path.join(py_root, "bridge.toml"),
+        "exports = [\"rc_calc.add\"]\n[targets.python]\npackage = \"rc_calc\"\nmodels = \"native\"\nformatter = \"none\"\n",
+    ) catch { _ => { assert false; return } }
+
+    provide { std.sys.Stdio.Capture } {
+        assert run_cli_in(["generate", "-t", "python"], py_root) == 0
+    }
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["package", "-t", "python", "--verify", "--out", "dist/pkg"], py_root)
+        assert code == 0
+    }
+
+    let go_root = std.path.join(tmp.path(), "go-v2")
+    std.sys.Fs.make_dir_all(go_root) catch { _ => { assert false; return } }
+    std.sys.write_text(
+        std.path.join(go_root, "package.blood"),
+        "Package {\n    name: \"v2_calc\"\n    version: \"2.1.0\"\n}\n",
+    ) catch { _ => { assert false; return } }
+    std.sys.write_text(
+        std.path.join(go_root, "v2_calc.blood"),
+        "namespace v2_calc\npub fn add(a: i64, b: i64) -> i64 { a + b }\n",
+    ) catch { _ => { assert false; return } }
+    std.sys.write_text(
+        std.path.join(go_root, "bridge.toml"),
+        "exports = [\"v2_calc.add\"]\n[targets.go]\nmodule = \"example.com/v2-calc/v2\"\nmodels = \"native\"\nformatter = \"none\"\n",
+    ) catch { _ => { assert false; return } }
+
+    provide { std.sys.Stdio.Capture } {
+        assert run_cli_in(["generate", "-t", "go"], go_root) == 0
+    }
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["package", "-t", "go", "--verify", "--out", "dist/pkg"], go_root)
+        assert code == 0
+    }
+
+    // 2. D10: When uv runs and rejects a wheel, install_python_wheel_offline MUST fail (no stdlib fallback)
+    let fake_bin = std.path.join(tmp.path(), "fake-bin")
+    std.sys.Fs.make_dir_all(fake_bin) catch { _ => { assert false; return } }
+    let fake_uv = std.path.join(fake_bin, "uv")
+    std.sys.write_text(fake_uv, "#!/bin/sh\necho 'error: wheel requires Python >=3.11' >&2\nexit 1\n") catch {
+        _ => { assert false; return }
+    }
+    let chmod_cmd = std.sys.command("chmod")
+    chmod_cmd.args = ["+x", fake_uv.clone()]
+    let _ = try bridge_build.run(chmod_cmd)
+
+    let res = try install_python_wheel_offline(
+        PythonWheelInstall {
+            python_bin: "python3",
+            venv_python: "python3",
+            whl_path: "dummy.whl",
+            cwd: tmp.path(),
+            clean_path: fake_bin,
+        },
+        [],
+    )
+    match res {
+        .Err(p) => {
+            assert p.diagnostics[0].code == "consumer_verify_failed"
+            assert p.diagnostics[0].message.contains("wheel requires Python >=3.11")
+        }
+        .Ok(installer) => {
+            dbg("expected uv rejection to fail, got installer=$installer")
+            assert false
+        }
+    }
+}
+
+test "rust package verifies the renamed staged crate via a separate offline Cargo consumer" {
+    provide { std.sys.Host } {
+        let root = create_docs_pkg_project("bridge-verify-crate",
+            "exports = [\"doc_calc.add\"]\n[targets.rust]\npackage = \"probe_sdk\"\nformatter = \"none\"\n")?
+        defer remove_dir_quiet(root)
+        provide { std.sys.Stdio.Capture } {
+            assert run_cli_in(["generate"], root) == 0
+            assert run_cli_in(["check", "-t", "rust"], root) == 0
+        }
+        let path = strip_blood_from_path(std.sys.Env.var_non_empty("PATH") ?? "")
+        let installed = find_tool_on_path_in("cargo", path).is_some()
+        provide { std.sys.Stdio.Capture } {
+            let code = run_cli_in(["package", "--verify", "--json"], root)
+            let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+            if !installed {
+                assert code != 0
+                assert out.contains("missing_verify_tool")
+                return
+            }
+            if code != 0 { dbg(out.clone()) }
+            assert code == 0
+            let resp = std.json.decode<PackageResponse>(out)?
+            assert resp.targets.len() == 1
+            let .Some(v) = resp.targets[0].verification else { assert false; return }
+            assert v.passed && v.target == "rust" && v.runtime == "cargo"
+            let inv = bridge_build.verify_staged_package(resp.targets[0].stage_dir)?
+            assert bridge_build.package_inventory_digest(inv) == v.inventory_sha256
+        }
+    }
+}

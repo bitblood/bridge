@@ -180,6 +180,11 @@ priv fn library_kind_str(kind: bridge_build.Library) -> str {
     }
 }
 
+priv fn opt_in_targets() -> Vec<str> {
+    let ids = bridge_core.TargetId.catalog().filter { id => bridge_core.TargetId.spec(id).opt_in }
+    [bridge_core.TargetId.as_str(id) for id in ids]
+}
+
 priv fn help_text() -> str {
     """
 Usage: bridge <command> [options]
@@ -197,11 +202,14 @@ Commands:
   doctor     Diagnose required build/test tools and optional formatters (no output)
 
 Options:
-  -t, --target <list>    Target(s): python, node, go, or all (repeatable or comma-separated)
+  -t, --target <list>    Target(s): {targets}, or all (repeatable or comma-separated)
+                         Opt-in previews (select by name in CLI or TOML): {previews}
   -p, --package <name>   Select a Blood workspace member package
-  -o, --out <path>       Output root directory (or file path for init/dist)
+  -o, --out <path>       Output root directory (default: ./.bridge-out; or file path for init/dist)
       --sdk-dir <dir>    Generated SDK root directory for package staging
+      --verify           Run isolated host consumer verification during package staging
       --stage-dir <dir>  Staged packages root directory for dist rehearsal
+      --platforms <list> Required platforms for dist (comma-separated, e.g. darwin-arm64,linux-x86_64)
       --strict-platforms Fail dist rehearsal if any required platform is unverified
       --cases <file>     JSON file of authored consumer test cases for test
       --explain <origin> Explain one operation in preview (alias: --op)
@@ -217,13 +225,14 @@ Examples:
   bridge targets
   bridge preview --target python,node
   bridge preview --explain calc.add --target python
-  bridge generate --target all --out ./bridge-out
+  bridge generate --target all --out ./.bridge-out
   bridge check --target python --api-diff
   bridge test --target all --cases ./bridge.cases.json
   bridge docs --target all --out ./docs/bridge
-  bridge package --target go --sdk-dir ./bridge-out --out ./dist/packages
+  bridge package --target go --verify --sdk-dir ./.bridge-out --out ./dist/packages
   bridge dist --stage-dir ./dist/packages --out ./dist/distribution-dry-run.json
-""".trim()
+""".trim().replace("{targets}", std.text.join(bridge_core.TargetId.names(), ", "))
+        .replace("{previews}", std.text.join(opt_in_targets(), ", "))
 }
 
 // ---------------------------------------------------------------------------
@@ -253,7 +262,11 @@ priv fn cmd_version(req: bridge_build.CliRequest) -> i32 needs { std.sys.Stdio }
 }
 
 priv fn cmd_targets(req: bridge_build.CliRequest) -> i32 needs { std.sys.Stdio } {
-    let infos = bridge_langs.available_targets()
+    let infos = if req.targets.is_empty() {
+        bridge_langs.available_targets()
+    } else {
+        [bridge_langs.target_info(id) for id in req.targets]
+    }
     if req.json {
         let items: Vec<TargetDescriptor> = []
         for info in infos {
@@ -276,8 +289,13 @@ priv fn cmd_targets(req: bridge_build.CliRequest) -> i32 needs { std.sys.Stdio }
         let id = bridge_core.TargetId.as_str(info.id)
         let lib = library_kind_str(info.library_kind)
         lines.push("  $id (${info.display_name})")
-        lines.push("    models: ${info.default_models} (default), ${info.validated_models} (validated)")
+        let models = "    models: ${info.default_models} (default)"
+        if !info.validated_models.is_empty() { models.push(", ${info.validated_models} (validated)") }
+        lines.push(models)
         lines.push("    library: $lib | formatter: ${info.formatter_tool} | subdir: ${info.default_subdir}")
+    }
+    if req.targets.is_empty() {
+        for name in opt_in_targets() { lines.push("  Opt-in preview: bridge targets --target $name") }
     }
     write_stdout(std.text.join(lines, "\n"))
     0
@@ -296,11 +314,12 @@ priv fn resolve_targets(req: bridge_build.CliRequest, project: bridge_build.Proj
     if !configured.is_empty() {
         return configured
     }
+    let names = std.text.join(bridge_core.TargetId.names(), "|")
     fail bridge_core.Problem.one(bridge_core.Diagnostic {
         code: "no_targets",
         location: "bridge.toml",
         message: "No host language targets were specified or configured.",
-        fix: "Pass --target python|node|go|all or configure [targets.python|node|go] in bridge.toml (run 'bridge init' for a starter config).",
+        fix: "Pass --target $names|all or configure [targets.$names] in bridge.toml (run 'bridge init' for a starter config).",
     })
 }
 
@@ -313,13 +332,48 @@ priv fn resolve_target_out(
     if req.out_dir.is_some() {
         return std.path.normalize(std.path.join(project.out, info.default_subdir))
     }
+    configured_sdk_dir(project, tc, info)
+}
+
+priv fn configured_sdk_dir(project: bridge_build.Project, tc: bridge_build.TargetConfig,
+        info: bridge_langs.TargetInfo) -> str {
     if !tc.out_dir.is_empty() {
-        if std.path.is_abs(tc.out_dir) {
-            return std.path.normalize(tc.out_dir)
-        }
-        return std.path.normalize(std.path.join(project.config_root(), tc.out_dir))
+        return resolve_cli_path(project.config_root(), tc.out_dir)
     }
     std.path.normalize(std.path.join(project.out, info.default_subdir))
+}
+
+priv fn validate_unique_target_outputs(
+    plans: Vec<bridge_langs.TargetPlan>,
+    req: bridge_build.CliRequest,
+    project: bridge_build.Project,
+) fails { bridge_core.Problem } {
+    let flavor = std.path.host_flavor()
+    let seen: Vec<(str, str)> = []
+    for plan in plans {
+        let out_dir = std.path.normalize(resolve_target_out(req, project, plan.config, plan.info))
+        let tid = bridge_core.TargetId.as_str(plan.info.id)
+        for prev in seen {
+            if prev.1 == out_dir {
+                fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                    code: "output_collision",
+                    location: out_dir.clone(),
+                    message: "Targets '${prev.0}' and '$tid' resolve to the same output directory '$out_dir'.",
+                    fix: "Give each target a distinct 'out' directory in bridge.toml or pass --out <root>.",
+                })
+            }
+            if std.path.is_under_in(flavor, out_dir, prev.1)
+                    || std.path.is_under_in(flavor, prev.1, out_dir) {
+                fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                    code: "output_collision",
+                    location: out_dir.clone(),
+                    message: "Targets '${prev.0}' ('${prev.1}') and '$tid' ('$out_dir') cannot use nested output directories.",
+                    fix: "Give each target a separate, non-nested 'out' directory in bridge.toml or pass --out <root>.",
+                })
+            }
+        }
+        seen.push((tid, out_dir))
+    }
 }
 
 priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { bridge_core.Problem } {
@@ -479,18 +533,58 @@ priv fn get_or_build_library(
     built
 }
 
-priv fn generate_one_target(
+priv fn format_install_display_path(project_dir: str, output_root: str) -> str {
+    let base = std.path.normalize(project_dir)
+    let target = std.path.normalize(output_root)
+    if target == base {
+        return "."
+    }
+    if std.path.is_under_in(std.path.host_flavor(), target, base) {
+        let rel = std.path.relative(base, target)
+        if !rel.is_empty() && !rel.starts_with("..") && !std.path.is_abs(rel) {
+            return if rel.starts_with("./") { rel } else { "./$rel" }
+        }
+    }
+    target
+}
+
+priv fn dynamic_install_hint(
+    plan: bridge_langs.TargetPlan,
+    project_dir: str,
+    output_root: str,
+) -> str {
+    let display = format_install_display_path(project_dir, output_root)
+    bridge_langs.target_install_hint(plan, display)
+}
+
+priv struct PreparedTarget {
+    plan: bridge_langs.TargetPlan
+    gen: bridge_build.Generation
+    out_dir: str
+}
+
+priv fn prepare_one_target(
     plan: bridge_langs.TargetPlan,
     req: bridge_build.CliRequest,
     project: bridge_build.Project,
     mut cache: Vec<CachedLibrary>,
-) -> GenerateTargetSummary
+) -> PreparedTarget
         needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
     let built = get_or_build_library(project, plan.selected, plan.info.library_kind, mut cache)?
     let gen = bridge_langs.pack_target_plan(project, plan, built)?
     let out_dir = resolve_target_out(req, project, plan.config, plan.info)
+    PreparedTarget { plan: plan.clone(), gen, out_dir }
+}
+
+priv fn publish_prepared_target(
+    prepared: PreparedTarget,
+    req: bridge_build.CliRequest,
+) -> GenerateTargetSummary
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let plan = prepared.plan
+    let out_dir = prepared.out_dir
     ensure_parent_dir(out_dir)?
-    let published = bridge_build.publish_output(out_dir, move gen)?
+    let published = bridge_build.publish_output(out_dir, prepared.gen.clone())?
 
     let source_count: u64 = 0
     let artifact_count: u64 = 0
@@ -506,7 +600,7 @@ priv fn generate_one_target(
         source_files: source_count,
         artifacts: artifact_count,
         total_files: published.inventory.files.len(),
-        install_hint: plan.info.install_hint.clone(),
+        install_hint: dynamic_install_hint(plan, req.project_dir, published.root),
     }
 }
 
@@ -540,10 +634,17 @@ priv fn run_generate(req: bridge_build.CliRequest) -> GenerateResponse
     let targets = resolve_targets(req, project)?
     // Prepare and validate every requested target before compiling any native library.
     let plans = prepare_target_plans(targets, project)?
+    validate_unique_target_outputs(plans, req, project)?
+    // Phase 1: compile, pack, and render ALL targets before publishing any target.
     let cache: Vec<CachedLibrary> = []
-    let summaries: Vec<GenerateTargetSummary> = []
+    let prepared: Vec<PreparedTarget> = []
     for plan in plans {
-        summaries.push(generate_one_target(plan, req, project, mut cache)?)
+        prepared.push(prepare_one_target(plan, req, project, mut cache)?)
+    }
+    // Phase 2: publish all prepared targets once every target succeeded.
+    let summaries: Vec<GenerateTargetSummary> = []
+    for item in prepared {
+        summaries.push(publish_prepared_target(item, req)?)
     }
     GenerateResponse {
         package: project.package_name(),
@@ -658,6 +759,7 @@ priv fn run_check(req: bridge_build.CliRequest) -> CheckResponse
     defer project.close()
     let targets = resolve_targets(req, project)?
     let plans = prepare_target_plans(targets, project)?
+    validate_unique_target_outputs(plans, req, project)?
     let host = bridge_build.host_target(project.work)?
     let summaries: Vec<CheckTargetSummary> = []
     let overall: u8 = 0

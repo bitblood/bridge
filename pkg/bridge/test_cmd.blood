@@ -495,30 +495,15 @@ priv fn run_test_with_path(req: bridge_build.CliRequest, runner_path_env: str) -
     }
 }
 
-priv fn runner_tool_name(tid: bridge_core.TargetId) -> str {
-    match tid {
-        .Python => "python3"
-        .Node => "node"
-        .Go => "go"
-    }
-}
-
-priv fn runner_missing_remedy(tid: bridge_core.TargetId) -> str {
-    match tid {
-        .Python => "Install Python 3.11+ and add python3 to PATH to run Python consumer tests."
-        .Node => "Install Node.js 24+ and add node to PATH to run Node consumer tests."
-        .Go => "Install Go 1.26+ and add go to PATH to run Go consumer tests."
-    }
-}
-
 priv fn missing_runner_summary(info: bridge_langs.TargetInfo) -> TestTargetSummary {
-    let tool = runner_tool_name(info.id)
+    let tools = host_tools(info.id)
+    let tool = tools.runner
     TestTargetSummary {
         target: bridge_core.TargetId.as_str(info.id),
         display_name: info.display_name.clone(),
         status: "missing",
         detail: "$tool runtime not found on PATH",
-        remedy: runner_missing_remedy(info.id),
+        remedy: "Install ${tools.requirement} and add $tool to PATH to run ${tools.language} consumer tests.",
     }
 }
 
@@ -559,7 +544,7 @@ priv fn execute_target_tests(
     runner_path_env: str,
     mut cache: Vec<CachedLibrary>,
 ) -> TestTargetSummary needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
-    let tool = runner_tool_name(plan.info.id)
+    let tool = host_tools(plan.info.id).runner
     let .Some(runner_bin) = find_tool_on_path_in(tool, runner_path_env) else {
         return missing_runner_summary(plan.info)
     }
@@ -592,6 +577,7 @@ priv fn execute_target_tests(
             .Python { settings } => run_python_cases(paths, plan.selected, settings, sigs, cases)?
             .Node { settings } => run_node_cases(paths, plan.selected, settings, sigs, cases)?
             .Go { settings } => run_go_cases(paths, plan.selected, settings, cases)?
+            .Rust { settings } => run_rust_cases(paths, plan.selected, settings, cases)?
         }
     } catch {
         problem => return failed_target_summary(plan.info, first_problem_message(problem))
@@ -609,18 +595,54 @@ priv fn first_problem_message(p: bridge_core.Problem) -> str {
 // Consumer environment & result parsing helpers
 // ---------------------------------------------------------------------------
 
+priv fn dir_has_blood_binary(dir: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat(std.path.join(dir, "blood"))) is .Ok(_)
+}
+
+priv fn make_filtered_path_dir(dir: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return .None }
+    let other_names: Vec<str> = []
+    for entry in entries {
+        if entry.name != "blood" && !entry.name.starts_with(".") {
+            other_names.push(entry.name.clone())
+        }
+    }
+    if other_names.is_empty() { return .None }
+    let base = std.sys.temp_dir()
+    let digest = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(dir)))
+    let (pid, _) = std.sys.Fs.temp_seed("bridge-path-filter")
+    let shim = std.path.join(base, "bridge-noblood-$pid-${digest[..16]}")
+    if !((try std.sys.Fs.exists(shim)) is .Ok(true)) {
+        std.sys.Fs.make_dir_all(shim) catch { std.sys.IoError { .. } => return .None }
+        for name in other_names {
+            let src = std.path.join(dir, name)
+            let dst = std.path.join(shim, name)
+            if !((try std.sys.Fs.exists(dst)) is .Ok(true)) {
+                std.sys.Fs.symlink(src, dst) catch { std.sys.IoError { .. } => return .None }
+            }
+        }
+    }
+    .Some(shim)
+}
+
+priv fn strip_blood_from_path(path_env: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let dirs: Vec<str> = []
+    for dir in path_env.split(":") {
+        if dir.is_empty() { continue }
+        if !dir_has_blood_binary(dir) {
+            dirs.push(dir.clone())
+        } else if make_filtered_path_dir(dir) is .Some(shim) {
+            dirs.push(shim)
+        }
+    }
+    std.text.join(dirs, ":")
+}
+
 priv fn consumer_env_for_runner(runner_path_env: str, extra: Vec<str>) -> Vec<str>
         needs { std.sys.Fs, std.sys.Env } {
-    let kept: Vec<str> = []
-    for dir in runner_path_env.split(":") {
-        if dir.is_empty() { continue }
-        let blood_bin = std.path.join(dir, "blood")
-        if (try std.sys.Fs.stat(blood_bin)) is .Ok(_) { continue }
-        kept.push(dir.clone())
-    }
     let env: Vec<str> = [
         "LC_ALL=C",
-        "PATH=${std.text.join(kept, ":")}",
+        "PATH=${strip_blood_from_path(runner_path_env)}",
     ]
     for key in ["HOME", "TMPDIR", "GOCACHE", "GOPATH", "GOMODCACHE"] {
         if std.sys.Env.var_non_empty(key) is .Some(v) {
@@ -674,21 +696,65 @@ priv fn lookup_host_fn_name(sigs: Vec<bridge_core.Signature>, origin: str) -> st
     bridge_core.last_segment(origin)
 }
 
-priv fn build_error_variant_map_json(desc: bridge_core.Description) -> str {
+priv fn build_error_variant_map_json(
+    desc: bridge_core.Description,
+    error_variants: Map<str, str>,
+    names: Map<str, str>,
+) -> str {
     let entries: Vec<str> = []
     for v in desc.values {
-        if !(v.kind is .Enum) { continue }
-        let type_name = bridge_core.last_segment(v.origin)
-        let prefix = if type_name.ends_with("Error") && type_name.len() > 5 {
-            type_name[..type_name.len() - 5].clone()
-        } else {
-            type_name.clone()
+        if v.kind is .Enum {
+            let type_name = bridge_core.last_segment(v.origin)
+            let prefix = if type_name.ends_with("Error") && type_name.len() > 5 {
+                type_name[..type_name.len() - 5].clone()
+            } else {
+                type_name.clone()
+            }
+            for vr in v.variants {
+                let vr_origin = "${v.origin}.${vr.name}"
+                let host_cls = error_variants.lookup(vr_origin) ?? "${prefix}${vr.name}Error"
+                entries.push("${std.json.encode(host_cls)}:${std.json.encode(vr.name)}")
+                entries.push("${std.json.encode(vr_origin)}:${std.json.encode(vr.name)}")
+                entries.push("${std.json.encode(vr.name)}:${std.json.encode(vr.name)}")
+            }
+        } else if v.kind is .Record {
+            if names.lookup(v.origin) is .Some(host_cls) {
+                let short = bridge_core.last_segment(v.origin)
+                entries.push("${std.json.encode(host_cls)}:${std.json.encode(short)}")
+                entries.push("${std.json.encode(v.origin)}:${std.json.encode(short)}")
+            }
         }
-        for vr in v.variants {
-            let host_cls = "${prefix}${vr.name}Error"
-            entries.push("${std.json.encode(host_cls)}:${std.json.encode(vr.name)}")
-            entries.push("${std.json.encode("${v.origin}.${vr.name}")}:${std.json.encode(vr.name)}")
-            entries.push("${std.json.encode(vr.name)}:${std.json.encode(vr.name)}")
+    }
+    "{${std.text.join(entries, ",")}}"
+}
+
+priv fn build_error_fields_metadata_json(
+    desc: bridge_core.Description,
+    names: Map<str, str>,
+) -> str {
+    let entries: Vec<str> = []
+    for v in desc.values {
+        if v.kind is .Enum {
+            for vr in v.variants {
+                let vr_origin = "${v.origin}.${vr.name}"
+                let fields: Vec<str> = []
+                for f in vr.fields {
+                    let host_name = names.lookup("$vr_origin.${f.name}") ?? f.name.clone()
+                    fields.push("{\"name\":${std.json.encode(f.name)},\"host_name\":${std.json.encode(host_name)},\"ty\":${std.json.encode(f.ty)}}")
+                }
+                let encoded = "[${std.text.join(fields, ",")}]"
+                entries.push("${std.json.encode(vr.name)}:$encoded")
+                entries.push("${std.json.encode(vr_origin)}:$encoded")
+            }
+        } else if v.kind is .Record {
+            let fields: Vec<str> = []
+            for f in v.fields {
+                let host_name = names.lookup("${v.origin}.${f.name}") ?? f.name.clone()
+                fields.push("{\"name\":${std.json.encode(f.name)},\"host_name\":${std.json.encode(host_name)},\"ty\":${std.json.encode(f.ty)}}")
+            }
+            let encoded = "[${std.text.join(fields, ",")}]"
+            entries.push("${std.json.encode(bridge_core.last_segment(v.origin))}:$encoded")
+            entries.push("${std.json.encode(v.origin)}:$encoded")
         }
     }
     "{${std.text.join(entries, ",")}}"
@@ -697,14 +763,16 @@ priv fn build_error_variant_map_json(desc: bridge_core.Description) -> str {
 priv fn build_records_metadata_json(
     desc: bridge_core.Description,
     sigs: Vec<bridge_core.Signature>,
+    names: Map<str, str>,
 ) -> str {
     let entries: Vec<str> = []
     for v in desc.values {
         if !(v.kind is .Record) { continue }
-        let host_name = lookup_host_fn_name(sigs, v.origin)
+        let host_name = names.lookup(v.origin) ?? lookup_host_fn_name(sigs, v.origin)
         let fields: Vec<str> = []
         for f in v.fields {
-            fields.push("{\"name\":${std.json.encode(f.name)},\"ty\":${std.json.encode(f.ty)}}")
+            let f_host = names.lookup("${v.origin}.${f.name}") ?? f.name.clone()
+            fields.push("{\"name\":${std.json.encode(f.name)},\"host_name\":${std.json.encode(f_host)},\"ty\":${std.json.encode(f.ty)}}")
         }
         entries.push("${std.json.encode(v.origin)}:{\"host_name\":${std.json.encode(host_name)},\"fields\":[${std.text.join(fields, ",")}]}")
     }
@@ -718,6 +786,7 @@ priv fn build_containers_metadata_json(desc: bridge_core.Description) -> str {
             .List => "list"
             .Option => "option"
             .Map => "map"
+            .Bytes => "bytes"
             _ => ""
         }
         if kind_str.is_empty() { continue }
@@ -729,17 +798,20 @@ priv fn build_containers_metadata_json(desc: bridge_core.Description) -> str {
 priv fn encode_resolved_cases_json(
     cases: Vec<ResolvedCase>,
     sigs: Vec<bridge_core.Signature>,
+    returns_result_flags: Vec<bool>,
 ) -> str {
     let items: Vec<str> = []
-    for rc in cases {
+    for i in 0..cases.len() {
+        let rc = cases[i]
         let fn_name = lookup_host_fn_name(sigs, rc.op.origin)
         let pnames: Vec<str> = [p.name.clone() for p in rc.op.params]
         let ptypes: Vec<str> = [p.ty.clone() for p in rc.op.params]
+        let returns_result = if i < returns_result_flags.len() && returns_result_flags[i] { "true" } else { "false" }
         let expect_json = match rc.authored.expect {
             .Ok { value_json } => "{\"kind\":\"ok\",\"value\":$value_json}"
             .Error { err } => "{\"kind\":\"error\",\"variant\":${std.json.encode(err.variant)},\"fields\":${err.fields_json}}"
         }
-        items.push("{\"id\":${std.json.encode(rc.authored.id)},\"origin\":${std.json.encode(rc.op.origin)},\"fn_name\":${std.json.encode(fn_name)},\"param_names\":${std.json.encode(pnames)},\"param_types\":${std.json.encode(ptypes)},\"args\":${rc.authored.args_json},\"expect\":$expect_json}")
+        items.push("{\"id\":${std.json.encode(rc.authored.id)},\"origin\":${std.json.encode(rc.op.origin)},\"fn_name\":${std.json.encode(fn_name)},\"param_names\":${std.json.encode(pnames)},\"param_types\":${std.json.encode(ptypes)},\"result_type\":${std.json.encode(rc.op.result)},\"returns_result\":$returns_result,\"args\":${rc.authored.args_json},\"expect\":$expect_json}")
     }
     "[${std.text.join(items, ",")}]"
 }

@@ -15,6 +15,8 @@ pub struct ApiSurfaceSnapshot {
     pub description: bridge_core.Description
     pub signatures: Vec<bridge_core.Signature> = []
     pub deferred: Vec<bridge_core.DeferredRule> = []
+    pub target_package: str = ""
+    pub target_module: str = ""
 }
 
 /// One classified API change with full structured detail for JSON output.
@@ -73,6 +75,65 @@ priv struct IndexedField {
 // Entrypoints
 // ---------------------------------------------------------------------------
 
+priv fn extract_target_package_from_preview(preview: str) -> str {
+    let first_line = preview.lines().get_cloned(0) ?? ""
+    let rest = if (try first_line.find(": ")) is .Ok(colon_idx) {
+        first_line[colon_idx + 2..].trim()
+    } else if (try first_line.strip_prefix("Rust crate ")) is .Ok(after) {
+        after.trim()
+    } else {
+        return ""
+    }
+    if (try rest.find("==")) is .Ok(eq_idx) {
+        return rest[..eq_idx].trim()
+    }
+    if (try rest.find("@")) is .Ok(at_idx) {
+        // Handle scoped npm packages like @scope/pkg@1.0.0
+        if at_idx == 0 {
+            if (try rest[1..].find("@")) is .Ok(at2) {
+                return rest[..at2 + 1].trim()
+            }
+        } else {
+            return rest[..at_idx].trim()
+        }
+    }
+    if (try rest.find(" ")) is .Ok(sp_idx) {
+        return rest[..sp_idx].trim()
+    }
+    rest
+}
+
+priv fn extract_preview_paren_field(preview: str, key: str) -> str {
+    let first_line = preview.lines().get_cloned(0) ?? ""
+    let .Ok(open_idx) = (try first_line.find("(")) else { return "" }
+    let inside = first_line[open_idx + 1..]
+    let body = if (try inside.find(")")) is .Ok(close_idx) {
+        inside[..close_idx].clone()
+    } else {
+        inside.clone()
+    }
+    let prefix = "$key="
+    for part in body.split(",") {
+        let trimmed = part.trim()
+        if (try trimmed.strip_prefix(prefix)) is .Ok(val) {
+            return val.trim()
+        }
+    }
+    ""
+}
+
+priv fn extract_target_identity_from_preview(preview: str) -> (str, str) {
+    let first_line = preview.lines().get_cloned(0) ?? ""
+    let primary = extract_target_package_from_preview(preview)
+    if first_line.starts_with("Go module SDK:") {
+        return (extract_preview_paren_field(preview, "package"), primary)
+    }
+    if first_line.starts_with("Python SDK:") {
+        return (primary, extract_preview_paren_field(preview, "module"))
+    }
+    (primary, "")
+}
+
 /// Compute a structured API diff by reading the pinned baseline inventory
 /// from `out_dir` and comparing it against `expected`.
 priv fn compute_api_diff_for_target(
@@ -84,17 +145,50 @@ priv fn compute_api_diff_for_target(
         bridge_core.Problem { .. } => return .None
     }
     defer reader.release()
+    let (before_pkg, before_mod) = extract_target_identity_from_preview(reader.inventory.preview)
+    let (after_pkg, after_mod) = extract_target_identity_from_preview(expected.rendered.preview)
     let before = ApiSurfaceSnapshot {
         description: reader.inventory.description.clone(),
         signatures: reader.inventory.signatures.clone(),
         deferred: reader.inventory.deferred.clone(),
+        target_package: before_pkg,
+        target_module: before_mod,
     }
     let after = ApiSurfaceSnapshot {
         description: expected.description.clone(),
         signatures: expected.rendered.signatures.clone(),
         deferred: expected.rendered.deferred.clone(),
+        target_package: after_pkg,
+        target_module: after_mod,
     }
     .Some(diff_api_surfaces(before, after, raw_changes))
+}
+
+priv fn diff_target_package(before: ApiSurfaceSnapshot, after: ApiSurfaceSnapshot, mut st: DiffState) {
+    if !before.target_package.is_empty() && !after.target_package.is_empty()
+            && before.target_package != after.target_package {
+        record_change(mut st, ApiDiffChange {
+            impact: "breaking",
+            category: "package_renamed",
+            origin: after.description.package.clone(),
+            subject: "${before.target_package} -> ${after.target_package}",
+            summary: "Renamed target package from '${before.target_package}' to '${after.target_package}'",
+            before: .Some(before.target_package.clone()),
+            after: .Some(after.target_package.clone()),
+        })
+    }
+    if !before.target_module.is_empty() && !after.target_module.is_empty()
+            && before.target_module != after.target_module {
+        record_change(mut st, ApiDiffChange {
+            impact: "breaking",
+            category: "module_renamed",
+            origin: after.description.package.clone(),
+            subject: "${before.target_module} -> ${after.target_module}",
+            summary: "Renamed target module from '${before.target_module}' to '${after.target_module}'",
+            before: .Some(before.target_module.clone()),
+            after: .Some(after.target_module.clone()),
+        })
+    }
 }
 
 /// Pure semantic API diff between two public surface snapshots.
@@ -104,6 +198,7 @@ pub fn diff_api_surfaces(
     raw_changes: Vec<bridge_build.Change>,
 ) -> ApiDiffSummary {
     let st = DiffState {}
+    diff_target_package(before, after, mut st)
     diff_operations(before, after, mut st)
     diff_values(before, after, mut st)
     diff_sources_and_deferred(before, after, mut st)
@@ -737,17 +832,35 @@ priv fn diff_record_fields(origin: str, old_fields: Vec<bridge_core.Field>,
         new_fields: Vec<bridge_core.Field>, mut st: DiffState) {
     let removed: Vec<IndexedField> = []
     let added: Vec<IndexedField> = []
+    let old_common: Vec<str> = []
+    let new_common: Vec<str> = []
     for i in 0..old_fields.len() {
         let old_f = old_fields[i]
         match find_field_index(new_fields, old_f.name) {
-            .Some(j) => diff_matched_record_field(origin, old_f, new_fields[j], mut st)
+            .Some(j) => {
+                old_common.push(old_f.name.clone())
+                diff_matched_record_field(origin, old_f, new_fields[j], mut st)
+            }
             .None => removed.push(IndexedField { index: i, field: old_f.clone() })
         }
     }
     for j in 0..new_fields.len() {
-        if find_field_index(old_fields, new_fields[j].name).is_none() {
+        if find_field_index(old_fields, new_fields[j].name).is_some() {
+            new_common.push(new_fields[j].name.clone())
+        } else {
             added.push(IndexedField { index: j, field: new_fields[j].clone() })
         }
+    }
+    if old_common != new_common {
+        record_change(mut st, ApiDiffChange {
+            impact: "review",
+            category: "fields_reordered",
+            origin: origin.clone(),
+            summary: "Reordered fields on '$origin'",
+            before: .Some(std.text.join(old_common, ", ")),
+            after: .Some(std.text.join(new_common, ", ")),
+            review_reason: "Positional constructors or struct literals in host languages may break when field order changes.",
+        })
     }
     diff_unmatched_record_fields(origin, removed, added, mut st)
 }

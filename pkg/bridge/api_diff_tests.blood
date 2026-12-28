@@ -559,3 +559,137 @@ test "api_diff suppresses synthetic #async companion and docs_changed noise for 
     assert diff.counts.docs == 0
     assert has_diff_change(diff.additive, "operation_added", "demo.multiply")
 }
+
+test "api_diff reports package_renamed as breaking and fields_reordered alongside additive field" {
+    let before = sample_api_snapshot()
+    before.target_package = "example.com/old-mod"
+    let after = sample_api_snapshot()
+    after.target_package = "example.com/new-mod"
+
+    // Reorder fields on demo.User (age before name) AND add an optional defaulted field (bio)
+    for v in mut after.description.values {
+        if v.origin == "demo.User" {
+            let f_name = v.fields[0].clone()
+            let f_age = v.fields[1].clone()
+            v.fields = [
+                f_age,
+                f_name,
+                bridge_core.Field {
+                    name: "bio",
+                    ty: "str",
+                    fallback: .Literal { kind: "str", value: "\"\"" },
+                },
+            ]
+        }
+    }
+
+    let diff = diff_api_surfaces(before, after, [])
+    assert has_diff_change(diff.breaking, "package_renamed", "demo")
+    assert has_diff_change(diff.review, "fields_reordered", "demo.User")
+    assert has_diff_change(diff.additive, "optional_field_added", "demo.User")
+    assert extract_target_package_from_preview("Python SDK: my_pkg==1.0.0 (module=my_pkg)") == "my_pkg"
+    assert extract_target_package_from_preview("Node.js / TypeScript SDK: @acme/sdk@1.0.0 (models=types)") == "@acme/sdk"
+    assert extract_target_package_from_preview("Go module SDK: example.com/acme/v2@2.0.0 (package=acme)") == "example.com/acme/v2"
+    assert extract_target_package_from_preview("Rust crate hello@0.1.0 (models=native, types=native, formatter=none)") == "hello"
+
+    let (go_pkg, go_mod) = extract_target_identity_from_preview("Go module SDK: example.com/acme/v2@2.0.0 (package=acme, models=native)")
+    assert go_pkg == "acme"
+    assert go_mod == "example.com/acme/v2"
+    let (rs_pkg, rs_mod) = extract_target_identity_from_preview("Rust crate hello@0.1.0 (models=native)")
+    assert rs_pkg == "hello"
+    assert rs_mod == ""
+}
+
+test "api_diff end-to-end classifies Rust and Go package renames and Go module rename as breaking" {
+    provide { std.sys.Host } {
+        run_api_diff_rust_go_package_rename_test()
+    }
+}
+
+priv fn run_api_diff_rust_go_package_rename_test()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let src = """
+namespace api_calc
+
+pub fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+"""
+    let base_toml = """
+exports = ["api_calc.add"]
+
+[targets.rust]
+package = "hello"
+models = "native"
+formatter = "none"
+
+[targets.go]
+module = "example.com/hello"
+package = "hello"
+models = "native"
+formatter = "none"
+"""
+    let root = create_api_diff_project("bridge-api-diff-rsgo", src, base_toml) catch {
+        _ => { assert false; return }
+    }
+    defer remove_dir_quiet(root)
+    let out_dir = std.path.join(root, "sdk-out")
+    let toml_path = std.path.join(root, "bridge.toml")
+
+    provide { std.sys.Stdio.Capture } {
+        assert run_cli_in(["generate", "--target", "rust,go", "--out", out_dir.clone()], root) == 0
+    }
+
+    // 1. Rename package = "hello" -> "greeting" on both Rust and Go (Go module path stays fixed)
+    let renamed_pkg_toml = """
+exports = ["api_calc.add"]
+
+[targets.rust]
+package = "greeting"
+models = "native"
+formatter = "none"
+
+[targets.go]
+module = "example.com/hello"
+package = "greeting"
+models = "native"
+formatter = "none"
+"""
+    std.sys.write_text(toml_path, renamed_pkg_toml) catch { _ => { assert false; return } }
+
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["check", "--api-diff", "--target", "rust,go", "--out", out_dir.clone(), "--json"], root)
+        assert code == 1
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let resp = std.json.decode<CheckResponse>(out) catch { _ => { assert false; return } }
+        assert resp.targets.len() == 2
+        for t in resp.targets {
+            let .Some(diff) = t.api_diff else { assert false; return }
+            assert diff.counts.breaking >= 1
+            assert has_diff_change(diff.breaking, "package_renamed", "api_calc")
+        }
+    }
+
+    // 2. Rename Go module path while keeping Go package = "hello" fixed
+    let renamed_mod_toml = """
+exports = ["api_calc.add"]
+
+[targets.go]
+module = "example.com/greeting"
+package = "hello"
+models = "native"
+formatter = "none"
+"""
+    std.sys.write_text(toml_path, renamed_mod_toml) catch { _ => { assert false; return } }
+
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["check", "--api-diff", "--target", "go", "--out", out_dir.clone(), "--json"], root)
+        assert code == 1
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let resp = std.json.decode<CheckResponse>(out) catch { _ => { assert false; return } }
+        assert resp.targets.len() == 1
+        let .Some(diff) = resp.targets[0].api_diff else { assert false; return }
+        assert diff.counts.breaking >= 1
+        assert has_diff_change(diff.breaking, "module_renamed", "api_calc")
+    }
+}

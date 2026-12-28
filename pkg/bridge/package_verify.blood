@@ -1,0 +1,759 @@
+namespace bridge
+
+// ---------------------------------------------------------------------------
+// `bridge package --verify`: isolated host consumer verification against
+// staged artifacts only, with `blood` stripped from PATH.
+// ---------------------------------------------------------------------------
+
+priv const VERIFY_PYTHON_STDLIB_INSTALLER: str = r#"
+import base64
+import csv
+import hashlib
+import io
+import sys
+import sysconfig
+import zipfile
+from pathlib import Path
+
+whl_path = Path(sys.argv[1])
+platlib = Path(sysconfig.get_path("platlib"))
+platlib.mkdir(parents=True, exist_ok=True)
+
+with zipfile.ZipFile(whl_path, "r") as zf:
+    names = zf.namelist()
+    record_names = [n for n in names if n.endswith(".dist-info/RECORD")]
+    wheel_names = [n for n in names if n.endswith(".dist-info/WHEEL")]
+    meta_names = [n for n in names if n.endswith(".dist-info/METADATA")]
+    assert len(record_names) == 1, f"expected 1 RECORD in {whl_path}"
+    assert len(wheel_names) == 1, f"expected 1 WHEEL in {whl_path}"
+    if meta_names:
+        meta_text = zf.read(meta_names[0]).decode("utf-8")
+        for line in meta_text.splitlines():
+            if line.startswith("Requires-Python:"):
+                spec = line.split(":", 1)[1].strip()
+                cur = sys.version_info[:2]
+                for part in [p.strip() for p in spec.split(",") if p.strip()]:
+                    if part.startswith(">="):
+                        req = tuple(int(x) for x in part[2:].split(".")[:2])
+                        assert cur >= req, f"wheel requires Python {spec}, found {cur[0]}.{cur[1]}"
+                    elif part.startswith("<") and not part.startswith("<="):
+                        req = tuple(int(x) for x in part[1:].split(".")[:2])
+                        assert cur < req, f"wheel requires Python {spec}, found {cur[0]}.{cur[1]}"
+    record_name = record_names[0]
+    record_text = zf.read(record_name).decode("utf-8")
+    for row in csv.reader(io.StringIO(record_text)):
+        if not row:
+            continue
+        member, digest_spec, _size = row[0], row[1], row[2]
+        if member == record_name:
+            continue
+        raw = zf.read(member)
+        if digest_spec:
+            algo, b64 = digest_spec.split("=", 1)
+            assert algo == "sha256", f"unsupported hash {algo}"
+            got = base64.urlsafe_b64encode(hashlib.sha256(raw).digest()).rstrip(b"=").decode("ascii")
+            assert got == b64, f"RECORD hash mismatch for {member}"
+    zf.extractall(platlib)
+"#
+
+priv const VERIFY_PYTHON_SCRIPT: str = r#"
+import importlib
+import importlib.metadata
+import os
+import shutil
+from pathlib import Path
+
+assert shutil.which("blood") is None, "blood must not be on consumer PATH"
+venv_root = Path(os.environ["BRIDGE_VERIFY_VENV"]).resolve()
+module_name = os.environ["BRIDGE_VERIFY_MODULE"]
+package_name = os.environ["BRIDGE_VERIFY_PACKAGE"]
+expected_version = os.environ["BRIDGE_VERIFY_VERSION"]
+
+mod = importlib.import_module(module_name)
+mod_file = Path(mod.__file__).resolve()
+assert mod_file.is_relative_to(venv_root), f"{module_name} not loaded from venv: {mod_file} vs {venv_root}"
+
+dist = importlib.metadata.distribution(package_name)
+assert dist.version == expected_version, f"version mismatch: {dist.version} != {expected_version}"
+
+mod._runtime._ensure_loaded()
+"#
+
+priv const VERIFY_NODE_SCRIPT: str = r#"
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { createRequire } from "node:module";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+for (const dir of (process.env.PATH || "").split(":").filter(Boolean)) {
+  assert.equal(fs.existsSync(path.join(dir, "blood")), false, "blood must not be on consumer PATH");
+}
+
+const pkgName = process.env.BRIDGE_VERIFY_PACKAGE;
+const expectedPlatform = process.env.BRIDGE_VERIFY_PLATFORM;
+const expectedApi = process.env.BRIDGE_VERIFY_API;
+const expectedImpl = process.env.BRIDGE_VERIFY_IMPL;
+const expectedBuild = process.env.BRIDGE_VERIFY_BUILD;
+
+const mod = await import(pkgName);
+assert.ok(mod && typeof mod === "object", "expected ESM module exports");
+
+const req = createRequire(import.meta.url);
+let pkgRoot;
+try {
+  pkgRoot = path.dirname(req.resolve(`${pkgName}/package.json`));
+} catch {
+  pkgRoot = path.resolve(path.dirname(fileURLToPath(import.meta.resolve(pkgName))), "..");
+}
+const consumerRoot = fs.realpathSync(process.cwd());
+const resolvedPkgRoot = fs.realpathSync(pkgRoot);
+assert.equal(
+  resolvedPkgRoot.startsWith(consumerRoot + path.sep),
+  true,
+  `package not loaded from isolated consumer dir: ${resolvedPkgRoot} vs ${consumerRoot}`,
+);
+
+const addonPath = path.join(resolvedPkgRoot, "native", expectedPlatform, "addon.node");
+assert.equal(fs.existsSync(addonPath), true, `missing native addon at ${addonPath}`);
+
+const addon = req(addonPath);
+assert.equal(typeof addon.identity, "function", "missing addon.identity()");
+const id = addon.identity();
+assert.equal(id.status, 1, `unexpected identity status: ${id.status}`);
+assert.equal(id.ok, true, "addon.identity().ok must be true");
+assert.equal(id.target, expectedPlatform, "addon identity target mismatch");
+assert.equal(id.api, expectedApi, "addon identity api mismatch");
+assert.equal(id.implementation, expectedImpl, "addon identity implementation mismatch");
+assert.equal(id.build, expectedBuild, "addon identity build mismatch");
+"#
+
+priv const VERIFY_GO_ABI_TEST: str = r#"package bridgeabi
+
+import "testing"
+
+func TestBridgeVerifyIdentity(t *testing.T) {
+	if err := ensureIdentity(); err != nil {
+		t.Fatalf("ensureIdentity() failed: %v", err)
+	}
+}
+"#
+
+// ---------------------------------------------------------------------------
+// Dispatch & shared isolation helpers
+// ---------------------------------------------------------------------------
+
+priv fn verify_staged_consumer(
+    plan: bridge_langs.TargetPlan,
+    stage_dir: str,
+    verified: bridge_build.PackageInventory,
+    project_dir: str,
+) -> bridge_build.ConsumerVerification
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let raw_path = std.sys.Env.var_non_empty("PATH") ?? ""
+    let clean_path = strip_blood_from_path(raw_path)
+    match plan.settings {
+        .Python { settings } => verify_staged_python(settings, stage_dir, verified, clean_path)?
+        .Node { settings } => verify_staged_node(settings, stage_dir, verified, clean_path, project_dir)?
+        .Rust { settings } => verify_staged_rust(settings, stage_dir, verified, clean_path)?
+        .Go { settings } => verify_staged_go(plan.selected, settings, stage_dir, verified, clean_path)?
+    }
+}
+
+priv fn require_verify_tool(tool: str, clean_path: str, target: str) -> str
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let .Some(bin) = find_tool_on_path_in(tool, clean_path) else {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "missing_verify_tool",
+            location: tool.clone(),
+            message: "Required tool '$tool' was not found on blood-free PATH for $target verification.",
+            fix: "Install '$tool' on PATH (outside the blood binary directory) and retry `bridge package --verify`.",
+        })
+    }
+    bin
+}
+
+priv fn find_staged_artifact_by_suffix(
+    stage_dir: str,
+    verified: bridge_build.PackageInventory,
+    suffix: str,
+) -> str fails { bridge_core.Problem } {
+    for art in verified.artifacts {
+        if art.relative_path.ends_with(suffix) {
+            return std.path.join(stage_dir, art.relative_path)
+        }
+    }
+    fail bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: "missing_artifact",
+        location: stage_dir.clone(),
+        message: "No staged '$suffix' artifact was found in '${verified.target}' inventory.",
+        fix: "Rerun `bridge generate` and `bridge package --verify`.",
+    })
+}
+
+priv fn make_verify_temp_dir(prefix: str) -> str
+        needs { std.sys.Fs, std.sys.Env } fails { bridge_core.Problem } {
+    let base = std.sys.temp_dir()
+    let (pid, nonce) = std.sys.Fs.temp_seed(prefix)
+    let dir = std.path.join(base, "$prefix-$pid-$nonce")
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "verify_io",
+            location: dir.clone(),
+            message: "Could not create temporary verification directory.",
+            fix: "Check TMPDIR permissions and available disk space.",
+        })
+    }
+    dir
+}
+
+priv fn cleanup_verify_dir(path: str) needs { std.sys.Fs } {
+    for _ in 0..2 {
+        let res = try std.sys.Fs.remove_tree(path)
+        if res is .Ok(_) { return }
+        if res is .Err(err) && !(err.kind is .NotEmpty) { return }
+    }
+}
+
+priv fn verify_make_dir(dir: str) needs { std.sys.Fs } fails { bridge_core.Problem } {
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "verify_io",
+            location: dir.clone(),
+            message: "Could not create verification directory.",
+            fix: "Check TMPDIR permissions and available disk space.",
+        })
+    }
+}
+
+priv fn verify_write_text(path: str, content: str) needs { std.sys.Fs } fails { bridge_core.Problem } {
+    std.sys.write_text(path, content) catch {
+        std.sys.IoError { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "verify_io",
+            location: path.clone(),
+            message: "Could not write temporary verification file.",
+            fix: "Check TMPDIR permissions and available disk space.",
+        })
+    }
+}
+
+priv fn check_verify_output(
+    target: str,
+    step: str,
+    out: std.sys.BytesOutput,
+) fails { bridge_core.Problem } {
+    if out.status is .Code { code } && code == 0 { return }
+    let stdout = std.text.from_utf8_lossy(out.stdout).trim()
+    let stderr = std.text.from_utf8_lossy(out.stderr).trim()
+    let detail = if !stderr.is_empty() && !stdout.is_empty() {
+        "stdout: $stdout\nstderr: $stderr"
+    } else if !stderr.is_empty() {
+        stderr
+    } else if !stdout.is_empty() {
+        stdout
+    } else {
+        "process exited with non-zero status"
+    }
+    fail bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: "consumer_verify_failed",
+        location: target.clone(),
+        message: "Staged $target consumer verification failed during $step:\n$detail",
+        fix: "Inspect the staged package and host runtime environment, then retry `bridge package --verify`.",
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Python staged wheel verification
+// ---------------------------------------------------------------------------
+
+priv struct PythonWheelInstall {
+    python_bin: str
+    venv_python: str
+    whl_path: str
+    cwd: str
+    clean_path: str
+}
+
+priv fn install_python_wheel_offline(
+    opts: PythonWheelInstall,
+    install_env: Vec<str>,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    if find_tool_on_path_in("uv", opts.clean_path) is .Some(uv_bin) {
+        let uv_out = run_consumer_process(
+            uv_bin,
+            ["pip", "install", "--offline", "--no-deps", "--python", opts.venv_python.clone(), opts.whl_path.clone()],
+            opts.cwd,
+            install_env,
+        )?
+        if uv_out.status is .Code { code } && code == 0 {
+            return "uv"
+        }
+        let uv_err = std.text.from_utf8_lossy(uv_out.stderr)
+        if !uv_err.contains("Failed to inspect Python interpreter") {
+            check_verify_output("python", "offline wheel install via uv", uv_out)?
+        }
+    }
+
+    let pip_probe = run_consumer_process(
+        opts.python_bin,
+        ["-m", "pip", "install", "--help"],
+        opts.cwd,
+        install_env,
+    )?
+    if pip_probe.status is .Code { code } && code == 0 {
+        let pip_out = run_consumer_process(
+            opts.python_bin,
+            ["-m", "pip", "install", "--no-index", "--no-deps", "--python", opts.venv_python.clone(), opts.whl_path.clone()],
+            opts.cwd,
+            install_env,
+        )?
+        check_verify_output("python", "offline wheel install via pip", pip_out)?
+        return "pip"
+    }
+
+    let stdlib_out = run_consumer_process(
+        opts.venv_python,
+        ["-c", VERIFY_PYTHON_STDLIB_INSTALLER, opts.whl_path.clone()],
+        opts.cwd,
+        install_env,
+    )?
+    check_verify_output("python", "offline wheel install", stdlib_out)?
+    "stdlib_pep427"
+}
+
+priv struct PythonSiteProbe {
+    python_bin: str
+    pkg: str
+    cwd: str
+    clean_path: str
+}
+
+priv fn find_host_python_package_site(probe_opts: PythonSiteProbe) -> Option<str>
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let pkg = probe_opts.pkg
+    let probe = "import $pkg, pathlib; print(pathlib.Path($pkg.__file__).resolve().parent.parent)"
+    let env = consumer_env_for_runner(probe_opts.clean_path, ["PYTHONDONTWRITEBYTECODE=1"])
+    let candidates: Vec<str> = [probe_opts.python_bin.clone()]
+    if std.sys.Env.var_non_empty("VIRTUAL_ENV") is .Some(venv) {
+        let venv_py = std.path.join(std.path.join(venv, "bin"), "python")
+        if venv_py != probe_opts.python_bin && ((try std.sys.Fs.exists(venv_py)) is .Ok(true)) {
+            candidates.push(venv_py)
+        }
+    }
+    for py in candidates {
+        let res = try run_consumer_process(py, ["-c", probe.clone()], probe_opts.cwd, env)
+        if res is .Ok(out) && out.status is .Code { code } && code == 0 {
+            let site = std.text.from_utf8_lossy(out.stdout).trim()
+            if !site.is_empty() { return .Some(site) }
+        }
+    }
+    .None
+}
+
+priv fn verify_staged_python(
+    settings: bridge_langs.PySettings,
+    stage_dir: str,
+    verified: bridge_build.PackageInventory,
+    clean_path: str,
+) -> bridge_build.ConsumerVerification
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let whl_path = find_staged_artifact_by_suffix(stage_dir, verified, ".whl")?
+    let python_bin = require_verify_tool("python3", clean_path, "python")?
+
+    let tmp_root = make_verify_temp_dir("bridge-verify-py")?
+    defer cleanup_verify_dir(tmp_root)
+    let venv_dir = std.path.join(tmp_root, "venv")
+    let unrelated_cwd = std.path.join(tmp_root, "cwd")
+    verify_make_dir(unrelated_cwd)?
+
+    let extra_run_env: Vec<str> = [
+        "PYTHONDONTWRITEBYTECODE=1",
+        "BRIDGE_VERIFY_VENV=$venv_dir",
+        "BRIDGE_VERIFY_MODULE=${settings.module_name}",
+        "BRIDGE_VERIFY_PACKAGE=${settings.package_name}",
+        "BRIDGE_VERIFY_VERSION=${bridge_langs.py_wheel_version(verified.version)}",
+    ]
+    if settings.models == "pydantic" {
+        let .Some(site) = find_host_python_package_site(PythonSiteProbe {
+            python_bin: python_bin.clone(),
+            pkg: "pydantic",
+            cwd: unrelated_cwd.clone(),
+            clean_path: clean_path.clone(),
+        }) else {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "missing_verify_dependency",
+                location: "python",
+                message: "Python validated model verification requires 'pydantic' to be installed in the local Python environment.",
+                fix: "Install pydantic (e.g. `pip install pydantic` or activate a virtualenv containing pydantic) and retry `bridge package --verify`.",
+            })
+        }
+        extra_run_env.push("PYTHONPATH=$site")
+    }
+
+    let install_env = consumer_env_for_runner(clean_path, ["PYTHONDONTWRITEBYTECODE=1"])
+    let venv_out = run_consumer_process(
+        python_bin,
+        ["-m", "venv", "--without-pip", venv_dir.clone()],
+        unrelated_cwd,
+        install_env,
+    )?
+    check_verify_output("python", "venv creation", venv_out)?
+
+    let venv_python = std.path.join(std.path.join(venv_dir, "bin"), "python")
+    let installer = install_python_wheel_offline(
+        PythonWheelInstall {
+            python_bin,
+            venv_python: venv_python.clone(),
+            whl_path,
+            cwd: unrelated_cwd.clone(),
+            clean_path: clean_path.clone(),
+        },
+        install_env,
+    )?
+
+    let run_env = consumer_env_for_runner(clean_path, extra_run_env)
+    let run_out = run_consumer_process(venv_python, ["-c", VERIFY_PYTHON_SCRIPT], unrelated_cwd, run_env)?
+    check_verify_output("python", "isolated wheel import and identity handshake", run_out)?
+
+    bridge_build.ConsumerVerification {
+        target: verified.target.clone(),
+        platform: verified.platform.clone(),
+        host_os: verified.os.clone(),
+        host_arch: verified.arch.clone(),
+        runtime: "python3",
+        command: "python3 -m venv --without-pip && $installer offline wheel install && python -c import ${settings.module_name}",
+        passed: true,
+        summary: "staged wheel installed offline via $installer into isolated venv and verified native identity handshake",
+        inventory_sha256: bridge_build.package_inventory_digest(verified),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Node staged tarball verification
+// ---------------------------------------------------------------------------
+
+priv fn find_local_node_dep(pkg: str, project_dir: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let roots: Vec<str> = []
+    if std.sys.Env.var_non_empty("NODE_PATH") is .Some(node_path) {
+        for entry in node_path.split(":") {
+            let trimmed = entry.trim()
+            if !trimmed.is_empty() { roots.push(trimmed) }
+        }
+    }
+    let cur = std.path.normalize(project_dir)
+    for _ in 0..8 {
+        roots.push(std.path.join(cur, "node_modules"))
+        let .Ok(parent) = (try std.path.parent(cur)) else { break }
+        if parent == cur || parent.is_empty() { break }
+        cur = parent
+    }
+    for root in roots {
+        let candidate = std.path.join(root, pkg)
+        if (try std.sys.Fs.exists(std.path.join(candidate, "package.json"))) is .Ok(true) {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+priv struct NodeUnpackSpec {
+    tgz_path: str
+    pkg_name: str
+    consumer_dir: str
+    dep_name: str
+    local_dep_dir: str
+    clean_path: str
+}
+
+priv fn unpack_node_tgz_with_local_dep(spec: NodeUnpackSpec)
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let tar_bin = require_verify_tool("tar", spec.clean_path, "node")?
+    let nm = std.path.join(spec.consumer_dir, "node_modules")
+    let pkg_dest = std.path.join(nm, spec.pkg_name)
+    verify_make_dir(pkg_dest)?
+    let env = consumer_env_for_runner(spec.clean_path, [])
+    let tar_out = run_consumer_process(
+        tar_bin,
+        ["-xzf", spec.tgz_path.clone(), "-C", pkg_dest, "--strip-components=1"],
+        spec.consumer_dir,
+        env,
+    )?
+    check_verify_output("node", "offline tarball unpack", tar_out)?
+    let dep_link = std.path.join(nm, spec.dep_name)
+    std.sys.Fs.symlink(spec.local_dep_dir, dep_link) catch {
+        std.sys.IoError { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "verify_io",
+            location: dep_link,
+            message: "Could not link local '${spec.dep_name}' dependency into isolated Node consumer.",
+            fix: "Check TMPDIR permissions and retry `bridge package --verify`.",
+        })
+    }
+}
+
+priv fn verify_staged_node(
+    settings: bridge_langs.NodeSettings,
+    stage_dir: str,
+    verified: bridge_build.PackageInventory,
+    clean_path: str,
+    project_dir: str,
+) -> bridge_build.ConsumerVerification
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let tgz_path = find_staged_artifact_by_suffix(stage_dir, verified, ".tgz")?
+    let node_bin = require_verify_tool("node", clean_path, "node")?
+
+    let tmp_root = make_verify_temp_dir("bridge-verify-node")?
+    defer cleanup_verify_dir(tmp_root)
+    let consumer_dir = std.path.join(tmp_root, "consumer")
+    verify_make_dir(consumer_dir)?
+    verify_write_text(
+        std.path.join(consumer_dir, "package.json"),
+        "{\"name\":\"bridge-verify-consumer\",\"private\":true,\"type\":\"module\"}\n",
+    )?
+
+    if settings.models == "zod" {
+        let .Some(local_zod) = find_local_node_dep("zod", project_dir) else {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "missing_verify_dependency",
+                location: "node",
+                message: "Node validated model verification requires 'zod' to be available locally (in node_modules or NODE_PATH).",
+                fix: "Install zod locally (e.g. `npm install zod` or set NODE_PATH) and retry `bridge package --verify`.",
+            })
+        }
+        unpack_node_tgz_with_local_dep(NodeUnpackSpec {
+            tgz_path,
+            pkg_name: settings.package_name.clone(),
+            consumer_dir: consumer_dir.clone(),
+            dep_name: "zod",
+            local_dep_dir: local_zod,
+            clean_path: clean_path.clone(),
+        })?
+    } else {
+        let npm_bin = require_verify_tool("npm", clean_path, "node")?
+        let npm_cache = std.path.join(tmp_root, "npm-cache")
+        verify_make_dir(npm_cache)?
+        let install_env = consumer_env_for_runner(clean_path, ["npm_config_cache=$npm_cache"])
+        let install_out = run_consumer_process(
+            npm_bin,
+            ["install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund", "--cache", npm_cache, tgz_path],
+            consumer_dir,
+            install_env,
+        )?
+        check_verify_output("node", "offline npm tarball install", install_out)?
+    }
+
+    let run_env = consumer_env_for_runner(clean_path, [
+        "BRIDGE_VERIFY_PACKAGE=${settings.package_name}",
+        "BRIDGE_VERIFY_PLATFORM=${verified.platform}",
+        "BRIDGE_VERIFY_API=${verified.identity.api}",
+        "BRIDGE_VERIFY_IMPL=${verified.identity.implementation}",
+        "BRIDGE_VERIFY_BUILD=${verified.identity.build}",
+    ])
+    let run_out = run_consumer_process(
+        node_bin,
+        ["--input-type=module", "-e", VERIFY_NODE_SCRIPT],
+        consumer_dir,
+        run_env,
+    )?
+    check_verify_output("node", "isolated ESM import and addon identity handshake", run_out)?
+
+    bridge_build.ConsumerVerification {
+        target: verified.target.clone(),
+        platform: verified.platform.clone(),
+        host_os: verified.os.clone(),
+        host_arch: verified.arch.clone(),
+        runtime: "node",
+        command: "npm install --offline --ignore-scripts <tgz> && node --input-type=module -e <verify>",
+        passed: true,
+        summary: "staged tarball installed offline into isolated consumer and verified native addon identity handshake",
+        inventory_sha256: bridge_build.package_inventory_digest(verified),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Relocate source modules without exposing the original SDK to build tools
+// ---------------------------------------------------------------------------
+
+priv fn copy_staged_module(
+    stage_dir: str,
+    verified: bridge_build.PackageInventory,
+    dest_dir: str,
+) needs { std.sys.Fs } fails { bridge_core.Problem } {
+    verify_make_dir(dest_dir)?
+    for art in verified.artifacts {
+        let rel = if art.relative_path.starts_with("artifacts/") {
+            art.relative_path["artifacts/".len()..].clone()
+        } else {
+            art.relative_path.clone()
+        }
+        let src = std.path.join(stage_dir, art.relative_path)
+        let dst = std.path.join(dest_dir, rel)
+        if (try std.path.parent(dst)) is .Ok(parent) {
+            verify_make_dir(parent)?
+        }
+        let raw = std.sys.Fs.read(src) catch {
+            std.sys.IoError { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "verify_io",
+                location: src.clone(),
+                message: "Could not read staged module artifact.",
+                fix: "Rerun `bridge package --verify`.",
+            })
+        }
+        std.sys.Fs.write(dst, raw) catch {
+            std.sys.IoError { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "verify_io",
+                location: dst.clone(),
+                message: "Could not copy staged module artifact into isolated workspace.",
+                fix: "Check TMPDIR permissions and available disk space.",
+            })
+        }
+    }
+}
+
+priv fn render_go_verify_consumer_test(import_paths: Vec<str>) -> str {
+    let lines: Vec<str> = [
+        "package bridgeverifyconsumer",
+        "",
+        "import (",
+        "\t\"os/exec\"",
+        "\t\"testing\"",
+    ]
+    if !import_paths.is_empty() {
+        lines.push("")
+        for imp in import_paths {
+            lines.push("\t_ ${std.json.encode(imp)}")
+        }
+    }
+    lines.push(")")
+    lines.push("")
+    lines.push("func TestBridgeVerifyConsumer(t *testing.T) {")
+    lines.push("\tif p, err := exec.LookPath(\"blood\"); err == nil {")
+    lines.push("\t\tt.Fatalf(\"expected blood absent from PATH, found %q\", p)")
+    lines.push("\t}")
+    lines.push("}")
+    lines.push("")
+    std.text.join(lines, "\n")
+}
+
+priv fn go_require_version(module_path: str) -> str {
+    let parts = module_path.split("/")
+    if parts.len() >= 2 {
+        let last = parts[parts.len() - 1]
+        if last.starts_with("v") && last.len() >= 2 {
+            let num_str = last[1..]
+            let parsed: Option<u64> = try std.num.parse_u64(num_str)
+            if parsed is .Some(major) && major >= 2 {
+                return "v$major.0.0"
+            }
+        }
+    }
+    "v0.0.0"
+}
+
+priv fn verify_staged_go(
+    selected: bridge_core.Description,
+    settings: bridge_langs.GoSettings,
+    stage_dir: str,
+    verified: bridge_build.PackageInventory,
+    clean_path: str,
+) -> bridge_build.ConsumerVerification
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let go_bin = require_verify_tool("go", clean_path, "go")?
+    let naming = bridge_langs.go_plan_names(selected, settings)?
+    let import_paths: Vec<str> = [pkg.import_path.clone() for pkg in naming.packages]
+    import_paths.sort()
+
+    let tmp_root = make_verify_temp_dir("bridge-verify-go")?
+    defer cleanup_verify_dir(tmp_root)
+
+    let relocated_mod = std.path.join(tmp_root, "relocated-go-mod")
+    copy_staged_module(stage_dir, verified, relocated_mod)?
+
+    let abi_dir = std.path.join(relocated_mod, "internal/bridgeabi")
+    verify_write_text(std.path.join(abi_dir, "bridge_verify_test.go"), VERIFY_GO_ABI_TEST)?
+
+    let go_consumer = std.path.join(tmp_root, "go-consumer")
+    verify_make_dir(go_consumer)?
+    let req_ver = go_require_version(settings.module_path)
+    let go_mod = "module example.com/bridgeverifyconsumer\n\ngo 1.26\n\nrequire ${settings.module_path} $req_ver\n\nreplace ${settings.module_path} => ../relocated-go-mod\n"
+    verify_write_text(std.path.join(go_consumer, "go.mod"), go_mod)?
+    verify_write_text(
+        std.path.join(go_consumer, "verify_test.go"),
+        render_go_verify_consumer_test(import_paths),
+    )?
+
+    let go_env = consumer_env_for_runner(clean_path, ["CGO_ENABLED=1"])
+    let abi_out = run_consumer_process(go_bin, ["test", "-v", "./..."], abi_dir, go_env)?
+    check_verify_output("go", "CGO identity handshake test", abi_out)?
+
+    let consumer_out = run_consumer_process(go_bin, ["test", "-v", "./..."], go_consumer, go_env)?
+    check_verify_output("go", "isolated Go consumer module test", consumer_out)?
+
+    bridge_build.ConsumerVerification {
+        target: verified.target.clone(),
+        platform: verified.platform.clone(),
+        host_os: verified.os.clone(),
+        host_arch: verified.arch.clone(),
+        runtime: "go",
+        command: "go test -v ./internal/bridgeabi && go test -v ./...",
+        passed: true,
+        summary: "relocated Go module verified via CGO identity handshake and isolated consumer import",
+        inventory_sha256: bridge_build.package_inventory_digest(verified),
+    }
+}
+
+// A dependency alias lets the same consumer source work for renamed crates.
+// Keep Cargo.lock and target/ outside the immutable staged module.
+priv fn run_rust_consumer(paths: RunnerPaths, package_name: str, source: str) -> std.sys.BytesOutput
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let dir = std.path.join(paths.work_dir, "consumer")
+    verify_make_dir(std.path.join(dir, "src"))?
+    let manifest = """
+[package]
+name = "bridge-consumer"
+version = "0.0.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+sdk = { package = ${std.json.encode(package_name)}, path = ${std.json.encode(paths.sdk_dir)} }
+"""
+    verify_write_text(std.path.join(dir, "Cargo.toml"), manifest)?
+    verify_write_text(std.path.join(dir, "src/main.rs"), source)?
+    // A user Cargo config can select unrelated compiler wrappers and target
+    // directories. The generated consumer has only a local path dependency.
+    let cargo_home = std.path.join(paths.work_dir, "cargo-home")
+    let env = consumer_env_for_runner(paths.path_env, ["CARGO_HOME=$cargo_home", "CARGO_NET_OFFLINE=true"])
+    run_consumer_process(paths.bin, ["run", "--offline"], dir, env)?
+}
+
+priv fn verify_staged_rust(settings: bridge_langs.RustSettings, stage_dir: str,
+        verified: bridge_build.PackageInventory, clean_path: str) -> bridge_build.ConsumerVerification
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let cargo = require_verify_tool("cargo", clean_path, "rust")?
+    let root = make_verify_temp_dir("bridge-verify-rust")?
+    defer cleanup_verify_dir(root)
+    let sdk = std.path.join(root, "relocated-crate")
+    copy_staged_module(stage_dir, verified, sdk)?
+    let source = r#"
+fn main() {
+    assert!(!std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .any(|dir| dir.join("blood").is_file()));
+    sdk::__bridge_verify().expect("native identity handshake failed");
+}
+"#
+    let paths = RunnerPaths { bin: cargo, path_env: clean_path.clone(), work_dir: root.clone(), sdk_dir: sdk }
+    let out = run_rust_consumer(paths, settings.package_name, source)?
+    check_verify_output("rust", "offline Cargo consumer", out)?
+    bridge_build.ConsumerVerification {
+        target: verified.target.clone(),
+        platform: verified.platform.clone(),
+        host_os: verified.os.clone(),
+        host_arch: verified.arch.clone(),
+        runtime: "cargo",
+        command: "cargo run --offline",
+        passed: true,
+        summary: "relocated Rust crate linked and verified native identity",
+        inventory_sha256: bridge_build.package_inventory_digest(verified),
+    }
+}

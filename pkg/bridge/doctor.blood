@@ -41,8 +41,53 @@ priv struct DoctorResponse {
 priv struct DoctorProbe {
     is_macos: bool
     tools: Map<str, str>
+    blood_version: Option<str> = .None
     python_include: Option<str> = .None
     node_include: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct DoctorBloodVersion {
+    version: str = ""
+}
+
+priv fn parse_blood_version_output(text: str) -> Option<str> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return .None }
+    if trimmed.starts_with("{") {
+        let parsed = std.json.decode<DoctorBloodVersion>(trimmed) catch {
+            std.json.Bad { .. } => DoctorBloodVersion {}
+        }
+        if !parsed.version.is_empty() { return .Some(parsed.version) }
+    }
+    let first_line = trimmed.lines().get_cloned(0) ?? ""
+    for tok in first_line.split(" ") {
+        let t = tok.trim()
+        let cleaned = if t.starts_with("v") { t[1..].clone() } else { t.clone() }
+        if !cleaned.is_empty() && cleaned.contains(".") && bridge_core.is_ascii_digit(cleaned.byte(0).to_u32()) {
+            return .Some(cleaned)
+        }
+    }
+    .None
+}
+
+priv fn probe_blood_version(project_dir: str, blood_bin: str) -> Option<str>
+        needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command(blood_bin)
+    cmd.cwd = project_dir.clone()
+    cmd.args = ["--json", "--version"]
+    if (try bridge_build.run(cmd)) is .Ok(out) && out.status is .Code { code } && code == 0 {
+        let txt = std.text.from_utf8_lossy(out.stdout)
+        if parse_blood_version_output(txt) is .Some(v) { return .Some(v) }
+    }
+    let cmd2 = std.sys.command(blood_bin)
+    cmd2.cwd = project_dir.clone()
+    cmd2.args = ["--version"]
+    if (try bridge_build.run(cmd2)) is .Ok(out2) && out2.status is .Code { code } && code == 0 {
+        let txt2 = std.text.from_utf8_lossy(out2.stdout)
+        return parse_blood_version_output(txt2)
+    }
+    .None
 }
 
 // ---------------------------------------------------------------------------
@@ -194,6 +239,41 @@ priv fn doctor_probe_python_include(
     .None
 }
 
+// Keep runner discovery, doctor diagnostics and consumer test remedies together.
+priv struct HostTools {
+    runner: str
+    language: str
+    requirement: str
+    doctor_usage: str
+    formatter_install: str
+    extra: Vec<str> = []
+}
+
+priv fn host_tools(tid: bridge_core.TargetId) -> HostTools {
+    match tid {
+        .Python => HostTools {
+            runner: "python3", language: "Python", requirement: "Python 3.11+",
+            doctor_usage: "install and test the Python SDK",
+            formatter_install: "ruff (e.g. pip install ruff)", extra: ["python3-config"],
+        }
+        .Node => HostTools {
+            runner: "node", language: "Node", requirement: "Node.js 24+",
+            doctor_usage: "run Node SDK consumer tests",
+            formatter_install: "prettier (e.g. npm install -g prettier)", extra: ["npm"],
+        }
+        .Rust => HostTools {
+            runner: "cargo", language: "Rust", requirement: "Rust with Cargo",
+            doctor_usage: "build and test the Rust SDK",
+            formatter_install: "rustfmt", extra: ["rustc"],
+        }
+        .Go => HostTools {
+            runner: "go", language: "Go", requirement: "Go 1.26+",
+            doctor_usage: "build and test the Go SDK",
+            formatter_install: "Go (which bundles gofmt)",
+        }
+    }
+}
+
 priv fn tools_to_probe(is_macos: bool, targets: Vec<bridge_core.TargetId>) -> Vec<str> {
     let names: Vec<str> = ["blood", "clang", "nm"]
     if is_macos {
@@ -204,22 +284,14 @@ priv fn tools_to_probe(is_macos: bool, targets: Vec<bridge_core.TargetId>) -> Ve
         names.push("objcopy")
     }
     for tid in targets {
-        match tid {
-            .Python => {
-                for n in ["python3", "python3-config", "ruff"] {
-                    if !names.contains(n) { names.push(n.clone()) }
-                }
-            }
-            .Node => {
-                for n in ["ar", "node", "npm", "prettier"] {
-                    if !names.contains(n) { names.push(n.clone()) }
-                }
-            }
-            .Go => {
-                for n in ["ar", "go", "gofmt"] {
-                    if !names.contains(n) { names.push(n.clone()) }
-                }
-            }
+        let info = bridge_langs.target_info(tid)
+        let tools = host_tools(tid)
+        if info.library_kind is .Static && !names.contains("ar") { names.push("ar") }
+        let required: Vec<str> = [tools.runner]
+        for extra in tools.extra { required.push(extra.clone()) }
+        required.push(info.formatter_tool)
+        for n in required {
+            if !names.contains(n) { names.push(n.clone()) }
         }
     }
     names
@@ -258,9 +330,15 @@ priv fn probe_environment_in(
     } else {
         .None
     }
+    let blood_version: Option<str> = if tools.lookup("blood") is .Some(blood_bin) {
+        probe_blood_version(project_dir, blood_bin)
+    } else {
+        .None
+    }
     DoctorProbe {
         is_macos,
         tools,
+        blood_version,
         python_include: py_inc,
         node_include: node_inc,
     }
@@ -306,15 +384,44 @@ priv fn check_tool(probe: DoctorProbe, spec: DoctorCheckSpec) -> DoctorCheck {
     evaluate_prereq(probe.tools.lookup(spec.name), spec)
 }
 
-priv fn evaluate_core_checks(probe: DoctorProbe) -> Vec<DoctorCheck> {
-    let checks: Vec<DoctorCheck> = [
-        check_tool(probe, DoctorCheckSpec {
+priv fn check_blood_tool(probe: DoctorProbe) -> DoctorCheck {
+    let .Some(found) = probe.tools.lookup("blood") else {
+        return DoctorCheck {
             target: "core",
             name: "blood",
             category: "generate",
-            missing_detail: "blood compiler not found on PATH",
+            status: "missing",
+            required: true,
+            detail: "blood compiler not found on PATH",
             remedy: "Install Blood ${bridge_core.BLOOD_VERSION} and add blood to PATH.",
-        }),
+        }
+    }
+    if probe.blood_version is .Some(ver) && ver != bridge_core.BLOOD_VERSION {
+        return DoctorCheck {
+            target: "core",
+            name: "blood",
+            category: "generate",
+            status: "mismatch",
+            required: true,
+            detail: "Expected Blood ${bridge_core.BLOOD_VERSION}, found $ver ($found)",
+            remedy: "Install Blood ${bridge_core.BLOOD_VERSION} and place it first on PATH.",
+        }
+    }
+    let detail = if probe.blood_version is .Some(ver) { "$found ($ver)" } else { found.clone() }
+    DoctorCheck {
+        target: "core",
+        name: "blood",
+        category: "generate",
+        status: "ok",
+        required: true,
+        detail,
+        remedy: "",
+    }
+}
+
+priv fn evaluate_core_checks(probe: DoctorProbe) -> Vec<DoctorCheck> {
+    let checks: Vec<DoctorCheck> = [
+        check_blood_tool(probe),
         check_tool(probe, DoctorCheckSpec {
             target: "core",
             name: "clang",
@@ -365,91 +472,57 @@ priv fn evaluate_core_checks(probe: DoctorProbe) -> Vec<DoctorCheck> {
 }
 
 priv fn evaluate_target_checks(tid: bridge_core.TargetId, probe: DoctorProbe) -> Vec<DoctorCheck> {
-    match tid {
-        .Python => [
-            evaluate_prereq(probe.python_include, DoctorCheckSpec {
-                target: "python",
-                name: "python3-headers",
-                category: "optional",
-                missing_detail: "Python.h not found (ctypes fallback will be used instead of abi3 accelerator)",
-                remedy: "Install Python 3.11+ development headers (e.g. python3-dev) or set PYTHON_INCLUDE_DIR for the faster abi3 accelerator.",
-            }),
-            check_tool(probe, DoctorCheckSpec {
-                target: "python",
-                name: "python3",
-                category: "test",
-                missing_detail: "python3 runtime not found on PATH",
-                remedy: "Install Python 3.11+ and add python3 to PATH to install and test the Python SDK.",
-            }),
-            check_tool(probe, DoctorCheckSpec {
-                target: "python",
-                name: "ruff",
-                category: "optional",
-                missing_detail: "ruff formatter not found on PATH",
-                remedy: "Install ruff (e.g. pip install ruff) to format generated Python SDKs, or set formatter = \"none\" in [targets.python].",
-            }),
-        ]
-        .Node => [
-            check_tool(probe, DoctorCheckSpec {
-                target: "node",
-                name: "ar",
-                category: "generate",
-                missing_detail: "ar static archiver not found on PATH",
-                remedy: "Install Xcode Command Line Tools (macOS) or binutils (Linux) so ar is on PATH.",
-            }),
-            evaluate_prereq(probe.node_include, DoctorCheckSpec {
-                target: "node",
-                name: "node-napi-headers",
-                category: "generate",
-                missing_detail: "Node.js N-API headers (node_api.h) not found",
-                remedy: "Install Node.js 24+ development headers or set NODE_INCLUDE_DIR to the directory containing node_api.h.",
-            }),
-            check_tool(probe, DoctorCheckSpec {
-                target: "node",
-                name: "node",
-                category: "test",
-                missing_detail: "node runtime not found on PATH",
-                remedy: "Install Node.js 24+ and add node to PATH to run Node SDK consumer tests.",
-            }),
-            check_tool(probe, DoctorCheckSpec {
-                target: "node",
-                name: "npm",
-                category: "test",
-                missing_detail: "npm package manager not found on PATH",
-                remedy: "Install npm (bundled with Node.js) and add npm to PATH to install and test the Node SDK.",
-            }),
-            check_tool(probe, DoctorCheckSpec {
-                target: "node",
-                name: "prettier",
-                category: "optional",
-                missing_detail: "prettier formatter not found on PATH",
-                remedy: "Install prettier (e.g. npm install -g prettier) to format generated Node SDKs, or set formatter = \"none\" in [targets.node].",
-            }),
-        ]
-        .Go => [
-            check_tool(probe, DoctorCheckSpec {
-                target: "go",
-                name: "ar",
-                category: "generate",
-                missing_detail: "ar static archiver not found on PATH",
-                remedy: "Install Xcode Command Line Tools (macOS) or binutils (Linux) so ar is on PATH.",
-            }),
-            check_tool(probe, DoctorCheckSpec {
-                target: "go",
-                name: "go",
-                category: "test",
-                missing_detail: "go toolchain not found on PATH",
-                remedy: "Install Go 1.26+ and add go to PATH to build and test the Go SDK.",
-            }),
-            check_tool(probe, DoctorCheckSpec {
-                target: "go",
-                name: "gofmt",
-                category: "optional",
-                missing_detail: "gofmt formatter not found on PATH",
-                remedy: "Install Go (which bundles gofmt) to format generated Go SDKs, or set formatter = \"none\" in [targets.go].",
-            }),
-        ]
+    let info = bridge_langs.target_info(tid)
+    let target = bridge_core.TargetId.as_str(tid)
+    let tools = host_tools(tid)
+    let checks: Vec<DoctorCheck> = []
+    if info.library_kind is .Static {
+        checks.push(check_tool(probe, DoctorCheckSpec {
+            target: target.clone(), name: "ar", category: "generate",
+            missing_detail: "ar static archiver not found on PATH",
+            remedy: "Install Xcode Command Line Tools (macOS) or binutils (Linux) so ar is on PATH.",
+        }))
     }
+    if tid is .Python {
+        checks.push(evaluate_prereq(probe.python_include, DoctorCheckSpec {
+            target: target.clone(), name: "python3-headers", category: "optional",
+            missing_detail: "Python.h not found (ctypes fallback will be used instead of abi3 accelerator)",
+            remedy: "Install Python 3.11+ development headers (e.g. python3-dev) or set PYTHON_INCLUDE_DIR for the faster abi3 accelerator.",
+        }))
+    }
+    if tid is .Node {
+        checks.push(evaluate_prereq(probe.node_include, DoctorCheckSpec {
+            target: target.clone(), name: "node-napi-headers", category: "generate",
+            missing_detail: "Node.js N-API headers (node_api.h) not found",
+            remedy: "Install Node.js 24+ development headers or set NODE_INCLUDE_DIR to the directory containing node_api.h.",
+        }))
+    }
+    let kind = if (tid is .Go) || (tid is .Rust) { "toolchain" } else { "runtime" }
+    checks.push(check_tool(probe, DoctorCheckSpec {
+        target: target.clone(), name: tools.runner.clone(), category: "test",
+        missing_detail: "${tools.runner} $kind not found on PATH",
+        remedy: "Install ${tools.requirement} and add ${tools.runner} to PATH to ${tools.doctor_usage}.",
+    }))
+    if tid is .Rust {
+        checks.push(check_tool(probe, DoctorCheckSpec {
+            target: target.clone(), name: "rustc", category: "test",
+            missing_detail: "rustc compiler not found on PATH",
+            remedy: "Install the Rust toolchain and add rustc to PATH to build and test the Rust SDK.",
+        }))
+    }
+    if tid is .Node {
+        checks.push(check_tool(probe, DoctorCheckSpec {
+            target: target.clone(), name: "npm", category: "test",
+            missing_detail: "npm package manager not found on PATH",
+            remedy: "Install npm (bundled with Node.js) and add npm to PATH to install and test the Node SDK.",
+        }))
+    }
+    checks.push(check_tool(probe, DoctorCheckSpec {
+        target: target.clone(), name: info.formatter_tool.clone(), category: "optional",
+        missing_detail: "${info.formatter_tool} formatter not found on PATH",
+        remedy: "Install ${tools.formatter_install} to format generated ${tools.language} SDKs, or set formatter = \"none\" in [targets.$target].",
+    }))
+    checks
 }
 
 priv fn checks_ready_for(checks: Vec<DoctorCheck>, category: str) -> bool {
@@ -500,6 +573,7 @@ priv fn doctor_badge(status: str) -> str {
     match status {
         "ok" => "[OK]     "
         "missing" => "[MISSING]"
+        "mismatch" => "[MISMATCH]"
         _ => "[WARN]   "
     }
 }

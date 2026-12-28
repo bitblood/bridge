@@ -6,6 +6,7 @@ namespace bridge
 // ---------------------------------------------------------------------------
 
 priv const CONSUMER_VERIFICATION_FILE: str = "consumer-verification.json"
+priv const CONSUMER_VERIFICATION_LIMIT: u64 = 1024 * 1024
 
 @derive(std.Json, std.Eq)
 priv struct PackageArtifactSummary {
@@ -24,6 +25,8 @@ priv struct PackageTargetSummary {
     inventory_path: str
     artifacts: Vec<PackageArtifactSummary>
     total_bytes: u64
+    verification: Option<bridge_build.ConsumerVerification> = .None
+    verification_path: str = ""
 }
 
 @derive(std.Json, std.Eq)
@@ -65,31 +68,70 @@ priv fn resolve_package_sdk_dir(
     if req.sdk_dir is .Some(raw) {
         return std.path.normalize(std.path.join(resolve_cli_path(req.project_dir, raw), info.default_subdir))
     }
-    if !tc.out_dir.is_empty() {
-        return resolve_cli_path(project.config_root(), tc.out_dir)
-    }
-    std.path.normalize(std.path.join(project.out, info.default_subdir))
+    configured_sdk_dir(project, tc, info)
 }
 
-priv fn package_one_target(
-    plan: bridge_langs.TargetPlan,
+priv struct PreparedPackageTarget {
+    plan: bridge_langs.TargetPlan
+    sdk_dir: str
+    stage_dir: str
+    expected: bridge_build.Generation
+}
+
+priv fn prepare_package_targets(
+    plans: Vec<bridge_langs.TargetPlan>,
     req: bridge_build.CliRequest,
     project: bridge_build.Project,
     host: bridge_build.Target,
     stage_root: str,
+) -> Vec<PreparedPackageTarget>
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let out: Vec<PreparedPackageTarget> = []
+    for plan in plans {
+        let sdk_dir = resolve_package_sdk_dir(req, project, plan.config, plan.info)
+        let stage_dir = std.path.normalize(std.path.join(stage_root, plan.info.default_subdir))
+        let abi = bridge_build.native_interface_for_target(project, plan.selected, plan.info.library_kind, host)?
+        let expected = bridge_langs.pack_target_plan_check(project, plan, abi)?
+        // Pre-validate every SDK before staging any target so a failure in target 2
+        // does not leave target 1 staged.
+        let checked = bridge_build.check_output(sdk_dir, expected, false)?
+        if checked.status != 0 {
+            if !checked.report.diagnostics.is_empty() {
+                fail bridge_core.Problem { diagnostics: checked.report.diagnostics.clone() }
+            }
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "stale_output",
+                location: sdk_dir,
+                message: "Generated SDK for '${bridge_core.TargetId.as_str(plan.info.id)}' is missing or stale.",
+                fix: "Run bridge generate before bridge package.",
+            })
+        }
+        out.push(PreparedPackageTarget { plan: plan.clone(), sdk_dir, stage_dir, expected })
+    }
+    out
+}
+
+priv fn package_one_prepared(
+    item: PreparedPackageTarget,
+    req: bridge_build.CliRequest,
 ) -> PackageTargetSummary
         needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
-    let sdk_dir = resolve_package_sdk_dir(req, project, plan.config, plan.info)
-    let stage_dir = std.path.normalize(std.path.join(stage_root, plan.info.default_subdir))
-    let abi = bridge_build.native_interface_for_target(project, plan.selected, plan.info.library_kind, host)?
-    let expected = bridge_langs.pack_target_plan_check(project, plan, abi)?
-
     let staged = bridge_build.stage_package(bridge_build.PackageStageRequest {
-        sdk_dir,
-        stage_dir,
-        expected: .Some(expected),
+        sdk_dir: item.sdk_dir.clone(),
+        stage_dir: item.stage_dir.clone(),
+        expected: .Some(item.expected.clone()),
     })?
     let verified = bridge_build.verify_staged_package(staged.stage_dir)?
+    let verification: Option<bridge_build.ConsumerVerification> = .None
+    let verification_path = ""
+    if req.verify {
+        let checked = verify_staged_consumer(item.plan, staged.stage_dir, verified, req.project_dir)?
+        let dest = std.path.join(staged.stage_dir, CONSUMER_VERIFICATION_FILE)
+        let encoded = std.json.encode(checked)
+        write_atomic_file(dest, std.bytes.of_str(encoded).view_of())?
+        verification = .Some(checked)
+        verification_path = dest
+    }
 
     let artifacts: Vec<PackageArtifactSummary> = []
     let total_bytes: u64 = 0
@@ -105,13 +147,15 @@ priv fn package_one_target(
     artifacts.sort_by { a, b => std.text.cmp(a.relative_path, b.relative_path) }
 
     PackageTargetSummary {
-        target: bridge_core.TargetId.as_str(plan.info.id),
-        display_name: plan.info.display_name.clone(),
+        target: bridge_core.TargetId.as_str(item.plan.info.id),
+        display_name: item.plan.info.display_name.clone(),
         platform: verified.platform.clone(),
         stage_dir: staged.stage_dir.clone(),
         inventory_path: staged.inventory_path.clone(),
         artifacts,
         total_bytes,
+        verification,
+        verification_path,
     }
 }
 
@@ -120,6 +164,12 @@ priv fn render_package_human(resp: PackageResponse) -> str {
     for t in resp.targets {
         lines.push("  [${t.target}] ${t.stage_dir} (${t.platform}, ${t.artifacts.len()} artifact(s), ${t.total_bytes} bytes)")
         lines.push("    inventory: ${t.inventory_path}")
+        if t.verification is .Some(v) {
+            lines.push("    verification: passed (${v.runtime}, ${v.summary})")
+            if !t.verification_path.is_empty() {
+                lines.push("    verification_file: ${t.verification_path}")
+            }
+        }
         for art in t.artifacts {
             lines.push("    ${art.relative_path} (${art.bytes} bytes, ${art.checksum_algorithm}:${art.checksum})")
         }
@@ -135,10 +185,11 @@ priv fn run_package(req: bridge_build.CliRequest) -> PackageResponse
     let plans = prepare_target_plans(targets, project)?
     let host = bridge_build.host_target(project.work)?
     let stage_root = resolve_stage_root(req, project)
+    let prepared = prepare_package_targets(plans, req, project, host, stage_root)?
 
     let summaries: Vec<PackageTargetSummary> = []
-    for plan in plans {
-        summaries.push(package_one_target(plan, req, project, host, stage_root)?)
+    for item in prepared {
+        summaries.push(package_one_prepared(item, req)?)
     }
     PackageResponse {
         package: project.package_name(),
@@ -163,11 +214,34 @@ priv fn cmd_package(req: bridge_build.CliRequest) -> i32
 // `bridge dist` (multi-host distribution rehearsal; dry-run only)
 // ---------------------------------------------------------------------------
 
-priv fn resolve_dist_stage_dir(req: bridge_build.CliRequest) -> str {
+priv fn resolve_dist_config_root(req: bridge_build.CliRequest) -> str
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let found = match (try bridge_build.discover_package(req)) {
+        .Ok(.Some(pkg)) => pkg
+        .Ok(.None) => return req.project_dir.clone()
+        .Err(problem) => {
+            if req.package.is_none() && req.stage_dir.is_some() && !req.targets.is_empty() {
+                return req.project_dir.clone()
+            }
+            fail problem
+        }
+    }
+    let member_toml = std.path.join(found.member_dir, "bridge.toml")
+    if (try std.sys.Fs.exists(member_toml)) is .Ok(true) {
+        return found.member_dir
+    }
+    let root_toml = std.path.join(found.workspace_root, "bridge.toml")
+    if (try std.sys.Fs.exists(root_toml)) is .Ok(true) {
+        return found.workspace_root
+    }
+    found.member_dir
+}
+
+priv fn resolve_dist_stage_dir(req: bridge_build.CliRequest, config_root: str) -> str {
     if req.stage_dir is .Some(raw) {
         return resolve_cli_path(req.project_dir, raw)
     }
-    std.path.normalize(std.path.join(req.project_dir, "dist/packages"))
+    std.path.normalize(std.path.join(config_root, "dist/packages"))
 }
 
 priv fn discover_staged_dirs(dir: str, depth: u64, mut out: Vec<str>)
@@ -194,37 +268,51 @@ priv fn discover_staged_dirs(dir: str, depth: u64, mut out: Vec<str>)
     }
 }
 
-priv fn load_or_default_consumer(stage_dir: str, inv: bridge_build.PackageInventory)
-        -> bridge_build.ConsumerVerification needs { std.sys.Fs } fails { bridge_core.Problem } {
+priv fn load_consumer_verification(stage_dir: str)
+        -> Option<bridge_build.ConsumerVerification> needs { std.sys.Fs } fails { bridge_core.Problem } {
     let path = std.path.join(stage_dir, CONSUMER_VERIFICATION_FILE)
-    if (try std.sys.Fs.exists(path)) is .Ok(true) {
-        let text = std.sys.Fs.read_text(path) catch {
-            _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
-                code: "invalid_consumer_verification",
-                location: path.clone(),
-                message: "Could not read consumer verification file '$path'.",
-                fix: "Check file permissions and UTF-8 encoding of consumer-verification.json.",
-            })
-        }
-        return std.json.decode<bridge_build.ConsumerVerification>(text) catch {
-            std.json.Bad { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
-                code: "invalid_consumer_verification",
-                location: path,
-                message: "Consumer verification JSON is malformed.",
-                fix: "Regenerate consumer-verification.json with valid ConsumerVerification fields.",
-            })
-        }
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_consumer_verification",
+            location: path.clone(),
+            message: "Could not inspect consumer verification file '$path'.",
+            fix: "Check file permissions for consumer-verification.json.",
+        })
     }
-    bridge_build.ConsumerVerification {
-        target: inv.target.clone(),
-        platform: inv.platform.clone(),
-        host_os: inv.os.clone(),
-        host_arch: inv.arch.clone(),
-        runtime: "staged-inventory",
-        command: "bridge package --target ${inv.target}",
-        passed: true,
-        summary: "Verified ${inv.artifacts.len()} staged artifact(s) via SHA-256 package inventory.",
+    if !(st.kind is .File) {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_consumer_verification",
+            location: path.clone(),
+            message: "Consumer verification '$path' must be a regular file, not a symlink or directory.",
+            fix: "Remove the symlink and regenerate consumer-verification.json with `bridge package --verify`.",
+        })
     }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, CONSUMER_VERIFICATION_LIMIT) catch {
+        _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_consumer_verification",
+            location: path.clone(),
+            message: "Could not read consumer verification file '$path' (exceeds 1 MiB limit, is a symlink, or unreadable).",
+            fix: "Regenerate consumer-verification.json with `bridge package --verify`.",
+        })
+    }
+    let text = raw.to_str() catch {
+        _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_consumer_verification",
+            location: path.clone(),
+            message: "Consumer verification file '$path' is not valid UTF-8.",
+            fix: "Regenerate consumer-verification.json with `bridge package --verify`.",
+        })
+    }
+    let parsed = std.json.decode<bridge_build.ConsumerVerification>(text) catch {
+        std.json.Bad { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_consumer_verification",
+            location: path,
+            message: "Consumer verification JSON is malformed.",
+            fix: "Regenerate consumer-verification.json with valid ConsumerVerification fields.",
+        })
+    }
+    .Some(parsed)
 }
 
 priv fn target_matches_filter(target: str, filter: Vec<bridge_core.TargetId>) -> bool {
@@ -269,9 +357,22 @@ priv fn persist_dist_report(req: bridge_build.CliRequest, report: bridge_build.D
     (written, verified)
 }
 
+priv fn configured_dist_targets(project_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let cfg_path = std.path.join(project_dir, "bridge.toml")
+    let text = std.sys.Fs.read_text(cfg_path) catch {
+        std.sys.IoError { .. } => return []
+        std.Malformed { .. } => return []
+    }
+    let cfg = bridge_build.parse_config(text) catch {
+        bridge_core.Problem { .. } => return []
+    }
+    [bridge_core.TargetId.as_str(t) for t in cfg.configured_targets()]
+}
+
 priv fn run_dist(req: bridge_build.CliRequest) -> DistResponse
         needs { std.sys.Fs } fails { bridge_core.Problem } {
-    let stage_root = resolve_dist_stage_dir(req)
+    let config_root = resolve_dist_config_root(req)?
+    let stage_root = resolve_dist_stage_dir(req, config_root)
     if !((try std.sys.Fs.exists(stage_root)) is .Ok(true)) {
         fail bridge_core.Problem.one(bridge_core.Diagnostic {
             code: "missing_stage_dir",
@@ -285,13 +386,20 @@ priv fn run_dist(req: bridge_build.CliRequest) -> DistResponse
     discover_staged_dirs(stage_root, 3, mut dirs)?
     let submissions: Vec<bridge_build.HostSubmission> = []
     for dir in dirs {
-        let inv = bridge_build.verify_staged_package(dir)?
+        let inv = bridge_build.read_staged_package_inventory(dir)?
         if !target_matches_filter(inv.target, req.targets) { continue }
-        let consumer = load_or_default_consumer(dir, inv)?
+        let consumer = load_consumer_verification(dir)?
         submissions.push(bridge_build.HostSubmission { stage_dir: dir.clone(), consumer })
     }
 
+    let required_targets: Vec<str> = if !req.targets.is_empty() {
+        [bridge_core.TargetId.as_str(t) for t in req.targets]
+    } else {
+        configured_dist_targets(config_root)
+    }
     let report = bridge_build.rehearse_distribution(bridge_build.RehearsalRequest {
+        required_platforms: req.platforms.clone(),
+        required_targets,
         strict_platforms: req.strict_platforms,
         submissions,
     })?

@@ -509,3 +509,369 @@ targets = ["python", "node", "go"]
         assert resp.targets[2].target == "go" && resp.targets[2].status == "passed"
     }
 }
+
+test "test_cmd strip_blood_from_path preserves sibling tools in blood directory" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bridge-path-strip-") catch { _ => { assert false; return } }
+        defer tmp.close_quiet()
+        let farm = std.path.join(tmp.path(), "farm")
+        std.sys.Fs.make_dir_all(farm) catch { _ => { assert false; return } }
+        std.sys.write_text(std.path.join(farm, "blood"), "#!/bin/sh\n") catch { _ => { assert false; return } }
+        std.sys.write_text(std.path.join(farm, "clang"), "#!/bin/sh\n") catch { _ => { assert false; return } }
+
+        let cleaned = strip_blood_from_path(farm)
+        assert !cleaned.is_empty()
+        assert find_tool_on_path_in("blood", cleaned).is_none()
+        assert find_tool_on_path_in("clang", cleaned).is_some()
+    }
+}
+
+test "test_cmd handles 64-bit ints, Go typed comparison, plain enums, bytes, options, maps, and bad args" {
+    provide { std.sys.Host } {
+        run_test_cmd_m4_regressions()
+    }
+}
+
+priv fn run_test_cmd_m4_regressions() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-test-m4-") catch { _ => { assert false; return } }
+    defer tmp.close_quiet()
+    let root = tmp.path()
+
+    std.sys.write_text(
+        std.path.join(root, "package.blood"),
+        "Package {\n    name: \"m4_types\"\n    version: \"0.1.0\"\n}\n",
+    ) catch { _ => { assert false; return } }
+
+    let src = """
+namespace m4_types
+
+pub enum Color {
+    Red
+    Blue
+}
+
+pub fn is_odd(x: u64) -> bool { (x % 2) == 1 }
+pub fn echo_str(s: str) -> str { s.clone() }
+pub fn echo_f64(x: f64) -> f64 { x }
+pub fn echo_opt(x: Option<i64>) -> Option<i64> { x }
+pub fn map_sum(m: Map<str, i64>) -> Map<str, i64> { m.clone() }
+pub fn echo_bytes(b: Vec<u8>) -> Vec<u8> { b.clone() }
+pub fn fav_color() -> Color { .Red }
+"""
+    std.sys.write_text(std.path.join(root, "m4_types.blood"), src) catch { _ => { assert false; return } }
+
+    let toml = """
+exports = ["m4_types.*"]
+
+[targets.python]
+package = "m4_types"
+models = "native"
+formatter = "none"
+
+[targets.node]
+package = "m4-types"
+models = "native"
+formatter = "none"
+
+[targets.go]
+module = "example.com/m4-types"
+models = "native"
+formatter = "none"
+"""
+    std.sys.write_text(std.path.join(root, "bridge.toml"), toml) catch { _ => { assert false; return } }
+
+    let cases = r#"[
+  { "id": "u64_big_odd", "operation": "m4_types.is_odd", "args": { "x": 9007199254740993 }, "expect": { "ok": true } },
+  { "id": "float_eq", "operation": "m4_types.echo_f64", "args": { "x": 2.0 }, "expect": { "ok": 2.0 } },
+  { "id": "opt_none", "operation": "m4_types.echo_opt", "args": { "x": null }, "expect": { "ok": null } },
+  { "id": "opt_some", "operation": "m4_types.echo_opt", "args": { "x": 42 }, "expect": { "ok": 42 } },
+  { "id": "map_rt", "operation": "m4_types.map_sum", "args": { "m": { "a": 1, "b": 2 } }, "expect": { "ok": { "a": 1, "b": 2 } } },
+  { "id": "bytes_rt", "operation": "m4_types.echo_bytes", "args": { "b": [1, 2, 255] }, "expect": { "ok": [1, 2, 255] } },
+  { "id": "plain_enum", "operation": "m4_types.fav_color", "args": {}, "expect": { "ok": "Red" } },
+  { "id": "str_not_int", "operation": "m4_types.echo_str", "args": { "s": "5" }, "expect": { "ok": 5 } },
+  { "id": "bool_not_str", "operation": "m4_types.is_odd", "args": { "x": 3 }, "expect": { "ok": "true" } },
+  { "id": "bad_u64_arg", "operation": "m4_types.is_odd", "args": { "x": "abc" }, "expect": { "ok": true } },
+  { "id": "go_splice_guard", "operation": "m4_types.is_odd", "args": { "x": "1)+uint64(41" }, "expect": { "ok": true } }
+]"#
+    std.sys.write_text(std.path.join(root, "cases.json"), cases) catch { _ => { assert false; return } }
+
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["test", "--target", "all", "--cases", "cases.json", "--json"], root)
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        if code != 1 {
+            dbg("m4_regressions code=$code\nout=$out\nerr=$err")
+        }
+        assert code == 1
+        let resp = std.json.decode<TestResponse>(out) catch { _ => { assert false; return } }
+        assert resp.targets.len() == 3
+        for t in resp.targets {
+            if t.cases.len() != 11 || t.passed != 7 || t.failed != 4 {
+                dbg("target=${t.target} cases=${t.cases.len()} passed=${t.passed} failed=${t.failed} detail=${t.detail}")
+                for c in t.cases {
+                    dbg("  case=${c.id} passed=${c.passed} exp=${c.expected} act=${c.actual} detail=${c.detail}")
+                }
+            }
+            // 7 passing cases + 4 intentionally failing cases; runner must NOT crash!
+            assert t.cases.len() == 11
+            assert t.passed == 7
+            assert t.failed == 4
+        }
+    }
+}
+
+test "test_cmd node result mode does not unwrap infallible records with ok field" {
+    provide { std.sys.Host } {
+        run_test_cmd_node_result_ok_record_regression()
+    }
+}
+
+priv fn run_test_cmd_node_result_ok_record_regression()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-test-okrec-") catch { _ => { assert false; return } }
+    defer tmp.close_quiet()
+    let root = tmp.path()
+
+    std.sys.write_text(
+        std.path.join(root, "package.blood"),
+        "Package {\n    name: \"okrec\"\n    version: \"0.1.0\"\n}\n",
+    ) catch { _ => { assert false; return } }
+
+    let src = """
+namespace okrec
+
+pub struct Outcome {
+    pub ok: bool
+    pub value: i64
+}
+
+pub enum CheckError {
+    Bad
+}
+
+pub fn get_outcome() -> Outcome {
+    Outcome { ok: true, value: 42 }
+}
+
+pub fn checked_val(x: i64) -> i64 fails { CheckError } {
+    if x < 0 { fail .Bad }
+    x
+}
+"""
+    std.sys.write_text(std.path.join(root, "okrec.blood"), src) catch { _ => { assert false; return } }
+
+    let toml = """
+exports = ["okrec.get_outcome", "okrec.checked_val"]
+
+[targets.node]
+package = "okrec-sdk"
+models = "native"
+errors = "result"
+formatter = "none"
+"""
+    std.sys.write_text(std.path.join(root, "bridge.toml"), toml) catch { _ => { assert false; return } }
+
+    let cases = r#"[
+  { "id": "infallible_record_ok", "operation": "okrec.get_outcome", "args": {}, "expect": { "ok": { "ok": true, "value": 42 } } },
+  { "id": "infallible_scalar_must_fail", "operation": "okrec.get_outcome", "args": {}, "expect": { "ok": 42 } },
+  { "id": "fallible_ok", "operation": "okrec.checked_val", "args": { "x": 7 }, "expect": { "ok": 7 } },
+  { "id": "fallible_err", "operation": "okrec.checked_val", "args": { "x": -1 }, "expect": { "error": { "variant": "Bad" } } }
+]"#
+    std.sys.write_text(std.path.join(root, "cases.json"), cases) catch { _ => { assert false; return } }
+
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["test", "--target", "node", "--cases", "cases.json", "--json"], root)
+        assert code == 1
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let resp = std.json.decode<TestResponse>(out) catch { _ => { assert false; return } }
+        assert resp.targets.len() == 1
+        let t = resp.targets[0]
+        assert t.passed == 3
+        assert t.failed == 1
+        assert t.cases[0].id == "infallible_record_ok" && t.cases[0].passed
+        assert t.cases[1].id == "infallible_scalar_must_fail" && !t.cases[1].passed
+        assert t.cases[2].id == "fallible_ok" && t.cases[2].passed
+        assert t.cases[3].id == "fallible_err" && t.cases[3].passed
+    }
+}
+
+test "test_cmd matches map keys literally in python, node, and go including nested maps" {
+    provide { std.sys.Host } {
+        run_test_cmd_literal_map_keys_regression()
+    }
+}
+
+priv fn run_test_cmd_literal_map_keys_regression()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-test-mapkeys-") catch { _ => { assert false; return } }
+    defer tmp.close_quiet()
+    let root = tmp.path()
+
+    std.sys.write_text(
+        std.path.join(root, "package.blood"),
+        "Package {\n    name: \"mapkeys\"\n    version: \"0.1.0\"\n}\n",
+    ) catch { _ => { assert false; return } }
+
+    let src = """
+namespace mapkeys
+
+pub struct Envelope {
+    pub label_text: str
+    pub scores: Map<str, i64>
+}
+
+pub struct Entry {
+    pub user_id: i64
+}
+
+pub fn echo_map(m: Map<str, i64>) -> Map<str, i64> { m.clone() }
+pub fn echo_env(e: Envelope) -> Envelope { e.clone() }
+pub fn echo_rec_map(m: Map<str, Entry>) -> Map<str, Entry> { m.clone() }
+"""
+    std.sys.write_text(std.path.join(root, "mapkeys.blood"), src) catch { _ => { assert false; return } }
+
+    let toml = """
+exports = ["mapkeys.echo_map", "mapkeys.echo_env", "mapkeys.echo_rec_map"]
+
+[targets.python]
+package = "mapkeys"
+models = "native"
+formatter = "none"
+
+[targets.node]
+package = "mapkeys-sdk"
+models = "native"
+formatter = "none"
+
+[targets.go]
+module = "example.com/mapkeys"
+models = "native"
+formatter = "none"
+"""
+    std.sys.write_text(std.path.join(root, "bridge.toml"), toml) catch { _ => { assert false; return } }
+
+    let cases = r#"[
+  { "id": "map_exact", "operation": "mapkeys.echo_map", "args": { "m": { "keyName": 1 } }, "expect": { "ok": { "keyName": 1 } } },
+  { "id": "map_snake_vs_camel_fail", "operation": "mapkeys.echo_map", "args": { "m": { "keyName": 1 } }, "expect": { "ok": { "key_name": 1 } } },
+  { "id": "map_case_mismatch_fail", "operation": "mapkeys.echo_map", "args": { "m": { "keyname": 1 } }, "expect": { "ok": { "keyName": 1 } } },
+  { "id": "nested_map_exact", "operation": "mapkeys.echo_env", "args": { "e": { "label_text": "hi", "scores": { "keyName": 5 } } }, "expect": { "ok": { "label_text": "hi", "scores": { "keyName": 5 } } } },
+  { "id": "nested_map_mismatch_fail", "operation": "mapkeys.echo_env", "args": { "e": { "label_text": "hi", "scores": { "keyName": 5 } } }, "expect": { "ok": { "label_text": "hi", "scores": { "key_name": 5 } } } },
+  { "id": "map_of_rec_exact", "operation": "mapkeys.echo_rec_map", "args": { "m": { "keyName": { "user_id": 9 } } }, "expect": { "ok": { "keyName": { "user_id": 9 } } } },
+  { "id": "map_of_rec_key_fail", "operation": "mapkeys.echo_rec_map", "args": { "m": { "keyName": { "user_id": 9 } } }, "expect": { "ok": { "key_name": { "user_id": 9 } } } }
+]"#
+    std.sys.write_text(std.path.join(root, "cases.json"), cases) catch { _ => { assert false; return } }
+
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["test", "--target", "all", "--cases", "cases.json", "--json"], root)
+        assert code == 1
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let resp = std.json.decode<TestResponse>(out) catch { _ => { assert false; return } }
+        assert resp.targets.len() == 3
+        for t in resp.targets {
+            if t.passed != 3 || t.failed != 4 {
+                dbg("mapkeys target=${t.target} passed=${t.passed} failed=${t.failed} detail=${t.detail}")
+                for c in t.cases {
+                    dbg("  ${c.id}: passed=${c.passed} exp=${c.expected} act=${c.actual}")
+                }
+            }
+            assert t.cases.len() == 7
+            assert t.passed == 3
+            assert t.failed == 4
+            assert t.cases[0].passed
+            assert !t.cases[1].passed
+            assert !t.cases[2].passed
+            assert t.cases[3].passed
+            assert !t.cases[4].passed
+            assert t.cases[5].passed
+            assert !t.cases[6].passed
+        }
+    }
+}
+
+test "test_cmd maps renamed error variants and operations through target naming plans" {
+    provide { std.sys.Host } {
+        run_test_cmd_renamed_error_variant_regression()
+    }
+}
+
+priv fn run_test_cmd_renamed_error_variant_regression()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-test-renerr-") catch { _ => { assert false; return } }
+    defer tmp.close_quiet()
+    let root = tmp.path()
+
+    std.sys.write_text(
+        std.path.join(root, "package.blood"),
+        "Package {\n    name: \"echoes\"\n    version: \"0.1.0\"\n}\n",
+    ) catch { _ => { assert false; return } }
+
+    let src = """
+namespace echoes
+
+pub enum CheckError {
+    Missing { code: i64 }
+}
+
+pub fn check(x: i64) -> i64 fails { CheckError } {
+    if x == 0 { fail .Missing { code: 404 } }
+    x
+}
+"""
+    std.sys.write_text(std.path.join(root, "echoes.blood"), src) catch { _ => { assert false; return } }
+
+    let toml = """
+exports = ["echoes.check"]
+
+[targets.python]
+package = "echoes"
+models = "native"
+formatter = "none"
+
+[targets.python.renames]
+"echoes.check" = "verify"
+"echoes.CheckError.Missing" = "NoValue"
+
+[targets.node]
+package = "echoes-sdk"
+models = "native"
+formatter = "none"
+
+[targets.node.renames]
+"echoes.check" = "verify"
+"echoes.CheckError.Missing" = "NoValue"
+
+[targets.go]
+module = "example.com/echoes"
+models = "native"
+formatter = "none"
+
+[targets.go.renames]
+"echoes.check" = "Verify"
+"echoes.CheckError.Missing" = "NoValue"
+"""
+    std.sys.write_text(std.path.join(root, "bridge.toml"), toml) catch { _ => { assert false; return } }
+
+    let cases = r#"[
+  { "id": "check_ok", "operation": "echoes.check", "args": { "x": 7 }, "expect": { "ok": 7 } },
+  { "id": "check_missing", "operation": "echoes.check", "args": { "x": 0 }, "expect": { "error": { "variant": "Missing", "fields": { "code": 404 } } } }
+]"#
+    std.sys.write_text(std.path.join(root, "cases.json"), cases) catch { _ => { assert false; return } }
+
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["test", "--target", "all", "--cases", "cases.json", "--json"], root)
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if code != 0 {
+            dbg("renamed error variant test failed: code=$code out=$out")
+        }
+        assert code == 0
+        let resp = std.json.decode<TestResponse>(out) catch { _ => { assert false; return } }
+        assert resp.status == 0
+        assert resp.passed_targets == 3
+        assert resp.failed_targets == 0
+        for t in resp.targets {
+            assert t.status == "passed"
+            assert t.passed == 2
+            assert t.failed == 0
+        }
+    }
+}

@@ -1,0 +1,257 @@
+namespace bridge
+
+// Generate a small typed Cargo consumer. Only names from the validated target
+// plan and typed literals go into Rust source. Case labels stay in Blood.
+priv fn rust_case_error(detail: str) -> bridge_core.Problem {
+    bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: "invalid_cases", location: "rust",
+        message: detail.clone(), fix: "Use Blood field names and values matching the operation signature.",
+    })
+}
+
+priv fn rust_case_json(raw: str) -> std.json.Value fails { bridge_core.Problem } {
+    std.json.Value.parse(raw) catch { _ => fail rust_case_error("Invalid consumer JSON.") }
+}
+
+priv fn rust_case_name(names: Map<str, str>, origin: str) -> str fails { bridge_core.Problem } {
+    let .Some(name) = names.lookup(origin) else { fail rust_case_error("No Rust name for '$origin'.") }
+    name
+}
+
+priv fn rust_scalar_literal(val: view std.json.Value, ty: str) -> str fails { bridge_core.Problem } {
+    match ty {
+        "i8" | "i16" | "i32" | "i64" => {
+            let raw = val.as_str() ?? val.encode()
+            let n = std.num.parse_i64(raw.trim()) catch { _ => fail rust_case_error("Expected $ty integer.") }
+            return "$n$ty"
+        }
+        "u8" | "u16" | "u32" | "u64" => {
+            let raw = val.as_str() ?? val.encode()
+            let n = std.num.parse_u64(raw.trim()) catch { _ => fail rust_case_error("Expected $ty integer.") }
+            return "$n$ty"
+        }
+        "f32" | "f64" => if val.is_number() { return "${val.encode()}$ty" }
+        "bool" => if val.as_bool() is .Some(b) { return if b { "true" } else { "false" } }
+        "str" => if val.as_str() is .Some(s) { return bridge_langs.rust_string_literal(s) }
+        "()" => if val.is_null() { return "()" }
+        _ => ()
+    }
+    fail rust_case_error("Expected a value of type '$ty'.")
+}
+
+priv fn rust_case_fields(d: bridge_core.Description, names: Map<str, str>, obj: view std.json.Value,
+        owner: str, fields: Vec<bridge_core.Field>, positional: bool) -> str fails { bridge_core.Problem } {
+    if !obj.is_object() || obj.len() != fields.len() {
+        fail rust_case_error("Expected ${fields.len()} fields for '$owner'.")
+    }
+    let parts: Vec<str> = []
+    for field in fields {
+        let .Some(value) = obj.get_view(field.name) else {
+            fail rust_case_error("Missing field '$owner.${field.name}'.")
+        }
+        let lit = rust_case_literal(d, names, value, field.ty)?
+        if positional {
+            parts.push(lit)
+        } else {
+            let key = rust_case_name(names, "$owner.${field.name}")?
+            parts.push("$key: $lit")
+        }
+    }
+    let args = std.text.join(parts, ", ")
+    if positional { "($args)" } else { " { $args }" }
+}
+
+priv fn rust_case_variant(d: bridge_core.Description, names: Map<str, str>, v: bridge_core.Value,
+        variant: str, fields: view std.json.Value) -> str fails { bridge_core.Problem } {
+    let ty = rust_case_name(names, v.origin)?
+    for vr in v.variants {
+        if vr.name != variant { continue }
+        let origin = "${v.origin}.$variant"
+        let name = rust_case_name(names, origin)?
+        let result = "sdk::${ty}::$name"
+        if !vr.fields.is_empty() || fields.len() != 0 {
+            result.push(rust_case_fields(d, names, fields, origin, vr.fields, vr.positional)?)
+        }
+        return result
+    }
+    fail rust_case_error("Unknown variant '${v.origin}.$variant'.")
+}
+
+priv fn rust_case_literal(d: bridge_core.Description, names: Map<str, str>, val: view std.json.Value,
+        ty: str) -> str fails { bridge_core.Problem } {
+    let .Some(v) = bridge_core.find_value(d, ty) else { return rust_scalar_literal(val, ty)? }
+    match v.kind {
+        .Record => {
+            let name = rust_case_name(names, v.origin)?
+            let fields = rust_case_fields(d, names, val, v.origin, v.fields, false)?
+            return "sdk::$name$fields"
+        }
+        .Option => {
+            if val.is_null() { return "None" }
+            let inner = rust_case_literal(d, names, val, v.args[0])?
+            return "Some($inner)"
+        }
+        .Bytes | .List => if val.is_array() {
+            let elem_ty = if v.kind is .Bytes { "u8" } else { v.args[0].clone() }
+            let items: Vec<str> = []
+            for i in 0..val.len() {
+                if val.at_view(i) is .Some(item) {
+                    items.push(rust_case_literal(d, names, item, elem_ty)?)
+                }
+            }
+            return "vec![${std.text.join(items, ", ")}]"
+        }
+        .Map => if val is .Object { keys, values } {
+            let items: Vec<str> = []
+            for i in 0..keys.len() {
+                let lit = rust_case_literal(d, names, values[i], v.args[1])?
+                items.push("(${bridge_langs.rust_string_literal(keys[i])}, $lit)")
+            }
+            return "std::collections::BTreeMap::from([${std.text.join(items, ", ")}])"
+        }
+        .Enum => {
+            let empty = rust_case_json("{}")?
+            if val.as_str() is .Some(tag) { return rust_case_variant(d, names, v, tag, empty)? }
+            if val.get_view("variant") is .Some(field) && field.as_str() is .Some(tag) {
+                if val.get_view("fields") is .Some(payload) {
+                    return rust_case_variant(d, names, v, tag, payload)?
+                }
+                return rust_case_variant(d, names, v, tag, empty)?
+            }
+        }
+        .Result => {
+            if val.get_view("ok") is .Some(ok) {
+                let lit = rust_case_literal(d, names, ok, v.args[0])?
+                return "Ok($lit)"
+            }
+            if val.get_view("err") is .Some(err) {
+                let lit = rust_case_literal(d, names, err, v.args[1])?
+                return "Err($lit)"
+            }
+        }
+        _ => ()
+    }
+    fail rust_case_error("Expected a value of type '$ty'.")
+}
+
+// A case may assert the variant alone, or just some payload fields. Only
+// bind fields the case asks to compare. Match positional payloads by index.
+priv fn rust_failure_check(d: bridge_core.Description, names: Map<str, str>,
+        v: bridge_core.Value, err: AuthoredExpectError) -> str fails { bridge_core.Problem } {
+    let fields = rust_case_json(err.fields_json)?
+    let ty = rust_case_name(names, v.origin)?
+    for vr in v.variants {
+        if vr.name != err.variant { continue }
+        let origin = "${v.origin}.${vr.name}"
+        let tag = rust_case_name(names, origin)?
+        let pattern = "sdk::${ty}::$tag"
+        let bindings: Vec<str> = []
+        let checks: Vec<str> = []
+        for i in 0..vr.fields.len() {
+            let f = vr.fields[i]
+            let .Some(value) = fields.get_view(f.name) else {
+                if vr.positional { bindings.push("_") }
+                continue
+            }
+            let lit = rust_case_literal(d, names, value, f.ty)?
+            checks.push("same(f$i, $lit)")
+            if vr.positional {
+                bindings.push("f$i")
+            } else {
+                let key = rust_case_name(names, "$origin.${f.name}")?
+                bindings.push("$key: f$i")
+            }
+        }
+        if checks.len() != fields.len() { fail rust_case_error("Unknown field in '$origin'.") }
+        if vr.positional {
+            pattern.push("(${std.text.join(bindings, ", ")})")
+        } else if !vr.fields.is_empty() {
+            if bindings.len() < vr.fields.len() { bindings.push("..") }
+            pattern.push(" { ${std.text.join(bindings, ", ")} }")
+        }
+        let guard = if checks.is_empty() { "" } else { " if ${std.text.join(checks, " && ")}" }
+        return "matches!(&got, Err(sdk::Error::Declared($pattern))$guard)"
+    }
+    fail rust_case_error("Unknown variant '${v.origin}.${err.variant}'.")
+}
+
+priv fn rust_case_check(d: bridge_core.Description, names: Map<str, str>, c: ResolvedCase)
+        -> str fails { bridge_core.Problem } {
+    match c.authored.expect {
+        .Ok { value_json } => {
+            let expected = rust_case_json(value_json)?
+            let lit = rust_case_literal(d, names, expected, c.op.result)?
+            "matches!(&got, Ok(value) if same(value, $lit))"
+        }
+        .Error { err } => {
+            if c.op.failures.len() != 1 { return "false" }
+            let .Some(v) = bridge_core.find_value(d, c.op.failures[0]) else {
+                fail rust_case_error("Unknown failure type for '${c.op.origin}'.")
+            }
+            rust_failure_check(d, names, v, err)?
+        }
+    }
+}
+
+priv fn render_rust_cases(d: bridge_core.Description, settings: bridge_langs.RustSettings,
+        cases: Vec<ResolvedCase>) -> str fails { bridge_core.Problem } {
+    let names = bridge_langs.rust_plan_names(d, settings)?
+    let src = "fn same<T: PartialEq>(value: &T, expected: T) -> bool { *value == expected }\nfn main() {\n"
+    for i in 0..cases.len() {
+        let c = cases[i]
+        let obj = rust_case_json(c.authored.args_json)?
+        let args: Vec<str> = []
+        for p in c.op.params {
+            let .Some(val) = obj.get_view(p.name) else { fail rust_case_error("Missing argument '${p.name}'.") }
+            args.push(rust_case_literal(d, names, val, p.ty)?)
+        }
+        let name = rust_case_name(names, c.op.origin)?
+        let check = rust_case_check(d, names, c)?
+        src.push("    let got = sdk::$name(${std.text.join(args, ", ")});\n")
+        src.push("    println!(\"BRIDGE_CASE:$i:{}:{:?}\", $check, got);\n")
+    }
+    src.push("}\n")
+    src
+}
+
+priv fn rust_result_rows(cases: Vec<ResolvedCase>, output: std.sys.BytesOutput)
+        -> Vec<TestCaseResult> fails { bridge_core.Problem } {
+    let results: Vec<TestCaseResult> = []
+    for line in std.text.from_utf8_lossy(output.stdout).lines() {
+        if results.len() == cases.len() { break }
+        let prefix = "BRIDGE_CASE:${results.len()}:"
+        if !line.starts_with(prefix) { continue }
+        let data = line[prefix.len()..]
+        let passed = data.starts_with("true:")
+        if !passed && !data.starts_with("false:") { break }
+        let c = cases[results.len()].authored
+        let expected = match c.expect {
+            .Ok { value_json } => "Ok($value_json)"
+            .Error { err } => "Err(${err.variant} ${err.fields_json})"
+        }
+        let pos: u64 = if passed { 5 } else { 6 }
+        results.push(TestCaseResult {
+            id: c.id.clone(), operation: c.operation.clone(), passed, expected, actual: data[pos..].clone(),
+        })
+    }
+    if results.len() != cases.len() || !(output.status is .Code { code: 0 }) {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "runner_failed", location: "rust",
+            message: "Rust test consumer failed. ${std.text.from_utf8_lossy(output.stderr).trim()}",
+            fix: "Check Cargo output, the generated SDK and the supplied test cases.",
+        })
+    }
+    results
+}
+
+priv fn run_rust_cases(paths: RunnerPaths, d: bridge_core.Description,
+        settings: bridge_langs.RustSettings, cases: Vec<ResolvedCase>) -> Vec<TestCaseResult>
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let source = render_rust_cases(d, settings, cases)?
+    let root = make_verify_temp_dir("bridge-test-rust")?
+    defer cleanup_verify_dir(root)
+    let isolated = paths.clone()
+    isolated.work_dir = root.clone()
+    let exec = run_rust_consumer(isolated, settings.package_name, source)?
+    rust_result_rows(cases, exec)?
+}

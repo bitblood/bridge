@@ -183,7 +183,7 @@ priv fn explain_one_target(
     let sig_primary = find_signature(rendered.signatures, op.origin)
     let sig_async = find_signature(rendered.signatures, "${op.origin}#async")
     let eligibility = bridge_core.classify_direct_call(plan.selected, found.kind, op)
-    let direct_call = explain_direct_call(eligibility)
+    let direct_call = explain_direct_call(plan.info.id, eligibility)
     let conversion = explain_conversion(plan, op, eligibility)
     let params = explain_params(plan.selected, op)
     let op_needs = derive_operation_needs(plan.selected, found, plan.config.common.arrow)
@@ -305,8 +305,13 @@ priv fn lookup_dispatch_id(entries: Vec<bridge_core.DispatchEntry>, origin: str,
 // Direct-call eligibility, conversion, runtime needs, and deferred rules
 // ---------------------------------------------------------------------------
 
-priv fn explain_direct_call(e: bridge_core.DirectCallEligibility) -> ExplainDirectCall {
+priv fn explain_direct_call(target: bridge_core.TargetId, e: bridge_core.DirectCallEligibility) -> ExplainDirectCall {
     match e {
+        .DirectPrimitive { .. } if target is .Rust => ExplainDirectCall {
+            tier: "DirectSyncOnly",
+            reason_code: "host_wire",
+            reason: "Rust passes primitive values through the synchronous Bridge v1 frame codec.",
+        }
         .DirectPrimitive { signature } => {
             let p_tags: Vec<str> = [bridge_core.PrimitiveWireType.tag(p) for p in signature.params]
             let r_tag = bridge_core.PrimitiveWireType.tag(signature.result)
@@ -370,7 +375,7 @@ priv fn explain_conversion(
     eligibility: bridge_core.DirectCallEligibility,
 ) -> ExplainConversion {
     let (mode, summary) = match eligibility {
-        .DirectPrimitive { signature } => {
+        .DirectPrimitive { signature } if !(plan.info.id is .Rust) => {
             let p_tags: Vec<str> = [bridge_core.PrimitiveWireType.tag(p) for p in signature.params]
             let r_tag = bridge_core.PrimitiveWireType.tag(signature.result)
             (
@@ -378,7 +383,7 @@ priv fn explain_conversion(
                 "Direct typed primitive ABI fast path (no frame serialization): (${std.text.join(p_tags, ", ")}) -> $r_tag",
             )
         }
-        .DirectSyncOnly { .. } => (
+        .DirectPrimitive { .. } | .DirectSyncOnly { .. } => (
             "direct-sync-wire",
             "Direct inline synchronous call using Bridge v1 binary wire framing (little-endian, declaration-order fields)",
         )
@@ -565,6 +570,7 @@ priv fn decl_kind_str(kind: bridge_core.Kind) -> str {
 }
 
 priv fn target_error_style(plan: bridge_langs.TargetPlan) -> str {
+    if plan.info.id is .Rust { return "result" }
     if plan.info.id is .Go { return "go-error" }
     match plan.config.errors {
         .Throw => "throw"
