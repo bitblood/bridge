@@ -1,6 +1,8 @@
-# bridge
+![Bridge — Turn any Blood library into native SDKs](assets/banner.jpg)
 
-Compile a Blood library into native, typed Python, Node.js/TypeScript, Go, or Rust packages from a single `bridge.toml` file — without editing your Blood code.
+# Bridge
+
+Turn any Blood library into native, typed Python, Node.js/TypeScript, Go, or Rust packages. Declare what to export in one `bridge.toml` file and run `bridge generate` — no FFI boilerplate and no edits to your Blood code.
 
 > **Pre-alpha notice:** Blood (`0.0.25`) is pre-alpha software. Do not use Blood's crypto or TLS packages in production.
 
@@ -126,12 +128,23 @@ out, err := greeter.Greet(greeter.User{ID: 1, Name: "Ada"})
 
 ### One change and one common failure
 
-- **Try a declared error:** Passing a blank name raises `greeter.GreetError` (`EmptyName`) in Python (and throws or returns an error in Node/Go):
+- **Try a declared error:** Passing a blank name raises `greeter.GreetEmptyNameError` (a subclass of `greeter.GreetError`) in Python, and throws or returns an error in Node and Go:
   ```sh
   .venv/bin/python -c 'import greeter; greeter.greet(greeter.User(id=1, name="  ", roles=[]))'
   ```
 - **Add another function:** Add a `pub fn` to `greeter.blood`, switch to `exports = ["greeter.*"]` in `bridge.toml`, and run `bridge preview` to see the updated signatures without compiling.
-- **Stale SDK error:** If you edit `greeter.blood` and forget to regenerate, `bridge check --api-diff` exits with code `1`, prints `STALE` with a summary of what changed, and tells you to re-run `bridge generate`.
+- **Stale SDK error:** If you edit `greeter.blood` without regenerating, `bridge check --api-diff` exits with code `1` and reports what changed:
+  ```sh
+  bridge check --api-diff
+  ```
+  ```text
+  [python] STALE  .../.bridge-out/python
+    --out [stale_output] The generated SDK differs from the selected inputs, sources or target. Run generate for ... and repeat check.
+    API diff: 1 additive
+    Additive (1):
+      - [operation_added] greeter.ping: Added exported operation 'greeter.ping'
+  ```
+  Re-run `bridge generate` to bring the SDKs back in sync.
 
 ## Configure `bridge.toml`
 
@@ -154,7 +167,7 @@ module = "example.com/greeter"
 models = "struct"         # or "validate"
 ```
 
-Common per-target keys: `package`, `module` (Go), `models`, `types` (`"native"` or `"exact"`), `errors` (Node), `formatter` (`"auto"`, `"none"`, or a tool name), `renames`, `exclude`, `initialisms` (Go), `arrow`, and `out`.
+Common per-target keys: `package`, `module` (Go), `models`, `types` (`"native"` or `"exact"` for exact 64-bit integer types), `errors` (Node), `formatter` (`"auto"`, `"none"`, or a tool name), `renames`, `exclude`, `initialisms` (Go), `arrow`, and `out`.
 
 ### Multi-package workspaces
 
@@ -219,15 +232,22 @@ From [examples/greeter](examples/greeter):
 bridge doctor --target rust
 bridge generate --target rust
 bridge test --target rust --cases bridge.cases.json
-bridge package --target rust --verify --out dist/staged
 ```
 
-Then depend on the generated crate in any Rust project's `Cargo.toml`:
+Still inside `examples/greeter/`, create a small Rust consumer and point it at the generated crate:
+
+```sh
+cargo new --vcs none hello
+```
+
+Add `greeter` to `examples/greeter/hello/Cargo.toml`:
 
 ```toml
 [dependencies]
-greeter = { path = "../dist/staged/rust/artifacts" }
+greeter = { path = "../.bridge-out/rust" }
 ```
+
+Replace `examples/greeter/hello/src/main.rs`:
 
 ```rust
 use greeter::{greet, User};
@@ -236,6 +256,12 @@ fn main() {
     let user = User { id: 1, name: String::from("Ada"), roles: vec![] };
     assert_eq!(greet(user).unwrap(), "Hello, Ada (#1)!");
 }
+```
+
+Run it from `examples/greeter/hello/`:
+
+```sh
+cargo run --offline
 ```
 
 Match `Err(greeter::Error::Declared(err))` to handle declared Blood errors. Rust supports functions, stateful clients (`close` / `Drop`), callbacks (`Error::HostError`), validated models (`models = "validate"`), pagination (`PageIter`), live streams (`StreamIter`), and `ArrowBatch`.
@@ -273,7 +299,13 @@ Set `models = "pydantic"` (Python), `models = "zod"` (Node), or `models = "valid
 
 ### Pass columnar data with Apache Arrow
 
-For large tables or numeric arrays, add `bridge_core` to your Blood package and use `bridge_core.ArrowBatch` to transfer data zero-copy through the Arrow C Data Interface:
+For large tables or numeric arrays, add `bridge_core` (zero capabilities) to your Blood package:
+
+```sh
+blood pkg add github:bitblood/bridge@v0.1.0 --name bridge_core --path pkg/bridge-core
+```
+
+Then return or stream `bridge_core.ArrowBatch` to transfer data zero-copy through the Arrow C Data Interface:
 
 - **Python:** `__arrow_c_array__` PyCapsule handoff to PyArrow, Polars, DuckDB, and pandas.
 - **Node.js:** `batch.takeCData()` (`{ schemaPtr, arrayPtr }`, `close()`, `[Symbol.dispose]()`).
@@ -342,7 +374,8 @@ Requires Git, [mise](https://mise.jdx.dev/), and Clang 16+:
 mise trust
 mise install
 mise run build
-ln -s "$PWD/dist/bridge" ~/.local/bin/bridge
+mkdir -p ~/.local/bin
+ln -sf "$PWD/dist/bridge" ~/.local/bin/bridge
 ```
 
 Contributor guides: [Adding a language target](docs/adding-a-language.md) · [Native ABI v1 contract](docs/native-abi-v1.md).
