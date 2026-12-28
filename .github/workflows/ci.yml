@@ -17,7 +17,6 @@ jobs:
         include:
           - { label: linux amd64, os: ubuntu-24.04 }
           - { label: linux arm64, os: ubuntu-24.04-arm }
-          - { label: macos arm64, os: macos-15 }
     name: ${{ matrix.label }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
@@ -40,7 +39,33 @@ jobs:
       - run: mise run setup-consumers
       - run: mise run verify
 
-  # The one check branch rules require. It passes only if all platforms pass.
+  # Run macOS CI on manual dispatch (release.yml always runs macos-15 before publishing;
+  # hosted macos-15 runners frequently time out in queue during PR runs).
+  macos:
+    if: github.event_name == 'workflow_dispatch'
+    name: macos arm64
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: bash .github/release.sh check && sh -n install.sh
+      - name: Ensure cargo is on PATH for Rust E2E tests
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          cargo --version
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+      - run: mise exec -- blood pkg fetch
+      - run: mise run setup-consumers
+      - run: mise run verify
+
+  # The one check branch rules require. It passes only if both Linux platforms pass.
   gate:
     needs: test
     if: always()
