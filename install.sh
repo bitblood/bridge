@@ -1,0 +1,47 @@
+#!/bin/sh
+# Install bridge: sh install.sh [VERSION]
+# Set INSTALL_DIR to use another folder than ~/.local/bin.
+# Each release includes this file, with the address of its repository.
+set -eu
+
+name=bridge
+repo=bitblood/bridge
+
+fail() { echo "$name: $*" >&2; exit 1; }
+fetch() { curl -fsSL --proto '=https' --retry 2 -o "$tmp/$1" "$url/$1"; }
+
+# Called on the last line, so a download that breaks off runs nothing.
+main() {
+    version=${1:-latest}
+    case $version in
+        latest) url=https://github.com/$repo/releases/latest/download ;;
+        *) url=https://github.com/$repo/releases/download/v${version#v} ;;
+    esac
+    dir=${INSTALL_DIR:-$HOME/.local/bin}
+    file=$name-$(uname -s)-$(uname -m).tar.gz
+    # Blood builds for macOS 15 by default.
+    if [ "$(uname -s)" = Darwin ] && [ "$(sw_vers -productVersion | cut -d. -f1)" -lt 15 ]; then
+        fail 'needs macOS 15 or newer'
+    fi
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+
+    fetch SHA256SUMS.txt || fail "cannot download version $version from https://github.com/$repo/releases"
+    grep "  $file\$" "$tmp/SHA256SUMS.txt" >"$tmp/sum" ||
+        fail "version $version has no download for $(uname -s) $(uname -m)"
+    fetch "$file" || fail "cannot download $file"
+    if command -v sha256sum >/dev/null; then sha='sha256sum'; else sha='shasum -a 256'; fi
+    (cd "$tmp" && $sha -c sum >/dev/null) || fail "$file does not match its checksum. Nothing was installed"
+
+    tar -xzf "$tmp/$file" -C "$tmp" "$name"
+    mkdir -p "$dir"
+    # Rename into place, so replacing a running program works.
+    cp "$tmp/$name" "$dir/.$name.new"
+    mv -f "$dir/.$name.new" "$dir/$name"
+    echo "Installed $dir/$name"
+    case ":$PATH:" in
+        *":$dir:"*) ;;
+        *) echo "Add it to your PATH, for example in ~/.profile or ~/.zshrc: export PATH=\"$dir:\$PATH\"" ;;
+    esac
+}
+main "$@"

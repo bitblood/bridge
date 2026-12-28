@@ -28,10 +28,15 @@ check)
     [[ -z ${GITHUB_OUTPUT:-} ]] || echo "tag=$new" >>"$GITHUB_OUTPUT"
     ;;
 publish)
+    sed "s|^repo=.*|repo=$GITHUB_REPOSITORY|" install.sh >dist/install.sh
+    (cd dist && shasum -a 256 *.tar.gz >SHA256SUMS.txt)
     {
+        # Downloads from a private repository need a login, which install.sh does not have.
+        [[ $(gh api "repos/$GITHUB_REPOSITORY" --jq .private) == true ]] ||
+            printf '## Install\n\n```sh\ncurl -fsSL https://github.com/%s/releases/latest/download/install.sh | sh\n```\n\n' "$GITHUB_REPOSITORY"
         cat "releases/$2.md"
     } | gh release create "$2" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-        --title "$2" --notes-file -
+        --title "$2" dist/*.tar.gz dist/SHA256SUMS.txt dist/install.sh --notes-file -
     ;;
 *) echo 'Usage: release.sh check | publish TAG' >&2; exit 2 ;;
 esac
