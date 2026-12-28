@@ -1,0 +1,974 @@
+namespace bridge_testkit
+
+// ---------------------------------------------------------------------------
+// E2E tests for simpler Blood producer syntax (zero-bridge_core standalone
+// closure streams + sinkless client streams), batch streaming, and streaming
+// Arrow batches across Python, Node, and Go.
+// ---------------------------------------------------------------------------
+
+priv const SIMPLE_STREAM_SOURCE: str = r#"
+namespace streamdemo
+
+pub struct Event {
+    pub seq: u64
+    pub label: str
+}
+
+pub enum DemoError {
+    Failed { code: i64 }
+}
+
+pub fn count_events(prefix: str, count: u32, emit: (Event) -> () fails E) -> () fails { DemoError, E } {
+    for i in 0..count.to_u64() {
+        let seq = i + 1
+        emit(Event { seq, label: "$prefix:$seq" })?
+    }
+}
+
+pub fn watch_until_error(prefix: str, emit: (Event) -> bool) -> () fails { DemoError } {
+    if !emit(Event { seq: 1, label: "$prefix:first" }) {
+        return
+    }
+    fail DemoError.Failed { code: 404 }
+}
+"#
+
+priv const SIMPLE_STREAM_TOML: str = r#"
+exports = ["streamdemo.*"]
+
+[targets.python]
+package = "streamdemo"
+models = "native"
+formatter = "none"
+
+[targets.node]
+package = "streamdemo-sdk"
+models = "native"
+errors = "throw"
+formatter = "none"
+
+[targets.go]
+module = "example.com/streamdemo"
+package = "streamdemo"
+models = "native"
+formatter = "none"
+"#
+
+priv const SIMPLE_STREAM_PY: str = r#"
+import asyncio
+import streamdemo
+
+with streamdemo.count_events("py", 4) as s:
+    items = [(e.seq, e.label) for e in s]
+assert items == [(1, "py:1"), (2, "py:2"), (3, "py:3"), (4, "py:4")], items
+
+with streamdemo.count_events("early", 10) as s:
+    first = next(s)
+assert (first.seq, first.label) == (1, "early:1")
+
+seen = []
+try:
+    with streamdemo.watch_until_error("err") as s:
+        for e in s:
+            seen.append((e.seq, e.label))
+    raise AssertionError("expected DemoFailedError")
+except streamdemo.DemoFailedError as exc:
+    assert exc.code == 404
+assert seen == [(1, "err:first")]
+
+async def run_async():
+    out = []
+    async with streamdemo.count_events_async("apy", 3) as s:
+        async for e in s:
+            out.append((e.seq, e.label))
+    assert out == [(1, "apy:1"), (2, "apy:2"), (3, "apy:3")], out
+
+asyncio.run(run_async())
+print("SIMPLE_PY_OK")
+"#
+
+priv const SIMPLE_STREAM_NODE: str = r#"
+import assert from "node:assert/strict";
+const sdk = await import(process.env.BRIDGE_NODE_SDK);
+
+const items = [];
+for await (const e of sdk.countEvents("js", 4)) {
+  items.push([e.seq, e.label]);
+}
+assert.deepEqual(items, [[1n, "js:1"], [2n, "js:2"], [3n, "js:3"], [4n, "js:4"]]);
+
+let first = null;
+for await (const e of sdk.countEvents("early", 10)) {
+  first = [e.seq, e.label];
+  break;
+}
+assert.deepEqual(first, [1n, "early:1"]);
+
+const seen = [];
+await assert.rejects(
+  async () => {
+    for await (const e of sdk.watchUntilError("err")) {
+      seen.push([e.seq, e.label]);
+    }
+  },
+  (err) => err instanceof sdk.DemoError && err.code === 404n,
+);
+assert.deepEqual(seen, [[1n, "err:first"]]);
+console.log("SIMPLE_NODE_OK");
+"#
+
+priv const SIMPLE_STREAM_GO_MOD: str = r#"module example.com/simpleconsumer
+
+go 1.26
+
+require example.com/streamdemo v0.0.0
+
+replace example.com/streamdemo => ../streamdemo-go-sdk
+"#
+
+priv const SIMPLE_STREAM_GO_TEST: str = r#"package simpleconsumer
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"example.com/streamdemo"
+)
+
+func TestSimpleStandaloneStreams(t *testing.T) {
+	ctx := context.Background()
+	var got []uint64
+	for ev, err := range streamdemo.CountEvents(ctx, "go", 4) {
+		if err != nil {
+			t.Fatalf("CountEvents: %v", err)
+		}
+		got = append(got, ev.Seq)
+	}
+	if len(got) != 4 || got[0] != 1 || got[3] != 4 {
+		t.Fatalf("unexpected seqs: %v", got)
+	}
+
+	var first string
+	for ev, err := range streamdemo.CountEvents(ctx, "early", 10) {
+		if err != nil {
+			t.Fatalf("early: %v", err)
+		}
+		first = ev.Label
+		break
+	}
+	if first != "early:1" {
+		t.Fatalf("first = %q", first)
+	}
+
+	var seen int
+	var gotErr error
+	for ev, err := range streamdemo.WatchUntilError(ctx, "err") {
+		if err != nil {
+			gotErr = err
+			break
+		}
+		if ev.Label != "err:first" {
+			t.Fatalf("label = %q", ev.Label)
+		}
+		seen++
+	}
+	if seen != 1 {
+		t.Fatalf("seen = %d", seen)
+	}
+	var fe *streamdemo.DemoFailedError
+	if !errors.As(gotErr, &fe) || fe.Code != 404 {
+		t.Fatalf("unexpected error: %#v", gotErr)
+	}
+}
+"#
+
+test "e2e zero-bridge_core standalone closure streams run in Python, Node, and Go" {
+    provide { std.sys.Host } {
+        let .Some(python_bin) = e2e_resolve_tool("python3") else { assert false; return }
+        let .Some(node_bin) = e2e_resolve_tool("node") else { assert false; return }
+        let .Some(go_bin) = e2e_resolve_tool("go") else { assert false; return }
+
+        let root = create_temp_workspace(
+            "bridge-e2e-simple-stream",
+            "streamdemo",
+            [WorkspaceFile { path: "streamdemo.blood", content: SIMPLE_STREAM_SOURCE }],
+            SIMPLE_STREAM_TOML,
+        )?
+        defer remove_temp_workspace(root)
+
+        // Python
+        let py_out = build_and_publish_target(root, .Python, "out/python") catch {
+            e => {
+                for d in e.diagnostics { dbg("py build err [${d.code}] ${d.location}: ${d.message} | ${d.fix}") }
+                assert false
+                return
+            }
+        }
+        let .Some(whl) = find_wheel_file(py_out) else { assert false; return }
+        let site = std.path.join(root, "py-site")
+        std.sys.Fs.make_dir_all(site)?
+        let py_env = consumer_env_without_blood(["PYTHONPATH=$site", "PYTHONDONTWRITEBYTECODE=1"])
+        let u = paging_stream_run_bounded(python_bin, ["-m", "zipfile", "-e", whl, site], root, py_env)?
+        assert_consumer_ok("simple stream py unpack", u)
+        let py_res = paging_stream_run_bounded(python_bin, ["-c", SIMPLE_STREAM_PY], root, py_env)?
+        assert_consumer_ok("simple stream py run", py_res)
+        assert (std.text.from_utf8(py_res.stdout) ?? "").contains("SIMPLE_PY_OK")
+
+        // Node
+        let node_out = build_and_publish_target(root, .Node, "out/node") catch {
+            e => {
+                for d in e.diagnostics { dbg("node build err [${d.code}] ${d.location}: ${d.message} | ${d.fix}") }
+                assert false
+                return
+            }
+        }
+        let sdk_entry = std.path.join(std.path.join(node_out, "dist"), "index.js")
+        let node_env = consumer_env_without_blood(["BRIDGE_NODE_SDK=$sdk_entry"])
+        let node_res = paging_stream_run_bounded(node_bin, ["--input-type=module", "-e", SIMPLE_STREAM_NODE], root, node_env)?
+        assert_consumer_ok("simple stream node run", node_res)
+        assert (std.text.from_utf8(node_res.stdout) ?? "").contains("SIMPLE_NODE_OK")
+
+        // Go
+        let go_sdk = std.path.join(root, "streamdemo-go-sdk")
+        let _ = go_mod_build_and_publish(root, go_sdk) catch {
+            e => {
+                for d in e.diagnostics { dbg("go build err [${d.code}] ${d.location}: ${d.message} | ${d.fix}") }
+                assert false
+                return
+            }
+        }
+        let go_app = std.path.join(root, "go-consumer")
+        std.sys.Fs.make_dir_all(go_app)?
+        go_mod_write_file(std.path.join(go_app, "go.mod"), SIMPLE_STREAM_GO_MOD)
+        go_mod_write_file(std.path.join(go_app, "simple_test.go"), SIMPLE_STREAM_GO_TEST)
+        let go_res = paging_stream_run_bounded(go_bin, ["test", "-v", "./..."], go_app, go_mod_env_without_blood([]))?
+        assert_consumer_ok("simple stream go run", go_res)
+        assert (std.text.from_utf8(go_res.stdout) ?? "").contains("TestSimpleStandaloneStreams")
+    }
+}
+
+priv const BATCH_STREAM_SOURCE: str = r#"
+namespace batchdemo
+
+pub struct Event {
+    pub seq: u64
+    pub label: str
+}
+
+pub enum BatchError {
+    Failed { code: i64 }
+}
+
+pub fn count_events(prefix: str, count: u32, emit: (Event) -> () fails E) -> () fails { BatchError, E } {
+    for i in 0..count.to_u64() {
+        let seq = i + 1
+        emit(Event { seq, label: "$prefix:$seq" })?
+    }
+}
+
+pub fn emit_then_fail(prefix: str, count: u32, code: i64, emit: (Event) -> bool) -> () fails { BatchError } {
+    for i in 0..count.to_u64() {
+        let seq = i + 1
+        if !emit(Event { seq, label: "$prefix:$seq" }) {
+            return
+        }
+    }
+    fail BatchError.Failed { code }
+}
+"#
+
+priv const BATCH_STREAM_TOML: str = r#"
+exports = ["batchdemo.*"]
+stream_batch = 8
+
+[targets.python]
+package = "batchdemo"
+models = "native"
+formatter = "none"
+
+[targets.node]
+package = "batchdemo-sdk"
+models = "native"
+errors = "throw"
+formatter = "none"
+
+[targets.go]
+module = "example.com/batchdemo"
+package = "batchdemo"
+models = "native"
+formatter = "none"
+"#
+
+priv const BATCH_STREAM_PY: str = r#"
+import asyncio
+import batchdemo
+
+# 25 items across batch=8 (3 full batches + 1 partial batch)
+with batchdemo.count_events("b", 25) as s:
+    got = [(e.seq, e.label) for e in s]
+assert got == [(i, f"b:{i}") for i in range(1, 26)], got
+
+# 0 items (empty stream)
+with batchdemo.count_events("empty", 0) as s:
+    assert list(s) == []
+
+# 5 items (< batch size 8) then declared error: partial batch must flush before error!
+seen = []
+try:
+    with batchdemo.emit_then_fail("pf", 5, 505) as s:
+        for e in s:
+            seen.append((e.seq, e.label))
+    raise AssertionError("expected BatchFailedError")
+except batchdemo.BatchFailedError as exc:
+    assert exc.code == 505
+assert seen == [(i, f"pf:{i}") for i in range(1, 6)], seen
+
+# Early break after item 1 of 100
+with batchdemo.count_events("cut", 100) as s:
+    first = next(s)
+assert (first.seq, first.label) == (1, "cut:1")
+
+async def run_async():
+    out = []
+    async with batchdemo.count_events_async("ab", 25) as s:
+        async for e in s:
+            out.append((e.seq, e.label))
+    assert out == [(i, f"ab:{i}") for i in range(1, 26)], out
+
+asyncio.run(run_async())
+print("BATCH_PY_OK")
+"#
+
+priv const BATCH_STREAM_NODE: str = r#"
+import assert from "node:assert/strict";
+const sdk = await import(process.env.BRIDGE_NODE_SDK);
+
+const got = [];
+for await (const e of sdk.countEvents("b", 25)) {
+  got.push([e.seq, e.label]);
+}
+assert.equal(got.length, 25);
+assert.deepEqual(got[0], [1n, "b:1"]);
+assert.deepEqual(got[24], [25n, "b:25"]);
+
+const empty = [];
+for await (const e of sdk.countEvents("empty", 0)) empty.push(e);
+assert.equal(empty.length, 0);
+
+const seen = [];
+await assert.rejects(
+  async () => {
+    for await (const e of sdk.emitThenFail("pf", 5, 505n)) {
+      seen.push([e.seq, e.label]);
+    }
+  },
+  (err) => err instanceof sdk.BatchError && err.code === 505n,
+);
+assert.deepEqual(seen, [[1n, "pf:1"], [2n, "pf:2"], [3n, "pf:3"], [4n, "pf:4"], [5n, "pf:5"]]);
+
+let first = null;
+for await (const e of sdk.countEvents("cut", 100)) {
+  first = [e.seq, e.label];
+  break;
+}
+assert.deepEqual(first, [1n, "cut:1"]);
+
+// Issue #11: aborting after item 0 on a batch=8 stream must stop immediately
+// without delivering buffered items 1..7.
+{
+  const ac = new AbortController();
+  const received = [];
+  await assert.rejects(
+    async () => {
+      for await (const e of sdk.countEvents("cancel", 25, { signal: ac.signal })) {
+        received.push([e.seq, e.label]);
+        if (received.length === 1) ac.abort();
+      }
+    },
+    (err) => err && err.name === "AbortError",
+  );
+  assert.deepEqual(received, [[1n, "cancel:1"]]);
+}
+console.log("BATCH_NODE_OK");
+"#
+
+priv const BATCH_STREAM_GO_MOD: str = r#"module example.com/batchconsumer
+
+go 1.26
+
+require example.com/batchdemo v0.0.0
+
+replace example.com/batchdemo => ../batchdemo-go-sdk
+"#
+
+priv const BATCH_STREAM_GO_TEST: str = r#"package batchconsumer
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"testing"
+
+	"example.com/batchdemo"
+)
+
+func TestBatchStreams(t *testing.T) {
+	ctx := context.Background()
+
+	var got []uint64
+	for ev, err := range batchdemo.CountEvents(ctx, "b", 25) {
+		if err != nil {
+			t.Fatalf("CountEvents(25): %v", err)
+		}
+		if ev.Label != fmt.Sprintf("b:%d", ev.Seq) {
+			t.Fatalf("mismatch %+v", ev)
+		}
+		got = append(got, ev.Seq)
+	}
+	if len(got) != 25 || got[0] != 1 || got[24] != 25 {
+		t.Fatalf("unexpected 25-item batch: %v", got)
+	}
+
+	var emptyCount int
+	for _, err := range batchdemo.CountEvents(ctx, "empty", 0) {
+		if err != nil {
+			t.Fatalf("empty: %v", err)
+		}
+		emptyCount++
+	}
+	if emptyCount != 0 {
+		t.Fatalf("expected 0 items, got %d", emptyCount)
+	}
+
+	var seen int
+	var gotErr error
+	for ev, err := range batchdemo.EmitThenFail(ctx, "pf", 5, 505) {
+		if err != nil {
+			gotErr = err
+			break
+		}
+		seen++
+		if ev.Seq != uint64(seen) {
+			t.Fatalf("seq = %d, want %d", ev.Seq, seen)
+		}
+	}
+	if seen != 5 {
+		t.Fatalf("expected 5 items before error, got %d", seen)
+	}
+	var fe *batchdemo.BatchFailedError
+	if !errors.As(gotErr, &fe) || fe.Code != 505 {
+		t.Fatalf("unexpected error: %#v", gotErr)
+	}
+
+	var cut uint64
+	for ev, err := range batchdemo.CountEvents(ctx, "cut", 100) {
+		if err != nil {
+			t.Fatalf("cut: %v", err)
+		}
+		cut = ev.Seq
+		break
+	}
+	if cut != 1 {
+		t.Fatalf("cut = %d, want 1", cut)
+	}
+
+	// Issue #11: cancelling ctx after item 0 on a batch=8 stream must stop
+	// immediately without delivering buffered items 1..7.
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var cancelledSeqs []uint64
+	var cancelErr error
+	for ev, err := range batchdemo.CountEvents(cancelCtx, "cancel", 25) {
+		if err != nil {
+			cancelErr = err
+			break
+		}
+		cancelledSeqs = append(cancelledSeqs, ev.Seq)
+		if len(cancelledSeqs) == 1 {
+			cancel()
+		}
+	}
+	if !errors.Is(cancelErr, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", cancelErr)
+	}
+	if len(cancelledSeqs) != 1 || cancelledSeqs[0] != 1 {
+		t.Fatalf("expected only item 1 before cancellation, got %v", cancelledSeqs)
+	}
+}
+"#
+
+test "e2e batch streaming delivers full batches, partial final batches, errors, and early stop in Python, Node, and Go" {
+    provide { std.sys.Host } {
+        let .Some(python_bin) = e2e_resolve_tool("python3") else { assert false; return }
+        let .Some(node_bin) = e2e_resolve_tool("node") else { assert false; return }
+        let .Some(go_bin) = e2e_resolve_tool("go") else { assert false; return }
+
+        let root = create_temp_workspace(
+            "bridge-e2e-batch-stream",
+            "batchdemo",
+            [WorkspaceFile { path: "batchdemo.blood", content: BATCH_STREAM_SOURCE }],
+            BATCH_STREAM_TOML,
+        )?
+        defer remove_temp_workspace(root)
+
+        // Python
+        let py_out = build_and_publish_target(root, .Python, "out/python") catch {
+            e => {
+                for d in e.diagnostics { dbg("batch py err [${d.code}] ${d.location}: ${d.message}") }
+                assert false
+                return
+            }
+        }
+        let .Some(whl) = find_wheel_file(py_out) else { assert false; return }
+        let site = std.path.join(root, "py-site")
+        std.sys.Fs.make_dir_all(site)?
+        let py_env = consumer_env_without_blood(["PYTHONPATH=$site", "PYTHONDONTWRITEBYTECODE=1"])
+        let u = paging_stream_run_bounded(python_bin, ["-m", "zipfile", "-e", whl, site], root, py_env)?
+        assert_consumer_ok("batch stream py unpack", u)
+        let py_res = paging_stream_run_bounded(python_bin, ["-c", BATCH_STREAM_PY], root, py_env)?
+        assert_consumer_ok("batch stream py run", py_res)
+        assert (std.text.from_utf8(py_res.stdout) ?? "").contains("BATCH_PY_OK")
+
+        // Node
+        let node_out = build_and_publish_target(root, .Node, "out/node") catch {
+            e => {
+                for d in e.diagnostics { dbg("batch node err [${d.code}] ${d.location}: ${d.message}") }
+                assert false
+                return
+            }
+        }
+        let sdk_entry = std.path.join(std.path.join(node_out, "dist"), "index.js")
+        let node_env = consumer_env_without_blood(["BRIDGE_NODE_SDK=$sdk_entry"])
+        let node_res = paging_stream_run_bounded(node_bin, ["--input-type=module", "-e", BATCH_STREAM_NODE], root, node_env)?
+        assert_consumer_ok("batch stream node run", node_res)
+        assert (std.text.from_utf8(node_res.stdout) ?? "").contains("BATCH_NODE_OK")
+
+        // Go
+        let go_sdk = std.path.join(root, "batchdemo-go-sdk")
+        let _ = go_mod_build_and_publish(root, go_sdk) catch {
+            e => {
+                for d in e.diagnostics { dbg("batch go err [${d.code}] ${d.location}: ${d.message}") }
+                assert false
+                return
+            }
+        }
+        let go_app = std.path.join(root, "go-consumer")
+        std.sys.Fs.make_dir_all(go_app)?
+        go_mod_write_file(std.path.join(go_app, "go.mod"), BATCH_STREAM_GO_MOD)
+        go_mod_write_file(std.path.join(go_app, "batch_test.go"), BATCH_STREAM_GO_TEST)
+        let go_res = paging_stream_run_bounded(go_bin, ["test", "-v", "./..."], go_app, go_mod_env_without_blood([]))?
+        assert_consumer_ok("batch stream go run", go_res)
+        assert (std.text.from_utf8(go_res.stdout) ?? "").contains("TestBatchStreams")
+    }
+}
+
+priv const ARROW_STREAM_SOURCE: str = r#"
+namespace arrow_stream
+
+pub fn stream_batches(schemas: Vec<u64>, arrays: Vec<u64>, emit: (bridge_core.ArrowBatch) -> () fails E) -> () fails E {
+    let n = std.num.min(schemas.len(), arrays.len())
+    for i in 0..n {
+        emit(bridge_core.ArrowBatch.from_ptrs(schemas[i], arrays[i]))?
+    }
+}
+"#
+
+priv const ARROW_STREAM_TOML: str = r#"
+exports = ["arrow_stream.*"]
+
+[targets.python]
+package = "arrow-stream"
+models = "native"
+formatter = "none"
+"#
+
+priv const ARROW_STREAM_PY: str = r#"
+import asyncio
+import ctypes
+import gc
+import os
+import time
+import arrow_stream
+from arrow_stream import _runtime
+
+fixture = ctypes.CDLL(os.environ["BRIDGE_ARROW_FIXTURE_LIB"])
+for fn_name in (
+    "arrow_fixture_make_schema",
+    "arrow_fixture_make_array",
+    "arrow_fixture_schema_releases",
+    "arrow_fixture_array_releases",
+    "arrow_fixture_reset_counts",
+):
+    fn = getattr(fixture, fn_name)
+    fn.argtypes = ()
+    fn.restype = ctypes.c_uint64
+
+class _ArrowSchema(ctypes.Structure):
+    _fields_ = [
+        ("format", ctypes.c_char_p), ("name", ctypes.c_char_p), ("metadata", ctypes.c_char_p),
+        ("flags", ctypes.c_int64), ("n_children", ctypes.c_int64), ("children", ctypes.c_void_p),
+        ("dictionary", ctypes.c_void_p), ("release", ctypes.c_void_p), ("private_data", ctypes.c_void_p),
+    ]
+
+class _ArrowArray(ctypes.Structure):
+    _fields_ = [
+        ("length", ctypes.c_int64), ("null_count", ctypes.c_int64), ("offset", ctypes.c_int64),
+        ("n_buffers", ctypes.c_int64), ("n_children", ctypes.c_int64), ("buffers", ctypes.c_void_p),
+        ("children", ctypes.c_void_p), ("dictionary", ctypes.c_void_p),
+        ("release", ctypes.c_void_p), ("private_data", ctypes.c_void_p),
+    ]
+
+_PyCapsule_GetPointer = ctypes.pythonapi.PyCapsule_GetPointer
+_PyCapsule_GetPointer.argtypes = (ctypes.py_object, ctypes.c_char_p)
+_PyCapsule_GetPointer.restype = ctypes.c_void_p
+
+def make_pairs(n: int):
+    ss = [int(fixture.arrow_fixture_make_schema()) for _ in range(n)]
+    aa = [int(fixture.arrow_fixture_make_array()) for _ in range(n)]
+    return ss, aa
+
+def count_moved(ptrs, struct_cls) -> int:
+    return sum(1 for p in ptrs if ctypes.cast(p, ctypes.POINTER(struct_cls)).contents.release is None)
+
+def verify_arrow_stream(label: str):
+    # 1. Full consumption of 3 ArrowBatch chunks (values [10, None, 30, 42])
+    fixture.arrow_fixture_reset_counts()
+    ss, aa = make_pairs(3)
+    got_batches = 0
+    with arrow_stream.stream_batches(ss, aa) as stream:
+        for batch in stream:
+            sc, ac = batch.__arrow_c_array__()
+            a_ptr = _PyCapsule_GetPointer(ac, b"arrow_array")
+            arr = ctypes.cast(a_ptr, ctypes.POINTER(_ArrowArray)).contents
+            assert arr.length == 4 and arr.null_count == 1, label
+            del sc, ac
+            got_batches += 1
+    gc.collect()
+    assert got_batches == 3, label
+    assert int(fixture.arrow_fixture_schema_releases()) == 3, label
+    assert int(fixture.arrow_fixture_array_releases()) == 3, label
+
+    # 2. Early stop after 1 batch of 4: every moved batch MUST be released exactly once!
+    fixture.arrow_fixture_reset_counts()
+    ss2, aa2 = make_pairs(4)
+    with arrow_stream.stream_batches(ss2, aa2) as stream:
+        first = next(stream)
+        first.close()
+    # Wait briefly for detached producer thread to observe stop and finish releasing any in-flight batch
+    deadline = time.monotonic() + 2.0
+    stable = 0
+    prev = (-1, -1, -1, -1)
+    while time.monotonic() < deadline:
+        cur = (
+            count_moved(ss2, _ArrowSchema),
+            count_moved(aa2, _ArrowArray),
+            int(fixture.arrow_fixture_schema_releases()),
+            int(fixture.arrow_fixture_array_releases()),
+        )
+        if cur[0] == cur[1] and cur[2] == cur[0] and cur[3] == cur[1] and cur[0] >= 1:
+            stable = stable + 1 if cur == prev else 1
+            if stable >= 5:
+                break
+        else:
+            stable = 0
+        prev = cur
+        time.sleep(0.005)
+    moved_s = count_moved(ss2, _ArrowSchema)
+    moved_a = count_moved(aa2, _ArrowArray)
+    assert moved_s == moved_a and moved_s >= 1, (label, moved_s, moved_a)
+    assert int(fixture.arrow_fixture_schema_releases()) == moved_s, (label, int(fixture.arrow_fixture_schema_releases()), moved_s)
+    assert int(fixture.arrow_fixture_array_releases()) == moved_a, (label, int(fixture.arrow_fixture_array_releases()), moved_a)
+
+# Verify abi3 mode
+verify_arrow_stream("abi3")
+
+# Verify ctypes fallback mode (including first-call _loaded_owner initialization!)
+saved_accel = _runtime._accel
+saved_owner = _runtime._loaded_owner
+_runtime._accel = None
+_runtime._loaded_owner = 0
+try:
+    verify_arrow_stream("ctypes")
+finally:
+    _runtime._accel = saved_accel
+    _runtime._loaded_owner = saved_owner
+
+# Verify async iteration too
+async def verify_async():
+    fixture.arrow_fixture_reset_counts()
+    ss, aa = make_pairs(2)
+    n = 0
+    async with arrow_stream.stream_batches_async(ss, aa) as stream:
+        async for batch in stream:
+            batch.close()
+            n += 1
+    assert n == 2
+    assert int(fixture.arrow_fixture_schema_releases()) == 2
+    assert int(fixture.arrow_fixture_array_releases()) == 2
+
+asyncio.run(verify_async())
+print("ARROW_STREAM_PY_OK")
+"#
+
+test "e2e streaming Arrow batches release every chunk exactly once across full consumption and mid-stream stop" {
+    provide { std.sys.Host } {
+        let .Some(python_bin) = e2e_resolve_tool("python3") else { assert false; return }
+        let .Some(clang_bin) = e2e_resolve_tool("clang") else { assert false; return }
+
+        let root = create_temp_workspace(
+            "bridge-e2e-arrow-stream",
+            "arrow_stream_ws",
+            [
+                WorkspaceFile {
+                    path: "workspace.blood",
+                    content: "Workspace {\n    members: [\"pkg/bridge-core\", \"pkg/arrow-stream\"]\n}\n",
+                },
+                WorkspaceFile {
+                    path: "pkg/bridge-core/package.blood",
+                    content: "Package {\n    name: \"bridge_core\"\n}\n",
+                },
+                WorkspaceFile {
+                    path: "pkg/bridge-core/bridge_core.blood",
+                    content: ARROW_NONEMPTY_CORE_STUB,
+                },
+                WorkspaceFile {
+                    path: "pkg/arrow-stream/package.blood",
+                    content: "Package {\n    name: \"arrow_stream\"\n    deps: [Dep { name: \"bridge_core\" }]\n}\n",
+                },
+                WorkspaceFile {
+                    path: "pkg/arrow-stream/arrow_stream.blood",
+                    content: ARROW_STREAM_SOURCE,
+                },
+                WorkspaceFile {
+                    path: "pkg/arrow-stream/bridge.toml",
+                    content: ARROW_STREAM_TOML,
+                },
+                WorkspaceFile {
+                    path: "arrow_fixture.c",
+                    content: ARROW_FIXTURE_C,
+                },
+            ],
+            "",
+        )?
+        defer remove_temp_workspace(root)
+        let _ = try std.sys.Fs.remove(std.path.join(root, "package.blood"))
+        let pkg_dir = std.path.join(root, "pkg/arrow-stream")
+
+        let py_out = build_nonempty_arrow_python(pkg_dir) catch {
+            e => {
+                for d in e.diagnostics { dbg("arrow stream build err [${d.code}] ${d.location}: ${d.message}") }
+                assert false
+                return
+            }
+        }
+        let .Some(whl) = find_wheel_file(py_out) else { assert false; return }
+        let site = std.path.join(root, "py-site")
+        std.sys.Fs.make_dir_all(site)?
+        let base_env = consumer_env_without_blood(["PYTHONPATH=$site", "PYTHONDONTWRITEBYTECODE=1"])
+        let fixture_lib = compile_arrow_fixture_lib(clang_bin, root, base_env)?
+        let env = consumer_env_without_blood([
+            "PYTHONPATH=$site",
+            "PYTHONDONTWRITEBYTECODE=1",
+            "BRIDGE_ARROW_FIXTURE_LIB=$fixture_lib",
+        ])
+        let u = paging_stream_run_bounded(python_bin, ["-m", "zipfile", "-e", whl, site], root, env)?
+        assert_consumer_ok("arrow stream unpack", u)
+        let res = paging_stream_run_bounded(python_bin, ["-c", ARROW_STREAM_PY], root, env)?
+        assert_consumer_ok("arrow stream run", res)
+        assert (std.text.from_utf8(res.stdout) ?? "").contains("ARROW_STREAM_PY_OK")
+    }
+}
+
+priv const BINDING_PROVIDERS_SOURCE: str = r#"namespace profiles
+
+pub service Users {
+    fn label(id: u32) -> str
+}
+
+pub layer LocalUsers: Users {
+    fn label(id: u32) -> str { "local:$id" }
+}
+
+pub layer RemoteUsers: Users {
+    fn label(id: u32) -> str { "remote:$id" }
+}
+
+pub layer DefaultUsers: Users {
+    fn label(id: u32) -> str { "default:$id" }
+}
+
+pub fn display_local(id: u32) -> str needs { Users } {
+    Users.label(id)
+}
+
+pub fn display_remote(id: u32) -> str needs { Users } {
+    Users.label(id)
+}
+
+pub fn display_default(id: u32) -> str needs { Users } {
+    Users.label(id)
+}
+
+pub fn stream_labels(count: u32, emit: (str) -> bool) -> () needs { Users } {
+    for i in 0..count {
+        if !emit(Users.label(i)) { return }
+    }
+}
+"#
+
+priv const BINDING_PROVIDERS_TOML: str = r#"exports = ["profiles.display_default"]
+targets = ["python"]
+
+[defaults]
+providers = ["profiles.DefaultUsers"]
+
+[bindings."profiles.display_local"]
+providers = ["profiles.LocalUsers"]
+
+[bindings."profiles.display_remote"]
+providers = ["profiles.RemoteUsers"]
+
+[bindings."profiles.stream_labels"]
+providers = ["profiles.LocalUsers"]
+stream = true
+batch = 8
+"#
+
+priv const BINDING_PROVIDERS_PY: str = r#"
+import profiles
+
+assert profiles.display_default(7) == "default:7"
+assert profiles.display_local(7) == "local:7"
+assert profiles.display_remote(7) == "remote:7"
+
+with profiles.stream_labels(4) as s:
+    assert list(s) == ["local:0", "local:1", "local:2", "local:3"]
+
+print("BINDING_PROVIDERS_PY_OK")
+"#
+
+test "e2e per-binding providers and defaults execute distinct layers in Python 3" {
+    provide { std.sys.Host } {
+        let .Some(python_bin) = e2e_resolve_tool("python3") else { assert false; return }
+        let root = create_temp_workspace(
+            "bridge-binding-providers",
+            "profiles",
+            [WorkspaceFile { path: "profiles.blood", content: BINDING_PROVIDERS_SOURCE }],
+            BINDING_PROVIDERS_TOML,
+        )?
+        defer remove_temp_workspace(root)
+
+        let py_out = build_and_publish_target(root, .Python, "out/python") catch {
+            e => {
+                for d in e.diagnostics { dbg("binding providers build err [${d.code}] ${d.location}: ${d.message}") }
+                assert false
+                return
+            }
+        }
+        let .Some(whl) = find_wheel_file(py_out) else { assert false; return }
+        let site = std.path.join(root, "py-site")
+        std.sys.Fs.make_dir_all(site)?
+        let env = consumer_env_without_blood(["PYTHONPATH=$site", "PYTHONDONTWRITEBYTECODE=1"])
+        let u = paging_stream_run_bounded(python_bin, ["-m", "zipfile", "-e", whl, site], root, env)?
+        assert_consumer_ok("binding providers py unpack", u)
+        let res = paging_stream_run_bounded(python_bin, ["-c", BINDING_PROVIDERS_PY], root, env)?
+        assert_consumer_ok("binding providers py run", res)
+        assert (std.text.from_utf8(res.stdout) ?? "").contains("BINDING_PROVIDERS_PY_OK")
+    }
+}
+
+priv const TOML_CLIENT_SOURCE: str = r#"namespace ledger
+
+pub struct LedgerState {
+    pub total: std.sync.Mutex<i64>
+}
+
+pub fn open(initial: i64) -> LedgerState {
+    LedgerState { total: std.sync.Mutex.new(initial) }
+}
+
+pub fn close(move state: LedgerState) -> () {
+    let LedgerState { total } = move state
+    let _ = total.into_inner()
+}
+
+pub service Ledger {
+    fn credit(amount: i64) -> i64
+    fn balance() -> i64
+    fn watch(count: u32, emit: (i64) -> bool) -> ()
+}
+
+pub layer LedgerLayer(state: view LedgerState): Ledger {
+    fn credit(amount: i64) -> i64 {
+        state.total.with { mut v =>
+            v += amount
+            v
+        }
+    }
+    fn balance() -> i64 {
+        state.total.with { v => v }
+    }
+    fn watch(count: u32, emit: (i64) -> bool) -> () {
+        let base = state.total.with { v => v }
+        for i in 0..count {
+            if !emit(base + i.to_i64()) { return }
+        }
+    }
+}
+"#
+
+priv const TOML_CLIENT_TOML: str = r#"targets = ["python"]
+
+[clients."ledger.Ledger"]
+open = "ledger.open"
+layer = "ledger.LedgerLayer"
+close = "ledger.close"
+
+[bindings."ledger.Ledger.watch"]
+stream = true
+batch = 4
+"#
+
+priv const TOML_CLIENT_PY: str = r#"
+import ledger
+
+with ledger.Ledger(10) as client:
+    assert client.balance() == 10
+    assert client.credit(5) == 15
+    assert client.balance() == 15
+    with client.watch(3) as s:
+        assert list(s) == [15, 16, 17]
+
+print("TOML_CLIENT_PY_OK")
+"#
+
+test "e2e TOML-configured stateful client with streaming works with zero bridge_core" {
+    provide { std.sys.Host } {
+        let .Some(python_bin) = e2e_resolve_tool("python3") else { assert false; return }
+        let root = create_temp_workspace(
+            "bridge-toml-client",
+            "ledger",
+            [WorkspaceFile { path: "ledger.blood", content: TOML_CLIENT_SOURCE }],
+            TOML_CLIENT_TOML,
+        )?
+        defer remove_temp_workspace(root)
+
+        let py_out = build_and_publish_target(root, .Python, "out/python") catch {
+            e => {
+                for d in e.diagnostics { dbg("toml client build err [${d.code}] ${d.location}: ${d.message} | ${d.fix}") }
+                assert false
+                return
+            }
+        }
+        let .Some(whl) = find_wheel_file(py_out) else { assert false; return }
+        let site = std.path.join(root, "py-site")
+        std.sys.Fs.make_dir_all(site)?
+        let env = consumer_env_without_blood(["PYTHONPATH=$site", "PYTHONDONTWRITEBYTECODE=1"])
+        let u = paging_stream_run_bounded(python_bin, ["-m", "zipfile", "-e", whl, site], root, env)?
+        assert_consumer_ok("toml client py unpack", u)
+        let res = paging_stream_run_bounded(python_bin, ["-c", TOML_CLIENT_PY], root, env)?
+        assert_consumer_ok("toml client py run", res)
+        assert (std.text.from_utf8(res.stdout) ?? "").contains("TOML_CLIENT_PY_OK")
+    }
+}

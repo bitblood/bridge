@@ -9,8 +9,73 @@ namespace bridge_testkit
 priv const SHAPE_V020_STUB: str = r#"
 namespace shape
 
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum IssueCode {
+    Decode,
+    Missing,
+    Min,
+    Gt,
+    Max,
+    Lt,
+    MultipleOf,
+    Finite,
+    MinLen,
+    MaxLen,
+    StartsWith,
+    EndsWith,
+    Contains,
+    NotBlank,
+    Ascii,
+    Alphanumeric,
+    Lowercase,
+    Uppercase,
+    MinItems,
+    MaxItems,
+    UniqueItems,
+    Format,
+    Custom,
+    InvalidLimits,
+    LimitExceeded,
+    UnsupportedProfile,
+}
+
+pub struct Issue {
+    pub path: str
+    pub code: IssueCode
+    pub message: str
+    pub at: Option<u64> = .None
+    pub field: Option<str> = .None
+}
+
 pub struct Error {
+    pub issues: Vec<Issue> = []
+    pub truncated: bool = false
     pub message: str = ""
+}
+
+pub struct Limits {}
+
+pub fn Limits.default() -> Limits {
+    Limits {}
+}
+
+pub trait Validate {
+    fn validate(value: Self, limits: Limits) fails { Error }
+}
+
+pub fn validate_with<T: Validate>(value: T, limits: Limits) fails { Error } {
+    Validate.validate(value, limits)?
+}
+
+pub fn parse<T: std.Json + Validate>(raw: str) -> T fails { Error } {
+    let decoded = std.json.decode<T>(raw) catch {
+        _ => fail Error {
+            issues: [Issue { path: "", code: .Decode, message: "invalid JSON" }],
+        }
+    }
+    Validate.validate(decoded, Limits.default())?
+    move decoded
 }
 
 pub struct Metadata {
@@ -31,6 +96,12 @@ pub struct Constraints {
     pub max_len: Option<u64> = .None
     pub starts_with: Option<str> = .None
     pub ends_with: Option<str> = .None
+    pub contains: Option<str> = .None
+    pub not_blank: bool = false
+    pub ascii: bool = false
+    pub alphanumeric: bool = false
+    pub lowercase: bool = false
+    pub uppercase: bool = false
     pub min_items: Option<u64> = .None
     pub max_items: Option<u64> = .None
     pub unique_items: bool = false
@@ -133,6 +204,7 @@ pub fn describe<T: Describe>() -> Description fails { Error } {
 priv const SHAPE_SIGNUP_SOURCE: str = r#"
 namespace signup
 
+@derive(std.Json)
 pub struct Member {
     pub name: str
     pub age: u8
@@ -150,7 +222,12 @@ impl shape.Describe for Member {
                         wire_name: "name",
                         ty: .Str,
                         presence: .Required,
-                        constraints: shape.Constraints { min_len: .Some(2) },
+                        constraints: shape.Constraints {
+                            min_len: .Some(2),
+                            not_blank: true,
+                            ascii: true,
+                            contains: .Some("a"),
+                        },
                     },
                     shape.FieldSchema {
                         name: "age",
@@ -168,6 +245,27 @@ impl shape.Describe for Member {
             has_model_check: true,
         })
         .Named { id: "signup.Member" }
+    }
+}
+
+impl shape.Validate for Member {
+    fn validate(value: Member, limits: shape.Limits) fails { shape.Error } {
+        let _ = limits
+        if value.name.len() < 2 {
+            fail shape.Error {
+                issues: [shape.Issue { path: "/name", code: .MinLen, message: "too short" }],
+            }
+        }
+        if !value.name.contains("a") {
+            fail shape.Error {
+                issues: [shape.Issue { path: "/name", code: .Contains, message: "must contain a" }],
+            }
+        }
+        if value.age < 18 {
+            fail shape.Error {
+                issues: [shape.Issue { path: "/age", code: .Min, message: "must be >= 18" }],
+            }
+        }
     }
 }
 
@@ -210,7 +308,7 @@ formatter = "none"
 "#
 
 priv fn create_shape_signup_workspace(prefix: str) -> (str, str)
-        needs { std.sys.Fs, std.sys.Clock } fails { bridge_core.Problem } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
     let root = create_temp_workspace(
         prefix,
         "shape_ws_unused",
@@ -307,6 +405,9 @@ priv fn assert_shape_discovery(desc: bridge_core.Description) {
         return
     }
     assert has_validation_rule(name_src.validation, "name", "min_len", ["2"], false)
+    assert has_validation_rule(name_src.validation, "name", "not_blank", [], false)
+    assert has_validation_rule(name_src.validation, "name", "ascii", [], false)
+    assert has_validation_rule(name_src.validation, "name", "contains", ["a"], false)
 
     let .Some(age_src) = find_source(desc.sources, "signup.Member.age") else {
         dbg("missing Shape source for signup.Member.age")
@@ -326,13 +427,20 @@ priv fn assert_shape_discovery(desc: bridge_core.Description) {
 
 priv fn assert_target_shape_rendered(id: bridge_core.TargetId, r: bridge_core.Rendered) {
     assert has_deferred_entry(r.deferred, "signup.Member", "model_check")
+    assert has_deferred_entry(r.deferred, "signup.Member.name", "not_blank")
+    assert has_deferred_entry(r.deferred, "signup.Member.name", "ascii")
+    assert has_deferred_entry(r.deferred, "signup.Member.name", "contains(a)")
     assert !has_deferred_entry(r.deferred, "signup.Note", "model_check")
 
     let readme = find_rendered_file(r, "README.md") ?? ""
     assert readme.contains("Deferred Validation Rules")
     assert readme.contains("model_check")
+    assert readme.contains("not_blank")
+    assert readme.contains("ascii")
+    assert readme.contains("contains(a)")
 
     match id {
+        .Rust => assert false // The Rust backend rejects validated mode.
         .Python => {
             let pyproj = find_rendered_file(r, "pyproject.toml") ?? ""
             let init_py = find_rendered_file(r, "signup/__init__.py") ?? ""
@@ -443,5 +551,43 @@ test "shape probe discovers Describe metadata and keeps plain struct unannotated
 test "shape probe metadata reaches python, node, and go targets with deferred rule and plain struct" {
     provide { std.sys.Host } {
         run_shape_probe_all_targets_test()
+    }
+}
+
+priv fn run_shape_v020_native_compile_test()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let (root, pkg_dir) = create_shape_signup_workspace("bridge-shape-v020-native") catch {
+        e => {
+            dbg("create_shape_signup_workspace failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer remove_temp_workspace(root)
+
+    let req = bridge_build.CliRequest { action: .Generate, project_dir: pkg_dir }
+    let project = bridge_build.open_project(req) catch {
+        e => {
+            dbg("open_project failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer project.close()
+
+    let shared = bridge_build.build_library(project, project.description(), .Shared) catch {
+        e => {
+            dbg("build_library against Shape v0.2.0 failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert shared.kind == .Shared
+    assert !shared.bytes.is_empty()
+}
+
+test "shape v0.2.0 IssueCode variants compile natively" {
+    provide { std.sys.Host } {
+        run_shape_v020_native_compile_test()
     }
 }

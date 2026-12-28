@@ -241,7 +241,7 @@ static uint32_t invoke_raw(const bridge_request_v1 *q, bridge_reply_v1 *r) {
 """
 }
 
-priv fn c_wrapper_impl_codec() -> str {
+priv fn c_wrapper_impl_wire() -> str {
     r#"
 typedef struct {
     const uint8_t *buf;
@@ -311,7 +311,11 @@ static bool wr_str(wire_wr_t *wr, const char *s, size_t n) {
     if (n > 0xffffffffu) return false;
     return wr_u32(wr, (uint32_t)n) && wr_bytes(wr, s, n);
 }
+"#
+}
 
+priv fn c_wrapper_impl_dispatch() -> str {
+    r#"
 static void discard_frame(uint64_t owner, uint64_t handle) {
     bridge_request_v1 dq = make_req(SEL_DISCARD);
     bridge_reply_v1 dr;
@@ -409,7 +413,13 @@ static void raw_reply_free(raw_reply_t *rep) {
 "#
 }
 
-priv fn c_wrapper_impl_ops() -> str {
+priv fn c_wrapper_impl_codec() -> str {
+    let out = c_wrapper_impl_wire()
+    out.push(c_wrapper_impl_dispatch())
+    out
+}
+
+priv fn c_wrapper_impl_scalar_ops() -> str {
     r#"
 void calc_user_free(calc_user_t *user) {
     if (user == NULL) return;
@@ -493,7 +503,11 @@ calc_status_t calc_safe_div(
     int64_t a, int64_t b, int64_t *out, calc_error_t *err) {
     return calc_safe_div_cap(a, b, 256, out, err);
 }
+"#
+}
 
+priv fn c_wrapper_impl_user_ops() -> str {
+    r#"
 static bool decode_user(const uint8_t *bytes, size_t len, calc_user_t *out) {
     memset(out, 0, sizeof *out);
     wire_rd_t rd = { bytes, len, 0 };
@@ -600,6 +614,12 @@ bool calc_verify_overflow_discard(int64_t a, int64_t b) {
     return invoke_raw(&sq, &sr) == ST_INVALID_HANDLE;
 }
 "#
+}
+
+priv fn c_wrapper_impl_ops() -> str {
+    let out = c_wrapper_impl_scalar_ops()
+    out.push(c_wrapper_impl_user_ops())
+    out
 }
 
 priv fn c_wrapper_impl_source(built: bridge_build.BuiltLibrary, ops: CWrapperOps) -> str {
@@ -879,22 +899,7 @@ priv fn verify_c_report_against_shared_cases(cases: Vec<SharedCase>, report: CEv
 }
 
 priv fn c_eval_env_without_blood() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
-    let kept: Vec<str> = []
-    if std.sys.Env.var_non_empty("PATH") is .Some(path_env) {
-        for dir in path_env.split(":") {
-            if dir.is_empty() { continue }
-            let blood_bin = std.path.join(dir, "blood")
-            if (try std.sys.Fs.stat(blood_bin)) is .Ok(_) { continue }
-            kept.push(dir.clone())
-        }
-    }
-    let env: Vec<str> = ["LC_ALL=C", "PATH=${std.text.join(kept, ":")}"]
-    for key in ["HOME", "TMPDIR"] {
-        if std.sys.Env.var_non_empty(key) is .Some(v) {
-            env.push("$key=$v")
-        }
-    }
-    env
+    testkit_env_without_blood([])
 }
 
 priv fn c_eval_run_cmd(program: str, args: Vec<str>, cwd: str, env: Option<Vec<str>>)
@@ -929,7 +934,7 @@ priv fn compile_and_execute_c_wrapper(
         _ => { assert false; return }
     }
 
-    let cc = c_eval_run_cmd(
+    let cc = bridge_build.run_tool(
         "clang",
         [
             "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
@@ -937,7 +942,7 @@ priv fn compile_and_execute_c_wrapper(
             "-Wl,-rpath,.", "-o", "c_consumer",
         ],
         run_dir,
-        .None,
+        [],
     ) catch {
         e => {
             dbg("clang compile failed: ${e.diagnostics[0].message}")

@@ -263,6 +263,15 @@ async function exerciseClient(modeLabel, makeCallback) {
   // 4. Reject use-after-close with ClosedError.
   await assert.rejects(async () => client.snapshot(), (err) => err instanceof ClosedError);
   await assert.rejects(async () => client.apply(1n), (err) => err instanceof ClosedError);
+
+  // 5. Issue #10: ClosedError must survive >64 other client closes.
+  for (let i = 0; i < 65; i++) {
+    const tmp = await Ledger.open(`churn-${modeLabel}-${i}`, BigInt(i), { onDelta });
+    await tmp.close();
+  }
+  await client.close();
+  await assert.rejects(async () => client.snapshot(), (err) => err instanceof ClosedError);
+  await assert.rejects(async () => client.apply(1n), (err) => err instanceof ClosedError);
 }
 
 await exerciseClient("sync", (seen, thrown) => (label, delta, ctx) => {
@@ -317,7 +326,7 @@ priv fn client_cb_copy_bridge_core(dst_dir: str)
 }
 
 priv fn create_client_cb_workspace(prefix: str) -> (str, str)
-        needs { std.sys.Fs, std.sys.Clock } fails { bridge_core.Problem } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
     let root = create_temp_workspace(
         prefix,
         "client_cb_ws_unused",
@@ -343,12 +352,7 @@ priv fn create_client_cb_workspace(prefix: str) -> (str, str)
 
 priv fn client_cb_run_bounded(program: str, args: Vec<str>, cwd: str, env: Vec<str>)
         -> std.sys.BytesOutput needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
-    let cmd = std.sys.command(program)
-    cmd.cwd = cwd.clone()
-    cmd.args = args.clone()
-    cmd.env = .Some(env.clone())
-    cmd.timeout_ns = CLIENT_CB_TIMEOUT_NS
-    bridge_build.run(cmd)?
+    testkit_run_bounded(program, args, cwd, .Some(env.clone()), CLIENT_CB_TIMEOUT_NS)?
 }
 
 priv fn run_python_client_callback_e2e()
@@ -453,5 +457,223 @@ test "e2e stateful client callback succeeds, preserves host error, closes twice,
 test "e2e stateful client callback succeeds, preserves host error, closes twice, and rejects use-after-close in Node" {
     provide { std.sys.Host } {
         run_node_client_callback_e2e()
+    }
+}
+
+priv const GO_NESTED_CB_SOURCE: str = r#"
+namespace nestedcb
+
+pub struct WorkerState {
+    pub label: str
+}
+
+pub fn open_worker(label: str) -> WorkerState {
+    WorkerState { label: label.clone() }
+}
+
+pub fn close_worker(move state: WorkerState) {
+    let _ = state
+}
+
+@derive(bridge_core.Api)
+@bridge_core.Api(callback: true)
+pub service Step {
+    fn on_step(msg: str) -> str fails { bridge_core.HostError }
+}
+
+@derive(bridge_core.Api)
+@bridge_core.Api(
+    open: "nestedcb.open_worker",
+    layer: "nestedcb.WorkerLayer",
+    close: "nestedcb.close_worker"
+)
+pub service Worker {
+    fn tag() -> str
+    @bridge_core.Call(callbacks: "nestedcb.Step")
+    fn invoke(msg: str) -> str fails { bridge_core.HostError }
+}
+
+pub layer WorkerLayer(state: view WorkerState): Worker needs { Step } {
+    fn tag() -> str {
+        state.label.clone()
+    }
+
+    fn invoke(msg: str) -> str fails { bridge_core.HostError } {
+        Step.on_step(msg)?
+    }
+}
+"#
+
+priv const GO_NESTED_CB_TOML: str = r#"
+[targets.go]
+module = "example.com/nestedcb"
+package = "nestedcb"
+models = "native"
+formatter = "none"
+"#
+
+priv const GO_NESTED_CB_MOD: str = r#"module example.com/nestedcbconsumer
+
+go 1.26
+
+require example.com/nestedcb v0.0.0
+
+replace example.com/nestedcb => ../nestedcb-go-sdk
+"#
+
+priv const GO_NESTED_CB_TEST: str = r#"package nestedcbconsumer
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"testing"
+
+	"example.com/nestedcb"
+)
+
+func TestGoNestedCallbackDepthAndClosedAfterChurn(t *testing.T) {
+	ctx := context.Background()
+	w, err := nestedcb.OpenWorker(ctx, "alpha")
+	if err != nil {
+		t.Fatalf("OpenWorker: %v", err)
+	}
+
+	// Issue #8: Depth 1 must succeed and depth 2 must return ErrReentrant
+	// for cbCtx, context.WithoutCancel(cbCtx), and context.Background().
+	res, err := w.Invoke(ctx, "outer", nestedcb.InvokeOptions{
+		OnStep: func(cbCtx context.Context, msg string) (string, error) {
+			for name, c := range map[string]context.Context{
+				"cbCtx":         cbCtx,
+				"withoutCancel": context.WithoutCancel(cbCtx),
+				"background":    context.Background(),
+			} {
+				got, err := w.Tag(c)
+				if err != nil || got != "alpha" {
+					return "", fmt.Errorf("depth1 %s: got (%q, %v), want (alpha, nil)", name, got, err)
+				}
+			}
+			innerRes, innerErr := w.Invoke(cbCtx, "inner", nestedcb.InvokeOptions{
+				OnStep: func(innerCtx context.Context, innerMsg string) (string, error) {
+					for name, c := range map[string]context.Context{
+						"innerCtx":      innerCtx,
+						"withoutCancel": context.WithoutCancel(innerCtx),
+						"background":    context.Background(),
+					} {
+						got, err := w.Tag(c)
+						if !errors.Is(err, nestedcb.ErrReentrant) {
+							return "", fmt.Errorf("depth2 %s: got (%q, %v), want ErrReentrant", name, got, err)
+						}
+					}
+					return "depth2-ok", nil
+				},
+			})
+			if innerErr != nil {
+				return "", innerErr
+			}
+			return innerRes, nil
+		},
+	})
+	if err != nil || res != "depth2-ok" {
+		t.Fatalf("Invoke nested: got (%q, %v), want (depth2-ok, nil)", res, err)
+	}
+
+	// Issue #10: Closed client must preserve ErrClosed after >64 other clients close
+	// on both direct (context.Background) and admitted (cancellable ctx) routes.
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	for i := 0; i < 65; i++ {
+		tmp, err := nestedcb.OpenWorker(ctx, fmt.Sprintf("churn-%d", i))
+		if err != nil {
+			t.Fatalf("OpenWorker churn %d: %v", i, err)
+		}
+		if err := tmp.Close(); err != nil {
+			t.Fatalf("Close churn %d: %v", i, err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("repeated Close after churn: %v", err)
+	}
+	if _, err := w.Tag(context.Background()); !errors.Is(err, nestedcb.ErrClosed) {
+		t.Fatalf("direct route after 65 closes: got %v, want ErrClosed", err)
+	}
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if _, err := w.Tag(cancelCtx); !errors.Is(err, nestedcb.ErrClosed) {
+		t.Fatalf("admitted route after 65 closes: got %v, want ErrClosed", err)
+	}
+}
+"#
+
+priv fn run_go_nested_cb_and_closed_e2e()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(go_bin) = e2e_resolve_tool("go") else {
+        dbg("go not found on PATH")
+        assert false
+        return
+    }
+    let root = create_temp_workspace(
+        "bridge-e2e-go-nested-cb",
+        "go_nested_cb_ws_unused",
+        [
+            WorkspaceFile {
+                path: "workspace.blood",
+                content: "Workspace {\n    members: [\"pkg/bridge-core\", \"pkg/nestedcb\"]\n}\n",
+            },
+            WorkspaceFile {
+                path: "pkg/nestedcb/package.blood",
+                content: "Package {\n    name: \"nestedcb\"\n    deps: [Dep { name: \"bridge_core\" }]\n}\n",
+            },
+            WorkspaceFile { path: "pkg/nestedcb/nestedcb.blood", content: GO_NESTED_CB_SOURCE },
+            WorkspaceFile { path: "pkg/nestedcb/bridge.toml", content: GO_NESTED_CB_TOML },
+        ],
+        "",
+    ) catch {
+        e => {
+            dbg("create workspace failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer remove_temp_workspace(root)
+    let _ = try std.sys.Fs.remove(std.path.join(root, "package.blood"))
+    client_cb_copy_bridge_core(std.path.join(root, "pkg/bridge-core")) catch {
+        e => {
+            dbg("copy bridge-core failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+
+    let pkg_dir = std.path.join(root, "pkg/nestedcb")
+    let go_sdk = std.path.join(root, "nestedcb-go-sdk")
+    let _ = go_mod_build_and_publish(pkg_dir, go_sdk) catch {
+        e => {
+            for d in e.diagnostics {
+                dbg("go nested-cb build failed [${d.code}] ${d.location}: ${d.message} | ${d.fix}")
+            }
+            assert false
+            return
+        }
+    }
+    let go_app = std.path.join(root, "go-consumer")
+    std.sys.Fs.make_dir_all(go_app) catch { _ => { assert false; return } }
+    go_mod_write_file(std.path.join(go_app, "go.mod"), GO_NESTED_CB_MOD)
+    go_mod_write_file(std.path.join(go_app, "nested_test.go"), GO_NESTED_CB_TEST)
+    let go_res = client_cb_run_bounded(go_bin, ["test", "-v", "./..."], go_app, go_mod_env_without_blood([])) catch {
+        e => {
+            dbg("go nested-cb run failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert_consumer_ok("go nested callback & closed churn", go_res)
+    assert (std.text.from_utf8(go_res.stdout) ?? "").contains("TestGoNestedCallbackDepthAndClosedAfterChurn")
+}
+
+test "e2e Go direct calls agree on nested callback depth and preserve ErrClosed after 65 closes" {
+    provide { std.sys.Host } {
+        run_go_nested_cb_and_closed_e2e()
     }
 }

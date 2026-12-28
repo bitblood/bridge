@@ -1,0 +1,658 @@
+namespace bridge_testkit
+
+// ---------------------------------------------------------------------------
+// Shared cross-language edge-case & round-trip E2E tests
+// - Single Blood library exercising:
+//   * Nested Option<Option<str>> (None, Some(None), Some(Some("")), Some(Some("ok")))
+//   * Exported functions with host-builtin names (list, count, dict, len)
+//   * Leading U+FEFF (BOM), Unicode/emoji, and maps containing both "alpha"
+//     and "\uFEFFalpha" simultaneously
+//   * Boundary integers (i64 min/max, u64 max), empty collections ([], {})
+//   * Declared `fails` error variants (unit + payload with boundary i64)
+// - Generated and executed in Python 3 (abi3 + ctypes, sync + async),
+//   Node.js (sync + async), and Go (`go test ./...`) with `blood` removed
+//   from PATH.
+// ---------------------------------------------------------------------------
+
+priv const EDGE_LIB_SOURCE: str = r#"
+namespace edge
+
+pub enum EdgeError {
+    EmptyInput
+    OutOfRange { value: i64 }
+}
+
+pub fn nested_opt(x: Option<Option<str>>) -> Option<Option<str>> {
+    x.clone()
+}
+
+pub fn list() -> Vec<str> {
+    ["one", "two", "three"]
+}
+
+pub fn count(items: Vec<str>) -> u64 {
+    items.len()
+}
+
+pub fn dict(m: Map<str, str>) -> Map<str, str> {
+    m.clone()
+}
+
+pub fn len(s: str) -> u64 {
+    s.len()
+}
+
+pub fn echo_str(s: str) -> str {
+    s.clone()
+}
+
+pub fn echo_i64(n: i64) -> i64 {
+    n
+}
+
+pub fn echo_u64(n: u64) -> u64 {
+    n
+}
+
+pub fn check_non_empty(s: str, n: i64) -> str fails { EdgeError } {
+    if s.is_empty() {
+        fail .EmptyInput
+    }
+    if n < 0 {
+        fail .OutOfRange { value: n }
+    }
+    s.clone()
+}
+
+pub fn then(s: str) -> str {
+    s.clone()
+}
+
+pub fn unit_list(xs: Vec<()>) -> Vec<()> {
+    xs.clone()
+}
+
+pub fn echo_res_unit_ok(r: Result<(), str>) -> Result<(), str> {
+    r.clone()
+}
+
+pub fn echo_res_unit_err(r: Result<str, ()>) -> Result<str, ()> {
+    r.clone()
+}
+
+pub fn counted(len: Vec<str>) -> u64 {
+    len.len()
+}
+"#
+
+priv const EDGE_BRIDGE_TOML: str = r#"
+exports = ["edge.*"]
+
+[targets.python]
+package = "edge"
+models = "native"
+formatter = "none"
+
+[targets.python.renames]
+"edge.EdgeError.OutOfRange.value" = "_builtins"
+
+[targets.node]
+package = "edge-sdk"
+models = "native"
+errors = "throw"
+formatter = "none"
+
+[targets.node.renames]
+"edge.then" = "thenValue"
+
+[targets.go]
+module = "example.com/edge"
+package = "edge"
+models = "native"
+formatter = "none"
+"#
+
+priv const EDGE_PYTHON_SCRIPT: str = r#"
+import asyncio
+import shutil
+import typing
+import edge
+from edge import _runtime
+
+assert shutil.which("blood") is None, "blood must not be on consumer PATH"
+assert _runtime._accel is not None, "_bridge_accel abi3 extension must be loaded"
+
+count_hints = typing.get_type_hints(edge.count)
+assert count_hints["items"] == list[str], f"unexpected count hints: {count_hints}"
+assert count_hints["return"] is int, f"unexpected count hints: {count_hints}"
+dict_hints = typing.get_type_hints(edge.dict)
+assert dict_hints["m"] == dict[str, str], f"unexpected dict hints: {dict_hints}"
+assert dict_hints["return"] == dict[str, str], f"unexpected dict hints: {dict_hints}"
+
+I64_MIN = -(1 << 63)
+I64_MAX = (1 << 63) - 1
+U64_MAX = (1 << 64) - 1
+BOM_MAP = {"alpha": "plain", "\ufeffalpha": "bom", "🚀": "emoji-café"}
+BOM_STR = "\ufeffleading-bom"
+UNICODE_STR = "café-🚀-世界-👨‍👩‍👧‍👦"
+
+def verify_sync(label: str) -> None:
+    # Nested Option<Option<str>>
+    assert edge.nested_opt(None) is None, label
+    assert edge.nested_opt(edge.Some(None)) == edge.Some(None), label
+    assert edge.nested_opt(edge.Some("")) == edge.Some(""), label
+    assert edge.nested_opt(edge.Some("ok")) == edge.Some("ok"), label
+
+    # Host-builtin-named exports
+    assert edge.list() == ["one", "two", "three"], label
+    assert edge.count(["a", "b"]) == 2, label
+    assert edge.count([]) == 0, label
+    assert edge.dict({}) == {}, label
+    got_map = edge.dict(BOM_MAP)
+    assert got_map == BOM_MAP, f"{label}: {got_map!r}"
+    assert len(got_map) == 3, label
+    assert got_map["alpha"] == "plain", label
+    assert got_map["\ufeffalpha"] == "bom", label
+    assert edge.len("") == 0, label
+    assert edge.len("\ufeffhello-🚀") == len("\ufeffhello-🚀".encode("utf-8")), label
+
+    # BOM & Unicode strings
+    assert edge.echo_str("") == "", label
+    assert edge.echo_str(BOM_STR) == BOM_STR, label
+    assert edge.echo_str(UNICODE_STR) == UNICODE_STR, label
+
+    # Boundary integers
+    assert edge.echo_i64(I64_MIN) == I64_MIN, label
+    assert edge.echo_i64(I64_MAX) == I64_MAX, label
+    assert edge.echo_u64(0) == 0, label
+    assert edge.echo_u64(U64_MAX) == U64_MAX, label
+
+    # Declared fails variants
+    assert edge.check_non_empty("ok", 1) == "ok", label
+    try:
+        edge.check_non_empty("", 1)
+        raise AssertionError(f"expected EdgeEmptyInputError in {label}")
+    except edge.EdgeEmptyInputError as exc:
+        assert isinstance(exc, edge.EdgeError), label
+
+    try:
+        edge.check_non_empty("ok", I64_MIN)
+        raise AssertionError(f"expected EdgeOutOfRangeError in {label}")
+    except edge.EdgeOutOfRangeError as exc:
+        assert isinstance(exc, edge.EdgeError), label
+        assert exc._builtins == I64_MIN, label
+
+    assert edge.then("ok") == "ok", label
+    assert edge.unit_list([None, None]) == [None, None], label
+    assert edge.echo_res_unit_ok(edge.Ok(None)) == edge.Ok(None), label
+    assert edge.echo_res_unit_ok(edge.Err("bad")) == edge.Err("bad"), label
+    assert edge.echo_res_unit_err(edge.Ok("ok")) == edge.Ok("ok"), label
+    assert edge.echo_res_unit_err(edge.Err(None)) == edge.Err(None), label
+    assert edge.counted(["a", "b"]) == 2, label
+
+async def verify_async(label: str) -> None:
+    assert await edge.nested_opt_async(None) is None, label
+    assert await edge.nested_opt_async(edge.Some(None)) == edge.Some(None), label
+    assert await edge.nested_opt_async(edge.Some("")) == edge.Some(""), label
+    assert await edge.nested_opt_async(edge.Some("ok")) == edge.Some("ok"), label
+
+    assert await edge.list_async() == ["one", "two", "three"], label
+    assert await edge.count_async([]) == 0, label
+    assert await edge.count_async(["x", "y"]) == 2, label
+    assert await edge.dict_async({}) == {}, label
+    assert await edge.dict_async(BOM_MAP) == BOM_MAP, label
+    assert await edge.len_async(BOM_STR) == len(BOM_STR.encode("utf-8")), label
+    assert await edge.echo_str_async(UNICODE_STR) == UNICODE_STR, label
+    assert await edge.echo_i64_async(I64_MIN) == I64_MIN, label
+    assert await edge.echo_i64_async(I64_MAX) == I64_MAX, label
+    assert await edge.echo_u64_async(U64_MAX) == U64_MAX, label
+
+    try:
+        await edge.check_non_empty_async("", 0)
+        raise AssertionError(f"expected async EdgeEmptyInputError in {label}")
+    except edge.EdgeEmptyInputError as exc:
+        assert isinstance(exc, edge.EdgeError), label
+
+    try:
+        await edge.check_non_empty_async("ok", -42)
+        raise AssertionError(f"expected async EdgeOutOfRangeError in {label}")
+    except edge.EdgeOutOfRangeError as exc:
+        assert isinstance(exc, edge.EdgeError), label
+        assert exc._builtins == -42, label
+
+    assert await edge.then_async("ok") == "ok", label
+    assert await edge.unit_list_async([None, None]) == [None, None], label
+    assert await edge.echo_res_unit_ok_async(edge.Ok(None)) == edge.Ok(None), label
+    assert await edge.echo_res_unit_err_async(edge.Err(None)) == edge.Err(None), label
+    assert await edge.counted_async(["a", "b"]) == 2, label
+
+verify_sync("abi3")
+asyncio.run(verify_async("abi3"))
+
+saved_accel = _runtime._accel
+_runtime._accel = None
+try:
+    verify_sync("ctypes")
+    asyncio.run(verify_async("ctypes"))
+finally:
+    _runtime._accel = saved_accel
+"#
+
+priv const EDGE_NODE_SCRIPT: str = r#"
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+
+for (const dir of (process.env.PATH || "").split(":").filter(Boolean)) {
+  assert.equal(fs.existsSync(path.join(dir, "blood")), false, "blood must not be on consumer PATH");
+}
+
+const sdk = await import(process.env.BRIDGE_NODE_SDK);
+assert.equal("then" in sdk, false, "module must not export un-renamed then");
+
+const I64_MIN = -(1n << 63n);
+const I64_MAX = (1n << 63n) - 1n;
+const U64_MAX = (1n << 64n) - 1n;
+const BOM_MAP = { alpha: "plain", "\ufeffalpha": "bom", "🚀": "emoji-café" };
+const BOM_STR = "\ufeffleading-bom";
+const UNICODE_STR = "café-🚀-世界-👨‍👩‍👧‍👦";
+const BOM_HELLO = "\ufeffhello-🚀";
+const BOM_HELLO_BYTES = BigInt(Buffer.byteLength(BOM_HELLO, "utf8"));
+
+// Sync verification
+assert.deepEqual(sdk.nestedOptSync({ tag: "None" }), { tag: "None" });
+assert.deepEqual(sdk.nestedOptSync({ tag: "Some", value: undefined }), { tag: "Some", value: undefined });
+assert.deepEqual(sdk.nestedOptSync({ tag: "Some", value: "" }), { tag: "Some", value: "" });
+assert.deepEqual(sdk.nestedOptSync({ tag: "Some", value: "ok" }), { tag: "Some", value: "ok" });
+
+assert.deepEqual(sdk.listSync(), ["one", "two", "three"]);
+assert.equal(sdk.countSync(["a", "b"]), 2n);
+assert.equal(sdk.countSync([]), 0n);
+assert.deepEqual(sdk.dictSync({}), {});
+const gotSyncMap = sdk.dictSync(BOM_MAP);
+assert.deepEqual(gotSyncMap, BOM_MAP);
+assert.equal(Object.keys(gotSyncMap).length, 3);
+assert.equal(gotSyncMap["alpha"], "plain");
+assert.equal(gotSyncMap["\ufeffalpha"], "bom");
+assert.equal(sdk.lenSync(""), 0n);
+assert.equal(sdk.lenSync(BOM_HELLO), BOM_HELLO_BYTES);
+
+assert.equal(sdk.echoStrSync(""), "");
+assert.equal(sdk.echoStrSync(BOM_STR), BOM_STR);
+assert.equal(sdk.echoStrSync(UNICODE_STR), UNICODE_STR);
+
+assert.equal(sdk.echoI64Sync(I64_MIN), I64_MIN);
+assert.equal(sdk.echoI64Sync(I64_MAX), I64_MAX);
+assert.equal(sdk.echoU64Sync(0n), 0n);
+assert.equal(sdk.echoU64Sync(U64_MAX), U64_MAX);
+
+assert.equal(sdk.checkNonEmptySync("ok", 1n), "ok");
+assert.throws(
+  () => sdk.checkNonEmptySync("", 1n),
+  (err) => err instanceof sdk.EdgeError && err.constructor.name === "EdgeEmptyInputError",
+);
+assert.throws(
+  () => sdk.checkNonEmptySync("ok", I64_MIN),
+  (err) => err instanceof sdk.EdgeError && err.constructor.name === "EdgeOutOfRangeError" && err.value === I64_MIN,
+);
+
+assert.equal(sdk.thenValueSync("ok"), "ok");
+assert.deepEqual(sdk.unitListSync([undefined, undefined]), [undefined, undefined]);
+assert.deepEqual(sdk.echoResUnitOkSync({ tag: "Ok", value: undefined }), { tag: "Ok", value: undefined });
+assert.deepEqual(sdk.echoResUnitOkSync({ tag: "Err", error: "bad" }), { tag: "Err", error: "bad" });
+assert.deepEqual(sdk.echoResUnitErrSync({ tag: "Ok", value: "ok" }), { tag: "Ok", value: "ok" });
+assert.deepEqual(sdk.echoResUnitErrSync({ tag: "Err", error: undefined }), { tag: "Err", error: undefined });
+assert.equal(sdk.countedSync(["a", "b"]), 2n);
+
+// Async verification
+assert.deepEqual(await sdk.nestedOpt({ tag: "None" }), { tag: "None" });
+assert.deepEqual(await sdk.nestedOpt({ tag: "Some", value: undefined }), { tag: "Some", value: undefined });
+assert.deepEqual(await sdk.nestedOpt({ tag: "Some", value: "" }), { tag: "Some", value: "" });
+assert.deepEqual(await sdk.nestedOpt({ tag: "Some", value: "ok" }), { tag: "Some", value: "ok" });
+
+assert.deepEqual(await sdk.list(), ["one", "two", "three"]);
+assert.equal(await sdk.count(["a", "b"]), 2n);
+assert.equal(await sdk.count([]), 0n);
+assert.deepEqual(await sdk.dict({}), {});
+const gotAsyncMap = await sdk.dict(BOM_MAP);
+assert.deepEqual(gotAsyncMap, BOM_MAP);
+assert.equal(Object.keys(gotAsyncMap).length, 3);
+assert.equal(gotAsyncMap["alpha"], "plain");
+assert.equal(gotAsyncMap["\ufeffalpha"], "bom");
+assert.equal(await sdk.len(""), 0n);
+assert.equal(await sdk.len(BOM_HELLO), BOM_HELLO_BYTES);
+
+assert.equal(await sdk.echoStr(""), "");
+assert.equal(await sdk.echoStr(BOM_STR), BOM_STR);
+assert.equal(await sdk.echoStr(UNICODE_STR), UNICODE_STR);
+
+assert.equal(await sdk.echoI64(I64_MIN), I64_MIN);
+assert.equal(await sdk.echoI64(I64_MAX), I64_MAX);
+assert.equal(await sdk.echoU64(0n), 0n);
+assert.equal(await sdk.echoU64(U64_MAX), U64_MAX);
+
+assert.equal(await sdk.checkNonEmpty("ok", 1n), "ok");
+await assert.rejects(
+  async () => sdk.checkNonEmpty("", 1n),
+  (err) => err instanceof sdk.EdgeError && err.constructor.name === "EdgeEmptyInputError",
+);
+await assert.rejects(
+  async () => sdk.checkNonEmpty("ok", I64_MIN),
+  (err) => err instanceof sdk.EdgeError && err.constructor.name === "EdgeOutOfRangeError" && err.value === I64_MIN,
+);
+
+assert.equal(await sdk.thenValue("ok"), "ok");
+assert.deepEqual(await sdk.unitList([undefined, undefined]), [undefined, undefined]);
+assert.deepEqual(await sdk.echoResUnitOk({ tag: "Ok", value: undefined }), { tag: "Ok", value: undefined });
+assert.deepEqual(await sdk.echoResUnitErr({ tag: "Err", error: undefined }), { tag: "Err", error: undefined });
+assert.equal(await sdk.counted(["a", "b"]), 2n);
+"#
+
+priv const EDGE_GO_CONSUMER_MOD: str = r#"module example.com/edgeconsumer
+
+go 1.26
+
+require example.com/edge v0.0.0
+
+replace example.com/edge => ../edge-go-sdk
+"#
+
+priv const EDGE_GO_CONSUMER_TEST: str = r#"package edgeconsumer
+
+import (
+	"errors"
+	"math"
+	"os/exec"
+	"reflect"
+	"testing"
+
+	"example.com/edge"
+)
+
+func TestNoBloodOnPath(t *testing.T) {
+	if p, err := exec.LookPath("blood"); err == nil {
+		t.Fatalf("expected blood absent from PATH, found %q", p)
+	}
+}
+
+func TestNestedOptRoundTrip(t *testing.T) {
+	gotNone, err := edge.NestedOpt(edge.None[*string]())
+	if err != nil {
+		t.Fatalf("NestedOpt(None) error: %v", err)
+	}
+	if gotNone.IsSome {
+		t.Fatalf("NestedOpt(None) got IsSome=true, want false")
+	}
+
+	gotSomeNone, err := edge.NestedOpt(edge.Some[*string](nil))
+	if err != nil {
+		t.Fatalf("NestedOpt(Some(nil)) error: %v", err)
+	}
+	if !gotSomeNone.IsSome || gotSomeNone.Value != nil {
+		t.Fatalf("NestedOpt(Some(nil)) = %+v, want IsSome=true, Value=nil", gotSomeNone)
+	}
+
+	empty := ""
+	gotSomeEmpty, err := edge.NestedOpt(edge.Some(&empty))
+	if err != nil {
+		t.Fatalf("NestedOpt(Some(\"\")) error: %v", err)
+	}
+	if !gotSomeEmpty.IsSome || gotSomeEmpty.Value == nil || *gotSomeEmpty.Value != "" {
+		t.Fatalf("NestedOpt(Some(\"\")) = %+v, want IsSome=true, Value=\"\"", gotSomeEmpty)
+	}
+
+	ok := "ok"
+	gotSomeOk, err := edge.NestedOpt(edge.Some(&ok))
+	if err != nil {
+		t.Fatalf("NestedOpt(Some(\"ok\")) error: %v", err)
+	}
+	if !gotSomeOk.IsSome || gotSomeOk.Value == nil || *gotSomeOk.Value != "ok" {
+		t.Fatalf("NestedOpt(Some(\"ok\")) = %+v, want IsSome=true, Value=\"ok\"", gotSomeOk)
+	}
+}
+
+func TestBuiltinNamesAndCollections(t *testing.T) {
+	gotList, err := edge.List()
+	if err != nil {
+		t.Fatalf("List() error: %v", err)
+	}
+	wantList := []string{"one", "two", "three"}
+	if !reflect.DeepEqual(gotList, wantList) {
+		t.Fatalf("List() = %v, want %v", gotList, wantList)
+	}
+
+	c2, err := edge.Count([]string{"a", "b"})
+	if err != nil || c2 != 2 {
+		t.Fatalf("Count([a,b]) = (%d, %v), want (2, nil)", c2, err)
+	}
+	c0, err := edge.Count([]string{})
+	if err != nil || c0 != 0 {
+		t.Fatalf("Count([]) = (%d, %v), want (0, nil)", c0, err)
+	}
+
+	emptyMap, err := edge.Dict(map[string]string{})
+	if err != nil || len(emptyMap) != 0 {
+		t.Fatalf("Dict({}) = (%v, %v), want empty", emptyMap, err)
+	}
+
+	bomMap := map[string]string{
+		"alpha":        "plain",
+		"\ufeffalpha":  "bom",
+		"🚀":            "emoji-café",
+	}
+	gotMap, err := edge.Dict(bomMap)
+	if err != nil {
+		t.Fatalf("Dict(bomMap) error: %v", err)
+	}
+	if !reflect.DeepEqual(gotMap, bomMap) {
+		t.Fatalf("Dict(bomMap) = %#v, want %#v", gotMap, bomMap)
+	}
+
+	l0, err := edge.Len("")
+	if err != nil || l0 != 0 {
+		t.Fatalf("Len(\"\") = (%d, %v), want (0, nil)", l0, err)
+	}
+	bomHello := "\ufeffhello-🚀"
+	lBom, err := edge.Len(bomHello)
+	if err != nil || lBom != uint64(len(bomHello)) {
+		t.Fatalf("Len(bomHello) = (%d, %v), want (%d, nil)", lBom, err, len(bomHello))
+	}
+}
+
+func TestUnicodeBoundariesAndErrors(t *testing.T) {
+	for _, s := range []string{"", "\ufeffleading-bom", "café-🚀-世界-👨‍👩‍👧‍👦"} {
+		got, err := edge.EchoStr(s)
+		if err != nil || got != s {
+			t.Fatalf("EchoStr(%q) = (%q, %v)", s, got, err)
+		}
+	}
+
+	for _, n := range []int64{math.MinInt64, math.MaxInt64} {
+		got, err := edge.EchoI64(n)
+		if err != nil || got != n {
+			t.Fatalf("EchoI64(%d) = (%d, %v)", n, got, err)
+		}
+	}
+	for _, n := range []uint64{0, math.MaxUint64} {
+		got, err := edge.EchoU64(n)
+		if err != nil || got != n {
+			t.Fatalf("EchoU64(%d) = (%d, %v)", n, got, err)
+		}
+	}
+
+	okVal, err := edge.CheckNonEmpty("ok", 1)
+	if err != nil || okVal != "ok" {
+		t.Fatalf("CheckNonEmpty(\"ok\", 1) = (%q, %v)", okVal, err)
+	}
+
+	_, err = edge.CheckNonEmpty("", 1)
+	var edgeErr edge.EdgeError
+	var emptyErr *edge.EdgeEmptyInputError
+	if !errors.As(err, &edgeErr) || !errors.As(err, &emptyErr) {
+		t.Fatalf("expected *EdgeEmptyInputError, got %T (%v)", err, err)
+	}
+
+	_, err = edge.CheckNonEmpty("ok", math.MinInt64)
+	var rangeErr *edge.EdgeOutOfRangeError
+	if !errors.As(err, &edgeErr) || !errors.As(err, &rangeErr) {
+		t.Fatalf("expected *EdgeOutOfRangeError, got %T (%v)", err, err)
+	}
+	if rangeErr.Value != math.MinInt64 {
+		t.Fatalf("OutOfRange.Value = %d, want %d", rangeErr.Value, int64(math.MinInt64))
+	}
+}
+
+func TestUnitCollectionsResultsAndPredeclaredParams(t *testing.T) {
+	gotThen, err := edge.Then("ok")
+	if err != nil || gotThen != "ok" {
+		t.Fatalf("Then(\"ok\") = (%q, %v)", gotThen, err)
+	}
+
+	gotUnits, err := edge.UnitList([]struct{}{{}, {}})
+	if err != nil || len(gotUnits) != 2 {
+		t.Fatalf("UnitList([{},{}]) = (%v, %v)", gotUnits, err)
+	}
+
+	gotOk, err := edge.EchoResUnitOk(edge.Ok[struct{}, string](struct{}{}))
+	if err != nil {
+		t.Fatalf("EchoResUnitOk(Ok) error: %v", err)
+	}
+	if _, ok := gotOk.Value(); !ok {
+		t.Fatalf("EchoResUnitOk(Ok) expected Ok")
+	}
+
+	gotOkErr, err := edge.EchoResUnitOk(edge.Err[struct{}, string]("boom"))
+	if err != nil {
+		t.Fatalf("EchoResUnitOk(Err) error: %v", err)
+	}
+	if ev, hasErr := gotOkErr.ErrorValue(); !hasErr || ev != "boom" {
+		t.Fatalf("EchoResUnitOk(Err) = (%q, %v), want (\"boom\", true)", ev, hasErr)
+	}
+
+	gotErrOk, err := edge.EchoResUnitErr(edge.Ok[string, struct{}]("ok"))
+	if err != nil {
+		t.Fatalf("EchoResUnitErr(Ok) error: %v", err)
+	}
+	if v, ok := gotErrOk.Value(); !ok || v != "ok" {
+		t.Fatalf("EchoResUnitErr(Ok) = (%q, %v), want (\"ok\", true)", v, ok)
+	}
+
+	gotErrUnit, err := edge.EchoResUnitErr(edge.Err[string, struct{}](struct{}{}))
+	if err != nil {
+		t.Fatalf("EchoResUnitErr(Err) error: %v", err)
+	}
+	if _, hasErr := gotErrUnit.ErrorValue(); !hasErr {
+		t.Fatalf("EchoResUnitErr(Err) expected Err")
+	}
+
+	cnt, err := edge.Counted([]string{"a", "b"})
+	if err != nil || cnt != 2 {
+		t.Fatalf("Counted([a,b]) = (%d, %v), want (2, nil)", cnt, err)
+	}
+}
+"#
+
+priv fn edge_verify_python(root: str, py_out: str)
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(python_bin) = e2e_resolve_tool("python3") else {
+        dbg("python3 not found on PATH")
+        assert false
+        return
+    }
+    let .Some(whl_path) = find_wheel_file(py_out) else {
+        dbg("no wheel file found in $py_out")
+        assert false
+        return
+    }
+    let site_dir = std.path.join(root, "py-site")
+    std.sys.Fs.make_dir_all(site_dir) catch { _ => { assert false; return } }
+    let env = consumer_env_without_blood(["PYTHONPATH=$site_dir", "PYTHONDONTWRITEBYTECODE=1"])
+
+    let unpack = run_consumer(python_bin, ["-m", "zipfile", "-e", whl_path, site_dir], root, env) catch {
+        e => { dbg("edge python wheel unpack failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    assert_consumer_ok("edge python wheel unpack", unpack)
+
+    let exec = run_consumer(python_bin, ["-c", EDGE_PYTHON_SCRIPT], root, env) catch {
+        e => { dbg("edge python execution failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    assert_consumer_ok("edge python round-trip execution", exec)
+}
+
+priv fn edge_verify_node(root: str, node_out: str)
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(node_bin) = e2e_resolve_tool("node") else {
+        dbg("node not found on PATH")
+        assert false
+        return
+    }
+    let sdk_entry = std.path.join(std.path.join(node_out, "dist"), "index.js")
+    let env = consumer_env_without_blood(["BRIDGE_NODE_SDK=$sdk_entry"])
+
+    let exec = run_consumer(node_bin, ["--input-type=module", "-e", EDGE_NODE_SCRIPT], root, env) catch {
+        e => { dbg("edge node execution failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    assert_consumer_ok("edge node round-trip execution", exec)
+}
+
+priv fn edge_verify_go(root: str, go_out: str)
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(go_bin) = go_mod_resolve_tool("go") else {
+        dbg("go compiler not found on PATH")
+        assert false
+        return
+    }
+    let consumer_dir = std.path.join(root, "go-consumer")
+    std.sys.Fs.make_dir_all(consumer_dir) catch { _ => { assert false; return } }
+    let go_mod = EDGE_GO_CONSUMER_MOD.replace("../edge-go-sdk", go_out)
+    std.sys.write_text(std.path.join(consumer_dir, "go.mod"), go_mod) catch {
+        _ => { assert false; return }
+    }
+    std.sys.write_text(std.path.join(consumer_dir, "edge_test.go"), EDGE_GO_CONSUMER_TEST) catch {
+        _ => { assert false; return }
+    }
+    let env = go_mod_env_without_blood([])
+    let exec = run_consumer(go_bin, ["test", "-v", "./..."], consumer_dir, env) catch {
+        e => { dbg("edge go test failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    assert_consumer_ok("edge go round-trip test", exec)
+    let stdout = std.text.from_utf8(exec.stdout) ?? ""
+    assert stdout.contains("PASS")
+    assert stdout.contains("TestNestedOptRoundTrip")
+    assert stdout.contains("TestBuiltinNamesAndCollections")
+    assert stdout.contains("TestUnicodeBoundariesAndErrors")
+    assert stdout.contains("TestUnitCollectionsResultsAndPredeclaredParams")
+}
+
+priv fn run_edge_roundtrip_all_targets()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let root = create_temp_workspace(
+        "bridge-e2e-edge-roundtrip",
+        "edge",
+        [WorkspaceFile { path: "edge.blood", content: EDGE_LIB_SOURCE }],
+        EDGE_BRIDGE_TOML,
+    ) catch {
+        e => { dbg("create edge workspace failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    defer remove_temp_workspace(root)
+
+    let py_out = build_and_publish_target(root, .Python, "out/python") catch {
+        e => { dbg("edge python build failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let node_out = build_and_publish_target(root, .Node, "out/node") catch {
+        e => { dbg("edge node build failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let go_out = build_and_publish_target(root, .Go, "out/go") catch {
+        e => { dbg("edge go build failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}"); assert false; return }
+    }
+
+    edge_verify_python(root, py_out)
+    edge_verify_node(root, node_out)
+    edge_verify_go(root, go_out)
+}
+
+test "e2e cross-language edge cases round-trip across Python, Node, and Go without blood" {
+    provide { std.sys.Host } {
+        run_edge_roundtrip_all_targets()
+    }
+}

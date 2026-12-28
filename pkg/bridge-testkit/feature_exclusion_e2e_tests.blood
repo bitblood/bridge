@@ -368,7 +368,17 @@ priv fn fe_copy_minimal_bridge_core(dest_dir: str)
             fix: "check temp workspace permissions",
         })
     }
-    for name in ["package.blood", "bridge_core.blood", "derive.blood", "ir.blood"] {
+    for name in [
+        "package.blood",
+        "bridge_core.blood",
+        "derive.blood",
+        "ir.blood",
+        "protocol.blood",
+        "resolve.blood",
+        "sample_helpers.blood",
+        "target_sdk.blood",
+        "validation_plan.blood",
+    ] {
         let src = std.path.join("pkg/bridge-core", name)
         let dst = std.path.join(dest_dir, name)
         let text = std.sys.Fs.read_text(src) catch {
@@ -391,7 +401,7 @@ priv fn fe_copy_minimal_bridge_core(dest_dir: str)
 }
 
 priv fn create_mix_stream_workspace(prefix: str) -> (str, str)
-        needs { std.sys.Fs, std.sys.Clock } fails { bridge_core.Problem } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
     let root = create_temp_workspace(
         prefix,
         "mix_stream_ws_unused",
@@ -505,11 +515,12 @@ priv fn fe_check_with_config(
 
 priv fn fe_publish_python_in_project(
     project: bridge_build.Project,
+    cfg: bridge_build.Config,
     py_out: str,
     built: bridge_build.BuiltLibrary,
 ) -> bridge_build.PublishedOutput
         needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
-    let py_plan = bridge_langs.prepare_target_plan(.Python, project.description(), project.config().target_config(.Python))?
+    let py_plan = bridge_langs.prepare_target_plan(.Python, project.description(), cfg.target_config(.Python))?
     fe_ensure_parent(py_out)?
     let py_gen = bridge_langs.pack_target_plan(project, py_plan, built)?
     bridge_build.publish_output(py_out, move py_gen)?
@@ -517,14 +528,15 @@ priv fn fe_publish_python_in_project(
 
 priv fn fe_publish_node_go_in_project(
     project: bridge_build.Project,
+    cfg: bridge_build.Config,
     node_out: str,
     go_out: str,
     static_built: bridge_build.BuiltLibrary,
 ) -> FePublishedNodeGo
         needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
     let desc = project.description()
-    let node_plan = bridge_langs.prepare_target_plan(.Node, desc, project.config().target_config(.Node))?
-    let go_plan = bridge_langs.prepare_target_plan(.Go, desc, project.config().target_config(.Go))?
+    let node_plan = bridge_langs.prepare_target_plan(.Node, desc, cfg.target_config(.Node))?
+    let go_plan = bridge_langs.prepare_target_plan(.Go, desc, cfg.target_config(.Go))?
 
     fe_ensure_parent(node_out)?
     let node_gen = bridge_langs.pack_target_plan(project, node_plan, static_built)?
@@ -581,13 +593,13 @@ priv fn run_stream_exclusion_python_e2e()
     let built = bridge_build.build_library(project, py_plan.selected, .Shared) catch {
         e => { dbg("stream-py after build failed: ${e.diagnostics[0].message}"); assert false; return }
     }
-    let pub2 = fe_publish_python_in_project(project, py_out, built) catch {
+    let pub2 = fe_publish_python_in_project(project, after_cfg, py_out, built) catch {
         e => { dbg("stream-py regen publish failed: ${e.diagnostics[0].message}"); assert false; return }
     }
     verify_stream_python_after(py_out, pub2)
     fe_run_python_wheel(python_bin, root, "py-site-after", py_out, MIX_STREAM_PYTHON_AFTER_SCRIPT, "stream-after")
 
-    let _ = fe_publish_python_in_project(project, py_out, built) catch {
+    let _ = fe_publish_python_in_project(project, after_cfg, py_out, built) catch {
         e => { dbg("stream-py second publish failed: ${e.diagnostics[0].message}"); assert false; return }
     }
     fe_check_with_config(project, host, after_cfg, targets, false)
@@ -644,13 +656,13 @@ priv fn run_stream_exclusion_node_go_e2e()
     let built = bridge_build.build_library(project, node_plan.selected, .Static) catch {
         e => { dbg("stream-ng after build failed: ${e.diagnostics[0].message}"); assert false; return }
     }
-    let gen2 = fe_publish_node_go_in_project(project, node_out, go_out, built) catch {
+    let gen2 = fe_publish_node_go_in_project(project, after_cfg, node_out, go_out, built) catch {
         e => { dbg("stream-ng regen publish failed: ${e.diagnostics[0].message}"); assert false; return }
     }
     verify_stream_node_go_after(node_out, gen2.node, go_out, gen2.go)
     fe_run_node_sdk(node_bin, root, node_out, MIX_STREAM_NODE_AFTER_SCRIPT, "stream-after")
 
-    let _ = fe_publish_node_go_in_project(project, node_out, go_out, built) catch {
+    let _ = fe_publish_node_go_in_project(project, after_cfg, node_out, go_out, built) catch {
         e => { dbg("stream-ng second publish failed: ${e.diagnostics[0].message}"); assert false; return }
     }
     fe_check_with_config(project, host, after_cfg, targets, false)
@@ -754,7 +766,7 @@ assert.equal(sdk.emptyBatchSync, undefined, "excluded emptyBatchSync must not ex
 "#
 
 priv fn create_mix_arrow_workspace(prefix: str) -> (str, str)
-        needs { std.sys.Fs, std.sys.Clock } fails { bridge_core.Problem } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
     let root = create_temp_workspace(
         prefix,
         "mix_arrow_ws_unused",
@@ -876,11 +888,11 @@ priv fn run_arrow_exclusion_python_e2e()
     }
     defer remove_temp_workspace(root)
 
-    fe_write_bridge_toml(pkg_dir, MIX_ARROW_TOML_AFTER) catch {
-        e => { dbg("write arrow after toml failed: ${e.diagnostics[0].message}"); assert false; return }
-    }
     let before_cfg = bridge_build.parse_config(MIX_ARROW_TOML_BEFORE) catch {
         e => { dbg("arrow-py parse before toml failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let after_cfg = bridge_build.parse_config(MIX_ARROW_TOML_AFTER) catch {
+        e => { dbg("arrow-py parse after toml failed: ${e.diagnostics[0].message}"); assert false; return }
     }
     let req = bridge_build.CliRequest { action: .Generate, project_dir: pkg_dir.clone() }
     let project = bridge_build.open_project(req) catch {
@@ -899,7 +911,6 @@ priv fn run_arrow_exclusion_python_e2e()
     verify_arrow_python_before(py_out, pub1)
     fe_check_with_config(project, host, before_cfg, targets, false)
 
-    let after_cfg = project.config()
     fe_check_with_config(project, host, after_cfg, targets, true)
 
     let py_plan = bridge_langs.prepare_target_plan(.Python, project.description(), after_cfg.target_config(.Python)) catch {
@@ -908,13 +919,13 @@ priv fn run_arrow_exclusion_python_e2e()
     let built = bridge_build.build_library(project, py_plan.selected, .Shared) catch {
         e => { dbg("arrow-py after build failed: ${e.diagnostics[0].message}"); assert false; return }
     }
-    let pub2 = fe_publish_python_in_project(project, py_out, built) catch {
+    let pub2 = fe_publish_python_in_project(project, after_cfg, py_out, built) catch {
         e => { dbg("arrow-py regen publish failed: ${e.diagnostics[0].message}"); assert false; return }
     }
     verify_arrow_python_after(py_out, pub2)
     fe_run_python_wheel(python_bin, root, "py-site-after", py_out, MIX_ARROW_PYTHON_AFTER_SCRIPT, "arrow-after")
 
-    let _ = fe_publish_python_in_project(project, py_out, built) catch {
+    let _ = fe_publish_python_in_project(project, after_cfg, py_out, built) catch {
         e => { dbg("arrow-py second publish failed: ${e.diagnostics[0].message}"); assert false; return }
     }
     fe_check_with_config(project, host, after_cfg, targets, false)
@@ -932,11 +943,11 @@ priv fn run_arrow_exclusion_node_go_e2e()
     }
     defer remove_temp_workspace(root)
 
-    fe_write_bridge_toml(pkg_dir, MIX_ARROW_TOML_AFTER) catch {
-        e => { dbg("write arrow after toml failed: ${e.diagnostics[0].message}"); assert false; return }
-    }
     let before_cfg = bridge_build.parse_config(MIX_ARROW_TOML_BEFORE) catch {
         e => { dbg("arrow-ng parse before toml failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let after_cfg = bridge_build.parse_config(MIX_ARROW_TOML_AFTER) catch {
+        e => { dbg("arrow-ng parse after toml failed: ${e.diagnostics[0].message}"); assert false; return }
     }
     let req = bridge_build.CliRequest { action: .Generate, project_dir: pkg_dir.clone() }
     let project = bridge_build.open_project(req) catch {
@@ -962,7 +973,6 @@ priv fn run_arrow_exclusion_node_go_e2e()
     verify_arrow_node_go_before(node_out, node_pub, go_out, go_pub)
     fe_check_with_config(project, host, before_cfg, targets, false)
 
-    let after_cfg = project.config()
     fe_check_with_config(project, host, after_cfg, targets, true)
 
     let node_plan = bridge_langs.prepare_target_plan(.Node, project.description(), after_cfg.target_config(.Node)) catch {
@@ -971,13 +981,13 @@ priv fn run_arrow_exclusion_node_go_e2e()
     let built = bridge_build.build_library(project, node_plan.selected, .Static) catch {
         e => { dbg("arrow-ng after build failed: ${e.diagnostics[0].message}"); assert false; return }
     }
-    let gen2 = fe_publish_node_go_in_project(project, node_out, go_out, built) catch {
+    let gen2 = fe_publish_node_go_in_project(project, after_cfg, node_out, go_out, built) catch {
         e => { dbg("arrow-ng regen publish failed: ${e.diagnostics[0].message}"); assert false; return }
     }
     verify_arrow_node_go_after(node_out, gen2.node, go_out, gen2.go)
     fe_run_node_sdk(node_bin, root, node_out, MIX_ARROW_NODE_AFTER_SCRIPT, "arrow-after")
 
-    let _ = fe_publish_node_go_in_project(project, node_out, go_out, built) catch {
+    let _ = fe_publish_node_go_in_project(project, after_cfg, node_out, go_out, built) catch {
         e => { dbg("arrow-ng second publish failed: ${e.diagnostics[0].message}"); assert false; return }
     }
     fe_check_with_config(project, host, after_cfg, targets, false)

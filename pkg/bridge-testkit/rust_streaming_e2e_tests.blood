@@ -1,0 +1,957 @@
+namespace bridge_testkit
+
+// ---------------------------------------------------------------------------
+// Offline Cargo E2E tests for Rust stateful clients, PageIter, StreamIter
+// (single, batched, legacy sink, and sinkless closure), Drop cancellation,
+// and streaming ArrowBatch ownership cleanup.
+// ---------------------------------------------------------------------------
+
+priv fn rust_feed_source() -> str {
+    let decl_extra = "    @bridge_core.Stream(batch: 4)\n    fn watch_batched(prefix: str, count: u32, emit: (Entry) -> bool) -> () fails { FeedError }\n\n    fn stats() -> FeedStats"
+    let impl_extra = r#"    fn watch_batched(prefix: str, count: u32, emit: (Entry) -> bool) -> () fails { FeedError } {
+        state.acquire_slot()?
+        defer state.release_slot()
+        for i in 0..count.to_u64() {
+            let seq = i + 1
+            if !emit(Entry { seq, label: "$prefix:$seq" }) {
+                state.bump_cancelled()
+                return
+            }
+        }
+        state.bump_completed()
+    }
+
+    fn stats() -> FeedStats {"#
+    PAGING_STREAM_FEED_SOURCE
+        .replace("    fn stats() -> FeedStats\n}", "$decl_extra\n}")
+        .replace("    fn stats() -> FeedStats {", impl_extra)
+}
+
+priv const RUST_FEED_CONSUMER: str = r#"
+use std::time::{Duration, Instant};
+use feed::{Error, Feed, FeedError, FeedStats};
+
+fn wait_stats(client: &Feed, pred: impl Fn(&FeedStats) -> bool, label: &str) -> FeedStats {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let st = client.stats().expect("stats failed");
+        if pred(&st) {
+            return st;
+        }
+        assert!(Instant::now() < deadline, "timeout waiting for {label}: {st:?}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn main() {
+    assert!(!std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .any(|dir| dir.join("blood").is_file()));
+
+    let client = Feed::open(4).expect("Feed::open failed");
+
+    // 1. Lazy 2-page cursor pagination via PageIter
+    let paged: Vec<(u64, String)> = client
+        .list_entries("pg".into())
+        .map(|r| {
+            let e = r.expect("page item failed");
+            (e.seq, e.label)
+        })
+        .collect();
+    assert_eq!(
+        paged,
+        vec![
+            (1, "pg:one".into()),
+            (2, "pg:two".into()),
+            (3, "pg:three".into()),
+            (4, "pg:four".into()),
+        ]
+    );
+    assert_eq!(client.stats().unwrap().page_calls, 2);
+
+    // 2. Early break on live stream triggers Drop -> SEL_STREAM_STOP + SEL_STREAM_RELEASE
+    let mut got_early = None;
+    for item in client.watch("early".into(), 10) {
+        let e = item.expect("early item failed");
+        got_early = Some((e.seq, e.label));
+        break;
+    }
+    assert_eq!(got_early, Some((1, "early:1".into())));
+    let st = wait_stats(
+        &client,
+        |s| s.active_streams == 0 && s.cancelled_streams == 1,
+        "early cancel",
+    );
+    assert_eq!(st.active_streams, 0);
+
+    // 3. 36 early-broken streams against max_active=4 verify zero slot leaks
+    for i in 0..36 {
+        let mut first = None;
+        for item in client.watch(format!("r{i}"), 10) {
+            let e = item.expect("loop item failed");
+            first = Some(e.seq);
+            break;
+        }
+        assert_eq!(first, Some(1));
+    }
+    let st = wait_stats(
+        &client,
+        |s| s.active_streams == 0 && s.cancelled_streams == 37,
+        "36 cancel rounds",
+    );
+    assert!(st.peak_active_streams <= 4, "peak exceeded 4: {:?}", st);
+
+    // 4. Declared producer error after yielding item 1
+    let mut seen = Vec::new();
+    let mut got_err = None;
+    for item in client.watch_and_fail("err".into(), 707) {
+        match item {
+            Ok(e) => seen.push((e.seq, e.label)),
+            Err(err) => {
+                got_err = Some(err);
+                break;
+            }
+        }
+    }
+    assert_eq!(seen, vec![(1, "err:first".into())]);
+    assert!(matches!(
+        got_err,
+        Some(Error::Declared(FeedError::ProducerFailed { code: 707, .. }))
+    ));
+
+    // 5. Sinkless batched client closure stream (@bridge_core.Stream(batch: 4))
+    let batched: Vec<u64> = client
+        .watch_batched("cb".into(), 9)
+        .map(|r| r.expect("batched item").seq)
+        .collect();
+    assert_eq!(batched, (1..=9).collect::<Vec<_>>());
+
+    // Early break on batched closure stream stops cleanly
+    let mut bfirst = None;
+    for item in client.watch_batched("cb_early".into(), 50) {
+        bfirst = Some(item.expect("cb_early").seq);
+        break;
+    }
+    assert_eq!(bfirst, Some(1));
+    let _ = wait_stats(&client, |s| s.active_streams == 0, "cb_early drain");
+
+    client.close().expect("close failed");
+
+    // 6. Implicit Drop on second client
+    {
+        let c2 = Feed::open(2).expect("second open failed");
+        assert_eq!(c2.stats().unwrap().active_streams, 0);
+    }
+    println!("RUST_FEED_OK");
+}
+"#
+
+priv const RUST_BATCH_CONSUMER: str = r#"
+use batchdemo::{BatchError, Error};
+
+fn main() {
+    assert!(!std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .any(|dir| dir.join("blood").is_file()));
+
+    // 25 items with stream_batch = 8 (3 full batches of 8 + 1 partial batch of 1)
+    let got: Vec<(u64, String)> = batchdemo::count_events("rs".into(), 25)
+        .map(|r| {
+            let item = r.expect("count_events failed");
+            (item.seq, item.label)
+        })
+        .collect();
+    assert_eq!(got.len(), 25);
+    assert_eq!(got[0], (1, "rs:1".into()));
+    assert_eq!(got[24], (25, "rs:25".into()));
+
+    // Empty stream (0 items)
+    let empty: Vec<_> = batchdemo::count_events("empty".into(), 0)
+        .collect::<Result<Vec<_>, _>>()
+        .expect("empty stream failed");
+    assert!(empty.is_empty());
+
+    // 5 items (< batch size 8) flushed before declared error
+    let mut seen = Vec::new();
+    let mut err = None;
+    for res in batchdemo::emit_then_fail("err".into(), 5, 77) {
+        match res {
+            Ok(it) => seen.push(it.seq),
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
+        }
+    }
+    assert_eq!(seen, vec![1, 2, 3, 4, 5]);
+    assert!(matches!(err, Some(Error::Declared(BatchError::Failed { code: 77 }))));
+
+    // Early break after item 1 of 100 triggers Drop cleanly
+    let mut first = None;
+    for res in batchdemo::count_events("stop".into(), 100) {
+        first = Some(res.expect("early").seq);
+        break;
+    }
+    assert_eq!(first, Some(1));
+
+    // Fresh stream after early break works
+    let after: Vec<u64> = batchdemo::count_events("ok".into(), 3)
+        .map(|r| r.expect("after").seq)
+        .collect();
+    assert_eq!(after, vec![1, 2, 3]);
+    println!("RUST_BATCH_OK");
+}
+"#
+
+priv const RUST_ARROW_CONSUMER: str = r#"
+use std::time::{Duration, Instant};
+use arrow_stream::{ArrowArray, ArrowSchema};
+
+extern "C" {
+    fn arrow_fixture_make_schema() -> u64;
+    fn arrow_fixture_make_array() -> u64;
+    fn arrow_fixture_schema_releases() -> u64;
+    fn arrow_fixture_array_releases() -> u64;
+    fn arrow_fixture_reset_counts() -> u64;
+}
+
+fn make_pairs(n: usize) -> (Vec<u64>, Vec<u64>) {
+    let mut ss = Vec::with_capacity(n);
+    let mut aa = Vec::with_capacity(n);
+    for _ in 0..n {
+        unsafe {
+            ss.push(arrow_fixture_make_schema());
+            aa.push(arrow_fixture_make_array());
+        }
+    }
+    (ss, aa)
+}
+
+fn count_moved_schemas(ptrs: &[u64]) -> u64 {
+    ptrs.iter()
+        .filter(|&&p| unsafe { (*(p as *const ArrowSchema)).release.is_none() })
+        .count() as u64
+}
+
+fn count_moved_arrays(ptrs: &[u64]) -> u64 {
+    ptrs.iter()
+        .filter(|&&p| unsafe { (*(p as *const ArrowArray)).release.is_none() })
+        .count() as u64
+}
+
+fn main() {
+    assert!(!std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .any(|dir| dir.join("blood").is_file()));
+
+    // 1. Full consumption of 3 streamed ArrowBatch chunks via take_c_data()
+    unsafe { arrow_fixture_reset_counts(); }
+    let (ss, aa) = make_pairs(3);
+    let mut got = 0usize;
+    for res in arrow_stream::stream_batches(ss, aa) {
+        let batch = res.expect("arrow batch failed");
+        let (mut schema, mut array) = batch.take_c_data().expect("take_c_data failed");
+        assert_eq!(array.length, 4);
+        assert_eq!(array.null_count, 1);
+        unsafe {
+            if let Some(rel) = schema.release { rel(&mut schema); }
+            if let Some(rel) = array.release { rel(&mut array); }
+        }
+        got += 1;
+    }
+    assert_eq!(got, 3);
+    assert_eq!(unsafe { arrow_fixture_schema_releases() }, 3);
+    assert_eq!(unsafe { arrow_fixture_array_releases() }, 3);
+
+    // 2. Explicit close() and implicit Drop release chunks exactly once
+    unsafe { arrow_fixture_reset_counts(); }
+    let (ss2, aa2) = make_pairs(2);
+    let mut idx = 0usize;
+    for res in arrow_stream::stream_batches(ss2, aa2) {
+        let batch = res.expect("arrow batch 2");
+        if idx == 0 {
+            batch.close().expect("close failed");
+        } else {
+            drop(batch);
+        }
+        idx += 1;
+    }
+    assert_eq!(idx, 2);
+    assert_eq!(unsafe { arrow_fixture_schema_releases() }, 2);
+    assert_eq!(unsafe { arrow_fixture_array_releases() }, 2);
+
+    // 3. Early break after 1 of 4 chunks releases every moved chunk exactly once
+    unsafe { arrow_fixture_reset_counts(); }
+    let (ss3, aa3) = make_pairs(4);
+    for res in arrow_stream::stream_batches(ss3.clone(), aa3.clone()) {
+        let batch = res.expect("arrow batch early");
+        batch.close().expect("early close failed");
+        break;
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let ms = count_moved_schemas(&ss3);
+        let ma = count_moved_arrays(&aa3);
+        let rs = unsafe { arrow_fixture_schema_releases() };
+        let ra = unsafe { arrow_fixture_array_releases() };
+        if ms == ma && rs == ms && ra == ma && ms >= 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "arrow early stop leak: moved=({ms},{ma}) released=({rs},{ra})"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    println!("RUST_ARROW_STREAM_OK");
+}
+"#
+
+priv fn run_rust_consumer_crate(cargo: str, app_dir: str, dep_name: str, sdk_dir: str,
+        main_rs: str, build_rs: Option<str>, label: str) -> str
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(app_dir, "src"))?
+    let manifest = "[package]\nname = \"check-rust-stream\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\n$dep_name = { path = ${std.json.encode(sdk_dir)} }\n"
+    std.sys.write_text(std.path.join(app_dir, "Cargo.toml"), manifest)?
+    std.sys.write_text(std.path.join(app_dir, "src/main.rs"), main_rs)?
+    if build_rs is .Some(b) {
+        std.sys.write_text(std.path.join(app_dir, "build.rs"), b)?
+    }
+    let env = testkit_env_without_blood([
+        "CARGO_HOME=${std.path.join(app_dir, "cargo-home")}",
+        "RUSTFLAGS=-D warnings",
+    ])
+    let out = run_consumer(cargo, ["run", "--offline"], app_dir, env)?
+    assert_consumer_ok(label, out)
+    std.text.from_utf8(out.stdout) ?? ""
+}
+
+test "e2e rust stateful client runs pagination, live streams, batched closure streams, and Drop cancellation without leaks" {
+    provide { std.sys.Host } {
+        let root = create_temp_workspace(
+            "bridge-e2e-rust-feed",
+            "rust_feed_ws_unused",
+            [
+                WorkspaceFile {
+                    path: "workspace.blood",
+                    content: "Workspace {\n    members: [\"pkg/bridge-core\", \"pkg/feed\"]\n}\n",
+                },
+                WorkspaceFile {
+                    path: "pkg/feed/package.blood",
+                    content: "Package {\n    name: \"feed\"\n    version: \"0.1.0\"\n    deps: [Dep { name: \"bridge_core\" }]\n}\n",
+                },
+                WorkspaceFile { path: "pkg/feed/feed.blood", content: rust_feed_source() },
+                WorkspaceFile {
+                    path: "pkg/feed/bridge.toml",
+                    content: "[targets.rust]\npackage = \"feed\"\nformatter = \"none\"\n",
+                },
+            ],
+            "",
+        )?
+        defer remove_temp_workspace(root)
+        let _ = try std.sys.Fs.remove(std.path.join(root, "package.blood"))
+        client_cb_copy_bridge_core(std.path.join(root, "pkg/bridge-core"))?
+        let pkg_dir = std.path.join(root, "pkg/feed")
+        let sdk = build_and_publish_target(pkg_dir, .Rust, "out/rust") catch {
+            e => {
+                for d in e.diagnostics { dbg("rust cb build err [${d.code}] ${d.location}: ${d.message} | ${d.fix}") }
+                assert false
+                return
+            }
+        }
+        assert (try std.sys.Fs.stat(std.path.join(sdk, "libbridge.a"))).is_ok()
+        let .Some(cargo) = testkit_resolve_tool("cargo") else {
+            dbg("Cargo unavailable, verified Rust feed crate build only")
+            return
+        }
+        let app = std.path.join(root, "rust-consumer")
+        let stdout = run_rust_consumer_crate(cargo, app, "feed", sdk, RUST_FEED_CONSUMER, .None, "rust feed consumer")?
+        assert stdout.contains("RUST_FEED_OK")
+    }
+}
+
+test "e2e rust zero-bridge_core standalone batched stream runs full, empty, error, and early Drop" {
+    provide { std.sys.Host } {
+        let root = create_temp_workspace(
+            "bridge-e2e-rust-batch",
+            "batchdemo",
+            [WorkspaceFile { path: "batchdemo.blood", content: BATCH_STREAM_SOURCE }],
+            "exports = [\"batchdemo.*\"]\nstream_batch = 8\n[targets.rust]\npackage = \"batchdemo\"\nformatter = \"none\"\n",
+        )?
+        defer remove_temp_workspace(root)
+
+        let sdk = build_and_publish_target(root, .Rust, "out/rust")?
+        assert (try std.sys.Fs.stat(std.path.join(sdk, "libbridge.a"))).is_ok()
+        let .Some(cargo) = testkit_resolve_tool("cargo") else {
+            dbg("Cargo unavailable, verified Rust batched stream crate build only")
+            return
+        }
+        let app = std.path.join(root, "rust-consumer")
+        let stdout = run_rust_consumer_crate(cargo, app, "batchdemo", sdk, RUST_BATCH_CONSUMER, .None, "rust batch consumer")?
+        assert stdout.contains("RUST_BATCH_OK")
+    }
+}
+
+test "e2e rust streaming ArrowBatch releases every chunk exactly once across take_c_data, close, Drop, and mid-stream break" {
+    provide { std.sys.Host } {
+        let .Some(clang_bin) = e2e_resolve_tool("clang") else { assert false; return }
+        let .Some(ar_bin) = e2e_resolve_tool("ar") else { assert false; return }
+
+        let root = create_temp_workspace(
+            "bridge-e2e-rust-arrow-stream",
+            "arrow_stream_ws",
+            [
+                WorkspaceFile {
+                    path: "workspace.blood",
+                    content: "Workspace {\n    members: [\"pkg/bridge-core\", \"pkg/arrow-stream\"]\n}\n",
+                },
+                WorkspaceFile {
+                    path: "pkg/bridge-core/package.blood",
+                    content: "Package {\n    name: \"bridge_core\"\n}\n",
+                },
+                WorkspaceFile {
+                    path: "pkg/bridge-core/bridge_core.blood",
+                    content: ARROW_NONEMPTY_CORE_STUB,
+                },
+                WorkspaceFile {
+                    path: "pkg/arrow-stream/package.blood",
+                    content: "Package {\n    name: \"arrow_stream\"\n    deps: [Dep { name: \"bridge_core\" }]\n}\n",
+                },
+                WorkspaceFile {
+                    path: "pkg/arrow-stream/arrow_stream.blood",
+                    content: ARROW_STREAM_SOURCE,
+                },
+                WorkspaceFile {
+                    path: "pkg/arrow-stream/bridge.toml",
+                    content: "exports = [\"arrow_stream.*\"]\n[targets.rust]\npackage = \"arrow_stream\"\narrow = true\nformatter = \"none\"\n",
+                },
+                WorkspaceFile {
+                    path: "arrow_fixture.c",
+                    content: ARROW_FIXTURE_C,
+                },
+            ],
+            "",
+        )?
+        defer remove_temp_workspace(root)
+        let _ = try std.sys.Fs.remove(std.path.join(root, "package.blood"))
+        let pkg_dir = std.path.join(root, "pkg/arrow-stream")
+
+        let sdk = build_and_publish_target(pkg_dir, .Rust, "out/rust") catch {
+            e => {
+                for d in e.diagnostics { dbg("rust cb build err [${d.code}] ${d.location}: ${d.message} | ${d.fix}") }
+                assert false
+                return
+            }
+        }
+        assert (try std.sys.Fs.stat(std.path.join(sdk, "libbridge.a"))).is_ok()
+        let .Some(cargo) = testkit_resolve_tool("cargo") else {
+            dbg("Cargo unavailable, verified Rust Arrow stream crate build only")
+            return
+        }
+        let env = testkit_env_without_blood([])
+        let obj = std.path.join(root, "arrow_fixture.o")
+        let lib = std.path.join(root, "libarrow_fixture.a")
+        let cc = arrow_e2e_run(clang_bin, ["-c", "-fPIC", "-O2", std.path.join(root, "arrow_fixture.c"), "-o", obj.clone()], root, env)?
+        let _ = arrow_e2e_assert_ok("compile arrow_fixture.o", cc)
+        let ar = arrow_e2e_run(ar_bin, ["rcs", lib.clone(), obj], root, env)?
+        let _ = arrow_e2e_assert_ok("archive libarrow_fixture.a", ar)
+
+        let build_rs = "fn main() {\n    println!(\"cargo:rustc-link-search=native=${root}\");\n    println!(\"cargo:rustc-link-lib=static=arrow_fixture\");\n}\n"
+        let app = std.path.join(root, "rust-consumer")
+        let stdout = run_rust_consumer_crate(cargo, app, "arrow_stream", sdk, RUST_ARROW_CONSUMER, .Some(build_rs), "rust arrow stream consumer")?
+        assert stdout.contains("RUST_ARROW_STREAM_OK")
+    }
+}
+
+priv const RUST_CB_BLOOD: str = r#"namespace rcb
+
+@derive(bridge_core.Api)
+@bridge_core.Api(callback: true)
+pub service Logger {
+    fn log(msg: str) -> () fails { bridge_core.HostError }
+}
+
+@derive(bridge_core.Api)
+@bridge_core.Api(callback: true)
+pub service Progress {
+    fn on_step(step: u32) -> () fails { bridge_core.HostError }
+}
+
+pub struct WorkerState {
+    pub tag: str
+}
+
+pub fn open_worker(tag: str) -> WorkerState {
+    WorkerState { tag: tag.clone() }
+}
+
+@derive(bridge_core.Api)
+@bridge_core.Api(open: "rcb.open_worker", layer: "rcb.WorkerLayer", callbacks: "rcb.Logger")
+pub service Worker {
+    @bridge_core.Call(callbacks: "rcb.Progress", optional: true)
+    fn run(steps: u32) -> str fails { bridge_core.HostError }
+}
+
+pub layer WorkerLayer(state: view WorkerState): Worker needs { Logger, Progress } {
+    fn run(steps: u32) -> str fails { bridge_core.HostError } {
+        Logger.log("start:${state.tag}")?
+        for i in 0..steps {
+            Progress.on_step(i)?
+        }
+        "${state.tag}:$steps"
+    }
+}
+"#
+
+priv const RUST_CB_CONSUMER: str = r#"
+use std::sync::{Arc, Mutex};
+use rcb::{Error, Logger, Progress, Worker};
+
+struct VecLogger(Arc<Mutex<Vec<String>>>);
+impl Logger for VecLogger {
+    fn log(&self, msg: String) -> Result<(), String> {
+        self.0.lock().unwrap().push(msg);
+        Ok(())
+    }
+}
+
+struct StepTracker {
+    steps: Arc<Mutex<Vec<u32>>>,
+    fail_on: Option<u32>,
+}
+impl Progress for StepTracker {
+    fn on_step(&self, step: u32) -> Result<(), String> {
+        if self.fail_on == Some(step) {
+            return Err(format!("boom at {step}"));
+        }
+        self.steps.lock().unwrap().push(step);
+        Ok(())
+    }
+}
+
+fn main() {
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let worker = Worker::open("job".to_string(), VecLogger(Arc::clone(&logs))).unwrap();
+
+    // 1. With optional per-call callback
+    let steps = Arc::new(Mutex::new(Vec::new()));
+    let out = worker.run(3, Some(Box::new(StepTracker { steps: Arc::clone(&steps), fail_on: None }))).unwrap();
+    assert_eq!(out, "job:3");
+    assert_eq!(*steps.lock().unwrap(), vec![0, 1, 2]);
+    assert_eq!(*logs.lock().unwrap(), vec!["start:job"]);
+
+    // 2. Without optional per-call callback (None)
+    let out2 = worker.run(2, None).unwrap();
+    assert_eq!(out2, "job:2");
+
+    // 3. Callback returning Err propagates as Error::HostError
+    let err = worker.run(3, Some(Box::new(StepTracker { steps: Arc::clone(&steps), fail_on: Some(1) }))).unwrap_err();
+    match err {
+        Error::HostError(msg) => assert!(msg.contains("boom at 1"), "unexpected msg: {msg}"),
+        other => panic!("expected HostError, got {other:?}"),
+    }
+
+    worker.close().unwrap();
+    println!("RUST_CB_OK");
+}
+"#
+
+test "e2e rust client-level and optional per-call callbacks with HostError propagation" {
+    provide { std.sys.Host } {
+        let root = create_temp_workspace(
+            "bridge-e2e-rust-cb",
+            "rcb",
+            [
+                WorkspaceFile {
+                    path: "workspace.blood",
+                    content: "Workspace {\n    members: [\"pkg/*\"]\n}\n",
+                },
+                WorkspaceFile {
+                    path: "pkg/rcb/package.blood",
+                    content: "Package {\n    name: \"rcb\"\n    version: \"0.1.0\"\n    deps: [Dep { name: \"bridge_core\" }]\n}\n",
+                },
+                WorkspaceFile { path: "pkg/rcb/rcb.blood", content: RUST_CB_BLOOD },
+                WorkspaceFile {
+                    path: "pkg/rcb/bridge.toml",
+                    content: "[targets.rust]\npackage = \"rcb\"\nformatter = \"none\"\n",
+                },
+            ],
+            "",
+        )?
+        defer remove_temp_workspace(root)
+        let _ = try std.sys.Fs.remove(std.path.join(root, "package.blood"))
+        client_cb_copy_bridge_core(std.path.join(root, "pkg/bridge-core"))?
+        let pkg_dir = std.path.join(root, "pkg/rcb")
+        let sdk = build_and_publish_target(pkg_dir, .Rust, "out/rust") catch {
+            e => {
+                for d in e.diagnostics { dbg("rust cb build err [${d.code}] ${d.location}: ${d.message} | ${d.fix}") }
+                assert false
+                return
+            }
+        }
+        assert (try std.sys.Fs.stat(std.path.join(sdk, "libbridge.a"))).is_ok()
+        let .Some(cargo) = testkit_resolve_tool("cargo") else {
+            dbg("Cargo unavailable, verified Rust callback crate build only")
+            return
+        }
+        let app = std.path.join(root, "rust-consumer")
+        let stdout = run_rust_consumer_crate(cargo, app, "rcb", sdk, RUST_CB_CONSUMER, .None, "rust cb consumer")?
+        assert stdout.contains("RUST_CB_OK")
+    }
+}
+
+priv const RUST_VALIDATED_CONSUMER: str = r#"
+use vdemo::{Error, Signup};
+
+fn main() {
+    let ok = Signup {
+        email: "ada@example.com".to_string(),
+        age: 25,
+        tags: vec!["rust".to_string(), "blood".to_string()],
+    };
+    assert!(ok.validate().is_ok());
+    assert_eq!(vdemo::register(ok).unwrap(), "ada@example.com:25");
+
+    let bad = Signup {
+        email: "not-an-email".to_string(),
+        age: 12,
+        tags: vec!["dup".to_string(), "dup".to_string()],
+    };
+    let issues = bad.validate().unwrap_err();
+    assert!(issues.iter().any(|i| i.path == "email" && i.code == "format"));
+    assert!(issues.iter().any(|i| i.path == "age" && i.code == "min"));
+    assert!(issues.iter().any(|i| i.path == "tags" && i.code == "unique_items"));
+
+    match vdemo::register(bad) {
+        Err(Error::Validation { issues, .. }) => assert_eq!(issues.len(), 3),
+        other => panic!("expected Error::Validation, got {other:?}"),
+    }
+    println!("RUST_VALIDATED_OK");
+}
+"#
+
+test "e2e rust validated models enforce Shape rules locally and compile under -D warnings" {
+    provide { std.sys.Host } {
+        let root = create_temp_workspace(
+            "bridge-e2e-rust-validated",
+            "vdemo",
+            [
+                WorkspaceFile {
+                    path: "vdemo.blood",
+                    content: "namespace vdemo\n\npub struct Signup {\n    pub email: str\n    pub age: u8\n    pub tags: Vec<str>\n}\n\npub fn register(s: Signup) -> str {\n    \"$${s.email}:$${s.age}\"\n}\n",
+                },
+            ],
+            "exports = [\"vdemo.register\"]\n[targets.rust]\npackage = \"vdemo\"\nmodels = \"validated\"\nformatter = \"none\"\n",
+        )?
+        defer remove_temp_workspace(root)
+
+        let req = bridge_build.CliRequest {
+            action: .Generate,
+            targets: [.Rust],
+            project_dir: root.clone(),
+        }
+        let proj = bridge_build.open_project(req)?
+        defer proj.close()
+        let desc = proj.description()
+        desc.sources.push(bridge_core.Source {
+            origin: "vdemo.Signup.email",
+            validation: [bridge_core.Validation { field: "email", rule: "format", arguments: ["email"] }],
+        })
+        desc.sources.push(bridge_core.Source {
+            origin: "vdemo.Signup.age",
+            validation: [bridge_core.Validation { field: "age", rule: "min", arguments: ["18"] }],
+        })
+        desc.sources.push(bridge_core.Source {
+            origin: "vdemo.Signup.tags",
+            validation: [bridge_core.Validation { field: "tags", rule: "unique_items" }],
+        })
+        let cfg = proj.config().target_config(.Rust)
+        let built = bridge_build.build_library(proj, proj.description(), .Static) catch {
+            e => { for d in e.diagnostics { dbg("val build err [${d.code}] ${d.location}: ${d.message}") }; proj.close(); assert false; return }
+        }
+        let gen = bridge_langs.pack_target(.Rust, proj, desc, cfg, built) catch {
+            e => { for d in e.diagnostics { dbg("val pack err [${d.code}] ${d.location}: ${d.message}") }; proj.close(); assert false; return }
+        }
+        let sdk = std.path.join(root, "out/rust")
+        let _ = bridge_build.publish_output(sdk, move gen)?
+
+        let .Some(cargo) = testkit_resolve_tool("cargo") else {
+            dbg("Cargo unavailable, verified Rust validated crate build only")
+            return
+        }
+        let app = std.path.join(root, "rust-consumer")
+        let stdout = run_rust_consumer_crate(cargo, app, "vdemo", sdk, RUST_VALIDATED_CONSUMER, .None, "rust validated consumer")?
+        assert stdout.contains("RUST_VALIDATED_OK")
+    }
+}
+
+priv const RUST_CB_CONCURRENCY_AND_SHUTDOWN_CONSUMER: str = r#"
+use std::sync::{mpsc, Arc, Barrier, Condvar, Mutex};
+use std::time::{Duration, Instant};
+use rcb::{Logger, Progress, Worker};
+
+struct NoopLogger;
+impl Logger for NoopLogger {
+    fn log(&self, _msg: String) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+struct RendezvousLogger {
+    gate: Arc<(Mutex<usize>, Condvar)>,
+}
+impl Logger for RendezvousLogger {
+    fn log(&self, _msg: String) -> Result<(), String> {
+        let (mu, cv) = &*self.gate;
+        let mut arrived = mu.lock().unwrap();
+        *arrived += 1;
+        cv.notify_all();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while *arrived < 2 {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err("rendezvous timed out: callbacks serialized".to_string());
+            }
+            let (g, _) = cv.wait_timeout(arrived, deadline - now).unwrap();
+            arrived = g;
+        }
+        Ok(())
+    }
+}
+
+struct OwningLogger {
+    _inner: Arc<Worker>,
+}
+impl Logger for OwningLogger {
+    fn log(&self, _msg: String) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+struct OwningProgress {
+    _inner: Arc<Worker>,
+}
+impl Progress for OwningProgress {
+    fn on_step(&self, _step: u32) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+fn run_with_timeout(label: &str, f: impl FnOnce() + Send + 'static) {
+    let (tx, rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        f();
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(3))
+        .unwrap_or_else(|_| panic!("{label} deadlocked or timed out"));
+    handle.join().unwrap();
+}
+
+fn main() {
+    // Regression for Issue #2: after warming up 1 callback worker, two concurrent
+    // callbacks that rendezvous with each other must both enter without deadlocking.
+    {
+        let warm = Worker::open("warm".to_string(), NoopLogger).unwrap();
+        assert_eq!(warm.run(0, None).unwrap(), "warm:0");
+        warm.close().unwrap();
+    }
+    for trial in 0..20 {
+        let gate = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let start = Arc::new(Barrier::new(2));
+        let w1 = Worker::open(format!("a{trial}"), RendezvousLogger { gate: Arc::clone(&gate) }).unwrap();
+        let w2 = Worker::open(format!("b{trial}"), RendezvousLogger { gate: Arc::clone(&gate) }).unwrap();
+        let s1 = Arc::clone(&start);
+        let s2 = Arc::clone(&start);
+        let t1 = std::thread::spawn(move || {
+            s1.wait();
+            let out = w1.run(0, None).expect("trial w1 failed");
+            w1.close().unwrap();
+            out
+        });
+        let t2 = std::thread::spawn(move || {
+            s2.wait();
+            let out = w2.run(0, None).expect("trial w2 failed");
+            w2.close().unwrap();
+            out
+        });
+        assert_eq!(t1.join().unwrap(), format!("a{trial}:0"));
+        assert_eq!(t2.join().unwrap(), format!("b{trial}:0"));
+    }
+
+    // Regression for Issue #3: closing or dropping a client whose logger or per-call
+    // callback owns the final Arc<Worker> to another client must not deadlock.
+    run_with_timeout("close outer without prior call", || {
+        let inner = Arc::new(Worker::open("inner1".to_string(), NoopLogger).unwrap());
+        let outer = Worker::open("outer1".to_string(), OwningLogger { _inner: inner }).unwrap();
+        outer.close().unwrap();
+    });
+    run_with_timeout("close outer after prior call", || {
+        let inner = Arc::new(Worker::open("inner2".to_string(), NoopLogger).unwrap());
+        let outer = Worker::open("outer2".to_string(), OwningLogger { _inner: inner }).unwrap();
+        assert_eq!(outer.run(0, None).unwrap(), "outer2:0");
+        outer.close().unwrap();
+    });
+    run_with_timeout("drop outer implicitly", || {
+        let inner = Arc::new(Worker::open("inner3".to_string(), NoopLogger).unwrap());
+        let outer = Worker::open("outer3".to_string(), OwningLogger { _inner: inner }).unwrap();
+        drop(outer);
+    });
+    run_with_timeout("per-call callback owns inner client", || {
+        let inner = Arc::new(Worker::open("inner4".to_string(), NoopLogger).unwrap());
+        let outer = Worker::open("outer4".to_string(), NoopLogger).unwrap();
+        assert_eq!(
+            outer.run(1, Some(Box::new(OwningProgress { _inner: inner }))).unwrap(),
+            "outer4:1"
+        );
+        outer.close().unwrap();
+    });
+
+    println!("RUST_CB_CONCURRENCY_SHUTDOWN_OK");
+}
+"#
+
+test "e2e rust callback pool runs dependent concurrent callbacks after warmup and shutdown drops owning loggers without deadlock" {
+    provide { std.sys.Host } {
+        let root = create_temp_workspace(
+            "bridge-e2e-rust-cb-race",
+            "rcb",
+            [
+                WorkspaceFile {
+                    path: "workspace.blood",
+                    content: "Workspace {\n    members: [\"pkg/*\"]\n}\n",
+                },
+                WorkspaceFile {
+                    path: "pkg/rcb/package.blood",
+                    content: "Package {\n    name: \"rcb\"\n    version: \"0.1.0\"\n    deps: [Dep { name: \"bridge_core\" }]\n}\n",
+                },
+                WorkspaceFile { path: "pkg/rcb/rcb.blood", content: RUST_CB_BLOOD },
+                WorkspaceFile {
+                    path: "pkg/rcb/bridge.toml",
+                    content: "[targets.rust]\npackage = \"rcb\"\nformatter = \"none\"\n",
+                },
+            ],
+            "",
+        )?
+        defer remove_temp_workspace(root)
+        let _ = try std.sys.Fs.remove(std.path.join(root, "package.blood"))
+        client_cb_copy_bridge_core(std.path.join(root, "pkg/bridge-core"))?
+        let pkg_dir = std.path.join(root, "pkg/rcb")
+        let sdk = build_and_publish_target(pkg_dir, .Rust, "out/rust") catch {
+            e => {
+                for d in e.diagnostics { dbg("rust cb race build err [${d.code}] ${d.location}: ${d.message} | ${d.fix}") }
+                assert false
+                return
+            }
+        }
+        let .Some(cargo) = testkit_resolve_tool("cargo") else {
+            dbg("Cargo unavailable, verified Rust callback crate build only")
+            return
+        }
+        let app = std.path.join(root, "rust-consumer")
+        let stdout = run_rust_consumer_crate(cargo, app, "rcb", sdk, RUST_CB_CONCURRENCY_AND_SHUTDOWN_CONSUMER, .None, "rust cb concurrency/shutdown consumer")?
+        assert stdout.contains("RUST_CB_CONCURRENCY_SHUTDOWN_OK")
+    }
+}
+
+priv const RUST_INT_BOUNDS_CONSUMER: str = r#"
+use vbounds::{Bounds, OnlyFull};
+
+fn main() {
+    let full = OnlyFull { byte_val: 0 };
+    assert!(full.validate().is_ok());
+    assert_eq!(vbounds::echo_full(full).unwrap(), 0);
+
+    let ok = Bounds {
+        full_u8: 255,
+        full_i8: -128,
+        narrow_u8: 42,
+        opt_u8: Some(0),
+    };
+    assert!(ok.validate().is_ok());
+    assert_eq!(vbounds::check_bounds(ok).unwrap(), 42);
+
+    let bad = Bounds {
+        full_u8: 0,
+        full_i8: 127,
+        narrow_u8: 10,
+        opt_u8: None,
+    };
+    let issues = bad.validate().unwrap_err();
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].path, "narrow_u8");
+    assert_eq!(issues[0].code, "min");
+    println!("RUST_INT_BOUNDS_OK");
+}
+"#
+
+test "e2e rust validated primitive integer full-range bounds compile cleanly under -D warnings" {
+    provide { std.sys.Host } {
+        let root = create_temp_workspace(
+            "bridge-e2e-rust-int-bounds",
+            "vbounds",
+            [
+                WorkspaceFile {
+                    path: "vbounds.blood",
+                    content: "namespace vbounds\n\npub struct OnlyFull {\n    pub byte_val: u8\n}\n\npub struct Bounds {\n    pub full_u8: u8\n    pub full_i8: i8\n    pub narrow_u8: u8\n    pub opt_u8: Option<u8>\n}\n\npub fn echo_full(x: OnlyFull) -> u8 { x.byte_val }\n\npub fn check_bounds(b: Bounds) -> u8 { b.narrow_u8 }\n",
+                },
+            ],
+            "exports = [\"vbounds.echo_full\", \"vbounds.check_bounds\"]\n[targets.rust]\npackage = \"vbounds\"\nmodels = \"validated\"\nformatter = \"none\"\n",
+        )?
+        defer remove_temp_workspace(root)
+
+        let req = bridge_build.CliRequest {
+            action: .Generate,
+            targets: [.Rust],
+            project_dir: root.clone(),
+        }
+        let proj = bridge_build.open_project(req)?
+        defer proj.close()
+        let desc = proj.description()
+        desc.sources.push(bridge_core.Source {
+            origin: "vbounds.OnlyFull.byte_val",
+            validation: [
+                bridge_core.Validation { field: "byte_val", rule: "min", arguments: ["0"] },
+                bridge_core.Validation { field: "byte_val", rule: "max", arguments: ["255"] },
+            ],
+        })
+        desc.sources.push(bridge_core.Source {
+            origin: "vbounds.Bounds.full_u8",
+            validation: [
+                bridge_core.Validation { field: "full_u8", rule: "min", arguments: ["0"] },
+                bridge_core.Validation { field: "full_u8", rule: "max", arguments: ["255"] },
+            ],
+        })
+        desc.sources.push(bridge_core.Source {
+            origin: "vbounds.Bounds.full_i8",
+            validation: [
+                bridge_core.Validation { field: "full_i8", rule: "min", arguments: ["-128"] },
+                bridge_core.Validation { field: "full_i8", rule: "max", arguments: ["127"] },
+            ],
+        })
+        desc.sources.push(bridge_core.Source {
+            origin: "vbounds.Bounds.narrow_u8",
+            validation: [
+                bridge_core.Validation { field: "narrow_u8", rule: "min", arguments: ["18"] },
+                bridge_core.Validation { field: "narrow_u8", rule: "max", arguments: ["120"] },
+            ],
+        })
+        desc.sources.push(bridge_core.Source {
+            origin: "vbounds.Bounds.opt_u8",
+            validation: [
+                bridge_core.Validation { field: "opt_u8", rule: "min", arguments: ["0"] },
+                bridge_core.Validation { field: "opt_u8", rule: "max", arguments: ["255"] },
+            ],
+        })
+        let cfg = proj.config().target_config(.Rust)
+        let built = bridge_build.build_library(proj, proj.description(), .Static)?
+        let gen = bridge_langs.pack_target(.Rust, proj, desc, cfg, built)?
+        let sdk = std.path.join(root, "out/rust")
+        let _ = bridge_build.publish_output(sdk, move gen)?
+
+        let .Some(cargo) = testkit_resolve_tool("cargo") else {
+            dbg("Cargo unavailable, verified Rust int bounds crate build only")
+            return
+        }
+        let app = std.path.join(root, "rust-consumer")
+        let stdout = run_rust_consumer_crate(cargo, app, "vbounds", sdk, RUST_INT_BOUNDS_CONSUMER, .None, "rust int bounds consumer")?
+        assert stdout.contains("RUST_INT_BOUNDS_OK")
+    }
+}

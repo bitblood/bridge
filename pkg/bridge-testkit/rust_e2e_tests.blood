@@ -1,0 +1,97 @@
+namespace bridge_testkit
+
+// Exercise the same native calc operations as the other hosts, plus frame
+// overflow. Keep the Cargo project separate so the staged crate stays clean.
+priv const RUST_CALC_CONSUMER: str = r#"
+use calc::{CalcError, Error};
+
+fn main() {
+    assert!(!std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .any(|dir| dir.join("blood").is_file()));
+    assert_eq!(calc::add(9_007_199_254_740_992, 5).unwrap(), 9_007_199_254_740_997);
+    assert_eq!(calc::safe_div(10, 2).unwrap(), 5);
+    assert!(matches!(calc::safe_div(10, 0), Err(Error::Declared(CalcError::DivideByZero))));
+    assert!(matches!(calc::safe_div(-9_007_199_254_740_993, 2),
+        Err(Error::Declared(CalcError::NegativeInput { value: -9_007_199_254_740_993 }))));
+    let roles = vec![String::from("dev"), String::from("日本語")];
+    let name = "Ada\0🦀".repeat(1500);
+    let user = calc::make_user(u64::MAX, name.clone(), 36, roles.clone()).unwrap();
+    assert_eq!(user.id, u64::MAX);
+    assert_eq!(user.name, name);
+    assert_eq!(user.roles, roles);
+    assert_eq!(user.age, 36);
+    assert!(user.active && user.email.is_none());
+    assert_eq!(calc::repeat_text("雪".into(), 8000).unwrap(), "雪".repeat(8000));
+    assert_eq!(calc::add(19, 23).unwrap(), 42);
+}
+"#
+
+test "rust opt-in contract renders native models and rejects unsupported features" {
+    let d = greetings_description()
+    let cfg = default_target_config(.Rust, d, .Native)
+    cfg.common.exclude = ["greetings.echo"]
+    let sel = bridge_langs.validate_target(.Rust, d, cfg)?
+    let selected = bridge_core.select(d, sel)?
+    let abi = sample_interface(selected)
+    assert_target_renders(.Rust, d, cfg, abi)
+    assert_target_deterministic(.Rust, d, cfg, abi)
+    let rendered = bridge_langs.render_target(.Rust, d, cfg, abi)?
+    assert_no_arrow_markers(.Rust, rendered)
+    assert !has_signature_origin(rendered.signatures, "greetings.echo")
+    cfg.common.models = .Validated
+    let val_sel = bridge_langs.validate_target(.Rust, d, cfg)?
+    let val_selected = bridge_core.select(d, val_sel)?
+    let val_rendered = bridge_langs.render_target(.Rust, d, cfg, sample_interface(val_selected))?
+    assert !val_rendered.files.is_empty()
+    let arrow = arrow_description()
+    let arrow_cfg = default_target_config(.Rust, arrow, .Native)
+    let arrow_sel = bridge_langs.validate_target(.Rust, arrow, arrow_cfg)?
+    let arrow_selected = bridge_core.select(arrow, arrow_sel)?
+    let arrow_rendered = bridge_langs.render_target(.Rust, arrow, arrow_cfg, sample_interface(arrow_selected))?
+    assert (find_rendered_file(arrow_rendered, "src/runtime.rs") ?? "").contains("pub struct ArrowBatch")
+}
+
+priv fn stage_rust_calc(stage: str)
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let root = create_temp_workspace(
+        "bridge-rust-producer", "calc", [WorkspaceFile { path: "calc.blood", content: E2E_CALC_SOURCE }],
+        "exports = [\"calc.*\"]\n[targets.rust]\nformatter = \"none\"\n",
+    )?
+    defer remove_temp_workspace(root)
+    let sdk = build_and_publish_target(root, .Rust, ".bridge-out/rust")?
+    let _ = bridge_build.stage_package(bridge_build.PackageStageRequest {
+        sdk_dir: sdk,
+        stage_dir: stage.clone(),
+        forbidden_paths: [root.clone()],
+    })?
+}
+
+test "rust staged calc links and runs offline after producer removal when Cargo is installed" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bridge-rust-consumer-")?
+        defer { let _ = try tmp.close() }
+        let stage = std.path.join(tmp.path(), "staged")
+        stage_rust_calc(stage)?
+        let inv = bridge_build.verify_staged_package(stage)?
+        assert inv.target == "rust"
+        let .Some(cargo) = testkit_resolve_tool("cargo") else {
+            dbg("Cargo unavailable, checked staged Rust inventory only")
+            return
+        }
+        let manifest = r#"
+[package]
+name = "check-sdk"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+calc = { path = "staged/artifacts" }
+"#
+        std.sys.Fs.make_dir_all(std.path.join(tmp.path(), "src"))?
+        std.sys.write_text(std.path.join(tmp.path(), "Cargo.toml"), manifest)?
+        std.sys.write_text(std.path.join(tmp.path(), "src/main.rs"), RUST_CALC_CONSUMER)?
+        let env = testkit_env_without_blood(["CARGO_HOME=${tmp.path()}/cargo-home"])
+        let out = run_consumer(cargo, ["run", "--offline"], tmp.path(), env)?
+        assert_consumer_ok("relocated Rust crate", out)
+        assert bridge_build.verify_staged_package(stage)? == inv
+    }
+}

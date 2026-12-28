@@ -132,14 +132,6 @@ pub fn SizeProject.label(p: SizeProject) -> str {
     }
 }
 
-priv fn target_label(tid: bridge_core.TargetId) -> str {
-    match tid {
-        .Python => "python"
-        .Node => "node"
-        .Go => "go"
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Standard Blood project fixtures (scalar, greeter, full-feature)
 // ---------------------------------------------------------------------------
@@ -354,7 +346,7 @@ priv fn copy_bridge_core_sources(dst_dir: str)
 /// Materialize one of the standard measurement workspaces on disk.
 /// Returns `(cleanup_root, project_dir)`.
 pub fn create_size_project_workspace(project: SizeProject, prefix: str) -> (str, str)
-        needs { std.sys.Fs, std.sys.Clock } fails { bridge_core.Problem } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
     match project {
         .Scalar => {
             let root = create_temp_workspace(
@@ -398,7 +390,7 @@ pub fn create_size_project_workspace(project: SizeProject, prefix: str) -> (str,
     }
 }
 
-priv fn project_python_module(project: SizeProject) -> str {
+priv fn project_module(project: SizeProject) -> str {
     match project {
         .Scalar => "scalar"
         .Greeter => "greeter"
@@ -408,7 +400,7 @@ priv fn project_python_module(project: SizeProject) -> str {
 
 priv fn project_package_name(project: SizeProject, tid: bridge_core.TargetId) -> str {
     match tid {
-        .Python => project_python_module(project)
+        .Python | .Rust => project_module(project)
         .Node => {
             match project {
                 .Scalar => "scalar-sdk"
@@ -431,52 +423,16 @@ priv fn project_package_name(project: SizeProject, tid: bridge_core.TargetId) ->
 // ---------------------------------------------------------------------------
 
 priv fn resolve_path_tool(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
-    let .Some(path_env) = std.sys.Env.var_non_empty("PATH") else { return .None }
-    for dir in path_env.split(":") {
-        if dir.is_empty() { continue }
-        let candidate = std.path.join(dir, name)
-        if (try std.sys.Fs.resolve(candidate)) is .Ok(resolved) {
-            if (try std.sys.Fs.stat(resolved)) is .Ok(st) && st.kind is .File {
-                return .Some(resolved)
-            }
-        }
-    }
-    .None
+    testkit_resolve_tool(name)
 }
 
 priv fn env_without_blood(extra: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
-    let kept: Vec<str> = []
-    if std.sys.Env.var_non_empty("PATH") is .Some(path_env) {
-        for dir in path_env.split(":") {
-            if dir.is_empty() { continue }
-            let blood_bin = std.path.join(dir, "blood")
-            if (try std.sys.Fs.stat(blood_bin)) is .Ok(_) { continue }
-            kept.push(dir.clone())
-        }
-    }
-    let env: Vec<str> = [
-        "LC_ALL=C",
-        "PATH=${std.text.join(kept, ":")}",
-    ]
-    for key in ["HOME", "TMPDIR"] {
-        if std.sys.Env.var_non_empty(key) is .Some(v) {
-            env.push("$key=$v")
-        }
-    }
-    for item in extra {
-        env.push(item.clone())
-    }
-    env
+    testkit_env_without_blood(extra)
 }
 
 priv fn run_bounded(program: str, args: Vec<str>, cwd: str, env: Option<Vec<str>>)
         -> std.sys.BytesOutput needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
-    let cmd = std.sys.command(program)
-    cmd.cwd = cwd.clone()
-    cmd.args = args.clone()
-    cmd.env = env.clone()
-    cmd.timeout_ns = SIZE_REPORT_TIMEOUT_NS
-    bridge_build.run(cmd)?
+    testkit_run_bounded(program, args, cwd, env, SIZE_REPORT_TIMEOUT_NS)?
 }
 
 priv fn probe_version_line(program: str, args: Vec<str>) -> str
@@ -811,7 +767,7 @@ priv fn measure_one_target_in_project(
 ) -> SdkMeasurement
         needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
     let label = project_kind.label()
-    let t_label = target_label(tid)
+    let t_label = bridge_core.TargetId.as_str(tid)
     let (out_dir, expected_files) = publish_target_with_project(
         project,
         project_dir,
@@ -825,7 +781,7 @@ priv fn measure_one_target_in_project(
             let (py_natives, py_cold) = unpack_python_wheel_and_measure_import(
                 out_dir,
                 cleanup_root,
-                project_python_module(project_kind),
+                project_module(project_kind),
             )
             for p in py_natives {
                 extra_files.push(p.clone())
@@ -838,7 +794,7 @@ priv fn measure_one_target_in_project(
             }
             measure_node_cold_import(out_dir, cleanup_root)
         }
-        .Go => .NotApplicable
+        .Go | .Rust => .NotApplicable
     }
 
     measure_published_sdk(

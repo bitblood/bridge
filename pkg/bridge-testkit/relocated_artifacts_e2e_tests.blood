@@ -1,0 +1,400 @@
+namespace bridge_testkit
+
+// ---------------------------------------------------------------------------
+// Installed / relocated artifact E2E tests
+// - Generates and stages (`bridge_build.stage_package` +
+//   `bridge_build.verify_staged_package`) Python, Node, and Go packages.
+// - Deletes the original producer/build/SDK directory BEFORE running any
+//   consumer so host runtimes can ONLY see the staged/relocated artifacts,
+//   with `blood` removed from PATH.
+//   * Python: installs staged `.whl` into a fresh isolated venv and runs
+//     from an unrelated cwd.
+//   * Node: installs staged `.tgz` into a fresh relocated consumer directory
+//     and runs ESM sync + async + declared error checks.
+//   * Go: copies ONLY staged Go module files into a fresh relocated directory
+//     and runs an external Go consumer module with `replace` + `go test ./...`.
+// ---------------------------------------------------------------------------
+
+priv const RELOC_LIB_SOURCE: str = r#"
+namespace reloc
+
+pub enum RelocError {
+    InvalidInput { reason: str }
+}
+
+pub fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+pub fn greet(name: str) -> str fails { RelocError } {
+    if name.is_empty() {
+        fail .InvalidInput { reason: "empty name" }
+    }
+    "hello, $name!"
+}
+"#
+
+priv const RELOC_BRIDGE_TOML: str = r#"
+exports = ["reloc.*"]
+
+[targets.python]
+package = "reloc"
+models = "native"
+formatter = "none"
+
+[targets.node]
+package = "reloc-sdk"
+models = "native"
+errors = "throw"
+formatter = "none"
+
+[targets.go]
+module = "example.com/reloc"
+package = "reloc"
+models = "native"
+formatter = "none"
+"#
+
+priv const RELOC_PYTHON_SCRIPT: str = r#"
+import asyncio
+import os
+import shutil
+from pathlib import Path
+import reloc
+
+assert shutil.which("blood") is None, "blood must not be on consumer PATH"
+
+venv_root = Path(os.environ["BRIDGE_VENV_DIR"]).resolve()
+pkg_file = Path(reloc.__file__).resolve()
+assert pkg_file.is_relative_to(venv_root), f"reloc not loaded from venv: {pkg_file} vs {venv_root}"
+
+assert reloc.add(20, 22) == 42
+assert reloc.greet("world") == "hello, world!"
+assert asyncio.run(reloc.greet_async("async")) == "hello, async!"
+
+try:
+    reloc.greet("")
+    raise AssertionError("expected RelocInvalidInputError")
+except reloc.RelocInvalidInputError as exc:
+    assert isinstance(exc, reloc.RelocError)
+    assert exc.reason == "empty name"
+"#
+
+priv const RELOC_NODE_SCRIPT: str = r#"
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+
+for (const dir of (process.env.PATH || "").split(":").filter(Boolean)) {
+  assert.equal(fs.existsSync(path.join(dir, "blood")), false, "blood must not be on consumer PATH");
+}
+
+const sdk = await import("reloc-sdk");
+
+assert.equal(sdk.addSync(20n, 22n), 42n);
+assert.equal(await sdk.add(20n, 22n), 42n);
+assert.equal(sdk.greetSync("world"), "hello, world!");
+assert.equal(await sdk.greet("async"), "hello, async!");
+
+assert.throws(
+  () => sdk.greetSync(""),
+  (err) => err instanceof sdk.RelocError
+    && err.constructor.name === "RelocInvalidInputError"
+    && err.reason === "empty name",
+);
+await assert.rejects(
+  async () => sdk.greet(""),
+  (err) => err instanceof sdk.RelocError
+    && err.constructor.name === "RelocInvalidInputError"
+    && err.reason === "empty name",
+);
+"#
+
+priv const RELOC_GO_CONSUMER_MOD: str = r#"module example.com/relocconsumer
+
+go 1.26
+
+require example.com/reloc v0.0.0
+
+replace example.com/reloc => ../relocated-go-mod
+"#
+
+priv const RELOC_GO_CONSUMER_TEST: str = r#"package relocconsumer
+
+import (
+	"errors"
+	"os/exec"
+	"testing"
+
+	"example.com/reloc"
+)
+
+func TestRelocatedGoModule(t *testing.T) {
+	if p, err := exec.LookPath("blood"); err == nil {
+		t.Fatalf("expected blood absent from PATH, found %q", p)
+	}
+
+	sum, err := reloc.Add(20, 22)
+	if err != nil || sum != 42 {
+		t.Fatalf("Add(20, 22) = (%d, %v), want (42, nil)", sum, err)
+	}
+
+	msg, err := reloc.Greet("world")
+	if err != nil || msg != "hello, world!" {
+		t.Fatalf("Greet(\"world\") = (%q, %v), want (\"hello, world!\", nil)", msg, err)
+	}
+
+	_, err = reloc.Greet("")
+	var relocErr reloc.RelocError
+	var invalidErr *reloc.RelocInvalidInputError
+	if !errors.As(err, &relocErr) || !errors.As(err, &invalidErr) {
+		t.Fatalf("expected *RelocInvalidInputError, got %T (%v)", err, err)
+	}
+	if invalidErr.Reason != "empty name" {
+		t.Fatalf("InvalidInput.Reason = %q, want \"empty name\"", invalidErr.Reason)
+	}
+}
+"#
+
+priv fn reloc_stage_target(sdk_dir: str, stage_dir: str)
+        -> bridge_build.PackageInventory
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let staged = bridge_build.stage_package(bridge_build.PackageStageRequest {
+        sdk_dir: sdk_dir.clone(),
+        stage_dir: stage_dir.clone(),
+        expected: .None,
+    })?
+    bridge_build.verify_staged_package(staged.stage_dir)?
+}
+
+priv fn reloc_find_staged_artifact(stage_dir: str, inv: bridge_build.PackageInventory, suffix: str)
+        -> Option<str> {
+    for art in inv.artifacts {
+        if art.relative_path.ends_with(suffix) {
+            return .Some(std.path.join(stage_dir, art.relative_path))
+        }
+    }
+    .None
+}
+
+priv fn reloc_copy_staged_go_module(
+    stage_dir: str,
+    inv: bridge_build.PackageInventory,
+    dest_dir: str,
+) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(dest_dir) catch { _ => { assert false; return } }
+    let copied: u64 = 0
+    for art in inv.artifacts {
+        let rel = if art.relative_path.starts_with("artifacts/") {
+            art.relative_path["artifacts/".len()..].clone()
+        } else {
+            art.relative_path.clone()
+        }
+        let src = std.path.join(stage_dir, art.relative_path)
+        let dst = std.path.join(dest_dir, rel)
+        if (try std.path.parent(dst)) is .Ok(parent) {
+            std.sys.Fs.make_dir_all(parent) catch { _ => { assert false; return } }
+        }
+        let raw = std.sys.Fs.read(src) catch { _ => { assert false; return } }
+        let ok = (try std.sys.Fs.write(dst, raw)) is .Ok(_)
+        assert ok
+        copied += 1
+    }
+    assert copied > 0
+}
+
+priv fn reloc_verify_python(
+    consumer_root: str,
+    py_stage_dir: str,
+    py_inv: bridge_build.PackageInventory,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(python_bin) = pywheel_resolve_tool("python3") else {
+        dbg("python3 not found on PATH")
+        assert false
+        return
+    }
+    let .Some(whl_path) = reloc_find_staged_artifact(py_stage_dir, py_inv, ".whl") else {
+        dbg("no staged .whl found in $py_stage_dir")
+        assert false
+        return
+    }
+    let venv_dir = std.path.join(consumer_root, "py-venv")
+    let unrelated_cwd = std.path.join(consumer_root, "py-unrelated-cwd")
+    std.sys.Fs.make_dir_all(unrelated_cwd) catch { _ => { assert false; return } }
+
+    let install_env = pywheel_env_without_blood(["PYTHONDONTWRITEBYTECODE=1"])
+    let (venv_python, installer) = pywheel_install_into_venv(
+        python_bin,
+        whl_path,
+        venv_dir,
+        unrelated_cwd,
+        install_env,
+    ) catch {
+        e => { dbg("relocated wheel venv install failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    assert !installer.is_empty()
+
+    let run_env = pywheel_env_without_blood([
+        "PYTHONDONTWRITEBYTECODE=1",
+        "BRIDGE_VENV_DIR=$venv_dir",
+    ])
+    let out = run_consumer(venv_python, ["-c", RELOC_PYTHON_SCRIPT], unrelated_cwd, run_env) catch {
+        e => { dbg("relocated python run failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    assert_consumer_ok("relocated python wheel execution", out)
+}
+
+priv fn reloc_verify_node(
+    consumer_root: str,
+    node_stage_dir: str,
+    node_inv: bridge_build.PackageInventory,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(node_bin) = node_pkg_resolve_tool("node") else {
+        dbg("node not found on PATH")
+        assert false
+        return
+    }
+    let .Some(npm_bin) = node_pkg_resolve_tool("npm") else {
+        dbg("npm not found on PATH")
+        assert false
+        return
+    }
+    let .Some(tgz_path) = reloc_find_staged_artifact(node_stage_dir, node_inv, ".tgz") else {
+        dbg("no staged .tgz found in $node_stage_dir")
+        assert false
+        return
+    }
+
+    let node_consumer = std.path.join(consumer_root, "node-consumer")
+    let cache_dir = std.path.join(consumer_root, "npm-cache")
+    std.sys.Fs.make_dir_all(node_consumer) catch { _ => { assert false; return } }
+    std.sys.Fs.make_dir_all(cache_dir) catch { _ => { assert false; return } }
+    std.sys.write_text(
+        std.path.join(node_consumer, "package.json"),
+        "{\"name\":\"reloc-node-consumer\",\"private\":true,\"type\":\"module\"}\n",
+    ) catch { _ => { assert false; return } }
+
+    let npm_env = node_pkg_env_without_blood(["npm_config_cache=$cache_dir"])
+    let install = run_consumer(
+        npm_bin,
+        ["install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund", tgz_path],
+        node_consumer,
+        npm_env,
+    ) catch {
+        e => { dbg("relocated npm install failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    assert_consumer_ok("relocated node npm install", install)
+
+    let run_env = node_pkg_env_without_blood([])
+    let out = run_consumer(
+        node_bin,
+        ["--input-type=module", "-e", RELOC_NODE_SCRIPT],
+        node_consumer,
+        run_env,
+    ) catch {
+        e => { dbg("relocated node execution failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    assert_consumer_ok("relocated node execution", out)
+}
+
+priv fn reloc_verify_go(
+    consumer_root: str,
+    go_stage_dir: str,
+    go_inv: bridge_build.PackageInventory,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(go_bin) = go_mod_resolve_tool("go") else {
+        dbg("go compiler not found on PATH")
+        assert false
+        return
+    }
+    let relocated_mod = std.path.join(consumer_root, "relocated-go-mod")
+    reloc_copy_staged_go_module(go_stage_dir, go_inv, relocated_mod)
+
+    let go_consumer = std.path.join(consumer_root, "go-consumer")
+    std.sys.Fs.make_dir_all(go_consumer) catch { _ => { assert false; return } }
+    std.sys.write_text(std.path.join(go_consumer, "go.mod"), RELOC_GO_CONSUMER_MOD) catch {
+        _ => { assert false; return }
+    }
+    std.sys.write_text(std.path.join(go_consumer, "reloc_test.go"), RELOC_GO_CONSUMER_TEST) catch {
+        _ => { assert false; return }
+    }
+
+    let env = go_mod_env_without_blood([])
+    let out = run_consumer(go_bin, ["test", "-v", "./..."], go_consumer, env) catch {
+        e => { dbg("relocated go test failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    assert_consumer_ok("relocated go module test", out)
+    let stdout = std.text.from_utf8(out.stdout) ?? ""
+    assert stdout.contains("PASS")
+    assert stdout.contains("TestRelocatedGoModule")
+}
+
+priv fn run_relocated_artifacts_e2e()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let producer_root = create_temp_workspace(
+        "bridge-e2e-reloc-prod",
+        "reloc",
+        [WorkspaceFile { path: "reloc.blood", content: RELOC_LIB_SOURCE }],
+        RELOC_BRIDGE_TOML,
+    ) catch {
+        e => { dbg("create reloc producer failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let stage_root = create_temp_workspace("bridge-e2e-reloc-stage", "unused_stage", [], "") catch {
+        e => {
+            remove_temp_workspace(producer_root)
+            dbg("create stage workspace failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer remove_temp_workspace(stage_root)
+
+    let consumer_root = create_temp_workspace("bridge-e2e-reloc-cons", "unused_cons", [], "") catch {
+        e => {
+            remove_temp_workspace(producer_root)
+            dbg("create consumer workspace failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer remove_temp_workspace(consumer_root)
+
+    let py_out = build_and_publish_target(producer_root, .Python, "out/python") catch {
+        e => { remove_temp_workspace(producer_root); dbg("reloc python build failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let node_out = build_and_publish_target(producer_root, .Node, "out/node") catch {
+        e => { remove_temp_workspace(producer_root); dbg("reloc node build failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let go_out = build_and_publish_target(producer_root, .Go, "out/go") catch {
+        e => { remove_temp_workspace(producer_root); dbg("reloc go build failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+
+    let py_stage_dir = std.path.join(stage_root, "python")
+    let node_stage_dir = std.path.join(stage_root, "node")
+    let go_stage_dir = std.path.join(stage_root, "go")
+
+    let py_inv = reloc_stage_target(py_out, py_stage_dir) catch {
+        e => { remove_temp_workspace(producer_root); dbg("stage python failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let node_inv = reloc_stage_target(node_out, node_stage_dir) catch {
+        e => { remove_temp_workspace(producer_root); dbg("stage node failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let go_inv = reloc_stage_target(go_out, go_stage_dir) catch {
+        e => { remove_temp_workspace(producer_root); dbg("stage go failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+
+    // Delete the original producer/build/SDK directory BEFORE running any
+    // consumer so host runtimes can only access staged/relocated artifacts.
+    remove_temp_workspace(producer_root)
+    assert !((try std.sys.Fs.exists(producer_root)) is .Ok(true))
+
+    reloc_verify_python(consumer_root, py_stage_dir, py_inv)
+    reloc_verify_node(consumer_root, node_stage_dir, node_inv)
+    reloc_verify_go(consumer_root, go_stage_dir, go_inv)
+}
+
+test "e2e staged and relocated Python, Node, and Go artifacts execute after original SDK deletion without blood" {
+    provide { std.sys.Host } {
+        run_relocated_artifacts_e2e()
+    }
+}

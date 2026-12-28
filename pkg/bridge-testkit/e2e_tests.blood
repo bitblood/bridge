@@ -103,54 +103,13 @@ formatter = "none"
 "#
 
 priv fn e2e_resolve_tool(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
-    if name == "python3" || name == "python" {
-        if std.sys.Env.var_non_empty("VIRTUAL_ENV") is .Some(venv) {
-            let venv_candidate = std.path.join(std.path.join(venv, "bin"), name)
-            if (try std.sys.Fs.resolve(venv_candidate)) is .Ok(resolved) {
-                if (try std.sys.Fs.stat(resolved)) is .Ok(st) && st.kind is .File {
-                    return .Some(venv_candidate)
-                }
-            }
-        }
-    }
-    let .Some(path_env) = std.sys.Env.var_non_empty("PATH") else { return .None }
-    for dir in path_env.split(":") {
-        if dir.is_empty() { continue }
-        let candidate = std.path.join(dir, name)
-        if (try std.sys.Fs.resolve(candidate)) is .Ok(resolved) {
-            if (try std.sys.Fs.stat(resolved)) is .Ok(st) && st.kind is .File {
-                return .Some(candidate)
-            }
-        }
-    }
-    .None
+    testkit_resolve_tool(name)
 }
 
 /// Build a consumer environment with every directory containing `blood`
 /// removed from `PATH` so host runtimes prove zero runtime Blood dependency.
 priv fn consumer_env_without_blood(extra: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
-    let kept: Vec<str> = []
-    if std.sys.Env.var_non_empty("PATH") is .Some(path_env) {
-        for dir in path_env.split(":") {
-            if dir.is_empty() { continue }
-            let blood_bin = std.path.join(dir, "blood")
-            if (try std.sys.Fs.stat(blood_bin)) is .Ok(_) { continue }
-            kept.push(dir.clone())
-        }
-    }
-    let env: Vec<str> = [
-        "LC_ALL=C",
-        "PATH=${std.text.join(kept, ":")}",
-    ]
-    for key in ["HOME", "TMPDIR", "VIRTUAL_ENV"] {
-        if std.sys.Env.var_non_empty(key) is .Some(v) {
-            env.push("$key=$v")
-        }
-    }
-    for item in extra {
-        env.push(item.clone())
-    }
-    env
+    testkit_env_without_blood(extra)
 }
 
 priv fn run_consumer(program: str, args: Vec<str>, cwd: str, env: Vec<str>)
@@ -184,7 +143,7 @@ priv fn assert_consumer_ok(label: str, out: std.sys.BytesOutput) {
 }
 
 priv fn create_e2e_calc_workspace(prefix: str) -> str
-        needs { std.sys.Fs, std.sys.Clock } fails { bridge_core.Problem } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
     create_temp_workspace(
         prefix,
         "calc",
@@ -584,11 +543,76 @@ priv fn run_node_e2e() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys
     assert_consumer_ok("node e2e execution", exec)
 }
 
+priv const E2E_ARROW_STUB_C: str = r#"
+#include <stdint.h>
+#include <stdlib.h>
+
+struct ArrowSchema {
+    const char *format;
+    const char *name;
+    const char *metadata;
+    int64_t flags;
+    int64_t n_children;
+    struct ArrowSchema **children;
+    struct ArrowSchema *dictionary;
+    void (*release)(struct ArrowSchema *);
+    void *private_data;
+};
+struct ArrowArray {
+    int64_t length;
+    int64_t null_count;
+    int64_t offset;
+    int64_t n_buffers;
+    int64_t n_children;
+    const void **buffers;
+    struct ArrowArray **children;
+    struct ArrowArray *dictionary;
+    void (*release)(struct ArrowArray *);
+    void *private_data;
+};
+
+static void e2e_rel_schema(struct ArrowSchema *s) {
+    if (!s || !s->release) return;
+    free(s->private_data);
+    s->private_data = NULL;
+    s->release = NULL;
+}
+
+static void e2e_rel_array(struct ArrowArray *a) {
+    if (!a || !a->release) return;
+    free(a->private_data);
+    a->private_data = NULL;
+    a->release = NULL;
+}
+
+uint64_t e2e_empty_schema(void) {
+    struct ArrowSchema *s = (struct ArrowSchema *)calloc(1, sizeof(*s));
+    if (!s) return 0;
+    s->format = "l";
+    s->release = e2e_rel_schema;
+    s->private_data = s;
+    return (uint64_t)(uintptr_t)s;
+}
+
+uint64_t e2e_empty_array(void) {
+    struct ArrowArray *a = (struct ArrowArray *)calloc(1, sizeof(*a));
+    if (!a) return 0;
+    a->release = e2e_rel_array;
+    a->private_data = a;
+    return (uint64_t)(uintptr_t)a;
+}
+"#
+
 priv const E2E_ARROW_SOURCE: str = r#"
 namespace arrow_demo
 
-pub fn empty_batch() -> bridge_core.ArrowBatch {
-    bridge_core.ArrowBatch.from_ptrs(0, 0)
+pub extern service ArrowStubC {
+    fn e2e_empty_schema() -> u64 = "e2e_empty_schema"
+    fn e2e_empty_array() -> u64 = "e2e_empty_array"
+}
+
+pub fn empty_batch() -> bridge_core.ArrowBatch needs { ArrowStubC } {
+    bridge_core.ArrowBatch.from_ptrs(ArrowStubC.e2e_empty_schema(), ArrowStubC.e2e_empty_array())
 }
 "#
 
@@ -681,7 +705,7 @@ pub fn ArrowBatch.from_ptrs(schema_ptr: u64, array_ptr: u64) -> ArrowBatch {
 "#
 
 priv fn create_e2e_arrow_workspace(prefix: str) -> (str, str)
-        needs { std.sys.Fs, std.sys.Clock } fails { bridge_core.Problem } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
     let root = create_temp_workspace(
         prefix,
         "arrow_ws_unused",
@@ -689,7 +713,8 @@ priv fn create_e2e_arrow_workspace(prefix: str) -> (str, str)
             WorkspaceFile { path: "workspace.blood", content: "Workspace {\n    members: [\"pkg/bridge-core\", \"pkg/arrow-demo\"]\n}\n" },
             WorkspaceFile { path: "pkg/bridge-core/package.blood", content: "Package {\n    name: \"bridge_core\"\n}\n" },
             WorkspaceFile { path: "pkg/bridge-core/bridge_core.blood", content: E2E_ARROW_CORE_STUB },
-            WorkspaceFile { path: "pkg/arrow-demo/package.blood", content: "Package {\n    name: \"arrow_demo\"\n    deps: [Dep { name: \"bridge_core\" }]\n}\n" },
+            WorkspaceFile { path: "pkg/arrow-demo/package.blood", content: "Package {\n    name: \"arrow_demo\"\n    deps: [Dep { name: \"bridge_core\" }]\n    ffi: Ffi {\n        symbols: [\"e2e_empty_schema\", \"e2e_empty_array\"]\n        common: Link {\n            c_sources: [\"arrow_stub.c\"]\n        }\n    }\n}\n" },
+            WorkspaceFile { path: "pkg/arrow-demo/arrow_stub.c", content: E2E_ARROW_STUB_C },
             WorkspaceFile { path: "pkg/arrow-demo/arrow_demo.blood", content: E2E_ARROW_SOURCE },
             WorkspaceFile { path: "pkg/arrow-demo/bridge.toml", content: E2E_ARROW_BRIDGE_TOML },
         ],

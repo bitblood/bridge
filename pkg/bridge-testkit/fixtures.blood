@@ -553,27 +553,20 @@ priv fn workspace_io_error(path: str, message: str) -> bridge_core.Problem {
 }
 
 /// Materialize an isolated temporary Blood package on disk with `package.blood`,
-/// optional `bridge.toml`, and any number of source files.
+/// optional `bridge.toml`, and any number of source files. Uses
+/// `std.r#test.TempDir` so the Blood test runner automatically reclaims the
+/// workspace even when an assertion fails or a test times out.
 pub fn create_temp_workspace(
     prefix: str,
     pkg_name: str,
     files: Vec<WorkspaceFile>,
     bridge_toml: str,
-) -> str needs { std.sys.Fs, std.sys.Clock } fails { bridge_core.Problem } {
-    let base = std.sys.Fs.resolve("/tmp") catch { std.sys.IoError { .. } => "/tmp" }
-    let (pid, nonce) = std.sys.Fs.temp_seed(prefix)
-    let tick = std.sys.Clock.now()
-    let root = ""
-    for attempt in 0..64 {
-        let candidate = std.path.join(base, "$prefix-$pid-$nonce-$tick-$attempt")
-        if (try std.sys.Fs.create_dir_mode(candidate, 0o700)) is .Ok(_) {
-            root = candidate
-            break
-        }
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let _ = std.sys.Clock.now()
+    let tmp = std.r#test.TempDir.with_prefix("$prefix-") catch {
+        _ => fail workspace_io_error(prefix, "Could not allocate a unique temporary workspace directory.")
     }
-    if root.is_empty() {
-        fail workspace_io_error(base, "Could not allocate a unique temporary workspace directory.")
-    }
+    let root = tmp.keep()
     errdefer remove_temp_workspace(root)
 
     let manifest = "Package { name: ${std.json.encode(pkg_name)} }\n"
@@ -613,10 +606,10 @@ pub fn remove_temp_workspace(root: str) needs { std.sys.Fs } {
     }
 }
 
-/// Create a ready-to-compile real Blood 0.0.23 package (`calc`) containing
+/// Create a ready-to-compile real Blood 0.0.25 package (`calc`) containing
 /// `add`, `sum_range`, `make_user`, and `User`, with ZERO `bridge_core` dependency.
 pub fn plain_calc_workspace(prefix: str, bridge_toml: str) -> str
-        needs { std.sys.Fs, std.sys.Clock } fails { bridge_core.Problem } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
     let src = """
 namespace calc
 
@@ -691,7 +684,7 @@ models = "struct"
 
 /// Materialize the exact README quickstart `greeter` Blood workspace on disk.
 pub fn create_greeter_workspace(prefix: str) -> str
-        needs { std.sys.Fs, std.sys.Clock } fails { bridge_core.Problem } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
     create_temp_workspace(
         prefix,
         "greeter",

@@ -218,6 +218,12 @@ package = "feed-sdk"
 models = "native"
 errors = "throw"
 formatter = "none"
+
+[targets.go]
+module = "example.com/feed"
+package = "feed"
+models = "native"
+formatter = "none"
 "#
 
 priv const PAGING_STREAM_PYTHON_SCRIPT: str = r#"
@@ -559,7 +565,7 @@ console.log("NODE_PAGING_STREAM_OK");
 "#
 
 priv fn create_paging_stream_workspace(prefix: str) -> (str, str)
-        needs { std.sys.Fs, std.sys.Clock } fails { bridge_core.Problem } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
     let root = create_temp_workspace(
         prefix,
         "paging_stream_ws_unused",
@@ -585,12 +591,7 @@ priv fn create_paging_stream_workspace(prefix: str) -> (str, str)
 
 priv fn paging_stream_run_bounded(program: str, args: Vec<str>, cwd: str, env: Vec<str>)
         -> std.sys.BytesOutput needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
-    let cmd = std.sys.command(program)
-    cmd.cwd = cwd.clone()
-    cmd.args = args.clone()
-    cmd.env = .Some(env.clone())
-    cmd.timeout_ns = PAGING_STREAM_TIMEOUT_NS
-    bridge_build.run(cmd)?
+    testkit_run_bounded(program, args, cwd, .Some(env.clone()), PAGING_STREAM_TIMEOUT_NS)?
 }
 
 priv fn run_python_paging_stream_e2e()
@@ -697,5 +698,284 @@ test "e2e paging stream preserves order, cancels early without leaks, and surfac
 test "e2e paging stream preserves order, cancels early without leaks, and surfaces producer error in Node" {
     provide { std.sys.Host } {
         run_node_paging_stream_e2e()
+    }
+}
+
+priv const PAGING_STREAM_GO_MOD: str = r#"module example.com/feedconsumer
+
+go 1.26
+
+require example.com/feed v0.0.0
+
+replace example.com/feed => ../feed-go-sdk
+"#
+
+priv const PAGING_STREAM_GO_TEST: str = r#"package feedconsumer
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os/exec"
+	"testing"
+	"time"
+
+	"example.com/feed"
+)
+
+func waitStats(t *testing.T, ctx context.Context, client *feed.Feed, desc string, pred func(feed.FeedStats) bool) feed.FeedStats {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		st, err := client.Stats(ctx)
+		if err != nil {
+			t.Fatalf("Stats(%s): %v", desc, err)
+		}
+		if pred(st) {
+			return st
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s; last stats=%+v", desc, st)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+func TestGoPagingAndStreaming(t *testing.T) {
+	if p, err := exec.LookPath("blood"); err == nil {
+		t.Fatalf("expected blood absent from consumer PATH, found %q", p)
+	}
+
+	ctx, cancelAll := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancelAll()
+
+	client, err := feed.OpenFeed(ctx, 4)
+	if err != nil {
+		t.Fatalf("OpenFeed: %v", err)
+	}
+	defer func() {
+		if cerr := client.Close(); cerr != nil {
+			t.Fatalf("Close: %v", cerr)
+		}
+	}()
+
+	// 1. Two-page iter.Seq2 result preserves ordering and stops cleanly at page 2.
+	type pair struct {
+		seq   uint64
+		label string
+	}
+	var gotPages []pair
+	for item, err := range client.ListEntries(ctx, "pg") {
+		if err != nil {
+			t.Fatalf("ListEntries item error: %v", err)
+		}
+		gotPages = append(gotPages, pair{item.Seq, item.Label})
+	}
+	wantPages := []pair{{1, "pg:one"}, {2, "pg:two"}, {3, "pg:three"}, {4, "pg:four"}}
+	if len(gotPages) != len(wantPages) {
+		t.Fatalf("page count = %d, want %d (%+v)", len(gotPages), len(wantPages), gotPages)
+	}
+	for i := range wantPages {
+		if gotPages[i] != wantPages[i] {
+			t.Fatalf("page[%d] = %+v, want %+v", i, gotPages[i], wantPages[i])
+		}
+	}
+	st, err := client.Stats(ctx)
+	if err != nil {
+		t.Fatalf("Stats: %v", err)
+	}
+	if st.PageCalls != 2 {
+		t.Fatalf("PageCalls = %d, want 2", st.PageCalls)
+	}
+
+	// 2. Early break after 1 item triggers StreamStopped and releases the slot.
+	var first pair
+	for item, err := range client.Watch(ctx, "early", 10) {
+		if err != nil {
+			t.Fatalf("Watch(early): %v", err)
+		}
+		first = pair{item.Seq, item.Label}
+		break
+	}
+	if first != (pair{1, "early:1"}) {
+		t.Fatalf("first = %+v, want {1 early:1}", first)
+	}
+	st = waitStats(t, ctx, client, "single cancellation", func(s feed.FeedStats) bool {
+		return s.CancelledStreams == 1 && s.ActiveStreams == 0
+	})
+	if st.StartedStreams != 1 {
+		t.Fatalf("StartedStreams = %d, want 1", st.StartedStreams)
+	}
+
+	// Fresh stream completes cleanly afterwards.
+	var fresh []pair
+	for item, err := range client.Watch(ctx, "fresh", 3) {
+		if err != nil {
+			t.Fatalf("Watch(fresh): %v", err)
+		}
+		fresh = append(fresh, pair{item.Seq, item.Label})
+	}
+	wantFresh := []pair{{1, "fresh:1"}, {2, "fresh:2"}, {3, "fresh:3"}}
+	if len(fresh) != len(wantFresh) {
+		t.Fatalf("fresh = %+v, want %+v", fresh, wantFresh)
+	}
+	for i := range wantFresh {
+		if fresh[i] != wantFresh[i] {
+			t.Fatalf("fresh[%d] = %+v, want %+v", i, fresh[i], wantFresh[i])
+		}
+	}
+	waitStats(t, ctx, client, "fresh completion", func(s feed.FeedStats) bool {
+		return s.CompletedStreams == 1 && s.ActiveStreams == 0
+	})
+
+	// 3. 36 repeated early-broken streams against max_active=4 prove no leaks.
+	const cancelRounds = 36
+	for i := 0; i < cancelRounds; i++ {
+		prefix := fmt.Sprintf("loop%d", i)
+		var seen pair
+		for item, err := range client.Watch(ctx, prefix, 10) {
+			if err != nil {
+				t.Fatalf("Watch(%s): %v", prefix, err)
+			}
+			seen = pair{item.Seq, item.Label}
+			break
+		}
+		if seen != (pair{1, prefix + ":1"}) {
+			t.Fatalf("round %d seen = %+v", i, seen)
+		}
+		target := int64(i + 2)
+		waitStats(t, ctx, client, fmt.Sprintf("cancel round %d", i), func(s feed.FeedStats) bool {
+			return s.CancelledStreams >= target && s.ActiveStreams == 0
+		})
+	}
+	st, err = client.Stats(ctx)
+	if err != nil {
+		t.Fatalf("Stats after rounds: %v", err)
+	}
+	if st.CancelledStreams != 1+cancelRounds {
+		t.Fatalf("CancelledStreams = %d, want %d", st.CancelledStreams, 1+cancelRounds)
+	}
+	if st.ActiveStreams != 0 || st.PeakActiveStreams > 4 {
+		t.Fatalf("unexpected active/peak stats: %+v", st)
+	}
+
+	// 4. Stream yields first item then surfaces typed declared producer error.
+	var seenBeforeErr []pair
+	var gotErr error
+	for item, err := range client.WatchAndFail(ctx, "err", 707) {
+		if err != nil {
+			gotErr = err
+			break
+		}
+		seenBeforeErr = append(seenBeforeErr, pair{item.Seq, item.Label})
+	}
+	if len(seenBeforeErr) != 1 || seenBeforeErr[0] != (pair{1, "err:first"}) {
+		t.Fatalf("seenBeforeErr = %+v, want [{1 err:first}]", seenBeforeErr)
+	}
+	if gotErr == nil {
+		t.Fatal("expected producer error, got nil")
+	}
+	var feedErr feed.FeedError
+	if !errors.As(gotErr, &feedErr) {
+		t.Fatalf("error %T does not satisfy feed.FeedError", gotErr)
+	}
+	var prodErr *feed.FeedProducerFailedError
+	if !errors.As(gotErr, &prodErr) || prodErr.Code != 707 || prodErr.Reason != "boom after first item" {
+		t.Fatalf("unexpected producer error: %#v", gotErr)
+	}
+	waitStats(t, ctx, client, "failed stream cleanup", func(s feed.FeedStats) bool {
+		return s.FailedStreams == 1 && s.ActiveStreams == 0
+	})
+
+	// 5. Context cancellation mid-stream stops producer cleanly.
+	cctx, cancelStream := context.WithCancel(ctx)
+	var cancelSeen int
+	var cancelErr error
+	for _, err := range client.Watch(cctx, "ctxstop", 10) {
+		if err != nil {
+			cancelErr = err
+			break
+		}
+		cancelSeen++
+		if cancelSeen == 2 {
+			cancelStream()
+		}
+	}
+	cancelStream()
+	if cancelSeen < 2 {
+		t.Fatalf("expected at least 2 items before cancel, got %d", cancelSeen)
+	}
+	if !errors.Is(cancelErr, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", cancelErr)
+	}
+	waitStats(t, ctx, client, "context cancel cleanup", func(s feed.FeedStats) bool {
+		return s.CancelledStreams >= 2+cancelRounds && s.ActiveStreams == 0
+	})
+
+	// Fresh stream still works after error + context cancellation.
+	var after []pair
+	for item, err := range client.Watch(ctx, "after", 2) {
+		if err != nil {
+			t.Fatalf("Watch(after): %v", err)
+		}
+		after = append(after, pair{item.Seq, item.Label})
+	}
+	if len(after) != 2 || after[0] != (pair{1, "after:1"}) || after[1] != (pair{2, "after:2"}) {
+		t.Fatalf("after = %+v", after)
+	}
+	waitStats(t, ctx, client, "post-error completion", func(s feed.FeedStats) bool {
+		return s.CompletedStreams == 2 && s.ActiveStreams == 0
+	})
+}
+"#
+
+priv fn run_go_paging_stream_e2e()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(go_bin) = e2e_resolve_tool("go") else {
+        dbg("go compiler not found on PATH")
+        assert false
+        return
+    }
+    let (root, pkg_dir) = create_paging_stream_workspace("bridge-e2e-ps-go") catch {
+        e => {
+            dbg("create_paging_stream_workspace failed: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    defer remove_temp_workspace(root)
+
+    let sdk_dir = std.path.join(root, "feed-go-sdk")
+    let _ = go_mod_build_and_publish(pkg_dir, sdk_dir) catch {
+        e => {
+            for d in e.diagnostics {
+                dbg("go paging-stream build failed [${d.code}] ${d.location}: ${d.message} | fix: ${d.fix}")
+            }
+            assert false
+            return
+        }
+    }
+    let app_dir = std.path.join(root, "consumer-app")
+    std.sys.Fs.make_dir_all(app_dir) catch { _ => { assert false; return } }
+    go_mod_write_file(std.path.join(app_dir, "go.mod"), PAGING_STREAM_GO_MOD)
+    go_mod_write_file(std.path.join(app_dir, "paging_stream_test.go"), PAGING_STREAM_GO_TEST)
+
+    let env = go_mod_env_without_blood([])
+    let exec = paging_stream_run_bounded(go_bin, ["test", "-v", "./..."], app_dir, env) catch {
+        e => {
+            dbg("go paging stream run failed [${e.diagnostics[0].code}]: ${e.diagnostics[0].message}")
+            assert false
+            return
+        }
+    }
+    assert_consumer_ok("go paging stream execution", exec)
+    let stdout = std.text.from_utf8(exec.stdout) ?? ""
+    assert stdout.contains("PASS")
+    assert stdout.contains("TestGoPagingAndStreaming")
+}
+
+test "e2e paging stream preserves order, cancels early without leaks, and surfaces producer error in Go" {
+    provide { std.sys.Host } {
+        run_go_paging_stream_e2e()
     }
 }

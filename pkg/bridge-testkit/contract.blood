@@ -61,6 +61,11 @@ priv fn assert_valid_relative_paths(r: bridge_core.Rendered) {
 priv fn assert_expected_target_files(id: bridge_core.TargetId, r: bridge_core.Rendered) {
     assert find_rendered_file(r, "README.md").is_some()
     match id {
+        .Rust => {
+            for path in ["Cargo.toml", "build.rs", "src/lib.rs", "src/runtime.rs"] {
+                assert find_rendered_file(r, path).is_some()
+            }
+        }
         .Python => assert find_rendered_file(r, "pyproject.toml").is_some()
         .Node => {
             assert find_rendered_file(r, "package.json").is_some()
@@ -154,6 +159,7 @@ priv fn assert_validated_target_output(id: bridge_core.TargetId, r: bridge_core.
     assert readme.contains("Deferred Validation Rules")
 
     match id {
+        .Rust => assert false // Validated models are rejected during preparation.
         .Python => {
             let pyproj = find_rendered_file(r, "pyproject.toml") ?? ""
             assert pyproj.contains("pydantic")
@@ -220,6 +226,7 @@ priv fn assert_has_arrow_markers(id: bridge_core.TargetId, r: bridge_core.Render
     let all = combined_rendered_text(r)
     assert all.contains("ArrowBatch")
     match id {
+        .Rust => assert false // Rust does not accept Arrow exports.
         .Python => assert all.contains("arrow_take") || all.contains("ARROW_TAKE")
         .Node => assert all.contains("arrowTake") || all.contains("ArrowSchema")
         .Go => assert all.contains("CMD_ARROW_TAKE") && all.contains("TakeCData")
@@ -261,7 +268,7 @@ pub fn assert_arrow_isolation_all_targets(
 
 priv fn target_rename_spelling(id: bridge_core.TargetId) -> str {
     match id {
-        .Python => "renamed_entry_fn"
+        .Python | .Rust => "renamed_entry_fn"
         .Node => "renamedEntryFn"
         .Go => "RenamedEntryFn"
     }
@@ -330,6 +337,14 @@ pub fn assert_renames_and_excludes_all_targets(d: bridge_core.Description) {
             location: "bridge.toml:2:1",
         }]
         let bad_res = try bridge_langs.validate_target(info.id, d, bad_cfg)
-        assert bad_res is .Err(_)
+        match bad_res {
+            .Ok(_) => assert false
+            .Err(prob) => {
+                assert !prob.diagnostics.is_empty()
+                assert prob.diagnostics[0].code == "dangling_rename"
+                assert prob.diagnostics[0].location == "bridge.toml:2:1"
+                assert prob.diagnostics[0].message.contains(drop_origin)
+            }
+        }
     }
 }
