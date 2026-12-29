@@ -34,6 +34,16 @@ Check that your tools are ready:
 bridge doctor
 ```
 
+### Use it with a coding agent
+
+Claude Code, Codex, Cursor and others can learn Bridge from [our skill](skills/bridge/SKILL.md). Run this in your project:
+
+```sh
+npx skills add bitblood/bridge --skill bridge
+```
+
+Then ask, for example: "Generate Python and Go SDKs for this Blood package with bridge."
+
 ## Quickstart
 
 Create a new folder called `greeter/` with a plain Blood library. It needs no dependency on `bridge`.
@@ -167,7 +177,7 @@ module = "example.com/greeter"
 models = "struct"         # or "validate"
 ```
 
-Common per-target keys: `package`, `module` (Go), `models`, `types` (`"native"` or `"exact"` for exact 64-bit integer types), `errors` (Node), `formatter` (`"auto"`, `"none"`, or a tool name), `renames`, `exclude`, `initialisms` (Go), `arrow`, and `out`.
+Common per-target keys: `package`, `module` (Go/Python), `models`, `types` (`"native"` or `"exact"` for exact 64-bit integer types), `errors` (Node), `formatter` (`"auto"`, `"none"`, or a tool name), `renames`, `exclude`, `initialisms` (Go), `arrow`, and `out`.
 
 ### Multi-package workspaces
 
@@ -243,7 +253,7 @@ Additional declarative exports supported directly from `bridge.toml`:
 
 > **When thin Blood wrappers are still needed:** parameterized layers whose config struct has private fields (opaque handles), unbounded generic functions without concrete `<...>` instantiations, and higher-order closure parameters other than streaming `emit` sinks require a small Blood wrapper or concrete layer.
 
-Runtime-generated caches inside published SDK folders (`__pycache__/`, `*.pyc`, `.pytest_cache/`, `node_modules/`, `target/`) are ignored by `bridge check`, while unexpected source edits or extra files are still caught.
+Runtime-generated caches inside published SDK folders (`__pycache__/`, `*.pyc`, `.pytest_cache/`, `node_modules/`, `target/`, `Cargo.lock`) are ignored by `bridge check`, while unexpected source edits or extra files are still caught.
 
 ## Supported targets
 
@@ -392,9 +402,10 @@ Common flags: `-t, --target <python|node|go|rust|all>`, `-p, --package <name>`, 
 ## Limits and defaults
 
 - **Default output folder:** `./.bridge-out` (dot-prefixed so `blood check` skips generated files). Output folders for different targets must not overlap or nest inside each other.
+- **Concurrency and queue limits (`[limits]`):** defaults to `32` concurrent calls (`max_concurrent_calls`), `10,000` queued calls (`max_waiting_calls`), `256 MiB` queued bytes (`max_waiting_bytes`), and `8` live streams (`max_live_streams`). Override any of them under `[limits]` in `bridge.toml` (or set `max_concurrent_calls = "auto"` to scale at runtime on the host machine to `clamp(cpus * 4, 32, 256)`). Sessions auto-scale workers on demand up to `max_concurrent_calls` when the package declares `caps: [.Scheduler]` and uses only shareable services; without `.Scheduler` (or with non-shareable services such as `Env`, `Process`, or `Stdio`), a session runs one call at a time.
 - **Stream batching:** `stream_batch` defaults to `1` and accepts `1..=65536`.
 - **Shape support:** Requires Shape `0.3.0` or newer.
-- **Rust target preview:** Accepts one declared failure type per operation and does not yet support time types, patches, or defaulted/refined parameters (use `exclude` under `[targets.rust]` to skip unsupported exports).
+- **Rust target preview:** Accepts one declared failure type per operation and does not yet support `FieldPatch`, empty enums, recursive inline types, or refined parameters (use `exclude` under `[targets.rust]` to skip unsupported exports).
 - **C FFI inputs:** When your Blood package calls local C code, Bridge tracks and stages `ffi` `c_sources`, `include_dirs`, and local quoted `#include "..."` files.
 - **Permissions:** The `bridge` CLI requires `Fs`, `Process`, `Env`, `Clock`, and `Stdio` capabilities. `bridge_core` requests zero capabilities.
 
