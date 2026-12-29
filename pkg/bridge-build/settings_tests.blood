@@ -516,3 +516,41 @@ close = "ledger.close"
         "open",
     )
 }
+
+test "parse_config parses [limits] table, auto concurrency, and rejects invalid values" {
+    let fixed = parse_config("""
+[limits]
+max_concurrent_calls = 128
+max_waiting_calls = 2000
+max_waiting_bytes = 134217728
+max_live_streams = 64
+""")?
+    assert !fixed.limits.auto_concurrent_calls
+    assert fixed.limits.max_concurrent_calls == .Some(128)
+    assert fixed.limits.max_waiting_calls == .Some(2000)
+    assert fixed.limits.max_waiting_bytes == .Some(134217728)
+    assert fixed.limits.max_live_streams == .Some(64)
+
+    let proto_fixed = apply_limits_config(bridge_core.protocol(), fixed.limits)
+    assert !proto_fixed.limits.auto_ordinary_calls
+    assert proto_fixed.limits.ordinary_calls == 128
+    assert proto_fixed.limits.waiting_calls == 2000
+    assert proto_fixed.limits.waiting_bytes == 134217728
+    assert proto_fixed.limits.live_producers == 64
+
+    let auto_cfg = parse_config("[limits]\nmax_concurrent_calls = \"auto\"\n")?
+    assert auto_cfg.limits.auto_concurrent_calls
+    assert auto_cfg.limits.max_concurrent_calls.is_none()
+    let proto_auto = apply_limits_config(bridge_core.protocol(), auto_cfg.limits)
+    assert proto_auto.limits.auto_ordinary_calls
+    assert proto_auto.limits.ordinary_calls == 256
+
+    // Empty config leaves default protocol completely unchanged
+    assert apply_limits_config(bridge_core.protocol(), Config.empty().limits) == bridge_core.protocol()
+
+    expect_parse_error("[limits]\nmax_concurrent_calls = 0\n", "invalid_setting", "bridge.toml:2:1", "max_concurrent_calls")
+    expect_parse_error("[limits]\nmax_concurrent_calls = 5000\n", "invalid_setting", "bridge.toml:2:1", "max_concurrent_calls")
+    expect_parse_error("[limits]\nmax_concurrent_calls = \"unlimited\"\n", "invalid_setting", "bridge.toml:2:1", "max_concurrent_calls")
+    expect_parse_error("[limits]\nmax_waiting_bytes = 1024\n", "invalid_setting", "bridge.toml:2:1", "max_waiting_bytes")
+    expect_parse_error("[limits]\nunknown_key = 10\n", "unknown_setting", "bridge.toml:2:1", "unknown_key")
+}

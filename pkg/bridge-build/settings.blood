@@ -58,6 +58,33 @@ pub struct HandleConfig {
     pub location: str = "bridge.toml"
 }
 
+/// Optional concurrency and queue limits parsed from `[limits]` in `bridge.toml`.
+@derive(std.Json, std.Eq)
+pub struct LimitsConfig {
+    pub max_concurrent_calls: Option<u64> = .None
+    pub auto_concurrent_calls: bool = false
+    pub max_waiting_calls: Option<u64> = .None
+    pub max_waiting_bytes: Option<u64> = .None
+    pub max_live_streams: Option<u64> = .None
+    pub location: str = "bridge.toml"
+}
+
+/// Apply `[limits]` overrides from `bridge.toml` onto a base `bridge_core.Protocol`.
+pub fn apply_limits_config(base: bridge_core.Protocol, lc: LimitsConfig) -> bridge_core.Protocol {
+    let out = base.clone()
+    if lc.auto_concurrent_calls {
+        out.limits.auto_ordinary_calls = true
+        out.limits.ordinary_calls = 256
+    } else if lc.max_concurrent_calls is .Some(n) {
+        out.limits.auto_ordinary_calls = false
+        out.limits.ordinary_calls = n
+    }
+    if lc.max_waiting_calls is .Some(n) { out.limits.waiting_calls = n }
+    if lc.max_waiting_bytes is .Some(n) { out.limits.waiting_bytes = n }
+    if lc.max_live_streams is .Some(n) { out.limits.live_producers = n }
+    out
+}
+
 /// Unified `bridge.toml` configuration model.
 pub struct Config {
     pub name: Option<str> = .None
@@ -67,6 +94,7 @@ pub struct Config {
     pub plain_enums: Vec<str> = []
     pub arrow: bool = false
     pub stream_batch: u32 = 1
+    pub limits: LimitsConfig = LimitsConfig {}
     pub defaults: DefaultsConfig = DefaultsConfig {}
     pub bindings: Vec<BindingConfig> = []
     pub clients: Vec<ClientConfig> = []
@@ -175,6 +203,10 @@ pub fn parse_config(text: str) -> Config fails { bridge_core.Problem } {
                 let tbl = expect_table(entry.value, loc, "handles")?
                 cfg.handles = parse_handles_table(tbl)?
             }
+            "limits" => {
+                let tbl = expect_table(entry.value, loc, "limits")?
+                cfg.limits = parse_limits_table(tbl, loc)?
+            }
             "targets" => match entry.value {
                 .Table { table } => {
                     has_target_table = true
@@ -203,7 +235,7 @@ pub fn parse_config(text: str) -> Config fails { bridge_core.Problem } {
                     fail bridge_core.Problem.one(bridge_core.Diagnostic {
                         code: "unknown_setting", location: loc.clone(),
                         message: "Unknown top-level setting '${entry.key}' in bridge.toml.",
-                        fix: "Use package, exports, plain_enums, arrow, stream_batch, [defaults], [bindings.\"<origin>\"], [clients.\"<Service>\"], targets = [...], or [targets.$names].",
+                        fix: "Use name, package, packages, exports, plain_enums, arrow, stream_batch, [limits], [defaults], [bindings.\"<origin>\"], [clients.\"<Service>\"], [handles.\"<Type>\"], targets = [...], or [targets.$names].",
                     })
                 }
                 if has_target_list {
@@ -236,6 +268,45 @@ pub fn parse_config(text: str) -> Config fails { bridge_core.Problem } {
         }
     }
     cfg
+}
+
+priv fn parse_u64_range(value: TomlValue, loc: str, key: str, min: i64, max: i64)
+        -> u64 fails { bridge_core.Problem } {
+    match value {
+        .Int { value: n } if n >= min && n <= max => n.to_u64()
+        _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_setting", location: loc.clone(),
+            message: "Expected an integer between $min and $max for '[limits].$key'.",
+            fix: "Set $key to an integer in $min..=$max under [limits] in bridge.toml.",
+        })
+    }
+}
+
+priv fn parse_limits_table(table: TomlTable, loc: str) -> LimitsConfig fails { bridge_core.Problem } {
+    let out = LimitsConfig { location: loc.clone() }
+    for entry in table.entries {
+        let eloc = entry.span.format("bridge.toml")
+        match entry.key {
+            "max_concurrent_calls" => match entry.value {
+                .Str { value: s } if s == "auto" => out.auto_concurrent_calls = true
+                .Int { value: n } if n >= 1 && n <= 4096 => out.max_concurrent_calls = .Some(n.to_u64())
+                _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                    code: "invalid_setting", location: eloc,
+                    message: "Expected \"auto\" or an integer between 1 and 4096 for '[limits].max_concurrent_calls'.",
+                    fix: "Set max_concurrent_calls = \"auto\" or an integer in 1..=4096 under [limits].",
+                })
+            }
+            "max_waiting_calls" => out.max_waiting_calls = .Some(parse_u64_range(entry.value, eloc, "max_waiting_calls", 1, 1000000)?),
+            "max_waiting_bytes" => out.max_waiting_bytes = .Some(parse_u64_range(entry.value, eloc, "max_waiting_bytes", 65536, 4294967296)?),
+            "max_live_streams" => out.max_live_streams = .Some(parse_u64_range(entry.value, eloc, "max_live_streams", 1, 4096)?),
+            _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "unknown_setting", location: eloc,
+                message: "Unknown setting '${entry.key}' in [limits] table.",
+                fix: "Use max_concurrent_calls, max_waiting_calls, max_waiting_bytes, or max_live_streams under [limits].",
+            })
+        }
+    }
+    out
 }
 
 priv fn parse_batch_size(value: TomlValue, loc: str, key: str) -> u32 fails { bridge_core.Problem } {
