@@ -4,7 +4,7 @@
 
 Turn any Blood library into native, typed Python, Node.js/TypeScript, Go, or Rust packages. Declare what to export in one `bridge.toml` file and run `bridge generate` — no FFI boilerplate and no edits to your Blood code.
 
-> **Pre-alpha notice:** Blood (`0.0.25`) is pre-alpha software. Do not use Blood's crypto or TLS packages in production.
+> **Pre-alpha notice:** Blood (`0.0.26`) is pre-alpha software. Do not use Blood's crypto or TLS packages in production.
 
 ## Contents
 
@@ -26,7 +26,7 @@ Install the prebuilt binary (Linux x86_64/arm64 and macOS 15+ Apple Silicon):
 curl -fsSL https://github.com/bitblood/bridge/releases/latest/download/install.sh | sh
 ```
 
-You need **Blood (`0.0.25`)** and **Clang 16+** on the machine that builds SDKs, plus whichever target runtime you want to test (Python 3, Node.js, Go, or Rust 1.77+). People who install your generated SDKs do **not** need Blood.
+You need **Blood (`0.0.26`)** and **Clang 16+** on the machine that builds SDKs, plus whichever target runtime you want to test (Python 3, Node.js, Go, or Rust 1.77+). People who install your generated SDKs do **not** need Blood.
 
 Check that your tools are ready:
 
@@ -171,47 +171,79 @@ Common per-target keys: `package`, `module` (Go), `models`, `types` (`"native"` 
 
 ### Multi-package workspaces
 
-- **One SDK for the whole repo:** Put a single `bridge.toml` at the workspace root and set `package = "<member>"` to choose which workspace package is exported by default. Then `bridge generate`, `bridge check`, and `bridge test` work from the repo root with no `-p` flag (and `-p <other>` or running inside another member folder still overrides it):
+- **One SDK from a single package:** Put a single `bridge.toml` at the workspace root and set `package = "<member>"` to choose which workspace package is exported by default. Then `bridge generate`, `bridge check`, and `bridge test` work from the repo root with no `-p` flag (and `-p <other>` or running inside another member folder still overrides it):
   ```toml
   package = "my_api"
   exports = ["my_api.*"]
   targets = ["python", "node", "go"]
   ```
+- **One cohesive SDK across multiple workspace packages:** Set `packages = [...]` and an independent `name = "..."` to combine selected packages into one SDK with shared, deduplicated types and errors:
+  ```toml
+  name = "storage_sdk"
+  packages = ["storage", "storage.local", "storage.memory"]
+  targets = ["python", "node", "go", "rust"]
+  ```
 - **Multiple independent SDKs:** Put a `bridge.toml` inside each exported member folder (`pkg/billing/bridge.toml`, `pkg/auth/bridge.toml`) and select it with `bridge generate -p billing` (or run from inside `pkg/billing/`).
 
 ### Service providers (`needs { ... }`)
 
-If an exported Blood function declares `needs { ... }`, Bridge automatically wires a unique compatible `pub layer` for it. When multiple layers exist — or one function needs a different layer — pick them in `bridge.toml` (every `[bindings."<origin>"]` entry is exported automatically):
+If an exported Blood function declares `needs { ... }`, Bridge automatically wires a unique compatible `pub layer` for it. When multiple layers exist — or one function needs a different layer — pick layers or public `bundle`s (including delegating layer stacks) in `bridge.toml` (every `[bindings."<origin>"]` entry is exported automatically):
 
 ```toml
 exports = ["store.*"]
 targets = ["python", "go"]
 
 [defaults]
-providers = ["database.Postgres"]
+providers = ["std.sys.Host", "net.Cloud", "database.Postgres"]
 
 [bindings."store.search"]
 providers = ["database.SearchIndex"]
 ```
 
-Providers resolve in order: `[bindings."<origin>"].providers` → `[defaults].providers` → Blood's `default` provider → a unique compatible `pub layer`.
+Providers resolve in order: `[bindings."<origin>"].providers` → `[defaults].providers` → Blood's `default` provider → a unique compatible `pub layer`. Unused members of host bundles (such as `std.sys.Host`) are pruned so generated bindings never escalate package capabilities.
 
-### Stateful clients and live streams
+### Stateful clients, sessions, handles and streaming I/O
 
-Expose a stateful Blood service as a client class/struct (with `open` and `close`) purely from `bridge.toml` — no `bridge_core` import needed:
+Expose stateful Blood services, scope-hosted `provide { ... }` sessions, child handles, opaque tokens, and streaming readers/writers purely from `bridge.toml` — no `bridge_core` import needed:
 
 ```toml
-[clients."ledger.Ledger"]
-open = "ledger.open"
-layer = "ledger.LedgerLayer"
-close = "ledger.close" # optional unless your state must be explicitly closed
+# Scope-hosted session keeping `provide { ... }` state alive across SDK calls
+[clients.LocalStore]
+open = "storage.local.store"
+providers = ["std.sys.SystemFs", "storage.local.Store"]
 
-[bindings."ledger.Ledger.watch"]
-stream = true
-batch = 64             # pack 64 items per native call (default: 1)
+# Managed child handle returned by session methods (auto-pinned to parent session)
+[handles."storage.Bucket"]
+name = "Bucket"
+
+# Streaming Reader / Writer adapters:
+#   Python: iterable read()/read_chunk() & context-managed writer with auto-abort
+#   Node:   AsyncIterable / ReadableStream & WritableStream / AsyncDisposable
+#   Go:     io.ReadCloser & io.WriteCloser
+#   Rust:   std::io::Read & std::io::Write with Drop abort cleanup
+[handles."storage.Reader"]
+name = "Reader"
+stream_read = "storage.Reader.read_into"
+close = "storage.Reader.close"
+
+[handles."storage.Writer"]
+name = "Writer"
+stream_write = "storage.Writer.write"
+stream_finish = "storage.Writer.finish"
+stream_abort = "storage.Writer.abort"
+close = "storage.Writer.close"
 ```
 
-Standalone functions can also stream items by taking a trailing `emit: (T) -> bool` (or `emit: (T) -> () fails E`) callback parameter. Set `stream_batch = N` at the top level or `batch = N` per binding to batch items across the native boundary.
+Legacy layer-backed clients (`[clients."pkg.Service"]` with `open`, `layer`, optional `close`) and live item streams (`[bindings."pkg.Service.watch"]` with `stream = true`, `batch = N`) continue to work alongside scope-hosted sessions. Structs with private fields (such as version or revision tokens) returned by session/handle operations are exposed automatically as immutable opaque handles validated against their owning session.
+
+Additional declarative exports supported directly from `bridge.toml`:
+- **Defaulted function and method parameters:** up to 6 defaulted parameters per operation (omitted arguments evaluate Blood's native default expression; exposed as optional parameters in Python/Node/Go/Rust).
+- **Parameterized session layers:** include `pub layer MyLayer(cfg: MyConfig)` (or `"pkg.MyLayer(custom_name)"`) in `[clients.<Name>].providers`; its constructor arguments are prepended to `<Client>.open(...)` and wired before entering `provide { ... }`.
+- **Explicit generic instantiations:** list concrete monomorphizations in `exports` or `[bindings."..."]`, e.g. `exports = ["pkg.parse<pkg.User>", "pkg.identity<i64>"]` (auto-named `parse_user` / `identity_i64` or customized via `renames`).
+
+> **When thin Blood wrappers are still needed:** parameterized layers whose config struct has private fields (opaque handles), unbounded generic functions without concrete `<...>` instantiations, and higher-order closure parameters other than streaming `emit` sinks require a small Blood wrapper or concrete layer.
+
+Runtime-generated caches inside published SDK folders (`__pycache__/`, `*.pyc`, `.pytest_cache/`, `node_modules/`, `target/`) are ignored by `bridge check`, while unexpected source edits or extra files are still caught.
 
 ## Supported targets
 
