@@ -117,33 +117,37 @@ static size_t stop_client_streams_locked(bridge_client *client, bridge_stream *s
     while (cur) {
         bridge_stream *next = cur->c_next;
         if (cur == skip_stream) { cur = next; continue; }
-        cur->stop_requested = 1;
-        cur->call.cancel_requested = 1;
-        if (!cur->has_terminal) {
-            cur->has_terminal = 1;
-            cur->terminal_status = reason;
-        }
         if (cur->handoff == HANDOFF_OFFERED) {
+            int deferred = 0;
             if (cur->offered_frame) {
                 if (drop_frames && dfn < max_drop_frames) {
                     drop_frames[dfn++] = cur->offered_frame;
                     cur->offered_frame = NULL;
-                } else if (more_out) {
-                    *more_out = 1;
+                } else {
+                    deferred = 1;
                 }
             }
             if (cur->offered_frame_id) {
                 if (drop_fids && dn < max_drops) {
                     drop_fids[dn++] = cur->offered_frame_id;
                     cur->offered_frame_id = 0;
-                } else if (more_out) {
-                    *more_out = 1;
+                } else {
+                    deferred = 1;
                 }
             }
-            if (!cur->offered_frame && !cur->offered_frame_id) {
-                cur->offered_frame_size = 0;
-                cur->handoff = HANDOFF_IDLE;
+            if (deferred) {
+                if (more_out) *more_out = 1;
+                cur = next;
+                continue;
             }
+            cur->offered_frame_size = 0;
+            cur->handoff = HANDOFF_IDLE;
+        }
+        cur->stop_requested = 1;
+        cur->call.cancel_requested = 1;
+        if (!cur->has_terminal) {
+            cur->has_terminal = 1;
+            cur->terminal_status = reason;
         }
         if (cbs) {
             if (cbn < max_cbs) {
@@ -460,6 +464,7 @@ drain:
 
     frame *drop_of = NULL;
     frame *drop_tf = NULL;
+    uint64_t drop_fid = 0;
 
     pthread_mutex_lock(&sched_lock);
     s->active_invocation = 0;
@@ -472,6 +477,18 @@ drain:
         client->state = CLIENT_RETIRED;
         if (!client->close_trap_code) client->close_trap_code = (uint32_t)trap;
         stop_and_drain_client_locked(client, &s->call, s, CRASHED);
+    }
+    if (s->stop_requested && s->handoff == HANDOFF_OFFERED) {
+        if (s->offered_frame) {
+            drop_of = s->offered_frame;
+            s->offered_frame = NULL;
+        }
+        if (s->offered_frame_id) {
+            drop_fid = s->offered_frame_id;
+            s->offered_frame_id = 0;
+        }
+        s->offered_frame_size = 0;
+        s->handoff = HANDOFF_IDLE;
     }
 
     if (!s->has_terminal && !s->stopped_by_dispose) {
@@ -521,6 +538,7 @@ drain:
 
     if (drop_of) free_frame(drop_of, 1);
     if (drop_tf) free_frame(drop_tf, 1);
+    if (drop_fid) discard_frame_by_id(drop_fid);
     return is_trap ? 1 : 0;
 }
 
