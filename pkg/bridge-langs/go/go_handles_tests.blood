@@ -1,0 +1,712 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Unit & real cgo E2E tests for Go scope-hosted sessions, managed child
+// handles, opaque tokens, and streaming io.ReadCloser / io.WriteCloser adapters
+// ---------------------------------------------------------------------------
+
+priv fn go_handles_session_desc() -> bridge_core.Description {
+    let store_err = bridge_core.Value {
+        origin: "kv.StoreErr",
+        kind: .Record,
+        fields: [
+            bridge_core.Field { name: "code", ty: "u32" },
+            bridge_core.Field { name: "detail", ty: "str" },
+        ],
+    }
+    let meta = bridge_core.Value {
+        origin: "kv.Meta",
+        kind: .Record,
+        fields: [
+            bridge_core.Field { name: "key", ty: "str" },
+            bridge_core.Field { name: "revision", ty: "kv.Revision" },
+        ],
+    }
+    bridge_core.Description {
+        versions: go_pack_test_versions(["clients", "failures", "handles", "sessions"]),
+        package: "kv",
+        version: "0.1.0",
+        entries: [bridge_core.Declaration {
+            origin: "MemStore",
+            kind: .Client,
+            operations: [bridge_core.Operation {
+                origin: "kv.Catalog.bucket",
+                params: [bridge_core.Field { name: "name", ty: "str" }],
+                result: "kv.Bucket",
+                failures: ["kv.StoreErr"],
+                dispatch: 2,
+            }],
+            client: .Some(bridge_core.Binding {
+                open: "kv.open_store",
+                layer: "",
+                close: "",
+                callbacks: [],
+            }),
+        }],
+        clients: [bridge_core.ClientFacts {
+            origin: "MemStore",
+            layer: "",
+            state: "kv.Catalog",
+            by_view: false,
+            shareable: true,
+            needs_cleanup: false,
+            open: bridge_core.Operation {
+                origin: "kv.open_store",
+                params: [bridge_core.Field { name: "path", ty: "str" }],
+                result: "kv.Catalog",
+                failures: ["kv.StoreErr"],
+                dispatch: 1,
+            },
+            close: .None,
+            session_providers: ["kv.MemStore"],
+            handle_type: "kv.Catalog",
+        }],
+        handles: [
+            bridge_core.HandleFacts {
+                origin: "kv.Bucket",
+                name: "Bucket",
+                role: .Handle,
+                linear: false,
+                operations: [
+                    bridge_core.Operation {
+                        origin: "kv.Bucket.read",
+                        params: [bridge_core.Field { name: "key", ty: "str" }],
+                        result: "std.bytes.Bytes",
+                        failures: ["kv.StoreErr"],
+                        dispatch: 3,
+                    },
+                    bridge_core.Operation {
+                        origin: "kv.Bucket.replace",
+                        params: [
+                            bridge_core.Field { name: "key", ty: "str" },
+                            bridge_core.Field { name: "rev", ty: "kv.Revision" },
+                            bridge_core.Field { name: "data", ty: "std.bytes.Bytes" },
+                        ],
+                        result: "kv.Meta",
+                        failures: ["kv.StoreErr"],
+                        dispatch: 4,
+                    },
+                    bridge_core.Operation {
+                        origin: "kv.Bucket.reader",
+                        params: [bridge_core.Field { name: "key", ty: "str" }],
+                        result: "kv.Reader",
+                        failures: ["kv.StoreErr"],
+                        dispatch: 5,
+                    },
+                    bridge_core.Operation {
+                        origin: "kv.Bucket.writer",
+                        params: [bridge_core.Field { name: "key", ty: "str" }],
+                        result: "kv.Writer",
+                        dispatch: 6,
+                    },
+                ],
+            },
+            bridge_core.HandleFacts {
+                origin: "kv.Reader",
+                name: "Reader",
+                role: .Reader,
+                linear: true,
+                close: .Some(bridge_core.Operation {
+                    origin: "kv.Reader.close",
+                    params: [],
+                    result: "()",
+                    dispatch: 8,
+                }),
+                operations: [bridge_core.Operation {
+                    origin: "kv.Reader.read_into",
+                    params: [],
+                    result: "std.bytes.Bytes",
+                    failures: ["kv.StoreErr"],
+                    dispatch: 7,
+                }],
+                stream_read: "kv.Reader.read_into",
+            },
+            bridge_core.HandleFacts {
+                origin: "kv.Revision",
+                role: .Opaque,
+                linear: false,
+            },
+            bridge_core.HandleFacts {
+                origin: "kv.Writer",
+                name: "Writer",
+                role: .Writer,
+                linear: true,
+                close: .Some(bridge_core.Operation {
+                    origin: "kv.Writer.close",
+                    params: [],
+                    result: "()",
+                    dispatch: 12,
+                }),
+                operations: [
+                    bridge_core.Operation {
+                        origin: "kv.Writer.write",
+                        params: [bridge_core.Field { name: "data", ty: "std.bytes.Bytes" }],
+                        result: "()",
+                        failures: ["kv.StoreErr"],
+                        dispatch: 9,
+                    },
+                    bridge_core.Operation {
+                        origin: "kv.Writer.finish",
+                        params: [],
+                        result: "kv.Meta",
+                        failures: ["kv.StoreErr"],
+                        dispatch: 10,
+                    },
+                    bridge_core.Operation {
+                        origin: "kv.Writer.abort",
+                        params: [],
+                        result: "()",
+                        failures: ["kv.StoreErr"],
+                        dispatch: 11,
+                    },
+                ],
+                stream_write: "kv.Writer.write",
+                stream_finish: "kv.Writer.finish",
+                stream_abort: "kv.Writer.abort",
+            },
+        ],
+        values: [
+            store_err,
+            meta,
+            bridge_core.Value { origin: "std.bytes.Bytes", kind: .Bytes },
+            bridge_core.Value { origin: "kv.Catalog", kind: .Handle },
+            bridge_core.Value { origin: "kv.Bucket", kind: .Handle },
+            bridge_core.Value { origin: "kv.Reader", kind: .Handle },
+            bridge_core.Value { origin: "kv.Revision", kind: .Handle },
+            bridge_core.Value { origin: "kv.Writer", kind: .Handle },
+        ],
+    }
+}
+
+test "go renders session client, child handles, opaque tokens, and io.ReadCloser/io.WriteCloser adapters" {
+    let d = go_handles_session_desc()
+    let cfg = bridge_build.TargetConfig {
+        target: .Go,
+        module_path: "example.com/kv",
+        common: bridge_core.CommonSettings { formatter: .None },
+    }
+    let rendered = render_target(.Go, d, cfg, go_pack_test_abi(false)) catch {
+        e => { dbg("render failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+
+    let rt = go_pack_test_find_file(rendered, "internal/bridgeabi/runtime.go")
+    assert rt.contains("var lastClientOwner atomic.Uint64")
+    assert rt.contains("lastClientOwner.Store(res.owner)")
+    assert rt.contains("func ClientOwner() uint64")
+    assert rt.contains("func NewChildHandle(id uint64) ClientHandle")
+    assert rt.contains("\"sync/atomic\"")
+
+    let src = go_pack_test_find_file(rendered, "kv.go")
+    // Exact minimal stdlib imports
+    assert src.contains("\t\"context\"\n")
+    assert src.contains("\t\"io\"\n")
+    assert src.contains("\t\"runtime\"\n")
+    assert src.contains("\t\"sync\"\n")
+    assert src.contains("\t\"sync/atomic\"\n")
+    assert !src.contains("\t\"time\"\n")
+    assert !src.contains("\t\"errors\"\n")
+
+    // Session root handle_type `kv.Catalog` must not emit a duplicate stray handle struct
+    assert !src.contains("type Catalog struct")
+    assert src.contains("type MemStore struct")
+    assert src.contains("func OpenMemStore(ctx context.Context, path string) (*MemStore, error)")
+    assert src.contains("func (c *MemStore) Bucket(ctx context.Context, name string) (*Bucket, error)")
+
+    // Opaque token
+    assert src.contains("type Revision struct {\n\thandle uint64\n}")
+    assert src.contains("func newRevisionFromHandle(id uint64) *Revision")
+    assert src.contains("func (h *Revision) BridgeHandleID() uint64")
+    assert !src.contains("func (h *Revision) Close(")
+
+    // Managed child handle
+    assert src.contains("type Bucket struct {\n\tmu      sync.Mutex\n\thandle  bridgeabi.ClientHandle\n\tclosed  bool\n\tcleanup runtime.Cleanup\n}")
+    assert src.contains("func newBucketFromHandle(id uint64) *Bucket")
+    assert src.contains("bridgeabi.NewChildHandle(id)")
+    assert src.contains("runtime.AddCleanup(h, bridgeabi.CloseClientBestEffort, ch)")
+    assert src.contains("func (h *Bucket) Close(ctx context.Context) error")
+    assert src.contains("func (h *Bucket) Replace(ctx context.Context, key string, rev *Revision, data []byte) (Meta, error)")
+    assert src.contains("if (rev) == nil {")
+    assert src.contains("&bridgeabi.ArgumentError{Reason: \"nil handle\"}")
+    assert src.contains("(rev).BridgeHandleID()")
+
+    // Streaming Reader (io.ReadCloser, no duplicate ReadInto)
+    assert src.contains("type Reader struct {\n\tmu      sync.Mutex\n\thandle  bridgeabi.ClientHandle\n\tclosed  bool\n\tcleanup runtime.Cleanup\n\tbuf     []byte\n\toff     int\n}")
+    assert src.contains("func (h *Reader) ReadChunk(ctx context.Context) ([]byte, error)")
+    assert src.contains("func (h *Reader) Read(p []byte) (int, error)")
+    assert src.contains("return 0, io.EOF")
+    assert src.contains("func (h *Reader) CloseWithContext(ctx context.Context) error")
+    assert src.contains("func (h *Reader) Close() error")
+    assert !src.contains("ReadInto(")
+
+    // Streaming Writer (io.WriteCloser, Finish + Abort + auto-abort on unfinished Close)
+    assert src.contains("type Writer struct {\n\tmu       sync.Mutex\n\thandle   bridgeabi.ClientHandle\n\tclosed   bool\n\tfinished bool\n\tcleanup  runtime.Cleanup\n}")
+    assert src.contains("func (h *Writer) WriteChunk(ctx context.Context, data []byte) error")
+    assert src.contains("func (h *Writer) Write(p []byte) (int, error)")
+    assert src.contains("func (h *Writer) Finish(ctx context.Context) (Meta, error)")
+    assert src.contains("func (h *Writer) Abort(ctx context.Context) error")
+    assert src.contains("shouldAbort := !h.finished")
+    assert src.contains("func (h *Writer) CloseWithContext(ctx context.Context) error")
+    assert src.contains("func (h *Writer) Close() error")
+    assert !src.contains("func (h *Writer) Write(ctx ")
+}
+
+test "go multi-package handles emit cross-package wrappers and exact minimal imports" {
+    let d = bridge_core.Description {
+        versions: go_pack_test_versions(["clients", "handles", "sessions"]),
+        package: "app",
+        version: "0.1.0",
+        entries: [bridge_core.Declaration {
+            origin: "AppSession",
+            kind: .Client,
+            operations: [bridge_core.Operation {
+                origin: "app.open_handle",
+                params: [bridge_core.Field { name: "tok", ty: "app.tokens.Token" }],
+                result: "app.Box",
+                dispatch: 2,
+            }],
+            client: .Some(bridge_core.Binding { open: "AppSession.open", layer: "", close: "" }),
+        }],
+        clients: [bridge_core.ClientFacts {
+            origin: "AppSession",
+            layer: "",
+            state: "",
+            by_view: false,
+            shareable: true,
+            needs_cleanup: false,
+            open: bridge_core.Operation { origin: "AppSession.open", params: [], result: "()", dispatch: 1 },
+            session_providers: ["app.Layer"],
+        }],
+        handles: [
+            bridge_core.HandleFacts {
+                origin: "app.Box",
+                role: .Handle,
+                operations: [bridge_core.Operation {
+                    origin: "app.Box.token",
+                    params: [],
+                    result: "app.tokens.Token",
+                    dispatch: 3,
+                }],
+            },
+            bridge_core.HandleFacts {
+                origin: "app.tokens.Token",
+                role: .Opaque,
+            },
+        ],
+        values: [
+            bridge_core.Value { origin: "app.Box", kind: .Handle },
+            bridge_core.Value { origin: "app.tokens.Token", kind: .Handle },
+        ],
+    }
+    let cfg = bridge_build.TargetConfig {
+        target: .Go,
+        module_path: "example.com/app",
+        common: bridge_core.CommonSettings { formatter: .None },
+    }
+    let rendered = render_target(.Go, d, cfg, go_pack_test_abi(false)) catch {
+        e => { dbg("render failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+
+    let root_src = go_pack_test_find_file(rendered, "app.go")
+    let sub_src = go_pack_test_find_file(rendered, "tokens/tokens.go")
+
+    // Root package has no Reader so must NOT import "io"
+    assert !root_src.contains("\"io\"")
+    assert root_src.contains("\"sync\"")
+    assert root_src.contains("\"example.com/app/tokens\"")
+    assert root_src.contains("(tok).BridgeHandleID()")
+    assert root_src.contains("tokens.BridgeWrapToken(")
+
+    // Subpackage has only opaque Token so must have zero imports!
+    assert !sub_src.contains("import (")
+    assert sub_src.contains("type Token struct {\n\thandle uint64\n}")
+    assert sub_src.contains("func (h *Token) BridgeHandleID() uint64")
+    assert sub_src.contains("func BridgeWrapToken(id uint64) *Token")
+}
+
+priv const GO_SESSION_E2E_SOURCE: str = r#"
+namespace kvgo
+
+pub struct StoreErr {
+    pub code: u32
+    pub detail: str
+}
+
+pub struct Revision {
+    priv tag: u64
+}
+
+pub struct WriteRes {
+    pub rev: Revision
+    pub size: u64
+}
+
+pub struct Bucket {
+    priv name: str
+}
+
+pub linear struct Reader {
+    priv data: std.bytes.Bytes
+    priv pos: u64
+}
+
+pub linear struct Writer {
+    priv bucket: str
+    priv key: str
+    priv buf: std.bytes.Bytes
+    priv finished: bool
+}
+
+pub shareable service Store {
+    fn open_bucket(name: str) -> Bucket fails { StoreErr }
+    fn put(bucket: str, key: str, data: [u8]) -> WriteRes fails { StoreErr }
+    fn put_if(bucket: str, key: str, data: [u8], rev: Revision) -> WriteRes fails { StoreErr }
+    fn get(bucket: str, key: str) -> std.bytes.Bytes fails { StoreErr }
+}
+
+priv struct MemState {
+    next_rev: u64
+    revs: Map<str, u64>
+    data: Map<str, std.bytes.Bytes>
+}
+
+pub layer MemLayer: Store {
+    let st: std.sync.Mutex<MemState> = std.sync.Mutex.new(MemState {
+        next_rev: 1,
+        revs: Map.new(),
+        data: Map.new(),
+    })
+
+    fn open_bucket(name: str) -> Bucket fails { StoreErr } {
+        if name.is_empty() { fail StoreErr { code: 1, detail: "empty bucket" } }
+        Bucket { name: name.clone() }
+    }
+
+    fn put(bucket: str, key: str, data: [u8]) -> WriteRes fails { StoreErr } {
+        let full = "$bucket/$key"
+        let bytes = std.bytes.Bytes.with_capacity(data.len())
+        bytes.push_bytes(data)
+        let n = bytes.len()
+        let rev = st.with { mut s =>
+            let r = s.next_rev
+            s.next_rev += 1
+            s.revs.insert(full.clone(), r)
+            s.data.insert(full, move bytes)
+            r
+        }
+        WriteRes { rev: Revision { tag: rev }, size: n }
+    }
+
+    fn put_if(bucket: str, key: str, data: [u8], rev: Revision) -> WriteRes fails { StoreErr } {
+        let full = "$bucket/$key"
+        let bytes = std.bytes.Bytes.with_capacity(data.len())
+        bytes.push_bytes(data)
+        let n = bytes.len()
+        let res: Option<u64> = st.with { mut s =>
+            let .Some(cur) = s.revs.get_view(full) else { return .None }
+            if cur != rev.tag { return .None }
+            let r = s.next_rev
+            s.next_rev += 1
+            s.revs.insert(full.clone(), r)
+            s.data.insert(full, move bytes)
+            .Some(r)
+        }
+        let .Some(next) = res else { fail StoreErr { code: 2, detail: "rev mismatch" } }
+        WriteRes { rev: Revision { tag: next }, size: n }
+    }
+
+    fn get(bucket: str, key: str) -> std.bytes.Bytes fails { StoreErr } {
+        let full = "$bucket/$key"
+        let res: Option<std.bytes.Bytes> = st.with { mut s =>
+            if s.data.get_view(full) is .Some(v) {
+                let copy = std.bytes.Bytes.with_capacity(v.len())
+                copy.push_bytes(v.view_of())
+                .Some(move copy)
+            } else { .None }
+        }
+        let .Some(out) = res else { fail StoreErr { code: 3, detail: "not found" } }
+        move out
+    }
+}
+
+pub fn open_bucket(name: str) -> Bucket needs { Store } fails { StoreErr } {
+    Store.open_bucket(name)?
+}
+
+pub fn Bucket.put(b: Bucket, key: str, data: [u8]) -> WriteRes needs { Store } fails { StoreErr } {
+    Store.put(b.name, key, data)?
+}
+
+pub fn Bucket.put_if(b: Bucket, key: str, data: [u8], rev: Revision) -> WriteRes needs { Store } fails { StoreErr } {
+    Store.put_if(b.name, key, data, rev)?
+}
+
+pub fn Bucket.read_text(b: Bucket, key: str) -> str needs { Store } fails { StoreErr } {
+    let raw = Store.get(b.name, key)?
+    std.text.from_utf8_slice(raw.view_of()) catch { _ => "" }
+}
+
+pub fn Bucket.open_reader(b: Bucket, key: str) -> Reader needs { Store } fails { StoreErr } {
+    let raw = Store.get(b.name, key)?
+    Reader { data: move raw, pos: 0 }
+}
+
+pub fn Bucket.open_writer(b: Bucket, key: str) -> Writer {
+    Writer { bucket: b.name.clone(), key: key.clone(), buf: std.bytes.Bytes.new(), finished: false }
+}
+
+pub fn Reader.read_into(mut r: Reader, mut dst: std.bytes.Bytes) -> u64 {
+    if r.pos >= r.data.len() { return 0 }
+    let end = std.num.min(r.pos + 4, r.data.len())
+    let chunk = r.data.view_of()[r.pos..end]
+    dst.push_bytes(chunk)
+    r.pos = end
+    chunk.len()
+}
+
+pub fn Reader.close(move r: Reader) {
+    let Reader { .. } = move r
+}
+
+pub fn Writer.write(mut w: Writer, data: [u8]) {
+    w.buf.push_bytes(data)
+}
+
+pub fn Writer.finish(mut w: Writer) -> WriteRes needs { Store } fails { StoreErr } {
+    w.finished = true
+    Store.put(w.bucket, w.key, w.buf.view_of())?
+}
+
+pub fn Writer.abort(mut w: Writer) {
+    w.finished = true
+    w.buf.clear()
+}
+
+pub fn Writer.close(move w: Writer) {
+    let Writer { .. } = move w
+}
+"#
+
+priv const GO_SESSION_E2E_TOML: str = r#"
+[clients.MemStore]
+providers = ["kvgo.MemLayer"]
+methods = ["kvgo.open_bucket"]
+
+[handles."kvgo.Bucket"]
+name = "Bucket"
+
+[handles."kvgo.Reader"]
+name = "Reader"
+stream_read = "kvgo.Reader.read_into"
+close = "kvgo.Reader.close"
+
+[handles."kvgo.Writer"]
+name = "Writer"
+stream_write = "kvgo.Writer.write"
+stream_finish = "kvgo.Writer.finish"
+stream_abort = "kvgo.Writer.abort"
+close = "kvgo.Writer.close"
+
+[targets.go]
+module = "example.com/kvgo"
+package = "kvgo"
+formatter = "none"
+"#
+
+priv const GO_SESSION_E2E_TEST_GO: str = r#"package consumer_test
+
+import (
+	"context"
+	"errors"
+	"io"
+	"testing"
+
+	"example.com/kvgo"
+)
+
+// Compile-time checks that streaming handles satisfy standard Go io interfaces.
+var (
+	_ io.ReadCloser  = (*kvgo.Reader)(nil)
+	_ io.WriteCloser = (*kvgo.Writer)(nil)
+)
+
+func TestSessionChildHandlesOpaqueAndStreaming(t *testing.T) {
+	ctx := context.Background()
+	sess, err := kvgo.OpenMemStore(ctx)
+	if err != nil {
+		t.Fatalf("OpenMemStore failed: %v", err)
+	}
+	defer sess.Close()
+
+	// Typed failure on empty bucket name.
+	_, err = sess.OpenBucket(ctx, "")
+	var se *kvgo.StoreErr
+	if !errors.As(err, &se) || se.Code != 1 {
+		t.Fatalf("OpenBucket('') err = %v, want *StoreErr{Code: 1}", err)
+	}
+
+	bkt, err := sess.OpenBucket(ctx, "docs")
+	if err != nil {
+		t.Fatalf("OpenBucket('docs') failed: %v", err)
+	}
+
+	// Put returns WriteRes with opaque Revision token.
+	w1, err := bkt.Put(ctx, "hello", []byte("world-1"))
+	if err != nil {
+		t.Fatalf("Put failed: %v", err)
+	}
+	if w1.Rev == nil || w1.Rev.BridgeHandleID() == 0 || w1.Size != 7 {
+		t.Fatalf("unexpected WriteRes: %+v", w1)
+	}
+
+	// Passing nil opaque handle fails cleanly with ArgumentError (no panic).
+	_, err = bkt.PutIf(ctx, "hello", []byte("nope"), nil)
+	var argErr *kvgo.ArgumentError
+	if !errors.As(err, &argErr) {
+		t.Fatalf("PutIf(nil) err = %T (%v), want *ArgumentError", err, err)
+	}
+
+	// Passing valid opaque Revision succeeds and advances revision.
+	w2, err := bkt.PutIf(ctx, "hello", []byte("world-2-stream"), w1.Rev)
+	if err != nil {
+		t.Fatalf("PutIf(w1.Rev) failed: %v", err)
+	}
+	if w2.Rev == nil || w2.Rev.BridgeHandleID() == w1.Rev.BridgeHandleID() {
+		t.Fatalf("expected distinct revision token")
+	}
+
+	// Stale revision fails with typed StoreErr{Code: 2}.
+	_, err = bkt.PutIf(ctx, "hello", []byte("stale"), w1.Rev)
+	if !errors.As(err, &se) || se.Code != 2 {
+		t.Fatalf("PutIf(stale) err = %v, want *StoreErr{Code: 2}", err)
+	}
+
+	// Streaming io.ReadCloser with tiny 2-byte reads (exercises internal chunk buffering).
+	rdr, err := bkt.OpenReader(ctx, "hello")
+	if err != nil {
+		t.Fatalf("OpenReader failed: %v", err)
+	}
+	var got []byte
+	var tiny [2]byte
+	for {
+		n, rerr := rdr.Read(tiny[:])
+		if n > 0 {
+			got = append(got, tiny[:n]...)
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			t.Fatalf("Reader.Read failed: %v", rerr)
+		}
+	}
+	if string(got) != "world-2-stream" {
+		t.Fatalf("Reader got %q, want %q", string(got), "world-2-stream")
+	}
+	if err := rdr.Close(); err != nil {
+		t.Fatalf("Reader.Close failed: %v", err)
+	}
+	if err := rdr.Close(); err != nil {
+		t.Fatalf("second Reader.Close must be idempotent, got %v", err)
+	}
+
+	// Streaming io.WriteCloser: Write + Finish + Close persists data.
+	wtr, err := bkt.OpenWriter(ctx, "streamed")
+	if err != nil {
+		t.Fatalf("OpenWriter failed: %v", err)
+	}
+	if n, err := io.WriteString(wtr, "alpha-"); err != nil || n != 6 {
+		t.Fatalf("WriteString 1 = (%d, %v)", n, err)
+	}
+	if n, err := wtr.Write([]byte("beta-gamma")); err != nil || n != 10 {
+		t.Fatalf("Write 2 = (%d, %v)", n, err)
+	}
+	finRes, err := wtr.Finish(ctx)
+	if err != nil || finRes.Size != 16 {
+		t.Fatalf("Writer.Finish = (%+v, %v)", finRes, err)
+	}
+	if err := wtr.Close(); err != nil {
+		t.Fatalf("Writer.Close after Finish failed: %v", err)
+	}
+
+	// Verify via io.ReadAll on a fresh Reader.
+	rdr2, err := bkt.OpenReader(ctx, "streamed")
+	if err != nil {
+		t.Fatalf("OpenReader('streamed') failed: %v", err)
+	}
+	all, err := io.ReadAll(rdr2)
+	if err != nil {
+		t.Fatalf("io.ReadAll failed: %v", err)
+	}
+	_ = rdr2.Close()
+	if string(all) != "alpha-beta-gamma" {
+		t.Fatalf("ReadAll got %q, want %q", string(all), "alpha-beta-gamma")
+	}
+
+	// Unfinished Writer.Close triggers best-effort abort and does not persist key.
+	abortedWtr, err := bkt.OpenWriter(ctx, "aborted-key")
+	if err != nil {
+		t.Fatalf("OpenWriter('aborted-key') failed: %v", err)
+	}
+	if _, err := abortedWtr.Write([]byte("should-not-persist")); err != nil {
+		t.Fatalf("abortedWtr.Write failed: %v", err)
+	}
+	if err := abortedWtr.Close(); err != nil {
+		t.Fatalf("abortedWtr.Close failed: %v", err)
+	}
+	_, err = bkt.ReadText(ctx, "aborted-key")
+	if !errors.As(err, &se) || se.Code != 3 {
+		t.Fatalf("ReadText('aborted-key') err = %v, want *StoreErr{Code: 3}", err)
+	}
+
+	// Managed child handle Close is idempotent, and calls after Close return ErrClosed.
+	if err := bkt.Close(ctx); err != nil {
+		t.Fatalf("Bucket.Close failed: %v", err)
+	}
+	if err := bkt.Close(ctx); err != nil {
+		t.Fatalf("second Bucket.Close must be idempotent, got %v", err)
+	}
+	_, err = bkt.ReadText(ctx, "hello")
+	if !errors.Is(err, kvgo.ErrClosed) {
+		t.Fatalf("ReadText after Bucket.Close err = %v, want ErrClosed", err)
+	}
+}
+"#
+
+test "go session handles E2E: session, child handles, opaque tokens, io.ReadCloser, and io.WriteCloser" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bridge-go-session-e2e-") catch { _ => { assert false; return } }
+        defer { let _ = try tmp.close() }
+
+        let root = tmp.path()
+        let pkg_dir = std.path.join(root, "kvgo-pkg")
+        let sdk_dir = std.path.join(root, "go-sdk")
+        let consumer_dir = std.path.join(root, "consumer")
+
+        std.sys.Fs.make_dir_all(pkg_dir) catch { _ => { assert false; return } }
+        std.sys.write_text(std.path.join(pkg_dir, "package.blood"), "Package {\n    name: \"kvgo\"\n    version: \"0.1.0\"\n}\n") catch { _ => { assert false; return } }
+        std.sys.write_text(std.path.join(pkg_dir, "kvgo.blood"), GO_SESSION_E2E_SOURCE) catch { _ => { assert false; return } }
+        std.sys.write_text(std.path.join(pkg_dir, "bridge.toml"), GO_SESSION_E2E_TOML) catch { _ => { assert false; return } }
+
+        let _ = go_trim_build_publish_and_check(pkg_dir, sdk_dir) catch {
+            e => { dbg("go session build/publish/check failed: ${e.diagnostics[0].message}"); assert false; return }
+        }
+
+        // Run `go vet ./...` on the generated SDK itself
+        let go_bin = go_trim_find_go_bin()
+        let vet_cmd = std.sys.command(go_bin)
+        vet_cmd.cwd = sdk_dir.clone()
+        vet_cmd.args = ["vet", "./..."]
+        vet_cmd.env = .Some(go_trim_consumer_env())
+        let vet_out = bridge_build.run(vet_cmd) catch {
+            e => { dbg("go vet failed: ${e.diagnostics[0].message}"); assert false; return }
+        }
+        let vet_ok = vet_out.status is .Code { code } && code == 0
+        if !vet_ok {
+            dbg("go vet stderr:\n${std.text.from_utf8_lossy(vet_out.stderr)}")
+        }
+        assert vet_ok
+
+        let out = go_trim_run_consumer(consumer_dir, "example.com/kvgo", sdk_dir, GO_SESSION_E2E_TEST_GO)
+        assert out.contains("PASS: TestSessionChildHandlesOpaqueAndStreaming")
+    }
+}

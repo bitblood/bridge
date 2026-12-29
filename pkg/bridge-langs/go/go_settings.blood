@@ -225,6 +225,13 @@ priv fn go_origin_is_param(selected: bridge_core.Description, origin: str) -> bo
             }
         }
     }
+    for h in selected.handles {
+        for op in h.operations {
+            for p in op.params {
+                if "${op.origin}.${p.name}" == origin { return true }
+            }
+        }
+    }
     false
 }
 
@@ -459,6 +466,9 @@ priv fn go_discover_packages(d: bridge_core.Description, settings: GoSettings) -
         if v.kind is .Record || v.kind is .Enum {
             let vns = go_namespace_of(v.origin, d.package)
             if !ns_list.contains(vns) { ns_list.push(vns) }
+        } else if (v.kind is .Handle) && !go_is_session_root_handle_only(d, v.origin) {
+            let vns = go_namespace_of(v.origin, d.package)
+            if !ns_list.contains(vns) { ns_list.push(vns) }
         }
     }
     let packages: Vec<GoPackage> = []
@@ -656,10 +666,72 @@ priv fn go_plan_enum_value(
     }
 }
 
+priv fn go_default_handle_name(d: bridge_core.Description, settings: GoSettings, v: bridge_core.Value) -> str {
+    if bridge_core.find_handle_facts(d, v.origin) is .Some(hf) && !hf.name.is_empty() {
+        if valid_go_identifier(hf.name) && bridge_core.is_ascii_upper(hf.name.byte(0).to_u32()) {
+            return hf.name.clone()
+        }
+        return to_go_exported(hf.name, settings.initialisms)
+    }
+    to_go_exported(bridge_core.last_segment(v.origin), settings.initialisms)
+}
+
+priv fn go_plan_handle_value(
+    d: bridge_core.Description,
+    settings: GoSettings,
+    v: bridge_core.Value,
+    multi_pkg: bool,
+    mut origin_pkg: Map<str, str>,
+    mut names: Map<str, str>,
+    mut checks: Vec<bridge_core.Name>,
+) {
+    let dir = go_dir_for_namespace(go_namespace_of(v.origin, d.package), d.package)
+    origin_pkg.insert(v.origin.clone(), dir.clone())
+    let pkg_scope = "pkg:$dir"
+    let type_name = bridge_core.lookup_rename(settings.renames, v.origin)
+        ?? go_default_handle_name(d, settings, v)
+    names.insert(v.origin.clone(), type_name.clone())
+    checks.push(bridge_core.Name { origin: v.origin.clone(), scope: pkg_scope.clone(), spelling: type_name.clone() })
+    if multi_pkg {
+        checks.push(bridge_core.Name {
+            origin: "${v.origin}#wrap",
+            scope: pkg_scope,
+            spelling: "BridgeWrap$type_name",
+        })
+    }
+    let .Some(h) = bridge_core.find_handle_facts(d, v.origin) else { return }
+    if h.role is .Opaque { return }
+    let method_scope = "methods:${h.origin}"
+    match h.role {
+        .Handle => push_reserved_names(mut checks, method_scope, "go", ["BridgeHandleID", "Close"])
+        .Reader => push_reserved_names(mut checks, method_scope, "go", ["BridgeHandleID", "Close", "CloseWithContext", "Read", "ReadChunk"])
+        .Writer => push_reserved_names(mut checks, method_scope, "go", ["BridgeHandleID", "Close", "CloseWithContext", "Write", "WriteChunk"])
+        .Opaque => {}
+    }
+    for op in h.operations {
+        origin_pkg.insert(op.origin.clone(), dir.clone())
+        if (h.role is .Reader) && op.origin == h.stream_read { continue }
+        if (h.role is .Writer) && op.origin == h.stream_write { continue }
+        let default_mname = if (h.role is .Writer) && op.origin == h.stream_finish {
+            "Finish"
+        } else if (h.role is .Writer) && op.origin == h.stream_abort {
+            "Abort"
+        } else {
+            to_go_exported(bridge_core.last_segment(op.origin), settings.initialisms)
+        }
+        let mname = bridge_core.lookup_rename(settings.renames, op.origin) ?? default_mname
+        names.insert(op.origin.clone(), mname.clone())
+        checks.push(bridge_core.Name { origin: op.origin.clone(), scope: method_scope.clone(), spelling: mname })
+        let param_scope = "params:${op.origin}"
+        push_reserved_names(mut checks, param_scope, "go", ["ctx"])
+        go_plan_param_list(settings, op.origin, bridge_core.visible_params(op), param_scope, mut names, mut checks)
+    }
+}
+
 priv fn go_collect_ref_origins(d: bridge_core.Description, ty: str, mut out: Vec<str>) {
     let .Some(v) = bridge_core.find_value(d, ty) else { return }
     match v.kind {
-        .Record | .Enum => {
+        .Record | .Enum | .Handle => {
             if !out.contains(v.origin) { out.push(v.origin.clone()) }
         }
         .List | .Option | .Patch => {
@@ -689,7 +761,11 @@ priv fn go_collect_op_refs(d: bridge_core.Description, op: bridge_core.Operation
 
 priv fn go_collect_client_refs(d: bridge_core.Description, entry: bridge_core.Declaration, mut refs: Vec<str>) {
     if bridge_core.find_client_facts(d, entry.origin) is .Some(cf) {
-        go_collect_op_refs(d, cf.open, mut refs)
+        for p in cf.open.params { go_collect_ref_origins(d, p.ty, mut refs) }
+        for f in cf.open.failures { if !refs.contains(f) { refs.push(f.clone()) } }
+        for cb_op in bridge_core.collect_callback_ops(d, cf.open.callbacks) {
+            go_collect_op_refs(d, cb_op, mut refs)
+        }
         if cf.close is .Some(cl) {
             for f in cl.failures { if !refs.contains(f) { refs.push(f.clone()) } }
         }
@@ -719,6 +795,13 @@ priv fn go_collect_pkg_refs(d: bridge_core.Description, pkg_dir: str, origin_pkg
         for f in v.fields { go_collect_ref_origins(d, f.ty, mut refs) }
         for vr in v.variants {
             for f in vr.fields { go_collect_ref_origins(d, f.ty, mut refs) }
+        }
+    }
+    for h in d.handles {
+        if (origin_pkg.lookup(h.origin) ?? "") != pkg_dir { continue }
+        for op in h.operations { go_collect_op_refs(d, op, mut refs) }
+        if h.close is .Some(cl) {
+            for f in cl.failures { if !refs.contains(f) { refs.push(f.clone()) } }
         }
     }
     refs
@@ -849,7 +932,14 @@ pub fn go_plan_names(d: bridge_core.Description, settings: GoSettings) -> GoNami
         }
     }
 
+    let multi_pkg = packages.len() > 1
     for v in d.values {
+        if v.kind is .Handle {
+            if !go_is_session_root_handle_only(d, v.origin) {
+                go_plan_handle_value(d, settings, v, multi_pkg, mut origin_pkg, mut names, mut checks)
+            }
+            continue
+        }
         if !(v.kind is .Record || v.kind is .Enum) { continue }
         let dir = go_dir_for_namespace(go_namespace_of(v.origin, d.package), d.package)
         origin_pkg.insert(v.origin.clone(), dir.clone())
@@ -906,8 +996,8 @@ pub fn go_pkg_name_for_dir(plan: GoNaming, dir: str) -> str {
 /// used in generated Go files or README examples.
 pub fn go_is_reserved_import_name(pkg_name: str) -> bool {
     match pkg_name {
-        "bridgeabi" | "context" | "errors" | "fmt" | "iter" | "log"
-        | "runtime" | "strings" | "atomic" | "time" | "utf8" | "unsafe" => true
+        "bridgeabi" | "context" | "errors" | "fmt" | "io" | "iter" | "log"
+        | "runtime" | "strings" | "sync" | "atomic" | "time" | "utf8" | "unsafe" => true
         _ => false
     }
 }

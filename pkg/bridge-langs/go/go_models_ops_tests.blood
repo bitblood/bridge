@@ -390,3 +390,91 @@ priv fn run_go_underscore_and_map_collision_test()
     assert fn_src.contains("_w1.WriteI32(_keys, 1)")
     go_verify_rendered_module(rendered)
 }
+
+test "go defaulted function and handle method parameters emit pointer/Change presence codecs" {
+    let d = bridge_core.Description {
+        versions: bridge_core.versions(),
+        package: "greeter",
+        version: "0.1.0",
+        entries: [
+            bridge_core.Declaration {
+                origin: "greeter.greet",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "greeter.greet",
+                    params: [
+                        bridge_core.Field { name: "name", ty: "str" },
+                        bridge_core.Field { name: "prefix", ty: "str", fallback: .Literal { kind: "str", value: "Hello" } },
+                        bridge_core.Field { name: "times", ty: "u32", fallback: .Literal { kind: "u32", value: "1" } },
+                        bridge_core.Field { name: "tag", ty: "Option<str>", fallback: .Literal { kind: "none", value: "" } },
+                        bridge_core.Field { name: "note", ty: "Option<str>", fallback: .Computed },
+                    ],
+                    result: "str",
+                    dispatch: 1,
+                }],
+            },
+            bridge_core.Declaration {
+                origin: "greeter.Session",
+                kind: .Client,
+                client: .Some(bridge_core.Binding {
+                    open: "greeter.Session.open",
+                    layer: "",
+                    close: "",
+                }),
+                operations: [bridge_core.Operation {
+                    origin: "greeter.open_fmt",
+                    params: [],
+                    result: "greeter.Formatter",
+                    dispatch: 3,
+                }],
+            },
+        ],
+        clients: [bridge_core.ClientFacts {
+            origin: "greeter.Session",
+            layer: "",
+            state: "",
+            by_view: false,
+            shareable: true,
+            needs_cleanup: true,
+            open: bridge_core.Operation { origin: "greeter.Session.open", params: [], result: "()", dispatch: 2 },
+            session_providers: ["greeter.Mem"],
+        }],
+        handles: [bridge_core.HandleFacts {
+            origin: "greeter.Formatter",
+            role: .Handle,
+            operations: [bridge_core.Operation {
+                origin: "greeter.Formatter.format",
+                params: [
+                    bridge_core.Field { name: "text", ty: "str" },
+                    bridge_core.Field { name: "width", ty: "u32", fallback: .Literal { kind: "u32", value: "80" } },
+                ],
+                result: "str",
+                dispatch: 4,
+            }],
+        }],
+        values: [
+            bridge_core.Value { origin: "Option<str>", kind: .Option, args: ["str"] },
+            bridge_core.Value { origin: "greeter.Formatter", kind: .Handle, plain: true },
+        ],
+    }
+    let config = bridge_build.TargetConfig {
+        target: .Go,
+        module_path: "example.com/greeter",
+    }
+    let rendered = render_target(.Go, d, config, sample_abi(false)) catch { _ => { assert false; return } }
+    let src = find_rendered_text(rendered, "greeter.go")
+    let greet_fn = go_extract_func_block(src, "func Greet(")
+    assert greet_fn.contains("func Greet(name string, prefix *string, times *uint32, tag *string, note bridgeabi.Change[string])")
+    assert greet_fn.contains("if prefix == nil")
+    assert greet_fn.contains("w.RawU8(0)")
+    assert greet_fn.contains("w.RawU8(1)")
+    assert greet_fn.contains("if note.IsUnchanged()")
+    let fmt_fn = go_extract_func_block(src, "func (h *Formatter) Format(")
+    assert fmt_fn.contains("func (h *Formatter) Format(ctx context.Context, text string, width *uint32)")
+    assert fmt_fn.contains("if width == nil")
+    assert fmt_fn.contains("w.RawU8(0)")
+    assert fmt_fn.contains("w.RawU8(1)")
+    provide { std.sys.Host } {
+        go_verify_rendered_module(rendered)
+    }
+}

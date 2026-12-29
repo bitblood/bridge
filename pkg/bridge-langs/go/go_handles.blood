@@ -1,0 +1,453 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Go session handles: opaque token structs, managed child handles, and
+// streaming io.ReadCloser / io.WriteCloser adapters
+// ---------------------------------------------------------------------------
+
+/// True when `origin` is a session client's root `handle_type` that is not
+/// separately declared in `d.handles`.
+pub fn go_is_session_root_handle_only(d: bridge_core.Description, origin: str) -> bool {
+    bridge_core.is_session_root_handle_only(d, origin)
+}
+
+/// True when `d` declares any non-opaque managed child handle.
+pub fn go_has_managed_handles(d: bridge_core.Description) -> bool {
+    for h in d.handles {
+        if !(h.role is .Opaque) { return true }
+    }
+    false
+}
+
+/// Collect all handle definitions belonging to Go package `dir`.
+pub fn go_collect_pkg_handles(d: bridge_core.Description, plan: GoNaming, dir: str) -> Vec<bridge_core.HandleFacts> {
+    let out: Vec<bridge_core.HandleFacts> = []
+    for v in d.values {
+        if !(v.kind is .Handle) { continue }
+        if go_is_session_root_handle_only(d, v.origin) { continue }
+        if go_pkg_dir(plan, v.origin) != dir { continue }
+        if bridge_core.find_handle_facts(d, v.origin) is .Some(hf) {
+            out.push(hf)
+        } else {
+            out.push(bridge_core.HandleFacts {
+                origin: v.origin.clone(),
+                role: .Opaque,
+                doc: v.doc.clone(),
+            })
+        }
+    }
+    out
+}
+
+/// True when any handle in `handles` is managed (`.Handle`, `.Reader`, or `.Writer`).
+pub fn go_handles_have_managed(handles: Vec<bridge_core.HandleFacts>) -> bool {
+    for h in handles {
+        if !(h.role is .Opaque) { return true }
+    }
+    false
+}
+
+priv fn go_find_handle_op(h: bridge_core.HandleFacts, origin: str) -> Option<bridge_core.Operation> {
+    if origin.is_empty() { return .None }
+    for op in h.operations {
+        if op.origin == origin { return .Some(op.clone()) }
+    }
+    .None
+}
+
+/// True when any handle in `handles` emits an `io.Reader` `Read` method using `io.EOF`.
+pub fn go_handles_need_io(handles: Vec<bridge_core.HandleFacts>) -> bool {
+    for h in handles {
+        if (h.role is .Reader) && go_find_handle_op(h, h.stream_read).is_some() {
+            return true
+        }
+    }
+    false
+}
+
+/// True when any handle operation in `handles` references `time.Time` or `time.Duration`.
+pub fn go_handles_need_time(d: bridge_core.Description, settings: GoSettings,
+        handles: Vec<bridge_core.HandleFacts>) -> bool {
+    if settings.types == "exact" { return false }
+    for h in handles {
+        for op in h.operations {
+            if go_op_mentions_time(d, settings, op) { return true }
+        }
+    }
+    false
+}
+
+priv fn go_scan_handle_ty_needs(d: bridge_core.Description, ty: str, mut seen: Vec<str>,
+        mut needs: bridge_core.RuntimeNeeds) {
+    if seen.contains(ty) { return }
+    seen.push(ty.clone())
+    let .Some(v) = bridge_core.find_value(d, ty) else { return }
+    match v.kind {
+        .Bytes => needs.has_bytes = true
+        .Timestamp => needs.has_datetime = true
+        .Duration => {
+            needs.has_datetime = true
+            needs.has_duration = true
+        }
+        .ArrowBatch => needs.has_arrow = true
+        .Patch => needs.has_patch = true
+        .Result => needs.has_result = true
+        _ => {}
+    }
+    for a in v.args { go_scan_handle_ty_needs(d, a, mut seen, mut needs) }
+    for f in v.fields { go_scan_handle_ty_needs(d, f.ty, mut seen, mut needs) }
+    for vr in v.variants {
+        for f in vr.fields { go_scan_handle_ty_needs(d, f.ty, mut seen, mut needs) }
+    }
+}
+
+/// Ensure `RuntimeNeeds` reflects client/wire helpers required by managed handles
+/// and types only referenced from handle operations.
+pub fn go_extend_runtime_needs_for_handles(d: bridge_core.Description,
+        needs: bridge_core.RuntimeNeeds) -> bridge_core.RuntimeNeeds {
+    let out = needs
+    if go_has_managed_handles(d) {
+        out.has_clients = true
+        out.has_async_or_tasks = true
+    }
+    let seen: Vec<str> = []
+    for h in d.handles {
+        for op in h.operations {
+            if !op.failures.is_empty() { out.has_failures = true }
+            for p in op.params { go_scan_handle_ty_needs(d, p.ty, mut seen, mut out) }
+            go_scan_handle_ty_needs(d, op.result, mut seen, mut out)
+            for f in op.failures { go_scan_handle_ty_needs(d, f, mut seen, mut out) }
+        }
+        if h.close is .Some(cl) {
+            if !cl.failures.is_empty() { out.has_failures = true }
+            for f in cl.failures { go_scan_handle_ty_needs(d, f, mut seen, mut out) }
+        }
+    }
+    out
+}
+
+priv fn go_emit_cross_pkg_wrap(mut out: str, plan: GoNaming, type_name: str) {
+    if plan.packages.len() <= 1 { return }
+    out.push("// BridgeWrap$type_name wraps a native handle identifier for cross-package wire decoding.\n")
+    out.push("func BridgeWrap$type_name(id uint64) *$type_name {\n\treturn new${type_name}FromHandle(id)\n}\n\n")
+}
+
+priv fn go_emit_opaque_handle(mut out: str, d: bridge_core.Description, plan: GoNaming,
+        h: bridge_core.HandleFacts, type_name: str) {
+    go_push_doc(mut out, "", doc_of(d, h.origin, h.doc), [])
+    out.push("type $type_name struct {\n\thandle uint64\n}\n\n")
+    out.push("func new${type_name}FromHandle(id uint64) *$type_name {\n\treturn &$type_name{handle: id}\n}\n\n")
+    out.push("// BridgeHandleID returns the underlying native opaque handle identifier.\n")
+    out.push("func (h *$type_name) BridgeHandleID() uint64 {\n\tif h == nil {\n\t\treturn 0\n\t}\n\treturn h.handle\n}\n\n")
+    go_emit_cross_pkg_wrap(mut out, plan, type_name)
+}
+
+priv fn go_emit_managed_handle_struct(mut out: str, d: bridge_core.Description, plan: GoNaming,
+        h: bridge_core.HandleFacts, type_name: str) {
+    go_push_doc(mut out, "", doc_of(d, h.origin, h.doc), [])
+    out.push("type $type_name struct {\n")
+    match h.role {
+        .Reader => out.push("\tmu      sync.Mutex\n\thandle  bridgeabi.ClientHandle\n\tclosed  bool\n\tcleanup runtime.Cleanup\n\tbuf     []byte\n\toff     int\n")
+        .Writer => out.push("\tmu       sync.Mutex\n\thandle   bridgeabi.ClientHandle\n\tclosed   bool\n\tfinished bool\n\tcleanup  runtime.Cleanup\n")
+        .Handle | .Opaque => out.push("\tmu      sync.Mutex\n\thandle  bridgeabi.ClientHandle\n\tclosed  bool\n\tcleanup runtime.Cleanup\n")
+    }
+    out.push("}\n\n")
+    out.push("func new${type_name}FromHandle(id uint64) *$type_name {\n")
+    out.push("\tch := bridgeabi.NewChildHandle(id)\n\th := &$type_name{handle: ch}\n")
+    out.push("\th.cleanup = runtime.AddCleanup(h, bridgeabi.CloseClientBestEffort, ch)\n\treturn h\n}\n\n")
+    out.push("// BridgeHandleID returns the underlying native handle identifier.\n")
+    out.push("func (h *$type_name) BridgeHandleID() uint64 {\n\tif h == nil {\n\t\treturn 0\n\t}\n")
+    out.push("\th.mu.Lock()\n\tdefer h.mu.Unlock()\n\tif h.closed {\n\t\treturn 0\n\t}\n\treturn h.handle.Handle\n}\n\n")
+    go_emit_cross_pkg_wrap(mut out, plan, type_name)
+}
+
+priv fn go_emit_handle_close(mut out: str, d: bridge_core.Description,
+        h: bridge_core.HandleFacts, type_name: str) {
+    let close_origin = if h.close is .Some(cl) { cl.origin.clone() } else { "${h.origin}.close" }
+    let close_failures: Vec<str> = if h.close is .Some(cl) { cl.failures.clone() } else { [] }
+    let close_reply = if close_failures.is_empty() { "_" } else { "_reply" }
+    let is_stream = (h.role is .Reader) || (h.role is .Writer)
+    let close_fn = if is_stream { "CloseWithContext" } else { "Close" }
+    let abort_op: Option<bridge_core.Operation> = if h.role is .Writer {
+        if go_find_handle_op(h, h.stream_abort) is .Some(ao) && ao.params.is_empty() {
+            .Some(ao)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    if is_stream {
+        out.push("// CloseWithContext closes the native handle and releases its resources.\n")
+    } else {
+        out.push("// Close closes the native handle and releases its resources.\n")
+    }
+    out.push("func (h *$type_name) $close_fn(ctx context.Context) error {\n")
+    out.push("\tif h == nil {\n\t\treturn nil\n\t}\n")
+    out.push("\tif ctx != nil {\n\t\tif err := ctx.Err(); err != nil {\n\t\t\treturn err\n\t\t}\n\t}\n")
+    out.push("\th.mu.Lock()\n\tif h.closed {\n\t\th.mu.Unlock()\n\t\treturn nil\n\t}\n")
+    if abort_op.is_some() {
+        out.push("\tshouldAbort := !h.finished\n")
+    }
+    out.push("\tch := h.handle\n\th.closed = true\n")
+    if h.role is .Reader {
+        out.push("\th.buf = nil\n\th.off = 0\n")
+    } else if h.role is .Writer {
+        out.push("\th.finished = true\n")
+    }
+    out.push("\th.cleanup.Stop()\n\th.mu.Unlock()\n\tdefer runtime.KeepAlive(h)\n")
+    if abort_op is .Some(ao) {
+        out.push("\tif shouldAbort {\n\t\tvar _abortBuf [4096]byte\n")
+        out.push("\t\tif (ctx == nil || ctx.Done() == nil) && !bridgeabi.InCallback(ctx) {\n")
+        out.push("\t\t\t_, _, _ = bridgeabi.CallClientDirectInto(ch, ${std.json.encode(ao.origin)}, ${ao.dispatch}, nil, _abortBuf[:])\n")
+        out.push("\t\t} else {\n")
+        out.push("\t\t\t_, _, _ = bridgeabi.CallAdmittedInto(ctx, ch, ${std.json.encode(ao.origin)}, ${ao.dispatch}, nil, nil, _abortBuf[:])\n")
+        out.push("\t\t}\n\t}\n")
+    }
+    out.push("\t_status, $close_reply, err := bridgeabi.CloseClient(ch, ${std.json.encode(close_origin)})\n")
+    out.push("\tif err != nil {\n\t\treturn err\n\t}\n")
+    out.push("\tswitch _status {\n\tcase bridgeabi.StatusSuccess:\n\t\treturn nil\n")
+    out.push("\tcase bridgeabi.StatusDeclaredFailure:\n")
+    go_emit_failure_decode(mut out, d, close_origin, close_failures, GoFailDecSite {
+        reply_var: close_reply, zero_ret: "", indent: "\t\t", is_yield: false,
+    })
+    out.push("\tdefault:\n\t\treturn bridgeabi.StatusToError(${std.json.encode(close_origin)}, _status, 0)\n\t}\n}\n\n")
+
+    if is_stream {
+        out.push("// Close implements io.Closer by calling CloseWithContext(context.Background()).\n")
+        out.push("func (h *$type_name) Close() error {\n\treturn h.CloseWithContext(context.Background())\n}\n\n")
+    }
+}
+
+priv fn go_emit_handle_call_dispatch(mut out: str, ch_var: str, op: bridge_core.Operation,
+        payload_expr: str, vars: GoOpVars) {
+    out.push("\tvar ${vars.buf_var} [4096]byte\n")
+    if !op.uses_tasks && !op.host_error {
+        out.push("\tvar ${vars.status_var} uint32\n\tvar ${vars.reply_var} []byte\n\tvar ${vars.err_var} error\n")
+        out.push("\tif (ctx == nil || ctx.Done() == nil) && !bridgeabi.InCallback(ctx) {\n")
+        out.push("\t\t${vars.status_var}, ${vars.reply_var}, ${vars.err_var} = bridgeabi.CallClientDirectInto($ch_var, ${std.json.encode(op.origin)}, ${op.dispatch}, $payload_expr, ${vars.buf_var}[:])\n")
+        out.push("\t} else {\n")
+        out.push("\t\t${vars.status_var}, ${vars.reply_var}, ${vars.err_var} = bridgeabi.CallAdmittedInto(ctx, $ch_var, ${std.json.encode(op.origin)}, ${op.dispatch}, $payload_expr, nil, ${vars.buf_var}[:])\n")
+        out.push("\t}\n")
+    } else {
+        out.push("\t${vars.status_var}, ${vars.reply_var}, ${vars.err_var} := bridgeabi.CallAdmittedInto(ctx, $ch_var, ${std.json.encode(op.origin)}, ${op.dispatch}, $payload_expr, nil, ${vars.buf_var}[:])\n")
+    }
+}
+
+priv fn go_emit_handle_method(mut out: str, d: bridge_core.Description, plan: GoNaming,
+        settings: GoSettings, pkg: GoPackage, type_name: str, mname: str,
+        op: bridge_core.Operation, mark_finished: bool) {
+    let extra_doc: Vec<str> = if op.failures.is_empty() { [] } else {
+        ["Possible failures: ${std.text.join([go_qualified_type(plan, pkg.dir, f) for f in op.failures], ", ")}."]
+    }
+    go_push_doc(mut out, "", doc_of(d, op.origin, op.doc), extra_doc)
+
+    let (param_parts, used) = go_collect_op_params(d, plan, settings, pkg.dir, op, true)
+    let alloc = go_new_local_alloc(used)
+    let recv_var = go_alloc_local(mut alloc, "h")
+    let ch_var = go_alloc_local(mut alloc, "_ch")
+    let vars = go_alloc_op_vars(mut alloc)
+    let (is_unit, ret_go, ret_sig, zero_ret) = go_op_return_info(d, plan, settings, pkg.dir, op.result, vars.zero_var)
+
+    out.push("func ($recv_var *$type_name) $mname(${std.text.join(param_parts, ", ")}) $ret_sig {\n")
+    if !is_unit { out.push("\tvar ${vars.zero_var} $ret_go\n") }
+    out.push("\tif $recv_var == nil {\n\t\treturn ${zero_ret}bridgeabi.ErrClosed\n\t}\n")
+    out.push("\t$recv_var.mu.Lock()\n\tif $recv_var.closed {\n\t\t$recv_var.mu.Unlock()\n\t\treturn ${zero_ret}bridgeabi.ErrClosed\n\t}\n")
+    out.push("\t$ch_var := $recv_var.handle\n\t$recv_var.mu.Unlock()\n\tdefer runtime.KeepAlive($recv_var)\n")
+    go_emit_wire_out_params(mut out, d, plan, settings, pkg.dir, op, zero_ret, vars)
+    go_emit_handle_call_dispatch(mut out, ch_var, op, "${vars.w_var}.Bytes()", vars)
+    if settings.arrow {
+        out.push("\t${vars.w_var}.KeepAlive()\n")
+    }
+    if mark_finished {
+        let fin_cond = if op.receiver_mode is .Move {
+            "${vars.err_var} == nil"
+        } else {
+            "${vars.err_var} == nil && ${vars.status_var} == bridgeabi.StatusSuccess"
+        }
+        out.push("\tif $fin_cond {\n\t\t$recv_var.mu.Lock()\n\t\t$recv_var.finished = true\n\t\t$recv_var.mu.Unlock()\n\t}\n")
+    }
+    go_emit_op_reply_switch(mut out, d, plan, settings, pkg.dir, op, is_unit, ret_go, zero_ret, vars)
+    out.push("}\n\n")
+}
+
+priv fn go_emit_reader_methods(mut out: str, d: bridge_core.Description, plan: GoNaming,
+        pkg: GoPackage, h: bridge_core.HandleFacts, type_name: str) {
+    let .Some(read_op) = go_find_handle_op(h, h.stream_read) else { return }
+    let extra_doc: Vec<str> = if read_op.failures.is_empty() { [] } else {
+        ["Possible failures: ${std.text.join([go_qualified_type(plan, pkg.dir, f) for f in read_op.failures], ", ")}."]
+    }
+    go_push_doc(mut out, "", doc_of(d, read_op.origin, read_op.doc), extra_doc)
+    out.push("// ReadChunk reads the next chunk of bytes from the native stream. An empty slice indicates EOF.\n")
+    out.push("func (h *$type_name) ReadChunk(ctx context.Context) ([]byte, error) {\n")
+    out.push("\tif h == nil {\n\t\treturn nil, bridgeabi.ErrClosed\n\t}\n")
+    out.push("\th.mu.Lock()\n\tif h.closed {\n\t\th.mu.Unlock()\n\t\treturn nil, bridgeabi.ErrClosed\n\t}\n")
+    out.push("\t_ch := h.handle\n\th.mu.Unlock()\n\tdefer runtime.KeepAlive(h)\n")
+    let alloc = go_new_local_alloc(["ctx", "h", "_ch"])
+    let vars = go_alloc_op_vars(mut alloc)
+    go_emit_handle_call_dispatch(mut out, "_ch", read_op, "nil", vars)
+    out.push("\tif ${vars.err_var} != nil { return nil, ${vars.err_var} }\n")
+    out.push("\tswitch ${vars.status_var} {\n\tcase bridgeabi.StatusSuccess:\n")
+    out.push("\t\t${vars.r_var} := bridgeabi.WireInFrom(${vars.reply_var})\n")
+    out.push("\t\t${vars.res_var}, ${vars.err_var} := ${vars.r_var}.ReadBytes(1)\n")
+    out.push("\t\tif ${vars.err_var} != nil { return nil, ${vars.err_var} }\n")
+    out.push("\t\tif ${vars.err_var} := ${vars.r_var}.CheckEnd(); ${vars.err_var} != nil { return nil, ${vars.err_var} }\n")
+    out.push("\t\treturn ${vars.res_var}, nil\n")
+    out.push("\tcase bridgeabi.StatusValidationFailure:\n\t\treturn nil, bridgeabi.DecodeValidationError(${vars.reply_var})\n")
+    out.push("\tcase bridgeabi.StatusDeclaredFailure:\n")
+    go_emit_failure_decode(mut out, d, read_op.origin, read_op.failures, GoFailDecSite {
+        reply_var: vars.reply_var.clone(), zero_ret: "nil, ", indent: "\t\t", is_yield: false,
+        r_var: vars.r_var.clone(), err_var: vars.err_var.clone(), fe_var: vars.fe_var.clone(), fidx_var: vars.fidx_var.clone(),
+    })
+    out.push("\tdefault:\n\t\treturn nil, bridgeabi.StatusToError(${std.json.encode(read_op.origin)}, ${vars.status_var}, 0)\n\t}\n}\n\n")
+
+    out.push("// Read implements io.Reader by buffering chunks returned by ReadChunk.\n")
+    out.push("func (h *$type_name) Read(p []byte) (int, error) {\n")
+    out.push("\tif h == nil {\n\t\treturn 0, bridgeabi.ErrClosed\n\t}\n")
+    out.push("\tif len(p) == 0 {\n\t\th.mu.Lock()\n\t\tclosed := h.closed\n\t\th.mu.Unlock()\n\t\tif closed {\n\t\t\treturn 0, bridgeabi.ErrClosed\n\t\t}\n\t\treturn 0, nil\n\t}\n")
+    out.push("\th.mu.Lock()\n\tif h.closed {\n\t\th.mu.Unlock()\n\t\treturn 0, bridgeabi.ErrClosed\n\t}\n")
+    out.push("\tif h.off < len(h.buf) {\n\t\tn := copy(p, h.buf[h.off:])\n\t\th.off += n\n\t\tif h.off >= len(h.buf) {\n\t\t\th.buf = nil\n\t\t\th.off = 0\n\t\t}\n\t\th.mu.Unlock()\n\t\treturn n, nil\n\t}\n\th.mu.Unlock()\n")
+    out.push("\tchunk, err := h.ReadChunk(context.Background())\n\tif err != nil {\n\t\treturn 0, err\n\t}\n")
+    out.push("\tif len(chunk) == 0 {\n\t\treturn 0, io.EOF\n\t}\n")
+    out.push("\tn := copy(p, chunk)\n\tif n < len(chunk) {\n\t\th.mu.Lock()\n\t\tif !h.closed {\n\t\t\tif h.off < len(h.buf) {\n\t\t\t\th.buf = append(h.buf[h.off:], chunk[n:]...)\n\t\t\t} else {\n\t\t\t\th.buf = chunk[n:]\n\t\t\t}\n\t\t\th.off = 0\n\t\t}\n\t\th.mu.Unlock()\n\t}\n")
+    out.push("\treturn n, nil\n}\n\n")
+}
+
+priv fn go_emit_writer_methods(mut out: str, d: bridge_core.Description, plan: GoNaming,
+        settings: GoSettings, pkg: GoPackage, h: bridge_core.HandleFacts, type_name: str) {
+    if go_find_handle_op(h, h.stream_write) is .Some(write_op) {
+        let extra_doc: Vec<str> = if write_op.failures.is_empty() { [] } else {
+            ["Possible failures: ${std.text.join([go_qualified_type(plan, pkg.dir, f) for f in write_op.failures], ", ")}."]
+        }
+        go_push_doc(mut out, "", doc_of(d, write_op.origin, write_op.doc), extra_doc)
+        out.push("// WriteChunk writes a chunk of bytes to the native stream.\n")
+        out.push("func (h *$type_name) WriteChunk(ctx context.Context, data []byte) error {\n")
+        out.push("\tif h == nil {\n\t\treturn bridgeabi.ErrClosed\n\t}\n")
+        out.push("\th.mu.Lock()\n\tif h.closed {\n\t\th.mu.Unlock()\n\t\treturn bridgeabi.ErrClosed\n\t}\n")
+        out.push("\t_ch := h.handle\n\th.mu.Unlock()\n\tdefer runtime.KeepAlive(h)\n")
+        let alloc = go_new_local_alloc(["ctx", "data", "h", "_ch"])
+        let vars = go_alloc_op_vars(mut alloc)
+        out.push("\tvar ${vars.w_var} bridgeabi.WireOut\n\t${vars.w_var}.Init()\n")
+        out.push("\tif ${vars.err_var} := ${vars.w_var}.WriteBytes(data, 1); ${vars.err_var} != nil { return ${vars.err_var} }\n")
+        go_emit_handle_call_dispatch(mut out, "_ch", write_op, "${vars.w_var}.Bytes()", vars)
+        out.push("\tif ${vars.err_var} != nil { return ${vars.err_var} }\n")
+        out.push("\tswitch ${vars.status_var} {\n\tcase bridgeabi.StatusSuccess:\n")
+        out.push("\t\t${vars.r_var} := bridgeabi.WireInFrom(${vars.reply_var})\n")
+        if write_op.result == "()" {
+            out.push("\t\tif ${vars.err_var} := ${vars.r_var}.ReadUnit(1); ${vars.err_var} != nil { return ${vars.err_var} }\n")
+        } else {
+            let ret_go = go_type(d, plan, settings, pkg.dir, write_op.result)
+            out.push("\t\tvar ${vars.res_var} $ret_go\n")
+            go_emit_decode_expr(mut out, d, plan, settings, write_op.result, GoDecTarget {
+                current_dir: pkg.dir.clone(), target: vars.res_var.clone(), depth: "1",
+                indent: "\t\t", zero_ret: "", r_ptr: "&${vars.r_var}",
+                r_var: vars.r_var.clone(), err_var: vars.err_var.clone(), scratch: vars.scratch.clone(),
+            })
+            out.push("\t\t_ = ${vars.res_var}\n")
+        }
+        out.push("\t\tif ${vars.err_var} := ${vars.r_var}.CheckEnd(); ${vars.err_var} != nil { return ${vars.err_var} }\n\t\treturn nil\n")
+        out.push("\tcase bridgeabi.StatusValidationFailure:\n\t\treturn bridgeabi.DecodeValidationError(${vars.reply_var})\n")
+        out.push("\tcase bridgeabi.StatusDeclaredFailure:\n")
+        go_emit_failure_decode(mut out, d, write_op.origin, write_op.failures, GoFailDecSite {
+            reply_var: vars.reply_var.clone(), zero_ret: "", indent: "\t\t", is_yield: false,
+            r_var: vars.r_var.clone(), err_var: vars.err_var.clone(), fe_var: vars.fe_var.clone(), fidx_var: vars.fidx_var.clone(),
+        })
+        out.push("\tdefault:\n\t\treturn bridgeabi.StatusToError(${std.json.encode(write_op.origin)}, ${vars.status_var}, 0)\n\t}\n}\n\n")
+
+        out.push("// Write implements io.Writer by forwarding p to WriteChunk(context.Background(), p).\n")
+        out.push("func (h *$type_name) Write(p []byte) (int, error) {\n")
+        out.push("\tif err := h.WriteChunk(context.Background(), p); err != nil {\n\t\treturn 0, err\n\t}\n\treturn len(p), nil\n}\n\n")
+    }
+    if go_find_handle_op(h, h.stream_finish) is .Some(fin_op) {
+        let fin_name = go_host_name(plan, fin_op.origin)
+        go_emit_handle_method(mut out, d, plan, settings, pkg, type_name, fin_name, fin_op, true)
+    }
+    if go_find_handle_op(h, h.stream_abort) is .Some(ab_op) {
+        let ab_name = go_host_name(plan, ab_op.origin)
+        go_emit_handle_method(mut out, d, plan, settings, pkg, type_name, ab_name, ab_op, true)
+    }
+}
+
+priv fn go_is_special_stream_op(h: bridge_core.HandleFacts, op_origin: str) -> bool {
+    match h.role {
+        .Reader => op_origin == h.stream_read
+        .Writer => op_origin == h.stream_write || op_origin == h.stream_finish || op_origin == h.stream_abort
+        .Opaque | .Handle => false
+    }
+}
+
+/// Emit all opaque, managed, and streaming handle declarations belonging to `pkg`.
+pub fn go_emit_handle_decls(mut out: str, d: bridge_core.Description, plan: GoNaming,
+        settings: GoSettings, pkg: GoPackage, handles: Vec<bridge_core.HandleFacts>) {
+    for h in handles {
+        let type_name = go_host_name(plan, h.origin)
+        if h.role is .Opaque {
+            go_emit_opaque_handle(mut out, d, plan, h, type_name)
+            continue
+        }
+        go_emit_managed_handle_struct(mut out, d, plan, h, type_name)
+        go_emit_handle_close(mut out, d, h, type_name)
+        if h.role is .Reader {
+            go_emit_reader_methods(mut out, d, plan, pkg, h, type_name)
+        } else if h.role is .Writer {
+            go_emit_writer_methods(mut out, d, plan, settings, pkg, h, type_name)
+        }
+        for op in h.operations {
+            if go_is_special_stream_op(h, op.origin) { continue }
+            let mname = go_host_name(plan, op.origin)
+            go_emit_handle_method(mut out, d, plan, settings, pkg, type_name, mname, op, false)
+        }
+    }
+}
+
+/// Collect signature metadata for handle types and their exposed methods.
+pub fn go_collect_handle_metadata(desc: bridge_core.Description, plan: GoNaming,
+        settings: GoSettings, mut signatures: Vec<bridge_core.Signature>) {
+    for v in desc.values {
+        if !(v.kind is .Handle) || go_is_session_root_handle_only(desc, v.origin) { continue }
+        let dir = go_pkg_dir(plan, v.origin)
+        let pkg_name = go_pkg_name_for_dir(plan, dir)
+        let tname = go_host_name(plan, v.origin)
+        let disp = if dir.is_empty() { tname.clone() } else { "$pkg_name.$tname" }
+        let hf_opt = bridge_core.find_handle_facts(desc, v.origin)
+        let doc = if hf_opt is .Some(hf) { doc_of(desc, v.origin, hf.doc) } else { doc_of(desc, v.origin, v.doc) }
+        signatures.push(bridge_core.Signature {
+            origin: v.origin.clone(),
+            name: disp.clone(),
+            signature: "type $tname struct",
+            docs: doc,
+        })
+        let .Some(h) = hf_opt else { continue }
+        if h.role is .Opaque { continue }
+        for op in h.operations {
+            if (h.role is .Reader) && op.origin == h.stream_read {
+                signatures.push(bridge_core.Signature {
+                    origin: op.origin.clone(),
+                    name: "$disp.ReadChunk",
+                    signature: "func (h *$tname) ReadChunk(ctx context.Context) ([]byte, error)",
+                    docs: doc_of(desc, op.origin, op.doc),
+                })
+                continue
+            }
+            if (h.role is .Writer) && op.origin == h.stream_write {
+                signatures.push(bridge_core.Signature {
+                    origin: op.origin.clone(),
+                    name: "$disp.WriteChunk",
+                    signature: "func (h *$tname) WriteChunk(ctx context.Context, data []byte) error",
+                    docs: doc_of(desc, op.origin, op.doc),
+                })
+                continue
+            }
+            let mname = go_host_name(plan, op.origin)
+            let (param_parts, _) = go_collect_op_params(desc, plan, settings, dir, op, true)
+            let ret = if op.result == "()" { "error" } else { "(${go_type(desc, plan, settings, dir, op.result)}, error)" }
+            signatures.push(bridge_core.Signature {
+                origin: op.origin.clone(),
+                name: "$disp.$mname",
+                signature: "func (h *$tname) $mname(${std.text.join(param_parts, ", ")}) $ret",
+                docs: doc_of(desc, op.origin, op.doc),
+            })
+        }
+    }
+}

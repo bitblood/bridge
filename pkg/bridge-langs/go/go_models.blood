@@ -88,6 +88,7 @@ priv fn go_value_type(d: bridge_core.Description, plan: GoNaming, settings: GoSe
         .Patch => "bridgeabi.Change[${go_type(d, plan, settings, current_dir, v.args[0])}]"
         .Result => "bridgeabi.Result[${go_type(d, plan, settings, current_dir, v.args[0])}, ${go_type(d, plan, settings, current_dir, v.args[1])}]"
         .Record | .Enum => go_qualified_type(plan, current_dir, v.origin)
+        .Handle => "*${go_qualified_type(plan, current_dir, v.origin)}"
     }
 }
 
@@ -105,7 +106,7 @@ pub fn go_field_type(d: bridge_core.Description, plan: GoNaming, settings: GoSet
     if !(f.fallback is .Required) {
         if bridge_core.find_value(d, f.ty) is .Some(v) {
             match v.kind {
-                .Option | .Patch | .List | .Map | .Bytes | .ArrowBatch => return base
+                .Option | .Patch | .List | .Map | .Bytes | .ArrowBatch | .Handle => return base
                 _ => {}
             }
         }
@@ -120,7 +121,7 @@ pub fn go_field_uses_ptr_presence(d: bridge_core.Description, f: bridge_core.Fie
     if go_defaulted_non_none_option(d, f).is_some() { return false }
     if bridge_core.find_value(d, f.ty) is .Some(v) {
         match v.kind {
-            .Option | .Patch | .List | .Map | .Bytes | .ArrowBatch => return false
+            .Option | .Patch | .List | .Map | .Bytes | .ArrowBatch | .Handle => return false
             _ => {}
         }
     }
@@ -133,7 +134,7 @@ pub fn go_is_nil_omitted_default(d: bridge_core.Description, f: bridge_core.Fiel
     if go_defaulted_non_none_option(d, f).is_some() { return false }
     if bridge_core.find_value(d, f.ty) is .Some(v) {
         match v.kind {
-            .List | .Map | .Bytes | .ArrowBatch => return true
+            .List | .Map | .Bytes | .ArrowBatch | .Handle => return true
             .Option => return !v.args.is_empty() && !go_is_ambig_option_inner(d, v.args[0])
             _ => return false
         }
@@ -621,9 +622,28 @@ priv fn go_emit_unwrap_method(mut out: str, d: bridge_core.Description, plan: Go
     out.push("\treturn causes\n}\n\n")
 }
 
+priv fn go_resolve_err_sentinel(base_type: str, variant_name: str, mut taken: Vec<str>) -> str {
+    let short = "Err$variant_name"
+    if !taken.contains(short) {
+        taken.push(short.clone())
+        return short
+    }
+    let stem = if base_type.ends_with("Error") && base_type.len() > 5 {
+        base_type[..base_type.len() - 5].clone()
+    } else {
+        base_type.clone()
+    }
+    let prefixed = "Err$stem$variant_name"
+    taken.push(prefixed.clone())
+    prefixed
+}
+
 /// Emit all Record and Enum type declarations belonging to `pkg`.
 pub fn go_emit_pkg_types(mut out: str, d: bridge_core.Description, plan: GoNaming,
         settings: GoSettings, pkg: GoPackage, vals: Vec<bridge_core.Value>) {
+    let err_taken: Vec<str> = [
+        "ErrClosed", "ErrBusy", "ErrTooLarge", "ErrWrongLibrary", "ErrReentrant", "ErrStreamStopped",
+    ]
     for v in vals {
         let type_name = go_host_name(plan, v.origin)
         let is_failure = plan.failure_types.contains(v.origin)
@@ -640,7 +660,38 @@ pub fn go_emit_pkg_types(mut out: str, d: bridge_core.Description, plan: GoNamin
             }
             out.push("}\n\n")
             if is_failure {
-                out.push("func (e *$type_name) Error() string {\n\treturn ${std.json.encode(v.origin)}\n}\n\n")
+                let has_msg = bridge_core.record_has_str_field(v, "message")
+                let kind_enum = bridge_core.error_kind_enum(d, v)
+                out.push("func (e *$type_name) Error() string {\n")
+                if has_msg {
+                    let msg_name = go_host_name(plan, "${v.origin}.message")
+                    if kind_enum.is_some() {
+                        let kind_name = go_host_name(plan, "${v.origin}.kind")
+                        out.push("\tif e.$msg_name != \"\" {\n\t\treturn string(e.$kind_name) + \": \" + e.$msg_name\n\t}\n")
+                        out.push("\tif e.$kind_name != \"\" {\n\t\treturn string(e.$kind_name)\n\t}\n")
+                    } else {
+                        out.push("\tif e.$msg_name != \"\" {\n\t\treturn e.$msg_name\n\t}\n")
+                    }
+                }
+                out.push("\treturn ${std.json.encode(v.origin)}\n}\n\n")
+                if kind_enum is .Some(ke) {
+                    let kind_name = go_host_name(plan, "${v.origin}.kind")
+                    let sentinels: Vec<str> = []
+                    out.push("var (\n")
+                    for vr in ke.variants {
+                        let sname = go_resolve_err_sentinel(type_name, vr.name, mut err_taken)
+                        sentinels.push(sname.clone())
+                        out.push("\t$sname = errors.New(${std.json.encode(vr.name)})\n")
+                    }
+                    out.push(")\n\n")
+                    out.push("func (e *$type_name) Is(target error) bool {\n\tswitch target {\n")
+                    for vi in 0..ke.variants.len() {
+                        let vr = ke.variants[vi]
+                        let cname = go_host_name(plan, "${ke.origin}.${vr.name}")
+                        out.push("\tcase ${sentinels[vi]}:\n\t\treturn e.$kind_name == $cname\n")
+                    }
+                    out.push("\tdefault:\n\t\treturn false\n\t}\n}\n\n")
+                }
                 go_emit_unwrap_method(mut out, d, plan, type_name, v.origin, v.fields)
             } else if settings.models == "validate" {
                 go_emit_validate_method(mut out, d, plan, settings, pkg.dir, v, type_name)
@@ -774,6 +825,13 @@ priv fn go_emit_encode_value_expr(mut out: str, d: bridge_core.Description, plan
     match v.kind {
         .Bytes => out.push("${ind}if $ev := $w.WriteBytes($ex, $dep); $ev != nil { return $ev }\n")
         .ArrowBatch => out.push("${ind}if $ev := $w.WriteArrowBatch($ex, $dep); $ev != nil { return $ev }\n")
+        .Handle => {
+            out.push("${ind}if ($ex) == nil {\n")
+            out.push("${ind}\t$ev := &bridgeabi.ArgumentError{Reason: \"nil handle\"}\n")
+            out.push("${ind}\treturn $ev\n")
+            out.push("${ind}}\n")
+            out.push("${ind}if $ev := $w.WriteU64(($ex).BridgeHandleID(), $dep); $ev != nil { return $ev }\n")
+        }
         .Timestamp => {
             let m = if settings.types == "exact" { "WriteI64" } else { "WriteTimestampNative" }
             out.push("${ind}if $ev := $w.$m($ex, $dep); $ev != nil { return $ev }\n")
@@ -902,6 +960,17 @@ priv fn go_emit_decode_value_expr(mut out: str, d: bridge_core.Description, plan
     match v.kind {
         .Bytes => out.push("${ind}{ ${sp}v, $ev := $r.ReadBytes($dep); if $ev != nil { return ${zr}$ev }; $dst = ${sp}v }\n")
         .ArrowBatch => out.push("${ind}{ ${sp}v, $ev := $r.ReadArrowBatch($dep); if $ev != nil { return ${zr}$ev }; $dst = ${sp}v }\n")
+        .Handle => {
+            let h_dir = go_pkg_dir(plan, v.origin)
+            let h_name = go_host_name(plan, v.origin)
+            let wrap_call = if h_dir == t.current_dir {
+                "new${h_name}FromHandle(${sp}v)"
+            } else {
+                let alias = go_pkg_import_alias(go_pkg_name_for_dir(plan, h_dir))
+                "${alias}.BridgeWrap${h_name}(${sp}v)"
+            }
+            out.push("${ind}{ ${sp}v, $ev := $r.ReadU64($dep); if $ev != nil { return ${zr}$ev }; $dst = $wrap_call }\n")
+        }
         .Timestamp => {
             let m = if settings.types == "exact" { "ReadI64" } else { "ReadTimestampNative" }
             out.push("${ind}{ ${sp}v, $ev := $r.$m($dep); if $ev != nil { return ${zr}$ev }; $dst = ${sp}v }\n")

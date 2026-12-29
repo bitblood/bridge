@@ -124,6 +124,10 @@ priv fn go_render_sample_type(d: bridge_core.Description, plan: GoNaming, settin
             go_record_sdk_dir(mut sdk_dirs, go_pkg_dir(plan, v.origin))
             go_qualified_type(plan, current_dir, v.origin)
         }
+        .Handle => {
+            go_record_sdk_dir(mut sdk_dirs, go_pkg_dir(plan, v.origin))
+            "*${go_qualified_type(plan, current_dir, v.origin)}"
+        }
     }
 }
 
@@ -490,6 +494,7 @@ priv fn go_collect_metadata(desc: bridge_core.Description, plan: GoNaming, setti
         }
     }
     go_collect_value_metadata(desc, plan, mut signatures)
+    go_collect_handle_metadata(desc, plan, settings, mut signatures)
 }
 
 /// Format the configured or overridden Go SDK directory for README install commands.
@@ -552,25 +557,26 @@ pub fn go_render_with_settings(d: bridge_core.Description, settings: GoSettings,
         needs: bridge_core.RuntimeNeeds, abi: bridge_core.Interface)
         -> bridge_core.Rendered fails { bridge_core.Problem } {
     let desc = prepare_render_description(d, abi)?
+    let eff_needs = go_extend_runtime_needs_for_handles(desc, needs)
 
     let plan = go_plan_names(desc, settings)?
     let files: Vec<bridge_core.File> = [
         text_file("go.mod", go_render_mod(settings)),
-        text_file("internal/bridgeabi/abi.go", go_render_abi(abi, needs)),
-        text_file("internal/bridgeabi/types.go", go_render_types(needs.has_arrow)),
-        text_file("internal/bridgeabi/wire.go", go_render_wire(needs, .Some(abi.protocol.limits.clone()))),
+        text_file("internal/bridgeabi/abi.go", go_render_abi(abi, eff_needs)),
+        text_file("internal/bridgeabi/types.go", go_render_types(eff_needs.has_arrow)),
+        text_file("internal/bridgeabi/wire.go", go_render_wire(eff_needs, .Some(abi.protocol.limits.clone()))),
     ]
     let format_paths: Vec<str> = [
         "internal/bridgeabi/abi.go",
         "internal/bridgeabi/types.go",
         "internal/bridgeabi/wire.go",
     ]
-    if needs.has_callbacks {
+    if eff_needs.has_callbacks {
         files.push(text_file("internal/bridgeabi/callback_export.go", go_render_callback_export()))
         format_paths.push("internal/bridgeabi/callback_export.go")
     }
-    if go_needs_admitted(needs) {
-        files.push(text_file("internal/bridgeabi/runtime.go", go_render_runtime(needs)))
+    if go_needs_admitted(eff_needs) {
+        files.push(text_file("internal/bridgeabi/runtime.go", go_render_runtime(eff_needs)))
         format_paths.push("internal/bridgeabi/runtime.go")
     }
     let import_lines: Vec<str> = []
@@ -591,7 +597,7 @@ pub fn go_render_with_settings(d: bridge_core.Description, settings: GoSettings,
 
     let model_style: bridge_core.ModelStyle = if settings.models == "validate" { .Validated } else { .Native }
     let val_plan = bridge_core.plan_validation(desc, .Go, model_style, plan.names)
-    let readme = go_render_readme(desc, plan, settings, needs, examples, omitted_reasons, val_plan)
+    let readme = go_render_readme(desc, plan, settings, eff_needs, examples, omitted_reasons, val_plan)
     files.push(text_file("README.md", readme))
     format_paths.sort()
 
