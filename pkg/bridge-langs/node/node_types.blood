@@ -75,7 +75,7 @@ priv fn node_ts_value_type(d: bridge_core.Description, plan: NodeNaming,
         }
         .Patch => "Change<${node_ts_type(d, plan, settings, v.args[0], for_input)}>"
         .Result => "TaggedResult<${node_ts_type(d, plan, settings, v.args[0], for_input)}, ${node_ts_type(d, plan, settings, v.args[1], for_input)}>"
-        .Record => node_host_type(plan, v.origin)
+        .Record | .Handle => node_host_type(plan, v.origin)
         .Enum => {
             if plan.failure_types.contains(v.origin) {
                 let parts: Vec<str> = []
@@ -124,7 +124,7 @@ priv fn node_type_has_shape(d: bridge_core.Description, models: Vec<str>,
             }
             false
         }
-        .Bytes | .Timestamp | .Duration | .ArrowBatch => false
+        .Bytes | .Timestamp | .Duration | .ArrowBatch | .Handle => false
     }
 }
 
@@ -401,10 +401,20 @@ priv fn node_emit_dts_record(mut out: str, d: bridge_core.Description, plan: Nod
         for f in v.fields {
             let fn_m = node_host_name(plan, "${v.origin}.${f.name}")
             let ft = node_ts_type(d, plan, settings, f.ty, false)
-            out.push("  readonly $fn_m: $ft;\n")
+            let ov = if fn_m == "message" || fn_m == "cause" { "override " } else { "" }
+            out.push("  ${ov}readonly $fn_m: $ft;\n")
         }
         out.push("  constructor(fields: ${type_name}Fields);\n")
         out.push("}\n\n")
+        if bridge_core.error_kind_enum(d, v) is .Some(ke) {
+            let taken = node_collect_taken_names(d, plan)
+            for vr in ke.variants {
+                let sub_cls = bridge_core.resolve_kind_subclass_name(type_name, vr.name, mut taken)
+                out.push("export class $sub_cls extends $type_name {\n")
+                out.push("  override readonly name: \"$sub_cls\";\n")
+                out.push("}\n\n")
+            }
+        }
         return
     }
     out.push("export interface $type_name {\n")
@@ -505,8 +515,16 @@ priv fn node_emit_dts_options_fields(mut out: str, d: bridge_core.Description, p
         let p = vp[i]
         if !(p.fallback is .Required) {
             let p_name = node_host_name(plan, "${op.origin}.${p.name}")
-            let p_ty = node_ts_type(d, plan, settings, p.ty, true)
-            out.push("  readonly $p_name?: $p_ty | undefined;\n")
+            if node_nested_option_patch(d, p) is .Some(inner) {
+                let inner_ts = node_ts_type(d, plan, settings, inner, true)
+                out.push("  readonly $p_name?: Change<$inner_ts>;\n")
+            } else if bridge_core.find_value(d, p.ty) is .Some(fv) && fv.kind is .Patch {
+                let inner_ts = node_ts_type(d, plan, settings, fv.args[0], true)
+                out.push("  readonly $p_name?: Change<$inner_ts>;\n")
+            } else {
+                let p_ty = node_ts_type(d, plan, settings, p.ty, true)
+                out.push("  readonly $p_name?: $p_ty | undefined;\n")
+            }
         }
     }
     if trailing is .Some(rec) {
@@ -600,6 +618,10 @@ pub fn node_render_dts(d: bridge_core.Description, plan: NodeNaming, settings: N
         out.push(NODE_DTS_ARROW)
     }
     for v in d.values {
+        if v.kind is .Handle {
+            node_emit_dts_handle(mut out, d, plan, settings, v)
+            continue
+        }
         if !(v.kind is .Record || v.kind is .Enum) { continue }
         let type_name = node_host_type(plan, v.origin)
         let is_fail = plan.failure_types.contains(v.origin)
@@ -804,6 +826,7 @@ priv fn node_zod_type_expr(d: bridge_core.Description, plan: NodeNaming,
             match v.kind {
                 .Bytes => "z.instanceof(Uint8Array)"
                 .ArrowBatch => "z.instanceof(ArrowBatch)"
+                .Handle => "z.instanceof(${node_host_type(plan, v.origin)})"
                 .Timestamp => if settings.types == "exact" { "z.bigint()" } else { "z.date()" }
                 .Duration => if settings.types == "exact" { "z.bigint()" } else { "z.number().int()" }
                 .List => {

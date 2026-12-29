@@ -930,21 +930,60 @@ pub fn node_js_decode_call_with(d: bridge_core.Description, settings: NodeSettin
     }
 }
 
+priv fn node_collect_taken_names(d: bridge_core.Description, plan: NodeNaming) -> Vec<str> {
+    let taken: Vec<str> = [
+        "AbortError", "ArgumentError", "BridgeError", "BusyError", "ClosedError",
+        "CrashedError", "ProtocolError", "ReentrancyError", "TooLargeError",
+        "ValidationError", "WrongLibraryError", "ArrowBatch",
+    ]
+    for v in d.values {
+        if v.kind is .Record || v.kind is .Enum || v.kind is .Handle {
+            let tn = node_host_type(plan, v.origin)
+            if !taken.contains(tn) { taken.push(tn) }
+        }
+    }
+    for e in d.entries {
+        if e.kind is .Client {
+            let cn = node_host_name(plan, e.origin)
+            if !taken.contains(cn) { taken.push(cn) }
+        }
+    }
+    taken
+}
+
 priv fn node_emit_js_error_classes(mut out: str, d: bridge_core.Description, plan: NodeNaming) {
+    let taken = node_collect_taken_names(d, plan)
     for v in d.values {
         if !plan.failure_types.contains(v.origin) { continue }
         let type_name = node_host_type(plan, v.origin)
         if v.kind is .Record {
+            let has_msg = bridge_core.record_has_str_field(v, "message")
+            let msg_prop = if has_msg { node_host_name(plan, "${v.origin}.message") } else { "" }
             out.push("export class $type_name extends Error {\n")
             out.push("  constructor(fields) {\n")
             out.push("    if (typeof fields !== \"object\" || fields === null) throw new ArgumentError(\"Expected fields object\");\n")
-            out.push("    super(${std.json.encode(type_name)});\n")
+            if has_msg {
+                out.push("    super(typeof fields.$msg_prop === \"string\" && fields.$msg_prop.length > 0 ? fields.$msg_prop : ${std.json.encode(type_name)});\n")
+            } else {
+                out.push("    super(${std.json.encode(type_name)});\n")
+            }
             out.push("    this.name = ${std.json.encode(type_name)};\n")
             for f in v.fields {
                 let fn_m = node_host_name(plan, "${v.origin}.${f.name}")
                 out.push("    this.$fn_m = fields.$fn_m;\n")
             }
             out.push("  }\n}\n\n")
+            if bridge_core.error_kind_enum(d, v) is .Some(ke) {
+                let map_entries: Vec<str> = []
+                for vr in ke.variants {
+                    let sub_cls = bridge_core.resolve_kind_subclass_name(type_name, vr.name, mut taken)
+                    let vr_tag = node_host_name(plan, "${ke.origin}.${vr.name}")
+                    out.push("export class $sub_cls extends $type_name {\n")
+                    out.push("  constructor(fields) {\n    super(fields);\n    this.name = ${std.json.encode(sub_cls)};\n  }\n}\n\n")
+                    map_entries.push("${std.json.encode(vr_tag)}: $sub_cls")
+                }
+                out.push("const _ERR_KIND_MAP_${type_name} = { ${std.text.join(map_entries, ", ")} };\n\n")
+            }
         } else if v.kind is .Enum {
             out.push("export class $type_name extends Error {\n")
             out.push("  constructor(message = ${std.json.encode(type_name)}, options) {\n")
@@ -1146,6 +1185,7 @@ priv fn node_emit_js_encoder_body(mut out: str, d: bridge_core.Description, plan
             out.push("  } finally { _bw.leave(val); }\n")
         }
         .Enum => node_emit_js_enum_encoder(mut out, d, plan, settings, v, is_fail)
+        .Handle => node_emit_js_handle_encoder(mut out, d, plan, v)
         .Bytes | .Timestamp | .Duration | .ArrowBatch => ()
     }
 }
@@ -1260,13 +1300,21 @@ priv fn node_emit_js_decoder_body(mut out: str, d: bridge_core.Description, plan
                     }
                 }
                 if is_fail {
-                    out.push("  return new ${node_host_type(plan, v.origin)}(fields);\n")
+                    let type_name = node_host_type(plan, v.origin)
+                    if bridge_core.error_kind_enum(d, v).is_some() {
+                        let kprop = std.json.encode(node_host_name(plan, "${v.origin}.kind"))
+                        out.push("  const _ErrCls = _ERR_KIND_MAP_${type_name}[fields[$kprop]] ?? $type_name;\n")
+                        out.push("  return new _ErrCls(fields);\n")
+                    } else {
+                        out.push("  return new $type_name(fields);\n")
+                    }
                 } else {
                     out.push("  return fields;\n")
                 }
             }
         }
         .Enum => node_emit_js_enum_decoder(mut out, d, plan, settings, v, is_fail)
+        .Handle => node_emit_js_handle_decoder(mut out, d, plan, v)
         .Bytes | .Timestamp | .Duration | .ArrowBatch => ()
     }
 }
@@ -1287,10 +1335,12 @@ pub fn node_render_js(d: bridge_core.Description, plan: NodeNaming,
         settings: NodeSettings, needs: bridge_core.RuntimeNeeds,
         abi: bridge_core.Interface) -> str {
     let out = ""
-    node_emit_js_header(mut out, settings, needs, abi)
+    let effective_needs = node_effective_runtime_needs(d, needs)
+    node_emit_js_header(mut out, settings, effective_needs, abi)
     node_emit_js_error_classes(mut out, d, plan)
+    node_emit_js_handles(mut out, d, plan, settings, effective_needs)
     node_emit_js_codecs(mut out, d, plan, settings)
     node_emit_js_zod_schemas(mut out, d, plan, settings)
-    node_emit_js_operations_with_needs(mut out, d, plan, settings, needs)
+    node_emit_js_operations_with_needs(mut out, d, plan, settings, effective_needs)
     out
 }

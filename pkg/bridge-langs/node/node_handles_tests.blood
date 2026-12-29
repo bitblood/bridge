@@ -1,0 +1,654 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Unit & E2E tests for Node.js / TypeScript scope-hosted sessions,
+// managed child handles, opaque token handles, and Reader / Writer adapters
+// ---------------------------------------------------------------------------
+
+priv fn node_handles_test_desc() -> bridge_core.Description {
+    let store_err = "kvstore.StoreErr"
+    let bytes_ty = "std.bytes.Bytes"
+    bridge_core.Description {
+        versions: node_pack_test_versions(["clients", "failures", "handles", "sessions"]),
+        package: "kvstore",
+        version: "0.1.0",
+        entries: [
+            bridge_core.Declaration {
+                origin: "kvstore.StoreSession",
+                kind: .Client,
+                doc: "Scope-hosted key-value session.",
+                client: .Some(bridge_core.Binding {
+                    open: "kvstore.StoreSession.open",
+                    layer: "kvstore.MemLayer",
+                    close: "",
+                }),
+                operations: [
+                    bridge_core.Operation {
+                        origin: "kvstore.open_bucket",
+                        params: [bridge_core.Field { name: "name", ty: "str" }],
+                        result: "kvstore.Bucket",
+                        failures: [store_err.clone()],
+                        dispatch: 2,
+                    },
+                ],
+            },
+        ],
+        clients: [
+            bridge_core.ClientFacts {
+                origin: "kvstore.StoreSession",
+                layer: "kvstore.MemLayer",
+                state: "kvstore.StoreSession",
+                by_view: false,
+                shareable: true,
+                needs_cleanup: true,
+                open: bridge_core.Operation {
+                    origin: "kvstore.StoreSession.open",
+                    params: [],
+                    result: "()",
+                    dispatch: 1,
+                },
+                session_providers: ["kvstore.MemLayer"],
+            },
+        ],
+        handles: [
+            bridge_core.HandleFacts {
+                origin: "kvstore.Revision",
+                role: .Opaque,
+                doc: "Opaque revision token.",
+            },
+            bridge_core.HandleFacts {
+                origin: "kvstore.Bucket",
+                role: .Handle,
+                doc: "Managed bucket handle.",
+                close: .Some(bridge_core.Operation {
+                    origin: "kvstore.Bucket.close",
+                    params: [],
+                    result: "()",
+                    dispatch: 11,
+                }),
+                operations: [
+                    bridge_core.Operation {
+                        origin: "kvstore.Bucket.put",
+                        params: [
+                            bridge_core.Field { name: "key", ty: "str" },
+                            bridge_core.Field { name: "data", ty: bytes_ty.clone() },
+                        ],
+                        result: "kvstore.WriteRes",
+                        failures: [store_err.clone()],
+                        dispatch: 3,
+                    },
+                    bridge_core.Operation {
+                        origin: "kvstore.Bucket.put_if",
+                        params: [
+                            bridge_core.Field { name: "key", ty: "str" },
+                            bridge_core.Field { name: "data", ty: bytes_ty.clone() },
+                            bridge_core.Field { name: "rev", ty: "kvstore.Revision" },
+                        ],
+                        result: "kvstore.WriteRes",
+                        failures: [store_err.clone()],
+                        dispatch: 4,
+                    },
+                    bridge_core.Operation {
+                        origin: "kvstore.Bucket.open_reader",
+                        params: [bridge_core.Field { name: "key", ty: "str" }],
+                        result: "kvstore.Reader",
+                        failures: [store_err.clone()],
+                        dispatch: 5,
+                    },
+                    bridge_core.Operation {
+                        origin: "kvstore.Bucket.open_writer",
+                        params: [bridge_core.Field { name: "key", ty: "str" }],
+                        result: "kvstore.Writer",
+                        dispatch: 6,
+                    },
+                ],
+            },
+            bridge_core.HandleFacts {
+                origin: "kvstore.Reader",
+                role: .Reader,
+                linear: true,
+                doc: "Streaming byte reader.",
+                stream_read: "kvstore.Reader.read_into",
+                close: .Some(bridge_core.Operation {
+                    origin: "kvstore.Reader.close",
+                    params: [],
+                    result: "()",
+                    dispatch: 12,
+                }),
+                operations: [
+                    bridge_core.Operation {
+                        origin: "kvstore.Reader.read_into",
+                        params: [],
+                        result: bytes_ty.clone(),
+                        failures: [store_err.clone()],
+                        dispatch: 7,
+                    },
+                ],
+            },
+            bridge_core.HandleFacts {
+                origin: "kvstore.Writer",
+                role: .Writer,
+                linear: true,
+                doc: "Streaming byte writer.",
+                stream_write: "kvstore.Writer.write",
+                stream_finish: "kvstore.Writer.finish",
+                stream_abort: "kvstore.Writer.abort",
+                close: .Some(bridge_core.Operation {
+                    origin: "kvstore.Writer.close",
+                    params: [],
+                    result: "()",
+                    dispatch: 13,
+                }),
+                operations: [
+                    bridge_core.Operation {
+                        origin: "kvstore.Writer.write",
+                        params: [bridge_core.Field { name: "data", ty: bytes_ty.clone() }],
+                        result: "()",
+                        dispatch: 8,
+                    },
+                    bridge_core.Operation {
+                        origin: "kvstore.Writer.finish",
+                        params: [],
+                        result: "kvstore.WriteRes",
+                        failures: [store_err.clone()],
+                        dispatch: 9,
+                    },
+                    bridge_core.Operation {
+                        origin: "kvstore.Writer.abort",
+                        params: [],
+                        result: "()",
+                        dispatch: 10,
+                    },
+                ],
+            },
+        ],
+        values: [
+            bridge_core.Value { origin: bytes_ty.clone(), kind: .Bytes },
+            bridge_core.Value {
+                origin: store_err.clone(),
+                kind: .Record,
+                fields: [
+                    bridge_core.Field { name: "code", ty: "u32" },
+                    bridge_core.Field { name: "detail", ty: "str" },
+                ],
+            },
+            bridge_core.Value { origin: "kvstore.Revision", kind: .Handle },
+            bridge_core.Value {
+                origin: "kvstore.WriteRes",
+                kind: .Record,
+                fields: [
+                    bridge_core.Field { name: "rev", ty: "kvstore.Revision" },
+                    bridge_core.Field { name: "size", ty: "u64" },
+                ],
+            },
+            bridge_core.Value { origin: "kvstore.Bucket", kind: .Handle },
+            bridge_core.Value { origin: "kvstore.Reader", kind: .Handle, plain: true },
+            bridge_core.Value { origin: "kvstore.Writer", kind: .Handle, plain: true },
+        ],
+    }
+}
+
+test "Node renders session, opaque token, managed handle, Reader, and Writer in JS and TS" {
+    provide { std.sys.Host } {
+        run_node_handles_codegen_test()
+    }
+}
+
+priv fn run_node_handles_codegen_test()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let d = node_handles_test_desc()
+    let cfg = bridge_build.TargetConfig {
+        target: .Node,
+        common: bridge_core.CommonSettings { package_name: "kvstore-sdk" },
+    }
+    let plan = prepare_target_plan(.Node, d, cfg) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    let rendered = render_target_plan(plan, node_pack_test_abi(false)) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    let js = node_pack_test_find_file(rendered, "dist/index.js")
+    let dts = node_pack_test_find_file(rendered, "dist/index.d.ts")
+
+    // TypeScript declarations: opaque token, managed handle, Reader, Writer, Session.
+    assert dts.contains("export declare class Revision {\n  private readonly _brand: \"Revision\";\n  readonly _handle: bigint;\n  private constructor();\n}")
+    assert dts.contains("export declare class Bucket implements AsyncDisposable {")
+    assert dts.contains("put(key: string, data: Uint8Array, options?: BucketPutOptions): Promise<WriteRes>;")
+    assert dts.contains("putIf(key: string, data: Uint8Array, rev: Revision, options?: BucketPutIfOptions): Promise<WriteRes>;")
+    assert dts.contains("openReader(key: string, options?: BucketOpenReaderOptions): Promise<Reader>;")
+    assert dts.contains("openWriter(key: string, options?: BucketOpenWriterOptions): Promise<Writer>;")
+    assert dts.contains("export declare class Reader implements AsyncDisposable {")
+    assert dts.contains("readChunk(options?: CallOptions): Promise<Uint8Array>;")
+    assert dts.contains("[Symbol.asyncIterator](): AsyncIterableIterator<Uint8Array>;")
+    assert dts.contains("readAll(): Promise<Uint8Array>;")
+    assert dts.contains("toReadableStream(): ReadableStream<Uint8Array>;")
+    assert dts.contains("export declare class Writer implements AsyncDisposable {")
+    assert dts.contains("toWritableStream(): WritableStream<Uint8Array>;")
+    assert dts.contains("export declare class StoreSession implements AsyncDisposable {")
+    assert dts.contains("openBucket(name: string, options?: StoreSessionOpenBucketOptions): Promise<Bucket>;")
+
+    // JS runtime: session owner caching, opaque frozen token, managed handles, Reader/Writer adapters.
+    assert js.contains("let _sessionOwner = 0n;")
+    assert js.contains("_sessionOwner = _bReply.handleOrToken;")
+    assert js.contains("export class Revision {\n  constructor(handle) {\n    this._handle = BigInt(handle);\n    Object.freeze(this);\n  }\n}")
+    assert js.contains("export class Bucket {\n  constructor(owner, handle) {\n    this._owner = owner;\n    this._handle = BigInt(handle);\n    this._closed = false;")
+    assert js.contains("_clientFinalizer.register(this, this._handle, this._finToken);")
+    assert js.contains("await _invokeAdmitted(3, _bPayload, this._handle, false, null, _bSignal);")
+    assert js.contains("const _bReply = await _closeClientNative(this._handle, true);")
+    assert js.contains("async readChunk(options = undefined) {")
+    assert js.contains("async *[Symbol.asyncIterator]() {")
+    assert js.contains("async readAll() {")
+    assert js.contains("toReadableStream() {")
+    assert js.contains("this._finished = false;")
+    assert js.contains("this._finished = true;")
+    assert js.contains("if (!this._closed && !this._finished) {\n      await this.abort().catch(() => {});\n    }")
+    assert js.contains("toWritableStream() {")
+
+    // Wire codecs for opaque vs managed handles.
+    assert js.contains("if (!(val instanceof Revision) || typeof val._handle !== \"bigint\")")
+    assert js.contains("_bw.writeInt64(val._handle, false, depth);")
+    assert js.contains("return new Revision(hid);")
+    assert js.contains("return new Bucket(_sessionOwner, hid);")
+    assert js.contains("return new Reader(_sessionOwner, hid);")
+    assert js.contains("return new Writer(_sessionOwner, hid);")
+
+    let syntax = try node_esm_syntax_check(rendered, "kvstore-handles")
+    assert syntax is .Ok(_)
+}
+
+test "Node handles support result error mode, zod models, custom name, and edge roles" {
+    provide { std.sys.Host } {
+        run_node_handles_variants_test()
+    }
+}
+
+priv fn run_node_handles_variants_test()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let d = node_handles_test_desc()
+    // Override Bucket's host name, rename Reader's stream_read to `read_chunk`,
+    // and clear Writer's optional stream_finish / stream_abort to verify clean adaptation.
+    d.handles[1].name = "kv_bucket"
+    d.handles[2].stream_read = "kvstore.Reader.read_chunk"
+    d.handles[2].operations[0].origin = "kvstore.Reader.read_chunk"
+    d.handles[3].stream_finish = ""
+    d.handles[3].stream_abort = ""
+
+    let cfg = bridge_build.TargetConfig {
+        target: .Node,
+        errors: .Result,
+        common: bridge_core.CommonSettings {
+            package_name: "kvstore-zod",
+            models: .Validated,
+        },
+    }
+    let plan = prepare_target_plan(.Node, d, cfg) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    let rendered = render_target_plan(plan, node_pack_test_abi(false)) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    let js = node_pack_test_find_file(rendered, "dist/index.js")
+    let dts = node_pack_test_find_file(rendered, "dist/index.d.ts")
+
+    // HandleFacts.name override applied in PascalCase.
+    assert dts.contains("export declare class KvBucket implements AsyncDisposable {")
+    assert js.contains("export class KvBucket {")
+    assert js.contains("return new KvBucket(_sessionOwner, hid);")
+
+    // Result error mode signatures on handle methods.
+    assert dts.contains("put(key: string, data: Uint8Array, options?: KvBucketPutOptions): Promise<Result<WriteRes, StoreErr>>;")
+    assert dts.contains("readChunk(options?: ReaderReadChunkOptions): Promise<Result<Uint8Array, StoreErr>>;")
+
+    // No duplicate readChunk declaration or method when stream_read is already named read_chunk.
+    assert dts.split("readChunk(").len() == 2
+    assert js.split("async readChunk(").len() == 2
+    assert js.contains("const _bRes = await this.readChunk();\n      if (!_bRes.ok) throw _bRes.error;")
+
+    // Zod schema references opaque handle class via z.instanceof(Revision).
+    assert js.contains("rev: z.instanceof(Revision)")
+
+    // Writer without stream_abort does not emit abort() call inside asyncDispose.
+    assert !js.contains("await this.abort().catch(() => {});")
+
+    let syntax = try node_esm_syntax_check(rendered, "kvstore-zod")
+    assert syntax is .Ok(_)
+}
+
+priv const NODE_SESSION_E2E_SOURCE: str = r#"
+namespace kvstore
+
+pub struct StoreErr {
+    pub code: u32
+    pub detail: str
+}
+
+pub struct Revision {
+    priv tag: u64
+}
+
+pub struct WriteRes {
+    pub rev: Revision
+    pub size: u64
+}
+
+pub struct Bucket {
+    priv name: str
+}
+
+pub linear struct Reader {
+    priv data: std.bytes.Bytes
+    priv pos: u64
+}
+
+pub linear struct Writer {
+    priv bucket: str
+    priv key: str
+    priv buf: std.bytes.Bytes
+    priv finished: bool
+}
+
+pub shareable service Store {
+    fn open_bucket(name: str) -> Bucket fails { StoreErr }
+    fn put(bucket: str, key: str, data: [u8]) -> WriteRes fails { StoreErr }
+    fn put_if(bucket: str, key: str, data: [u8], rev: Revision) -> WriteRes fails { StoreErr }
+    fn get(bucket: str, key: str) -> std.bytes.Bytes fails { StoreErr }
+}
+
+priv struct MemState {
+    next_rev: u64
+    revs: Map<str, u64>
+    data: Map<str, std.bytes.Bytes>
+}
+
+pub layer MemLayer: Store {
+    let st: std.sync.Mutex<MemState> = std.sync.Mutex.new(MemState {
+        next_rev: 1,
+        revs: Map.new(),
+        data: Map.new(),
+    })
+
+    fn open_bucket(name: str) -> Bucket fails { StoreErr } {
+        if name.is_empty() { fail StoreErr { code: 1, detail: "empty bucket" } }
+        Bucket { name: name.clone() }
+    }
+
+    fn put(bucket: str, key: str, data: [u8]) -> WriteRes fails { StoreErr } {
+        let full = "$bucket/$key"
+        let bytes = std.bytes.Bytes.with_capacity(data.len())
+        bytes.push_bytes(data)
+        let n = bytes.len()
+        let rev = st.with { mut s =>
+            let r = s.next_rev
+            s.next_rev += 1
+            s.revs.insert(full.clone(), r)
+            s.data.insert(full, move bytes)
+            r
+        }
+        WriteRes { rev: Revision { tag: rev }, size: n }
+    }
+
+    fn put_if(bucket: str, key: str, data: [u8], rev: Revision) -> WriteRes fails { StoreErr } {
+        let full = "$bucket/$key"
+        let bytes = std.bytes.Bytes.with_capacity(data.len())
+        bytes.push_bytes(data)
+        let n = bytes.len()
+        let res: Option<u64> = st.with { mut s =>
+            let .Some(cur) = s.revs.get_view(full) else { return .None }
+            if cur != rev.tag { return .None }
+            let r = s.next_rev
+            s.next_rev += 1
+            s.revs.insert(full.clone(), r)
+            s.data.insert(full, move bytes)
+            .Some(r)
+        }
+        let .Some(next) = res else { fail StoreErr { code: 2, detail: "rev mismatch" } }
+        WriteRes { rev: Revision { tag: next }, size: n }
+    }
+
+    fn get(bucket: str, key: str) -> std.bytes.Bytes fails { StoreErr } {
+        let full = "$bucket/$key"
+        let res: Option<std.bytes.Bytes> = st.with { mut s =>
+            if s.data.get_view(full) is .Some(v) {
+                let copy = std.bytes.Bytes.with_capacity(v.len())
+                copy.push_bytes(v.view_of())
+                .Some(move copy)
+            } else { .None }
+        }
+        let .Some(out) = res else { fail StoreErr { code: 3, detail: "not found" } }
+        move out
+    }
+}
+
+pub fn open_bucket(name: str) -> Bucket needs { Store } fails { StoreErr } {
+    Store.open_bucket(name)?
+}
+
+pub fn Bucket.put(b: Bucket, key: str, data: [u8]) -> WriteRes needs { Store } fails { StoreErr } {
+    Store.put(b.name, key, data)?
+}
+
+pub fn Bucket.put_if(b: Bucket, key: str, data: [u8], rev: Revision) -> WriteRes needs { Store } fails { StoreErr } {
+    Store.put_if(b.name, key, data, rev)?
+}
+
+pub fn Bucket.read_text(b: Bucket, key: str) -> str needs { Store } fails { StoreErr } {
+    let raw = Store.get(b.name, key)?
+    std.text.from_utf8_slice(raw.view_of()) catch { _ => "" }
+}
+
+pub fn Bucket.open_reader(b: Bucket, key: str) -> Reader needs { Store } fails { StoreErr } {
+    let raw = Store.get(b.name, key)?
+    Reader { data: move raw, pos: 0 }
+}
+
+pub fn Bucket.open_writer(b: Bucket, key: str) -> Writer {
+    Writer { bucket: b.name.clone(), key: key.clone(), buf: std.bytes.Bytes.new(), finished: false }
+}
+
+pub fn Reader.read_into(mut r: Reader, mut dst: std.bytes.Bytes) -> u64 {
+    if r.pos >= r.data.len() { return 0 }
+    let end = std.num.min(r.pos + 4, r.data.len())
+    let chunk = r.data.view_of()[r.pos..end]
+    dst.push_bytes(chunk)
+    r.pos = end
+    chunk.len()
+}
+
+pub fn Reader.close(move r: Reader) {
+    let Reader { .. } = move r
+}
+
+pub fn Writer.write(mut w: Writer, data: [u8]) {
+    w.buf.push_bytes(data)
+}
+
+pub fn Writer.finish(mut w: Writer) -> WriteRes needs { Store } fails { StoreErr } {
+    w.finished = true
+    Store.put(w.bucket, w.key, w.buf.view_of())?
+}
+
+pub fn Writer.abort(mut w: Writer) {
+    w.finished = true
+    w.buf.clear()
+}
+
+pub fn Writer.close(move w: Writer) {
+    let Writer { .. } = move w
+}
+"#
+
+priv const NODE_SESSION_E2E_TOML: str = r#"
+[clients.StoreSession]
+providers = ["kvstore.MemLayer"]
+methods = ["kvstore.open_bucket"]
+
+[handles."kvstore.Bucket"]
+name = "Bucket"
+
+[handles."kvstore.Reader"]
+name = "Reader"
+close = "kvstore.Reader.close"
+stream_read = "kvstore.Reader.read_into"
+
+[handles."kvstore.Writer"]
+name = "Writer"
+close = "kvstore.Writer.close"
+stream_write = "kvstore.Writer.write"
+stream_finish = "kvstore.Writer.finish"
+stream_abort = "kvstore.Writer.abort"
+
+[targets.node]
+package = "kvstore-e2e"
+models = "native"
+errors = "throw"
+formatter = "none"
+"#
+
+priv const NODE_SESSION_E2E_SCRIPT: str = r#"
+import assert from "node:assert/strict";
+import {
+  StoreSession,
+  Bucket,
+  Reader,
+  Writer,
+  Revision,
+  StoreErr,
+  ClosedError,
+} from "./dist/index.js";
+
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+await using session = await StoreSession.open();
+
+// 1. Open managed child handle + put + opaque Revision token round-trip.
+await using bucket = await session.openBucket("docs");
+assert.ok(bucket instanceof Bucket);
+
+const w1 = await bucket.put("hello", enc.encode("hello world!"));
+assert.ok(w1.rev instanceof Revision);
+assert.ok(Object.isFrozen(w1.rev));
+assert.equal(w1.size, 12n);
+
+const w2 = await bucket.putIf("hello", enc.encode("hello bridge!"), w1.rev);
+assert.ok(w2.rev instanceof Revision);
+assert.notEqual(w2.rev._handle, w1.rev._handle);
+assert.equal(await bucket.readText("hello"), "hello bridge!");
+
+// Stale opaque token rejects with typed StoreErr.
+await assert.rejects(
+  () => bucket.putIf("hello", enc.encode("stale"), w1.rev),
+  (err) => err instanceof StoreErr && err.code === 2
+);
+
+// 2. Streaming Reader: async iterator, readAll, and Web ReadableStream.
+{
+  await using reader = await bucket.openReader("hello");
+  assert.ok(reader instanceof Reader);
+  const parts = [];
+  for await (const chunk of reader) {
+    assert.ok(chunk instanceof Uint8Array);
+    parts.push(dec.decode(chunk));
+  }
+  assert.equal(parts.join(""), "hello bridge!");
+  assert.ok(parts.length >= 3);
+}
+
+{
+  await using reader = await bucket.openReader("hello");
+  const all = await reader.readAll();
+  assert.equal(dec.decode(all), "hello bridge!");
+}
+
+{
+  const reader = await bucket.openReader("hello");
+  const stream = reader.toReadableStream();
+  const rs = stream.getReader();
+  let text = "";
+  while (true) {
+    const { done, value } = await rs.read();
+    if (done) break;
+    text += dec.decode(value);
+  }
+  assert.equal(text, "hello bridge!");
+  await reader.close();
+}
+
+// 3. Streaming Writer: direct write/finish, Web WritableStream, and auto-abort on asyncDispose.
+{
+  await using writer = await bucket.openWriter("direct");
+  assert.ok(writer instanceof Writer);
+  await writer.write(enc.encode("part1-"));
+  await writer.write(enc.encode("part2"));
+  const fin = await writer.finish();
+  assert.ok(fin.rev instanceof Revision);
+  assert.equal(fin.size, 11n);
+  assert.equal(await bucket.readText("direct"), "part1-part2");
+}
+
+{
+  const writer = await bucket.openWriter("webstream");
+  const ws = writer.toWritableStream();
+  const w = ws.getWriter();
+  await w.write(enc.encode("alpha-"));
+  await w.write(enc.encode("beta"));
+  await w.close();
+  assert.equal(await bucket.readText("webstream"), "alpha-beta");
+}
+
+{
+  {
+    await using writer = await bucket.openWriter("aborted");
+    await writer.write(enc.encode("never-committed"));
+  }
+  await assert.rejects(
+    () => bucket.readText("aborted"),
+    (err) => err instanceof StoreErr && err.code === 3
+  );
+}
+
+// 4. Idempotent close and ClosedError after close.
+await bucket.close();
+await bucket.close();
+await assert.rejects(
+  () => bucket.readText("hello"),
+  (err) => err instanceof ClosedError
+);
+
+console.log("NODE_SESSION_E2E_OK");
+"#
+
+test "Node session, handles, opaque tokens, Reader, and Writer execute end-to-end" {
+    provide { std.sys.Host } {
+        run_node_session_e2e_test()
+    }
+}
+
+priv fn run_node_session_e2e_test()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-node-session-e2e-") catch { _ => { assert false; return } }
+    defer tmp.close_quiet()
+    let root = tmp.path()
+
+    let pkg_blood = "Package {\n    name: \"kvstore\"\n}\n"
+    std.sys.write_text(std.path.join(root, "package.blood"), pkg_blood) catch { _ => { assert false; return } }
+    std.sys.write_text(std.path.join(root, "kvstore.blood"), NODE_SESSION_E2E_SOURCE) catch { _ => { assert false; return } }
+    std.sys.write_text(std.path.join(root, "bridge.toml"), NODE_SESSION_E2E_TOML) catch { _ => { assert false; return } }
+
+    let req = bridge_build.CliRequest { action: .Generate, project_dir: root.clone() }
+    let project = bridge_build.open_project(req) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    defer project.close()
+
+    let info = target_info(.Node)
+    let config = project.config().target_config(.Node)
+    let full = project.description()
+    let sel = validate_target(.Node, full, config) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    let selected = bridge_core.select(full, sel) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    let built = bridge_build.build_library(project, selected, info.library_kind) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    let gen = pack_target(.Node, project, full, config, built) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    let out_dir = std.path.join(root, "bridge-out/node")
+    let published = bridge_build.publish_output(out_dir, move gen) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+
+    let script_path = std.path.join(published.root, "verify.mjs")
+    std.sys.write_text(script_path, NODE_SESSION_E2E_SCRIPT) catch { _ => { assert false; return } }
+    let out = bridge_build.run_tool("node", [script_path], published.root, []) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    let ok = out.status is .Code { code } && code == 0
+    if !ok {
+        dbg(std.text.from_utf8_lossy(out.stdout))
+        dbg(std.text.from_utf8_lossy(out.stderr))
+    }
+    assert ok
+    assert std.text.from_utf8_lossy(out.stdout).contains("NODE_SESSION_E2E_OK")
+}

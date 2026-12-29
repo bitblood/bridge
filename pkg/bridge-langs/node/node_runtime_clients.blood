@@ -649,6 +649,7 @@ priv fn node_emit_js_admitted_dispatch(mut out: str, needs: bridge_core.RuntimeN
 }
 
 priv fn node_emit_js_client_helpers(mut out: str, has_callbacks: bool) {
+    out.push("let _sessionOwner = 0n;\n")
     out.push("const _clientSecret = Symbol(\"bridgeClient\");\n")
     out.push("const _clientFinalizer = new FinalizationRegistry((handle) => {\n")
     if has_callbacks {
@@ -935,22 +936,37 @@ priv fn node_emit_js_call_cb_setup_with_tokens(mut out: str, d: bridge_core.Desc
     out.push("    const ${vars.cb} = ${vars.has_any_cb} ? _makeCallbackBridge(this.#handle, ${vars.cb_table}$tok_suffix) : null;\n")
 }
 
+priv fn node_emit_js_encode_one_param(mut out: str, d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, op_origin: str, p: bridge_core.Field, vars: NodeOpVars, indent: str) {
+    let p_name = node_host_name(plan, "$op_origin.${p.name}")
+    if p.fallback is .Required {
+        out.push("${indent}${node_js_encode_call(d, settings, p.ty, NodeEncSite { expr: p_name, depth: "1", run_val: "true", writer: vars.bw.clone() })};\n")
+        return
+    }
+    let k = std.json.encode(p_name)
+    if node_nested_option_patch(d, p) is .Some(inner) {
+        out.push("${indent}if (!Object.prototype.hasOwnProperty.call(${vars.opts}, $k) || ${vars.opts}[$k] === undefined) {\n")
+        out.push("${indent}  ${vars.bw}.rawU8(0);\n")
+        out.push("${indent}} else if (${vars.opts}[$k] === null) {\n")
+        out.push("${indent}  ${vars.bw}.rawU8(1); ${vars.bw}.node(1); ${vars.bw}.rawU8(1); ${vars.bw}.node(2); ${vars.bw}.rawU8(0);\n")
+        out.push("${indent}} else {\n")
+        out.push("${indent}  ${vars.bw}.rawU8(1); ${vars.bw}.node(1); ${vars.bw}.rawU8(1); ${vars.bw}.node(2); ${vars.bw}.rawU8(1);\n")
+        out.push("${indent}  ${node_js_encode_call(d, settings, inner, NodeEncSite { expr: "${vars.opts}[$k]", depth: "3", run_val: "true", writer: vars.bw.clone() })};\n")
+        out.push("${indent}}\n")
+        return
+    }
+    out.push("${indent}if (!Object.prototype.hasOwnProperty.call(${vars.opts}, $k) || ${vars.opts}[$k] === undefined) {\n")
+    out.push("${indent}  ${vars.bw}.rawU8(0);\n${indent}} else {\n${indent}  ${vars.bw}.rawU8(1);\n")
+    out.push("${indent}  ${node_js_encode_call(d, settings, p.ty, NodeEncSite { expr: "${vars.opts}[$k]", depth: "1", run_val: "true", writer: vars.bw.clone() })};\n${indent}}\n")
+}
+
 priv fn node_emit_js_encode_params_body(mut out: str, d: bridge_core.Description, plan: NodeNaming,
         settings: NodeSettings, op: bridge_core.Operation, vars: NodeOpVars, indent: str) {
     let trailing = bridge_core.trailing_defaulted_record(d, op)
     let vp = bridge_core.visible_params(op)
     let count = if trailing.is_some() { vp.len() - 1 } else { vp.len() }
     for i in 0..count {
-        let p = vp[i]
-        let p_name = node_host_name(plan, "${op.origin}.${p.name}")
-        if p.fallback is .Required {
-            out.push("${indent}${node_js_encode_call(d, settings, p.ty, NodeEncSite { expr: p_name, depth: "1", run_val: "true", writer: vars.bw.clone() })};\n")
-        } else {
-            let k = std.json.encode(p_name)
-            out.push("${indent}if (!Object.prototype.hasOwnProperty.call(${vars.opts}, $k) || ${vars.opts}[$k] === undefined) {\n")
-            out.push("${indent}  ${vars.bw}.rawU8(0);\n${indent}} else {\n${indent}  ${vars.bw}.rawU8(1);\n")
-            out.push("${indent}  ${node_js_encode_call(d, settings, p.ty, NodeEncSite { expr: "${vars.opts}[$k]", depth: "1", run_val: "true", writer: vars.bw.clone() })};\n${indent}}\n")
-        }
+        node_emit_js_encode_one_param(mut out, d, plan, settings, op.origin, vp[i], vars, indent)
     }
     if trailing is .Some(rec) {
         out.push("${indent}${node_js_encode_call(d, settings, rec.origin, NodeEncSite { expr: vars.opts.clone(), depth: "1", run_val: "true", writer: vars.bw.clone() })};\n")
@@ -971,16 +987,7 @@ priv fn node_emit_js_encode_params_checked(mut out: str, d: bridge_core.Descript
     let vp = bridge_core.visible_params(op)
     let count = if trailing.is_some() { vp.len() - 1 } else { vp.len() }
     for i in 0..count {
-        let p = vp[i]
-        let p_name = node_host_name(plan, "${op.origin}.${p.name}")
-        if p.fallback is .Required {
-            out.push("${indent}  ${node_js_encode_call(d, settings, p.ty, NodeEncSite { expr: p_name, depth: "1", run_val: "true", writer: vars.bw.clone() })};\n")
-        } else {
-            let k = std.json.encode(p_name)
-            out.push("${indent}  if (!Object.prototype.hasOwnProperty.call(${vars.opts}, $k) || ${vars.opts}[$k] === undefined) {\n")
-            out.push("${indent}    ${vars.bw}.rawU8(0);\n${indent}  } else {\n${indent}    ${vars.bw}.rawU8(1);\n")
-            out.push("${indent}    ${node_js_encode_call(d, settings, p.ty, NodeEncSite { expr: "${vars.opts}[$k]", depth: "1", run_val: "true", writer: vars.bw.clone() })};\n${indent}  }\n")
-        }
+        node_emit_js_encode_one_param(mut out, d, plan, settings, op.origin, vp[i], vars, "$indent  ")
     }
     if trailing is .Some(rec) {
         out.push("${indent}  ${node_js_encode_call(d, settings, rec.origin, NodeEncSite { expr: vars.opts.clone(), depth: "1", run_val: "true", writer: vars.bw.clone() })};\n")
@@ -1064,6 +1071,7 @@ priv fn node_emit_js_client_open(mut out: str, d: bridge_core.Description, plan:
     }
     out.push("    const ${vars.reply} = await _invokeAdmitted(${open_op.dispatch}, ${vars.payload}, 0n, true, ${vars.cb}, ${vars.signal});\n")
     out.push("    if (${vars.reply}.status === 1) {\n      try {\n")
+    out.push("        _sessionOwner = ${vars.reply}.handleOrToken;\n")
     out.push("        const ${vars.client} = new $cls_name(_clientSecret, ${vars.reply}.handleOrToken);\n")
     if open_has_result { out.push("        return { ok: true, value: ${vars.client} };\n") }
     else { out.push("        return ${vars.client};\n") }
@@ -1102,14 +1110,7 @@ priv fn node_emit_js_client_page(mut out: str, d: bridge_core.Description, plan:
             if trailing is .Some(rec) && visible_idx == param_count {
                 out.push("      ${node_js_encode_call(d, settings, rec.origin, NodeEncSite { expr: vars.opts.clone(), depth: "1", run_val: "true", writer: vars.bw.clone() })};\n")
             } else {
-                let p_name = node_host_name(plan, "${op.origin}.${p.name}")
-                if p.fallback is .Required {
-                    out.push("      ${node_js_encode_call(d, settings, p.ty, NodeEncSite { expr: p_name, depth: "1", run_val: "true", writer: vars.bw.clone() })};\n")
-                } else {
-                    let k = std.json.encode(p_name)
-                    out.push("      if (!Object.prototype.hasOwnProperty.call(${vars.opts}, $k) || ${vars.opts}[$k] === undefined) ${vars.bw}.rawU8(0);\n")
-                    out.push("      else { ${vars.bw}.rawU8(1); ${node_js_encode_call(d, settings, p.ty, NodeEncSite { expr: "${vars.opts}[$k]", depth: "1", run_val: "true", writer: vars.bw.clone() })}; }\n")
-                }
+                node_emit_js_encode_one_param(mut out, d, plan, settings, op.origin, p, vars, "      ")
             }
             out.push("      ${vars.snaps}.push(${vars.bw}.finish());\n    }\n")
             visible_idx += 1
@@ -1135,15 +1136,51 @@ priv fn node_emit_js_decode_fail_fn(mut out: str, d: bridge_core.Description,
     }
 }
 
-priv fn node_emit_js_client_method(mut out: str, d: bridge_core.Description, plan: NodeNaming,
-        settings: NodeSettings, needs: bridge_core.RuntimeNeeds,
-        entry: bridge_core.Declaration, op: bridge_core.Operation) {
+priv fn node_prepare_method_vars(
+    d: bridge_core.Description,
+    plan: NodeNaming,
+    op: bridge_core.Operation,
+) -> (str, Vec<str>, NodeOpVars) {
     let m_name = node_host_name(plan, op.origin)
     let req_params = node_js_required_param_names(d, plan, op)
     let js_params = req_params.clone()
     js_params.push("options = undefined")
     let alloc = node_new_local_alloc(req_params, ["options"])
     let vars = node_alloc_op_vars(mut alloc)
+    (m_name, js_params, vars)
+}
+
+priv fn node_emit_js_close_method_body(
+    mut out: str,
+    d: bridge_core.Description,
+    settings: NodeSettings,
+    close_failures: Vec<str>,
+    close_has_result: bool,
+    prop_prefix: str,
+) {
+    let default_vars = NodeOpVars {}
+    let ok_ret = if close_has_result { " { ok: true, value: undefined }" } else { "" }
+    out.push("    if (this.${prop_prefix}closed) return$ok_ret;\n")
+    out.push("    const _bReply = await _closeClientNative(this.${prop_prefix}handle, true);\n")
+    out.push("    if (_bReply.status !== 12) {\n")
+    out.push("      this.${prop_prefix}closed = true;\n")
+    out.push("      _clientFinalizer.unregister(this.${prop_prefix}finToken);\n")
+    out.push("    }\n")
+    out.push("    if (_bReply.status === 1) return$ok_ret;\n")
+    if !close_failures.is_empty() {
+        out.push("    if (_bReply.status === 2) {\n")
+        node_emit_js_decode_failure(mut out, d, settings, close_failures, "_bReply.bytes", default_vars, "      ")
+        if close_has_result { out.push("      return { ok: false, error: _bErr };\n") }
+        else { out.push("      throw _bErr;\n") }
+        out.push("    }\n")
+    }
+    out.push("    throw _statusToError(_bReply.status);\n")
+}
+
+priv fn node_emit_js_client_method(mut out: str, d: bridge_core.Description, plan: NodeNaming,
+        settings: NodeSettings, needs: bridge_core.RuntimeNeeds,
+        entry: bridge_core.Declaration, op: bridge_core.Operation) {
+    let (m_name, js_params, vars) = node_prepare_method_vars(d, plan, op)
     let call_cb_ops = bridge_core.collect_callback_ops(d, op.callbacks)
     let opt_required = !call_cb_ops.is_empty() && !op.optional
     let is_result_mode = settings.errors == "result"
@@ -1215,31 +1252,12 @@ priv fn node_emit_js_client(mut out: str, d: bridge_core.Description, plan: Node
 
     let close_failures: Vec<str> = if cf.close is .Some(cl) { cl.failures.clone() } else { [] }
     let close_has_result = settings.errors == "result" && !close_failures.is_empty()
-    let default_vars = NodeOpVars {}
     out.push("  async close() {\n")
-    out.push("    if (this.#closed) return${if close_has_result { " { ok: true, value: undefined }" } else { "" }};\n")
-    out.push("    const _bReply = await _closeClientNative(this.#handle, true);\n")
-    out.push("    if (_bReply.status !== 12) {\n      this.#closed = true;\n      _clientFinalizer.unregister(this.#finToken);\n    }\n")
-    out.push("    if (_bReply.status === 1) return${if close_has_result { " { ok: true, value: undefined }" } else { "" }};\n")
-    if !close_failures.is_empty() {
-        out.push("    if (_bReply.status === 2) {\n")
-        node_emit_js_decode_failure(mut out, d, settings, close_failures, "_bReply.bytes", default_vars, "      ")
-        if close_has_result { out.push("      return { ok: false, error: _bErr };\n") }
-        else { out.push("      throw _bErr;\n") }
-        out.push("    }\n")
-    }
-    out.push("    throw _statusToError(_bReply.status);\n  }\n\n")
+    node_emit_js_close_method_body(mut out, d, settings, close_failures, close_has_result, "#")
+    out.push("  }\n\n")
     out.push("  async [Symbol.asyncDispose]() {\n")
-    out.push("    if (this.#closed) return;\n")
-    out.push("    const _bReply = await _closeClientNative(this.#handle, true);\n")
-    out.push("    if (_bReply.status !== 12) {\n      this.#closed = true;\n      _clientFinalizer.unregister(this.#finToken);\n    }\n")
-    out.push("    if (_bReply.status === 1) return;\n")
-    if !close_failures.is_empty() {
-        out.push("    if (_bReply.status === 2) {\n")
-        node_emit_js_decode_failure(mut out, d, settings, close_failures, "_bReply.bytes", default_vars, "      ")
-        out.push("      throw _bErr;\n    }\n")
-    }
-    out.push("    throw _statusToError(_bReply.status);\n  }\n}\n\n")
+    node_emit_js_close_method_body(mut out, d, settings, close_failures, false, "#")
+    out.push("  }\n}\n\n")
 }
 
 priv fn node_emit_js_fast_error_mapper(mut out: str, d: bridge_core.Description,

@@ -1,0 +1,593 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Node.js / TypeScript handle classes: opaque tokens, managed child handles,
+// and streaming Reader / Writer adapters (`AsyncIterable`, `ReadableStream`,
+// `WritableStream`, `Symbol.asyncDispose`)
+// ---------------------------------------------------------------------------
+
+/// Return the host-facing role for a `ValueKind.Handle` origin.
+pub fn node_handle_role(d: bridge_core.Description, origin: str) -> bridge_core.HandleRole {
+    if bridge_core.find_handle_facts(d, origin) is .Some(h) {
+        h.role
+    } else {
+        .Opaque
+    }
+}
+
+/// True when `origin` is a managed child handle (`Handle`, `Reader`, or `Writer`).
+pub fn node_is_managed_handle(d: bridge_core.Description, origin: str) -> bool {
+    !(node_handle_role(d, origin) is .Opaque)
+}
+
+/// True when the description includes any managed child handle requiring the
+/// client runtime (`_invokeAdmitted`, `_closeClientNative`, `_clientFinalizer`).
+pub fn node_has_managed_handles(d: bridge_core.Description) -> bool {
+    for v in d.values {
+        if v.kind is .Handle && node_is_managed_handle(d, v.origin) {
+            return true
+        }
+    }
+    false
+}
+
+/// Augment `RuntimeNeeds` so managed child handles always have the client
+/// dispatch & close helpers emitted in `dist/index.js`.
+pub fn node_effective_runtime_needs(
+    d: bridge_core.Description,
+    needs: bridge_core.RuntimeNeeds,
+) -> bridge_core.RuntimeNeeds {
+    let out = needs
+    if node_has_managed_handles(d) {
+        out.has_clients = true
+        out.has_async_or_tasks = true
+    }
+    out
+}
+
+priv fn node_find_handle_op(h: bridge_core.HandleFacts, origin: str) -> Option<bridge_core.Operation> {
+    if origin.is_empty() { return .None }
+    for op in h.operations {
+        if op.origin == origin { return .Some(op.clone()) }
+    }
+    .None
+}
+
+priv fn node_handle_has_method_named(plan: NodeNaming, h: bridge_core.HandleFacts, host_name: str) -> bool {
+    for op in h.operations {
+        if node_host_name(plan, op.origin) == host_name { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Name planning for `ValueKind.Handle` values & handle methods
+// ---------------------------------------------------------------------------
+
+priv fn node_plan_handle_value(
+    d: bridge_core.Description,
+    settings: NodeSettings,
+    v: bridge_core.Value,
+    mut names: Map<str, str>,
+    mut options_types: Map<str, str>,
+    mut checks: Vec<bridge_core.Name>,
+) {
+    if bridge_core.is_session_root_handle_only(d, v.origin) { return }
+    let facts_opt = bridge_core.find_handle_facts(d, v.origin)
+    let default_stem = if facts_opt is .Some(h) && !h.name.is_empty() {
+        h.name.clone()
+    } else {
+        bridge_core.last_segment(v.origin)
+    }
+    let cls_name = bridge_core.lookup_rename(settings.renames, v.origin)
+        ?? bridge_core.to_pascal_case(default_stem)
+    names.insert(v.origin.clone(), cls_name.clone())
+    checks.push(bridge_core.Name {
+        origin: v.origin.clone(),
+        scope: "module",
+        spelling: cls_name.clone(),
+    })
+
+    let .Some(h) = facts_opt else { return }
+    if h.role is .Opaque { return }
+
+    let method_scope = "methods:${h.origin}"
+    let reserved: Vec<str> = ["close", "constructor", "then"]
+    if h.role is .Reader {
+        reserved.push("readAll")
+        reserved.push("toReadableStream")
+    }
+    if h.role is .Writer {
+        reserved.push("toWritableStream")
+    }
+    push_reserved_names(mut checks, method_scope, "Handle", reserved)
+
+    let has_read_chunk_op = false
+    for op in h.operations {
+        let m_name = bridge_core.lookup_rename(settings.renames, op.origin)
+            ?? bridge_core.to_camel_case(bridge_core.last_segment(op.origin))
+        if op.origin == h.stream_read && m_name == "readChunk" {
+            has_read_chunk_op = true
+        }
+        names.insert(op.origin.clone(), m_name.clone())
+        checks.push(bridge_core.Name {
+            origin: op.origin.clone(),
+            scope: method_scope.clone(),
+            spelling: m_name.clone(),
+        })
+        let opt_name = "${cls_name}${bridge_core.to_pascal_case(m_name)}Options"
+        options_types.insert(op.origin.clone(), opt_name.clone())
+        checks.push(bridge_core.Name {
+            origin: "${op.origin}#options",
+            scope: "module",
+            spelling: opt_name,
+        })
+        node_plan_op_params(d, settings, op, true, true, mut names, mut checks)
+    }
+    if (h.role is .Reader) && !has_read_chunk_op {
+        push_reserved_names(mut checks, method_scope, "Reader", ["readChunk"])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TypeScript declarations (`dist/index.d.ts`)
+// ---------------------------------------------------------------------------
+
+pub fn node_handle_method_sig(
+    d: bridge_core.Description,
+    plan: NodeNaming,
+    settings: NodeSettings,
+    op: bridge_core.Operation,
+) -> str {
+    let m_name = node_host_name(plan, op.origin)
+    let params = node_required_params_ts(d, plan, settings, op)
+    if plan.options_types.lookup(op.origin) is .Some(opt_name) {
+        params.push("options?: $opt_name")
+    }
+    let ok_ret = node_ts_return_type(d, plan, settings, op.result)
+    let err_union = node_op_error_union(d, plan, settings, op)
+    let ret = if settings.errors == "result" && err_union != "never" {
+        "Promise<Result<$ok_ret, $err_union>>"
+    } else {
+        "Promise<$ok_ret>"
+    }
+    "$m_name(${std.text.join(params, ", ")}): $ret"
+}
+
+priv fn node_emit_dts_handle_options(
+    mut out: str,
+    d: bridge_core.Description,
+    plan: NodeNaming,
+    settings: NodeSettings,
+    h: bridge_core.HandleFacts,
+) {
+    for op in h.operations {
+        if plan.options_types.lookup(op.origin) is .Some(opt_name) {
+            out.push("export interface $opt_name extends CallOptions {\n")
+            node_emit_dts_options_fields(mut out, d, plan, settings, op)
+            out.push("}\n\n")
+        }
+    }
+}
+
+priv fn node_emit_dts_handle(
+    mut out: str,
+    d: bridge_core.Description,
+    plan: NodeNaming,
+    settings: NodeSettings,
+    v: bridge_core.Value,
+) {
+    if bridge_core.is_session_root_handle_only(d, v.origin) { return }
+    let cls_name = node_host_type(plan, v.origin)
+    let facts_opt = bridge_core.find_handle_facts(d, v.origin)
+    let fallback_doc = if facts_opt is .Some(h) && !h.doc.is_empty() { h.doc.clone() } else { v.doc.clone() }
+    let doc = doc_of(d, v.origin, fallback_doc)
+
+    let .Some(h) = facts_opt else {
+        node_push_jsdoc(mut out, "", doc, [])
+        out.push("export declare class $cls_name {\n")
+        out.push("  private readonly _brand: ${std.json.encode(cls_name)};\n")
+        out.push("  readonly _handle: bigint;\n")
+        out.push("  private constructor();\n")
+        out.push("}\n\n")
+        return
+    }
+    if h.role is .Opaque {
+        node_push_jsdoc(mut out, "", doc, [])
+        out.push("export declare class $cls_name {\n")
+        out.push("  private readonly _brand: ${std.json.encode(cls_name)};\n")
+        out.push("  readonly _handle: bigint;\n")
+        out.push("  private constructor();\n")
+        out.push("}\n\n")
+        return
+    }
+
+    node_emit_dts_handle_options(mut out, d, plan, settings, h)
+    node_push_jsdoc(mut out, "", doc, [])
+    out.push("export declare class $cls_name implements AsyncDisposable {\n")
+    out.push("  private readonly _brand: ${std.json.encode(cls_name)};\n")
+    out.push("  private constructor();\n")
+    for op in h.operations {
+        let extra: Vec<str> = ["@throws ${node_host_type(plan, f)}" for f in op.failures]
+        if node_op_uses_shape(d, plan, op) { extra.push("@throws ValidationError") }
+        node_push_jsdoc(mut out, "  ", doc_of(d, op.origin, op.doc), extra)
+        out.push("  ${node_handle_method_sig(d, plan, settings, op)};\n")
+    }
+    if h.role is .Reader {
+        if !node_handle_has_method_named(plan, h, "readChunk") {
+            out.push("  readChunk(options?: CallOptions): Promise<Uint8Array>;\n")
+        }
+        out.push("  [Symbol.asyncIterator](): AsyncIterableIterator<Uint8Array>;\n")
+        out.push("  readAll(): Promise<Uint8Array>;\n")
+        out.push("  toReadableStream(): ReadableStream<Uint8Array>;\n")
+    }
+    if h.role is .Writer {
+        out.push("  toWritableStream(): WritableStream<Uint8Array>;\n")
+    }
+    let close_ret = if settings.errors == "result" && h.close is .Some(cl) && !cl.failures.is_empty() {
+        "Promise<Result<void, ${node_op_error_union(d, plan, settings, cl)}>>"
+    } else {
+        "Promise<void>"
+    }
+    out.push("  close(): $close_ret;\n")
+    out.push("  [Symbol.asyncDispose](): Promise<void>;\n")
+    out.push("}\n\n")
+}
+
+// ---------------------------------------------------------------------------
+// Wire codecs for `ValueKind.Handle`
+// ---------------------------------------------------------------------------
+
+priv fn node_emit_js_handle_encoder(
+    mut out: str,
+    d: bridge_core.Description,
+    plan: NodeNaming,
+    v: bridge_core.Value,
+) {
+    let cls_name = node_host_type(plan, v.origin)
+    out.push("  if (!(val instanceof $cls_name) || typeof val._handle !== \"bigint\") {\n")
+    out.push("    throw new ArgumentError(${std.json.encode("Expected $cls_name")});\n")
+    out.push("  }\n")
+    if node_is_managed_handle(d, v.origin) {
+        out.push("  if (val._closed) throw new ClosedError();\n")
+    }
+    out.push("  _bw.writeInt64(val._handle, false, depth);\n")
+}
+
+priv fn node_emit_js_handle_decoder(
+    mut out: str,
+    d: bridge_core.Description,
+    plan: NodeNaming,
+    v: bridge_core.Value,
+) {
+    let cls_name = node_host_type(plan, v.origin)
+    out.push("  const hid = _br.readInt64(false, depth);\n")
+    if node_is_managed_handle(d, v.origin) {
+        out.push("  return new $cls_name(_sessionOwner, hid);\n")
+    } else {
+        out.push("  return new $cls_name(hid);\n")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ESM handle classes (`dist/index.js`)
+// ---------------------------------------------------------------------------
+
+priv fn node_emit_js_opaque_handle(mut out: str, cls_name: str) {
+    out.push("export class $cls_name {\n")
+    out.push("  constructor(handle) {\n")
+    out.push("    this._handle = BigInt(handle);\n")
+    out.push("    Object.freeze(this);\n")
+    out.push("  }\n")
+    out.push("}\n\n")
+}
+
+priv fn node_emit_js_handle_method(
+    mut out: str,
+    d: bridge_core.Description,
+    plan: NodeNaming,
+    settings: NodeSettings,
+    needs: bridge_core.RuntimeNeeds,
+    h: bridge_core.HandleFacts,
+    op: bridge_core.Operation,
+) {
+    let (m_name, js_params, vars) = node_prepare_method_vars(d, plan, op)
+    let has_result_wrapper = settings.errors == "result"
+        && node_op_error_union(d, plan, settings, op) != "never"
+    let marks_finished = (h.role is .Writer)
+        && ((!h.stream_finish.is_empty() && op.origin == h.stream_finish)
+            || (!h.stream_abort.is_empty() && op.origin == h.stream_abort))
+
+    out.push("  async $m_name(${std.text.join(js_params, ", ")}) {\n")
+    node_emit_js_options_prelude(mut out, false, true, vars, "    ")
+    let wrap_val = has_result_wrapper && settings.models == "zod" && node_op_uses_shape(d, plan, op)
+    node_emit_js_encode_params_checked(mut out, d, plan, settings, op, vars, wrap_val, "    ")
+    out.push("    if (this._closed) throw new ClosedError();\n")
+    out.push("    const ${vars.reply} = await _invokeAdmitted(${op.dispatch}, ${vars.payload}, this._handle, false, null, ${vars.signal});\n")
+    if marks_finished {
+        out.push("    this._finished = true;\n")
+    }
+    node_emit_js_reply_dispatch(mut out, d, settings, op, has_result_wrapper, needs.has_callbacks, vars, "    ")
+    out.push("  }\n\n")
+}
+
+priv fn node_emit_js_reader_adapters(
+    mut out: str,
+    d: bridge_core.Description,
+    plan: NodeNaming,
+    settings: NodeSettings,
+    h: bridge_core.HandleFacts,
+) {
+    let read_op_opt = node_find_handle_op(h, h.stream_read)
+    let read_has_result = if read_op_opt is .Some(rop) {
+        settings.errors == "result" && node_op_error_union(d, plan, settings, rop) != "never"
+    } else {
+        false
+    }
+    let has_own_read_chunk = node_handle_has_method_named(plan, h, "readChunk")
+    let close_has_result = settings.errors == "result" && h.close is .Some(cl) && !cl.failures.is_empty()
+
+    if !has_own_read_chunk {
+        out.push("  async readChunk(options = undefined) {\n")
+        if read_op_opt is .Some(rop) {
+            let read_m = node_host_name(plan, rop.origin)
+            if read_has_result {
+                out.push("    const _bRes = await this.$read_m(options);\n")
+                out.push("    if (!_bRes.ok) throw _bRes.error;\n")
+                out.push("    return _bRes.value;\n")
+            } else {
+                out.push("    return await this.$read_m(options);\n")
+            }
+        } else {
+            out.push("    void options;\n")
+            out.push("    throw new ProtocolError(\"Reader is missing stream_read operation\");\n")
+        }
+        out.push("  }\n\n")
+    }
+
+    let unwrap_read_chunk = has_own_read_chunk && read_has_result
+    out.push("  async *[Symbol.asyncIterator]() {\n")
+    out.push("    while (true) {\n")
+    if unwrap_read_chunk {
+        out.push("      const _bRes = await this.readChunk();\n")
+        out.push("      if (!_bRes.ok) throw _bRes.error;\n")
+        out.push("      const chunk = _bRes.value;\n")
+    } else {
+        out.push("      const chunk = await this.readChunk();\n")
+    }
+    out.push("      if (chunk.byteLength === 0) break;\n")
+    out.push("      yield chunk;\n")
+    out.push("    }\n")
+    out.push("  }\n\n")
+
+    out.push("  async readAll() {\n")
+    out.push("    const chunks = [];\n")
+    out.push("    let total = 0;\n")
+    out.push("    for await (const chunk of this) {\n")
+    out.push("      chunks.push(chunk);\n")
+    out.push("      total += chunk.byteLength;\n")
+    out.push("    }\n")
+    out.push("    const out = new Uint8Array(total);\n")
+    out.push("    let off = 0;\n")
+    out.push("    for (const chunk of chunks) {\n")
+    out.push("      out.set(chunk, off);\n")
+    out.push("      off += chunk.byteLength;\n")
+    out.push("    }\n")
+    out.push("    return out;\n")
+    out.push("  }\n\n")
+
+    out.push("  toReadableStream() {\n")
+    out.push("    const self = this;\n")
+    out.push("    return new ReadableStream({\n")
+    out.push("      async pull(controller) {\n")
+    if unwrap_read_chunk {
+        out.push("        const _bRes = await self.readChunk();\n")
+        out.push("        if (!_bRes.ok) throw _bRes.error;\n")
+        out.push("        const chunk = _bRes.value;\n")
+    } else {
+        out.push("        const chunk = await self.readChunk();\n")
+    }
+    out.push("        if (chunk.byteLength === 0) {\n")
+    out.push("          controller.close();\n")
+    out.push("        } else {\n")
+    out.push("          controller.enqueue(chunk);\n")
+    out.push("        }\n")
+    out.push("      },\n")
+    out.push("      async cancel() {\n")
+    if close_has_result {
+        out.push("        const _bCl = await self.close();\n")
+        out.push("        if (!_bCl.ok) throw _bCl.error;\n")
+    } else {
+        out.push("        await self.close();\n")
+    }
+    out.push("      },\n")
+    out.push("    });\n")
+    out.push("  }\n\n")
+}
+
+priv fn node_emit_js_writer_adapters(
+    mut out: str,
+    d: bridge_core.Description,
+    plan: NodeNaming,
+    settings: NodeSettings,
+    h: bridge_core.HandleFacts,
+) {
+    let write_op_opt = node_find_handle_op(h, h.stream_write)
+    let finish_op_opt = node_find_handle_op(h, h.stream_finish)
+    let abort_op_opt = node_find_handle_op(h, h.stream_abort)
+    let close_has_result = settings.errors == "result" && h.close is .Some(cl) && !cl.failures.is_empty()
+
+    out.push("  toWritableStream() {\n")
+    out.push("    const self = this;\n")
+    out.push("    return new WritableStream({\n")
+    out.push("      async write(chunk) {\n")
+    if write_op_opt is .Some(wop) {
+        let write_m = node_host_name(plan, wop.origin)
+        let write_has_result = settings.errors == "result" && node_op_error_union(d, plan, settings, wop) != "never"
+        out.push("        const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);\n")
+        if write_has_result {
+            out.push("        const _bRes = await self.$write_m(bytes);\n")
+            out.push("        if (!_bRes.ok) throw _bRes.error;\n")
+        } else {
+            out.push("        await self.$write_m(bytes);\n")
+        }
+    } else {
+        out.push("        void chunk;\n")
+        out.push("        throw new ProtocolError(\"Writer is missing stream_write operation\");\n")
+    }
+    out.push("      },\n")
+    out.push("      async close() {\n")
+    out.push("        try {\n")
+    if finish_op_opt is .Some(fop) {
+        let finish_m = node_host_name(plan, fop.origin)
+        let finish_has_result = settings.errors == "result" && node_op_error_union(d, plan, settings, fop) != "never"
+        if finish_has_result {
+            out.push("          const _bRes = await self.$finish_m();\n")
+            out.push("          if (!_bRes.ok) throw _bRes.error;\n")
+        } else {
+            out.push("          await self.$finish_m();\n")
+        }
+    }
+    out.push("        } finally {\n")
+    if close_has_result {
+        out.push("          const _bCl = await self.close();\n")
+        out.push("          if (!_bCl.ok) throw _bCl.error;\n")
+    } else {
+        out.push("          await self.close();\n")
+    }
+    out.push("        }\n")
+    out.push("      },\n")
+    out.push("      async abort() {\n")
+    if abort_op_opt is .Some(aop) {
+        let abort_m = node_host_name(plan, aop.origin)
+        out.push("        await self.$abort_m().catch(() => {});\n")
+    }
+    if close_has_result {
+        out.push("        const _bCl = await self.close();\n")
+        out.push("        if (!_bCl.ok) throw _bCl.error;\n")
+    } else {
+        out.push("        await self.close();\n")
+    }
+    out.push("      },\n")
+    out.push("    });\n")
+    out.push("  }\n\n")
+}
+
+priv fn node_emit_js_handle_close(
+    mut out: str,
+    d: bridge_core.Description,
+    plan: NodeNaming,
+    settings: NodeSettings,
+    h: bridge_core.HandleFacts,
+) {
+    let close_failures: Vec<str> = if h.close is .Some(cl) { cl.failures.clone() } else { [] }
+    let close_has_result = settings.errors == "result" && !close_failures.is_empty()
+
+    out.push("  async close() {\n")
+    node_emit_js_close_method_body(mut out, d, settings, close_failures, close_has_result, "_")
+    out.push("  }\n\n")
+
+    out.push("  async [Symbol.asyncDispose]() {\n")
+    if (h.role is .Writer) && node_find_handle_op(h, h.stream_abort) is .Some(aop) {
+        let abort_m = node_host_name(plan, aop.origin)
+        out.push("    if (!this._closed && !this._finished) {\n")
+        out.push("      await this.$abort_m().catch(() => {});\n")
+        out.push("    }\n")
+    }
+    if close_has_result {
+        out.push("    const _bCl = await this.close();\n")
+        out.push("    if (!_bCl.ok) throw _bCl.error;\n")
+    } else {
+        out.push("    await this.close();\n")
+    }
+    out.push("  }\n")
+}
+
+priv fn node_emit_js_managed_handle(
+    mut out: str,
+    d: bridge_core.Description,
+    plan: NodeNaming,
+    settings: NodeSettings,
+    needs: bridge_core.RuntimeNeeds,
+    h: bridge_core.HandleFacts,
+    cls_name: str,
+) {
+    out.push("export class $cls_name {\n")
+    out.push("  constructor(owner, handle) {\n")
+    out.push("    this._owner = owner;\n")
+    out.push("    this._handle = BigInt(handle);\n")
+    out.push("    this._closed = false;\n")
+    if h.role is .Writer {
+        out.push("    this._finished = false;\n")
+    }
+    out.push("    this._finToken = {};\n")
+    out.push("    _clientFinalizer.register(this, this._handle, this._finToken);\n")
+    out.push("  }\n\n")
+
+    for op in h.operations {
+        node_emit_js_handle_method(mut out, d, plan, settings, needs, h, op)
+    }
+    if h.role is .Reader {
+        node_emit_js_reader_adapters(mut out, d, plan, settings, h)
+    }
+    if h.role is .Writer {
+        node_emit_js_writer_adapters(mut out, d, plan, settings, h)
+    }
+    node_emit_js_handle_close(mut out, d, plan, settings, h)
+    out.push("}\n\n")
+}
+
+/// Emit all opaque and managed handle classes into `dist/index.js`.
+priv fn node_emit_js_handles(
+    mut out: str,
+    d: bridge_core.Description,
+    plan: NodeNaming,
+    settings: NodeSettings,
+    needs: bridge_core.RuntimeNeeds,
+) {
+    for v in d.values {
+        if !(v.kind is .Handle) || bridge_core.is_session_root_handle_only(d, v.origin) { continue }
+        let cls_name = node_host_type(plan, v.origin)
+        if bridge_core.find_handle_facts(d, v.origin) is .Some(h) && !(h.role is .Opaque) {
+            node_emit_js_managed_handle(mut out, d, plan, settings, needs, h, cls_name)
+        } else {
+            node_emit_js_opaque_handle(mut out, cls_name)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rendered metadata collection for handle classes (`node_pack.blood`)
+// ---------------------------------------------------------------------------
+
+priv fn node_collect_handle_metadata(
+    desc: bridge_core.Description,
+    plan: NodeNaming,
+    settings: NodeSettings,
+    v: bridge_core.Value,
+    mut signatures: Vec<bridge_core.Signature>,
+    mut imports: Vec<str>,
+) {
+    if bridge_core.is_session_root_handle_only(desc, v.origin) { return }
+    let cls_name = node_host_type(plan, v.origin)
+    imports.push(cls_name.clone())
+    let facts_opt = bridge_core.find_handle_facts(desc, v.origin)
+    let fallback_doc = if facts_opt is .Some(h) && !h.doc.is_empty() { h.doc.clone() } else { v.doc.clone() }
+    signatures.push(bridge_core.Signature {
+        origin: v.origin.clone(),
+        name: cls_name.clone(),
+        signature: "class $cls_name",
+        docs: doc_of(desc, v.origin, fallback_doc),
+    })
+    let .Some(h) = facts_opt else { return }
+    if h.role is .Opaque { return }
+    for op in h.operations {
+        let m_name = node_host_name(plan, op.origin)
+        signatures.push(bridge_core.Signature {
+            origin: op.origin.clone(),
+            name: "$cls_name.$m_name",
+            signature: node_handle_method_sig(desc, plan, settings, op),
+            docs: doc_of(desc, op.origin, op.doc),
+        })
+    }
+}

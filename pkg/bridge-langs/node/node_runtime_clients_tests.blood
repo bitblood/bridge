@@ -555,3 +555,95 @@ priv fn run_node_m3b_e2e_test()
     assert ok
     assert std.text.from_utf8_lossy(out.stdout).contains("NODE_M3B_E2E_OK")
 }
+
+test "node defaulted function, sync companion, quick op, and handle method emit presence-byte codecs" {
+    let d = bridge_core.Description {
+        versions: bridge_core.versions(),
+        package: "greeter",
+        version: "0.1.0",
+        entries: [
+            bridge_core.Declaration {
+                origin: "greeter.greet",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "greeter.greet",
+                    params: [
+                        bridge_core.Field { name: "name", ty: "str" },
+                        bridge_core.Field { name: "prefix", ty: "str", fallback: .Literal { kind: "str", value: "Hello" } },
+                        bridge_core.Field { name: "times", ty: "u32", fallback: .Literal { kind: "u32", value: "1" } },
+                    ],
+                    result: "str",
+                    dispatch: 1,
+                }],
+            },
+            bridge_core.Declaration {
+                origin: "greeter.fast_ping",
+                kind: .Quick,
+                operations: [bridge_core.Operation {
+                    origin: "greeter.fast_ping",
+                    params: [
+                        bridge_core.Field { name: "tag", ty: "str", fallback: .Literal { kind: "str", value: "ok" } },
+                    ],
+                    result: "str",
+                    dispatch: 2,
+                }],
+            },
+            bridge_core.Declaration {
+                origin: "greeter.Session",
+                kind: .Client,
+                client: .Some(bridge_core.Binding {
+                    open: "greeter.Session.open",
+                    layer: "",
+                    close: "",
+                }),
+                operations: [bridge_core.Operation {
+                    origin: "greeter.open_fmt",
+                    params: [],
+                    result: "greeter.Formatter",
+                    dispatch: 4,
+                }],
+            },
+        ],
+        clients: [bridge_core.ClientFacts {
+            origin: "greeter.Session",
+            layer: "",
+            state: "",
+            by_view: false,
+            shareable: true,
+            needs_cleanup: true,
+            open: bridge_core.Operation { origin: "greeter.Session.open", params: [], result: "()", dispatch: 3 },
+            session_providers: ["greeter.Mem"],
+        }],
+        handles: [bridge_core.HandleFacts {
+            origin: "greeter.Formatter",
+            role: .Handle,
+            operations: [bridge_core.Operation {
+                origin: "greeter.Formatter.format",
+                params: [
+                    bridge_core.Field { name: "text", ty: "str" },
+                    bridge_core.Field { name: "width", ty: "u32", fallback: .Literal { kind: "u32", value: "80" } },
+                ],
+                result: "str",
+                dispatch: 5,
+            }],
+        }],
+        values: [
+            bridge_core.Value { origin: "greeter.Formatter", kind: .Handle, plain: true },
+        ],
+    }
+    let rendered = render_target(.Node, d, bridge_build.TargetConfig { target: .Node }, sample_abi(false)) catch { _ => { assert false; return } }
+    let dts = find_rendered_text(rendered, "dist/index.d.ts")
+    let js = find_rendered_text(rendered, "dist/index.js")
+    assert dts.contains("export interface GreetOptions extends CallOptions")
+    assert dts.contains("readonly prefix?: string | undefined;")
+    assert dts.contains("readonly times?: number | undefined;")
+    assert dts.contains("export declare function greet(name: string, options?: GreetOptions): Promise<string>;")
+    assert dts.contains("export declare function greetSync(name: string, options?: GreetOptions): string;")
+    assert dts.contains("export interface FastPingOptions")
+    assert dts.contains("export declare function fastPing(options?: FastPingOptions): string;")
+    assert dts.contains("export interface FormatterFormatOptions extends CallOptions")
+    assert dts.contains("readonly width?: number | undefined;")
+    assert js.contains("_bw.rawU8(0);")
+    assert js.contains("_bw.rawU8(1);")
+    assert js.contains("async format(text, options = undefined)")
+}
