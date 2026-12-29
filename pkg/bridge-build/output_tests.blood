@@ -65,15 +65,16 @@ test "check_output and publish_output ignore language runtime caches while detec
         let chk_node = check_output(node_dir, node_exp, false)?
         assert chk_node.status == 0 && !chk_node.stale
 
-        // 3. Rust SDK top-level target/
+        // 3. Rust SDK top-level target/ and Cargo.lock
         let rust_dir = std.path.join(tmp.path(), "rust-sdk")
         let rust_gen = sample_generation("demo.greet", "greet", "pub fn greet(x: i64) -> String", "Say hi", [
             bridge_core.File { path: "src/lib.rs", bytes: std.bytes.of_str("pub fn greet() {}\n") },
         ])
         rust_gen.language = "rust"
-        let _ = publish_output(rust_dir, move rust_gen)?
+        let rpub1 = publish_output(rust_dir, move rust_gen)?
         std.sys.Fs.make_dir_all(std.path.join(rust_dir, "target/debug"))?
         std.sys.write_text(std.path.join(rust_dir, "target/debug/libdemo.rlib"), "")?
+        std.sys.write_text(std.path.join(rust_dir, "Cargo.lock"), "version = 4\n")?
         let rust_exp = sample_generation("demo.greet", "greet", "pub fn greet(x: i64) -> String", "Say hi", [
             bridge_core.File { path: "src/lib.rs", bytes: std.bytes.of_str("pub fn greet() {}\n") },
         ])
@@ -81,5 +82,25 @@ test "check_output and publish_output ignore language runtime caches while detec
         rust_exp.artifact.files = []
         let chk_rust = check_output(rust_dir, rust_exp, false)?
         assert chk_rust.status == 0 && !chk_rust.stale
+
+        // Re-publishing with target/ and Cargo.lock present reclaims the old Rust generation cleanly
+        let rust_gen2 = sample_generation("demo.greet", "greet", "pub fn greet(x: i64) -> String", "Say hi v2", [
+            bridge_core.File { path: "src/lib.rs", bytes: std.bytes.of_str("pub fn greet() {}\n") },
+        ])
+        rust_gen2.language = "rust"
+        let rpub2 = publish_output(rust_dir, move rust_gen2)?
+        assert rpub2.generation_key != rpub1.generation_key
+        let old_rust_state = std.path.join(std.path.join(tmp.path(), ".rust-sdk.bridge"), rpub1.generation_key)
+        assert !std.sys.Fs.exists(old_rust_state)?
+
+        // Unexpected source file inside Rust SDK must still fail check_output
+        std.sys.write_text(std.path.join(rust_dir, "src/rogue.rs"), "pub fn bad() {}\n")?
+        let rust_exp2 = sample_generation("demo.greet", "greet", "pub fn greet(x: i64) -> String", "Say hi v2", [
+            bridge_core.File { path: "src/lib.rs", bytes: std.bytes.of_str("pub fn greet() {}\n") },
+        ])
+        rust_exp2.language = "rust"
+        rust_exp2.artifact.files = []
+        let chk_rust_rogue = check_output(rust_dir, rust_exp2, false)?
+        assert chk_rust_rogue.status == 1 && chk_rust_rogue.stale
     }
 }
