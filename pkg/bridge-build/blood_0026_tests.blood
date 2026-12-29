@@ -1,0 +1,481 @@
+namespace bridge_build
+
+// ---------------------------------------------------------------------------
+// Blood 0.0.26 compatibility & hardening tests:
+// - `blood map` exit-code-1 (`not_found`) vs genuine workspace error handling
+// - `#8925` undeclared package reference enforcement with transitive bundles
+// - `WireIn.read_bytes` using `raw.to_vec()`
+// ---------------------------------------------------------------------------
+
+test "blood_0026 is_map_not_found distinguishes exit-1 not_found from genuine errors" {
+    let not_found_out = std.sys.BytesOutput {
+        status: .Code { code: 1 },
+        stdout: std.bytes.of_str("{\"ok\":false,\"error\":\"not_found\",\"message\":\"no match for 'foo'\"}"),
+        stderr: [],
+        elapsed_ms: 1,
+    }
+    assert is_map_not_found(not_found_out)
+
+    let ws_refused_out = std.sys.BytesOutput {
+        status: .Code { code: 1 },
+        stdout: std.bytes.of_str("{\"route\":\"query-v2\",\"ok\":false,\"error\":\"workspace_refused\",\"message\":\"bad\"}"),
+        stderr: [],
+        elapsed_ms: 1,
+    }
+    assert !is_map_not_found(ws_refused_out)
+
+    let diag_err_out = std.sys.BytesOutput {
+        status: .Code { code: 1 },
+        stdout: std.bytes.of_str("{\"ok\":false,\"diagnostics\":[\"syntax_error\"]}"),
+        stderr: [],
+        elapsed_ms: 1,
+    }
+    assert !is_map_not_found(diag_err_out)
+
+    let ok_out = std.sys.BytesOutput {
+        status: .Code { code: 0 },
+        stdout: std.bytes.of_str("{\"ok\":false,\"error\":\"not_found\"}"),
+        stderr: [],
+        elapsed_ms: 1,
+    }
+    assert !is_map_not_found(ok_out)
+
+    let code2_out = std.sys.BytesOutput {
+        status: .Code { code: 2 },
+        stdout: std.bytes.of_str("{\"ok\":false,\"error\":\"not_found\"}"),
+        stderr: [],
+        elapsed_ms: 1,
+    }
+    assert !is_map_not_found(code2_out)
+}
+
+test "blood_0026 map handles exit-1 not_found cleanly while genuine workspace errors fail" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bridge-0026-map-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+
+        std.sys.write_text(std.path.join(root, "package.blood"), """
+Package {
+    name: "map_probe"
+    version: "0.1.0"
+    caps: []
+}
+""")?
+        std.sys.write_text(std.path.join(root, "lib.blood"), """
+namespace map_probe
+pub fn ok() -> i64 { 1 }
+""")?
+        let t = tools_for(root, false)
+
+        // 1. Standard provider lookup succeeds (exit 0) in Blood 0.0.26.
+        let pc = ProviderCatalog {}
+        load_standard_providers(t, mut pc)?
+        assert !pc.standard.is_empty()
+        let has_pool = for s in pc.standard {
+            if s.name == "std.tasks.PoolTasks" { break true }
+        } else { false }
+        let has_log = for s in pc.standard {
+            if s.name == "std.Log" { break true }
+        } else { false }
+        assert has_pool && has_log
+
+        // 2. Optional map lookup returns empty/None on exit-1 `not_found` without crashing.
+        let empty = symbols_optional(t, ["nonexistent_pkg.MissingLayer"])?
+        assert empty.is_empty()
+        let missing = lookup_provider_symbol(t, "nonexistent_pkg.MissingLayer", [], mut pc)?
+        assert missing.is_none()
+
+        // 3. Genuine workspace error (broken manifest) still fails cleanly with `symbol_map`.
+        let bad_tmp = std.r#test.TempDir.with_prefix("bridge-0026-bad-ws-")?
+        defer { let _ = try bad_tmp.close() }
+        let bad_root = bad_tmp.path()
+        std.sys.write_text(std.path.join(bad_root, "package.blood"), """
+Package {
+    name: "broken_ws"
+    bogus_field: 123
+}
+""")?
+        let bad_t = tools_for(bad_root, false)
+        let res = try lookup_provider_symbol(bad_t, "broken_ws.SomeLayer", [], mut pc)
+        match res {
+            .Ok(_) => {
+                dbg("expected symbol_map error on broken workspace")
+                assert false
+            }
+            .Err(err) => {
+                assert err.diagnostics[0].code == "symbol_map"
+            }
+        }
+    }
+}
+
+priv fn write_transitive_bundle_workspace(
+    root: str,
+    base_caps: str,
+    cloud_deps: str,
+    app_pkg_blood: str,
+    app_lib_blood: str,
+    bridge_toml: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let base_dir = std.path.join(root, "pkg/base-svc")
+    let cloud_dir = std.path.join(root, "pkg/cloud-bundle")
+    let app_dir = std.path.join(root, "pkg/app-pkg")
+    std.sys.Fs.make_dir_all(base_dir)?
+    std.sys.Fs.make_dir_all(cloud_dir)?
+    std.sys.Fs.make_dir_all(app_dir)?
+
+    std.sys.write_text(std.path.join(root, "workspace.blood"), """
+Workspace {
+    members: ["pkg/*"]
+}
+""")?
+    std.sys.write_text(std.path.join(base_dir, "package.blood"), """
+Package {
+    name: "base_svc"
+    version: "0.1.0"
+    caps: [$base_caps]
+}
+""")?
+    let base_lib = if base_caps.contains(".Fs") {
+        r#"
+namespace base_svc
+
+pub shareable service Base {
+    fn ping() -> str
+}
+
+pub layer BaseLive: Base needs { std.sys.Fs } {
+    fn ping() -> str {
+        if std.sys.Fs.exists("/") catch { _ => false } { "pong-fs" } else { "pong-none" }
+    }
+}
+"#
+    } else {
+        r#"
+namespace base_svc
+
+pub shareable service Base {
+    fn ping() -> str
+}
+
+pub layer BaseLive: Base {
+    fn ping() -> str { "pong" }
+}
+"#
+    }
+    std.sys.write_text(std.path.join(base_dir, "lib.blood"), base_lib)?
+
+    std.sys.write_text(std.path.join(cloud_dir, "package.blood"), """
+Package {
+    name: "cloud_bundle"
+    version: "0.1.0"
+    caps: [$base_caps]
+    deps: [$cloud_deps]
+}
+""")?
+    std.sys.write_text(std.path.join(cloud_dir, "lib.blood"), r#"
+namespace cloud_bundle
+
+pub shareable service CloudSvc {
+    fn run() -> str
+}
+
+pub layer CloudSvcLive: CloudSvc needs { base_svc.Base } {
+    fn run() -> str { "cloud:${base_svc.Base.ping()}" }
+}
+
+pub bundle Cloud = {
+    base_svc.BaseLive,
+    CloudSvcLive,
+}
+
+pub bundle BaseOnly = {
+    base_svc.BaseLive,
+}
+"#)?
+    std.sys.write_text(std.path.join(app_dir, "package.blood"), app_pkg_blood)?
+    std.sys.write_text(std.path.join(app_dir, "lib.blood"), app_lib_blood)?
+    std.sys.write_text(std.path.join(root, "bridge.toml"), bridge_toml)?
+}
+
+test "blood_0026 transitive bundle compiles when app depends on base_svc and cloud_bundle" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bridge-0026-bundle-a-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+
+        write_transitive_bundle_workspace(
+            root,
+            "",
+            "Dep { name: \"base_svc\" }",
+            """
+Package {
+    name: "app_pkg"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "base_svc" },
+        Dep { name: "cloud_bundle" }
+    ]
+}
+""",
+            """
+namespace app_pkg
+
+pub fn ping_base() -> str needs { base_svc.Base } {
+    base_svc.Base.ping()
+}
+""",
+            """
+package = "app_pkg"
+exports = ["app_pkg.ping_base"]
+targets = ["python"]
+
+[defaults]
+providers = ["cloud_bundle.BaseOnly"]
+""",
+        )?
+
+        let req = CliRequest { action: .Generate, project_dir: root, targets: [.Python] }
+        let proj = Project.open(req) catch {
+            e => {
+                dbg("case A open failed [${e.diagnostics[0].code}]: ${e.diagnostics[0].message}")
+                assert false
+                return
+            }
+        }
+        defer proj.close()
+        let desc = proj.description()
+        let has_base_provider = for p in desc.providers {
+            if p.layer == "base_svc.BaseLive" { break true }
+        } else { false }
+        assert has_base_provider
+        let lib = build_library(proj, desc, .Shared) catch {
+            e => {
+                dbg("case A build_library failed [${e.diagnostics[0].code}]: ${e.diagnostics[0].message}")
+                assert false
+                return
+            }
+        }
+        assert !lib.bytes.is_empty()
+    }
+}
+
+test "blood_0026 transitive bundle compiles when app depends ONLY on cloud_bundle (fn and session)" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bridge-0026-bundle-b-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+
+        write_transitive_bundle_workspace(
+            root,
+            ".Fs",
+            "Dep { name: \"base_svc\", caps: [.Fs] }",
+            """
+Package {
+    name: "app_pkg"
+    version: "0.1.0"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "cloud_bundle", caps: [.Fs] }
+    ]
+}
+""",
+            """
+namespace app_pkg
+
+pub fn call_cloud() -> str needs { cloud_bundle.CloudSvc } {
+    cloud_bundle.CloudSvc.run()
+}
+""",
+            """
+package = "app_pkg"
+exports = ["app_pkg.call_cloud"]
+targets = ["python"]
+
+[defaults]
+providers = ["std.sys.Host", "cloud_bundle.Cloud"]
+
+[clients."app_pkg.CloudSession"]
+methods = ["app_pkg.call_cloud"]
+providers = ["std.sys.Host", "cloud_bundle.Cloud"]
+""",
+        )?
+
+        let req = CliRequest { action: .Generate, project_dir: root, targets: [.Python] }
+        let proj = Project.open(req) catch {
+            e => {
+                dbg("case B open failed [${e.diagnostics[0].code}]: ${e.diagnostics[0].message}")
+                assert false
+                return
+            }
+        }
+        defer proj.close()
+        let desc = proj.description()
+        let has_base_provider = for p in desc.providers {
+            if p.layer == "base_svc.BaseLive" { break true }
+        } else { false }
+        let has_base_session = for c in desc.clients {
+            if c.session_providers.contains("base_svc.BaseLive") { break true }
+        } else { false }
+        assert has_base_provider && has_base_session
+        let lib = build_library(proj, desc, .Shared) catch {
+            e => {
+                dbg("case B build_library failed [${e.diagnostics[0].code}]: ${e.diagnostics[0].message}")
+                assert false
+                return
+            }
+        }
+        assert !lib.bytes.is_empty()
+    }
+}
+
+test "blood_0026 transitive bundle refuses capability escalation when app lacks .Fs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bridge-0026-bundle-c-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+
+        write_transitive_bundle_workspace(
+            root,
+            ".Fs",
+            "Dep { name: \"base_svc\", caps: [.Fs] }",
+            """
+Package {
+    name: "app_pkg"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "cloud_bundle" }
+    ]
+}
+""",
+            """
+namespace app_pkg
+
+pub fn call_cloud() -> str needs { cloud_bundle.CloudSvc } {
+    cloud_bundle.CloudSvc.run()
+}
+""",
+            """
+package = "app_pkg"
+exports = ["app_pkg.call_cloud"]
+targets = ["python"]
+
+[defaults]
+providers = ["std.sys.Host", "cloud_bundle.Cloud"]
+""",
+        )?
+
+        let req = CliRequest { action: .Generate, project_dir: root, targets: [.Python] }
+        let proj = Project.open(req) catch {
+            e => {
+                // Blood itself may refuse app_pkg during check_author when cloud_bundle requires .Fs.
+                assert e.diagnostics[0].code == "author_check"
+                    || e.diagnostics[0].code == "missing_dep_capability"
+                return
+            }
+        }
+        defer proj.close()
+        match (try build_library(proj, proj.description(), .Shared)) {
+            .Ok(_) => {
+                dbg("expected missing_dep_capability without escalation")
+                assert false
+            }
+            .Err(err) => assert err.diagnostics[0].code == "missing_dep_capability"
+        }
+    }
+}
+
+test "blood_0026 WireIn.read_bytes uses raw.to_vec and round-trips bytes end-to-end" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bridge-0026-bytes-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+
+        std.sys.write_text(std.path.join(root, "package.blood"), """
+Package {
+    name: "bytes_echo"
+    version: "0.1.0"
+    caps: []
+}
+""")?
+        std.sys.write_text(std.path.join(root, "lib.blood"), """
+namespace bytes_echo
+
+pub struct Chunk {
+    pub data: Vec<u8>
+    pub extra: u64
+}
+
+pub fn sum_chunk(c: Chunk) -> u64 {
+    let total = c.extra
+    for b in c.data { total += b.to_u64() }
+    total
+}
+""")?
+        std.sys.write_text(std.path.join(root, "bridge.toml"), """
+exports = ["bytes_echo.sum_chunk"]
+""")?
+
+        let proj = Project.open(CliRequest { action: .Generate, project_dir: root }) catch {
+            e => { dbg("bytes open failed: ${e.diagnostics[0].message}"); assert false; return }
+        }
+        defer proj.close()
+        let desc = proj.description()
+        let code = native_exports(desc, "b26_", "bridge_b26")?
+        assert code.contains("raw.to_vec()")
+        assert !code.contains("for b in raw { out.push(b) }")
+
+        let op_id = find_dispatch_id(desc, "bytes_echo.sum_chunk")
+        assert op_id > 0
+        let lib = build_library(proj, desc, .Shared) catch {
+            e => { dbg("bytes build failed: ${e.diagnostics[0].message}"); assert false; return }
+        }
+        let id = lib.interface.identity
+        let caller = """
+#include <stdint.h>
+#include <string.h>
+#include "bridge.h"
+
+int main(void) {
+    bridge_request_v1 q;
+    bridge_reply_v1 r;
+    memset(&q, 0, sizeof q);
+    q.version = 1;
+    q.selector = 2;
+    q.operation = $op_id;
+    q.target = "${id.target}";
+    q.api = "${id.api}";
+    q.implementation = "${id.implementation}";
+    q.build = "${id.build}";
+    uint8_t in_buf[16] = {
+        4, 0, 0, 0, 10, 20, 30, 40,
+        5, 0, 0, 0, 0, 0, 0, 0
+    };
+    uint8_t out_buf[8];
+    q.input = in_buf;
+    q.input_size = 16;
+    q.destination = out_buf;
+    q.capacity = 8;
+    if (${lib.symbol}(&q, &r) != 1) return 10;
+    uint64_t sum = 0;
+    memcpy(&sum, out_buf, 8);
+    if (sum != 105) return 11;
+
+    uint8_t empty_in[12] = {
+        0, 0, 0, 0,
+        7, 0, 0, 0, 0, 0, 0, 0
+    };
+    q.input = empty_in;
+    q.input_size = 12;
+    if (${lib.symbol}(&q, &r) != 1) return 12;
+    memcpy(&sum, out_buf, 8);
+    if (sum != 7) return 13;
+    return 0;
+}
+"""
+        let _ = run_c_caller_for_library(lib, caller)
+    }
+}

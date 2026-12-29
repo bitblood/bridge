@@ -1,0 +1,65 @@
+namespace bridge_build
+
+test "std.bytes.Bytes, byte slices, Vec<u8>, Timestamp and Duration inspect and compile natively" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bridge-bytes-time-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        std.sys.write_text(std.path.join(root, "package.blood"), """
+Package {
+    name: "btime"
+    version: "0.1.0"
+    caps: []
+}
+""")?
+        std.sys.write_text(std.path.join(root, "lib.blood"), """
+namespace btime
+
+pub struct Blob {
+    pub data: std.bytes.Bytes,
+    pub updated_at: Option<std.time.Timestamp> = .None,
+    pub ttl: std.time.Duration,
+}
+
+pub fn echo_slice(input: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    out.push_bytes(input)
+    move out
+}
+
+pub fn round_trip_blob(move b: Blob) -> Blob {
+    move b
+}
+""")?
+        std.sys.write_text(std.path.join(root, "bridge.toml"), """
+exports = ["btime.echo_slice", "btime.round_trip_blob"]
+targets = ["python", "node", "go", "rust"]
+""")?
+        let req = CliRequest {
+            action: .Generate,
+            project_dir: root,
+            targets: [.Python, .Node, .Go, .Rust],
+        }
+        let proj = Project.open(req) catch {
+            e => {
+                dbg("open failed: ${e.diagnostics[0].message}")
+                assert false
+                return
+            }
+        }
+        defer proj.close()
+        let desc = proj.description()
+        let has_bytes_buf = for v in desc.values {
+            if v.origin == "std.bytes.Bytes" && (v.kind is .Bytes) { break true }
+        } else { false }
+        assert has_bytes_buf
+        let lib = build_library(proj, desc, .Shared) catch {
+            e => {
+                dbg("build_library failed: ${e.diagnostics[0].message}")
+                assert false
+                return
+            }
+        }
+        assert !lib.bytes.is_empty()
+    }
+}

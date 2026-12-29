@@ -71,9 +71,9 @@ priv fn longest_package_for(origin: str, packages: Vec<str>) -> Option<str> {
     if best.is_empty() { .None } else { .Some(best) }
 }
 
-priv fn add_origin_pkg(origin: str, known: Vec<str>, author: str, mut deps: Vec<str>) {
+priv fn add_origin_pkg(origin: str, known: Vec<str>, roots: Vec<str>, mut deps: Vec<str>) {
     if longest_package_for(origin, known) is .Some(pkg) {
-        if pkg != author && !deps.contains(pkg) { deps.push(pkg) }
+        if !roots.contains(pkg) && !deps.contains(pkg) { deps.push(pkg) }
     }
 }
 
@@ -87,6 +87,7 @@ priv struct NativeFeatures {
     arrow: bool
     tasks: bool = false
     streams: bool = false
+    sessions: bool = false
 }
 
 priv fn native_features(d: bridge_core.Description) -> NativeFeatures {
@@ -94,6 +95,7 @@ priv fn native_features(d: bridge_core.Description) -> NativeFeatures {
         clients: !d.clients.is_empty(),
         callbacks: !d.callbacks.is_empty(),
         arrow: bridge_core.uses_arrow(d),
+        sessions: bridge_core.has_sessions(d),
     }
     for entry in d.entries {
         for op in entry.operations {
@@ -151,13 +153,38 @@ priv fn binding_symbols(f: NativeFeatures) -> Vec<(str, str)> {
         symbols.push(("ARROW_REG_LEN", "arrow_reg_len"))
         symbols.push(("ARROW_SET_DRAIN_LIMIT", "arrow_set_drain_limit"))
     }
+    if f.sessions {
+        symbols.push(("RUN_SESSION", "run_session"))
+        symbols.push(("SESSION_READY", "session_ready"))
+        symbols.push(("SESSION_NEXT_JOB", "session_next_job"))
+        symbols.push(("SESSION_JOB_OP", "session_job_op"))
+        symbols.push(("SESSION_JOB_HANDLE", "session_job_handle"))
+        symbols.push(("SESSION_JOB_CHANNEL", "session_job_channel"))
+        symbols.push(("SESSION_JOB_IN_LEN", "session_job_in_len"))
+        symbols.push(("SESSION_JOB_IN_COPY", "session_job_in_copy"))
+        symbols.push(("SESSION_FINISH_JOB", "session_finish_job"))
+        symbols.push(("SESSION_MINT_CHILD", "session_mint_child"))
+        symbols.push(("SESSION_RESOLVE_CHILD", "session_resolve_child"))
+    }
     symbols
+}
+
+priv fn add_op_referenced_pkgs(op: bridge_core.Operation, known: Vec<str>, roots: Vec<str>, mut deps: Vec<str>) {
+    let target = if op.call_target.is_empty() { op.origin.clone() } else { op.call_target.clone() }
+    add_origin_pkg(target, known, roots, mut deps)
+    for ta in op.type_args { add_origin_pkg(ta, known, roots, mut deps) }
+    for fl in op.failures { add_origin_pkg(fl, known, roots, mut deps) }
+    for s in op.services { add_origin_pkg(s, known, roots, mut deps) }
+    for p in op.providers { add_origin_pkg(p.layer, known, roots, mut deps) }
+    if op.delivery is .Stream { sink, .. } {
+        add_origin_pkg(sink, known, roots, mut deps)
+    }
 }
 
 /// Collect only the external workspace/locked packages directly referenced by
 /// the selected API. Plain TOML-exported packages without `bridge_core` emit
 /// ZERO dependency on `bridge_core`.
-priv fn referenced_packages(inputs: Vec<Input>, d: bridge_core.Description, f: NativeFeatures) -> Vec<str> {
+priv fn referenced_packages(inputs: Vec<Input>, d: bridge_core.Description, f: NativeFeatures, roots: Vec<str>) -> Vec<str> {
     let known: Vec<str> = []
     for input in inputs {
         if !input.package.is_empty() && !known.contains(input.package) {
@@ -166,59 +193,114 @@ priv fn referenced_packages(inputs: Vec<Input>, d: bridge_core.Description, f: N
     }
     let deps: Vec<str> = []
     for v in d.values {
-        if v.kind is .Record || v.kind is .Enum || v.kind is .ArrowBatch {
-            add_origin_pkg(v.origin, known, d.package, mut deps)
+        if v.kind is .Record || v.kind is .Enum || v.kind is .ArrowBatch || v.kind is .Handle {
+            add_origin_pkg(v.origin, known, roots, mut deps)
         }
     }
     for c in d.clients {
-        for sym in [c.origin.clone(), c.layer.clone(), c.state.clone(), c.open.origin.clone()] {
-            add_origin_pkg(sym, known, d.package, mut deps)
+        for sym in [c.origin.clone(), c.layer.clone(), c.state.clone(), c.handle_type.clone()] {
+            add_origin_pkg(sym, known, roots, mut deps)
         }
-        if c.close is .Some(cl) { add_origin_pkg(cl.origin, known, d.package, mut deps) }
+        for s in c.services { add_origin_pkg(s, known, roots, mut deps) }
+        for sp in c.session_providers { add_origin_pkg(sp, known, roots, mut deps) }
+        for sla in c.session_layer_args { add_origin_pkg(sla.layer, known, roots, mut deps) }
+        add_op_referenced_pkgs(c.open, known, roots, mut deps)
+        if c.close is .Some(cl) { add_op_referenced_pkgs(cl, known, roots, mut deps) }
     }
-    for p in d.providers { add_origin_pkg(p.layer, known, d.package, mut deps) }
-    for cb in d.callbacks { add_origin_pkg(cb.origin, known, d.package, mut deps) }
+    for h in d.handles {
+        add_origin_pkg(h.origin, known, roots, mut deps)
+        if h.close is .Some(cl) { add_op_referenced_pkgs(cl, known, roots, mut deps) }
+        for op in h.operations { add_op_referenced_pkgs(op, known, roots, mut deps) }
+    }
+    for p in d.providers { add_origin_pkg(p.layer, known, roots, mut deps) }
+    for cb in d.callbacks {
+        add_origin_pkg(cb.origin, known, roots, mut deps)
+        for op in cb.operations { add_op_referenced_pkgs(op, known, roots, mut deps) }
+    }
     for entry in d.entries {
-        for op in entry.operations {
-            for p in op.providers { add_origin_pkg(p.layer, known, d.package, mut deps) }
-            if op.delivery is .Stream { sink, .. } {
-                add_origin_pkg(sink, known, d.package, mut deps)
-            }
-        }
+        add_origin_pkg(entry.origin, known, roots, mut deps)
+        for op in entry.operations { add_op_referenced_pkgs(op, known, roots, mut deps) }
     }
     if (f.callbacks || f.streams) && known.contains("bridge_core")
-            && "bridge_core" != d.package && !deps.contains("bridge_core") {
+            && !roots.contains("bridge_core") && !deps.contains("bridge_core") {
         deps.push("bridge_core")
     }
-    if uses_shape(d) && known.contains("shape") && "shape" != d.package && !deps.contains("shape") {
+    if uses_shape(d) && known.contains("shape") && !roots.contains("shape") && !deps.contains("shape") {
         deps.push("shape")
     }
     deps.sort()
     deps
 }
 
-/// Generate the `package.blood` manifest for the private native binding package.
-pub fn binding_manifest(inputs: Vec<Input>, d: bridge_core.Description, name: str,
-        prefix: str) -> str {
+priv fn format_binding_manifest(
+    d: bridge_core.Description,
+    name: str,
+    prefix: str,
+    f: NativeFeatures,
+    root_deps: Vec<ResolvedDepGrant>,
+    dep_grants: Vec<ResolvedDepGrant>,
+    author_unrestricted: bool,
+) -> str {
     let caps = std.text.join([".$c" for c in d.capabilities], ", ")
-    let author = std.json.encode(d.package)
-    let dep_items: Vec<str> = ["Dep { name: $author, caps: [$caps], allow_ffi: true }"]
-    let f = native_features(d)
-    for pkg in referenced_packages(inputs, d, f) {
-        dep_items.push("Dep { name: ${std.json.encode(pkg)} }")
+    let dep_items: Vec<str> = []
+    for r in root_deps {
+        dep_items.push(format_dep_entry(r))
+    }
+    for g in dep_grants {
+        dep_items.push(format_dep_entry(g))
     }
     let deps = std.text.join(dep_items, ", ")
     let ffi = std.text.join(["\"${prefix}${pair.1}\"" for pair in binding_symbols(f)], ", ")
-    "Package { name: \"$name\", caps: [$caps], deps: [$deps], ffi: Ffi { symbols: [$ffi] } }\n"
+    if author_unrestricted {
+        "Package { name: \"$name\", deps: [$deps], ffi: Ffi { symbols: [$ffi] } }\n"
+    } else {
+        "Package { name: \"$name\", caps: [$caps], deps: [$deps], ffi: Ffi { symbols: [$ffi] } }\n"
+    }
 }
 
-/// Render all generated sources (`package.blood`, `entry.blood`, `binding.c`, header)
-/// in memory without touching disk.
-pub fn render_binding_artifacts(inputs: Vec<Input>, d: bridge_core.Description,
-        abi: bridge_core.Interface, name: str, rt: str)
-        -> BindingArtifacts fails { bridge_core.Problem } {
+priv fn binding_manifest_for_roots(
+    inputs: Vec<Input>,
+    d: bridge_core.Description,
+    name: str,
+    prefix: str,
+    roots: Vec<str>,
+    packages: Vec<PackageFacts>,
+    manifests: Vec<PackageManifestAuth>,
+    ws_grants: Vec<ManifestGrant>,
+) -> str fails { bridge_core.Problem } {
+    let f = native_features(d)
+    let referenced = referenced_packages(inputs, d, f, roots)
+    let dep_grants = resolve_dep_grants_many(roots, packages, manifests, ws_grants, referenced)?
+    let author_unrestricted = !packages.is_empty() && combined_root_ceiling(roots, packages).is_none()
+    let root_deps: Vec<ResolvedDepGrant> = []
+    for r in roots {
+        let rcaps: Vec<str> = match find_package_facts(packages, r) {
+            .Some(pf) => pf.caps.clone() ?? []
+            .None => d.capabilities.clone()
+        }
+        rcaps.sort()
+        root_deps.push(ResolvedDepGrant {
+            name: r.clone(),
+            caps: if author_unrestricted { [] } else { rcaps },
+            allow_ffi: true,
+        })
+    }
+    format_binding_manifest(d, name, prefix, f, root_deps, dep_grants, author_unrestricted)
+}
+
+priv fn render_binding_artifacts_for_roots(
+    inputs: Vec<Input>,
+    d: bridge_core.Description,
+    abi: bridge_core.Interface,
+    name: str,
+    rt: str,
+    roots: Vec<str>,
+    packages: Vec<PackageFacts>,
+    manifests: Vec<PackageManifestAuth>,
+    ws_grants: Vec<ManifestGrant>,
+) -> BindingArtifacts fails { bridge_core.Problem } {
     BindingArtifacts {
-        package_manifest: binding_manifest(inputs, d, name, abi.prefix),
+        package_manifest: binding_manifest_for_roots(inputs, d, name, abi.prefix, roots, packages, manifests, ws_grants)?,
         entry_blood: native_exports_with_limits(d, abi.prefix, name, abi.protocol.limits)?,
         binding_c: invoke_source(d, abi, rt),
         header: abi.declarations.clone(),
@@ -230,10 +312,10 @@ priv fn copy_native_inputs(p: Project, t: Tools)
     let req = CliRequest {
         action: .Generate,
         project_dir: p.work.clone(),
-        package: .Some(p.package.clone()),
+        package: if p.selected_packages.len() == 1 { .Some(p.selected_packages[0].clone()) } else { .None },
     }
     let _ = copy_workspace(req, t.root)?
-    let graph = package_graph(t, p.package)?
+    let graph = package_graph_many(t, p.selected_packages)?
     if graph.inputs != p.inputs {
         fail bridge_core.Problem.one(bridge_core.Diagnostic {
             location: p.package.clone(),
@@ -244,7 +326,7 @@ priv fn copy_native_inputs(p: Project, t: Tools)
     }
 }
 
-priv fn write_binding_project(t: Tools, inputs: Vec<Input>, d: bridge_core.Description,
+priv fn write_binding_project(t: Tools, p: Project, d: bridge_core.Description,
         abi: bridge_core.Interface, name: str, rt: str)
         needs { std.sys.Fs } fails { bridge_core.Problem } {
     let ws = std.path.join(t.root, "workspace.blood")
@@ -252,7 +334,9 @@ priv fn write_binding_project(t: Tools, inputs: Vec<Input>, d: bridge_core.Descr
         else { standalone_workspace(read_text(std.path.join(t.root, "package.blood"))?)? }
     let dir = std.path.join(t.root, name)
     std.sys.Fs.create_dir_mode(dir, 0o700) catch { _ => fail file_problem(name) }
-    let artifacts = render_binding_artifacts(inputs, d, abi, name, rt)?
+    let artifacts = render_binding_artifacts_for_roots(
+        p.inputs, d, abi, name, rt, p.selected_packages, p.packages, p.manifest_auths, p.workspace_grants,
+    )?
     write_text(ws, add_native_member(original, name)?)?
     write_text(std.path.join(dir, "package.blood"), artifacts.package_manifest)?
     write_text(std.path.join(dir, "entry.blood"), artifacts.entry_blood)?
@@ -297,7 +381,7 @@ priv fn compile_verified_library(p: Project, d: bridge_core.Description,
     copy_native_inputs(p, t)?
     let rt = abi.prefix[..32].clone()
     let name = "bridge_$rt"
-    write_binding_project(t, p.inputs, d, abi, name, rt)?
+    write_binding_project(t, p, d, abi, name, rt)?
     let args = native_compile_args(name, rt)
     let _ = command_text(t, args, CommandFailure {
         location: d.package.clone(),

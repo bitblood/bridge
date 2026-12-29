@@ -97,19 +97,32 @@ priv fn op_name_of(origin: str) -> str {
     parts.pop() ?? origin.clone()
 }
 
+priv fn collect_provider_group(providers: Vec<bridge_core.Provider>, group: Vec<bridge_core.Provider>,
+        service: str, skip_tasks: bool, mut visited: Vec<str>, mut layers: Vec<str>) {
+    for p in group {
+        for child in p.services {
+            if child != service {
+                collect_provider_layers_from(providers, child, skip_tasks, mut visited, mut layers)
+            }
+        }
+        if skip_tasks && p.layer == "std.tasks.PoolTasks" { continue }
+        if !layers.contains(p.layer) { layers.push(p.layer.clone()) }
+    }
+}
+
 priv fn collect_provider_layers_from(providers: Vec<bridge_core.Provider>, service: str,
         skip_tasks: bool, mut visited: Vec<str>, mut layers: Vec<str>) {
     if visited.contains(service) { return }
     visited.push(service.clone())
+    let base: Vec<bridge_core.Provider> = []
+    let delegating: Vec<bridge_core.Provider> = []
     for p in providers {
         if p.service != service { continue }
-        for child in p.services {
-            collect_provider_layers_from(providers, child, skip_tasks, mut visited, mut layers)
-        }
-        if skip_tasks && p.layer == "std.tasks.PoolTasks" { return }
-        if !layers.contains(p.layer) { layers.push(p.layer.clone()) }
-        return
+        if p.services.contains(service) { delegating.push(p.clone()) }
+        else { base.push(p.clone()) }
     }
+    collect_provider_group(providers, base, service, skip_tasks, mut visited, mut layers)
+    collect_provider_group(providers, delegating, service, skip_tasks, mut visited, mut layers)
 }
 
 priv fn provider_layers_from(providers: Vec<bridge_core.Provider>, services: Vec<str>,
@@ -160,6 +173,7 @@ priv fn emit_provide_close(mut out: str, layers: Vec<str>, indent: str) {
 
 priv fn is_builtin_extern_service(name: str) -> bool {
     name == "Return" || name == "Callback" || name == "Stream" || name == "Arrow"
+        || name == "Session" || name == "ActiveSession"
 }
 
 priv fn needs_clause(base: Vec<str>, extra: Vec<str>) -> str {
@@ -230,8 +244,70 @@ priv fn emit_cancel_runtime(mut out: str, prefix: str) {
 // Parameter decoding & invoke-to-pair helpers
 // ---------------------------------------------------------------------------
 
+priv fn emit_decode_one_param(mut out: str, d: bridge_core.Description,
+        op: bridge_core.Operation, i: u64, has_shape: bool, multi_param: bool,
+        models: Vec<str>, mut shape_arg_ids: Vec<u64>) -> str fails { bridge_core.Problem } {
+    let field = op.params[i]
+    if !field.refinement.is_empty() {
+        fail native_unsupported(op.origin)
+    }
+    let seen: Vec<str> = []
+    let p_shape = has_shape && type_contains_shape(d, field.ty, models, mut seen)
+    let prefix = if p_shape && multi_param {
+        out.push("    let pref_$i = val_push_key(\"\", ${std.json.encode(field.name)})\n")
+        "pref_$i"
+    } else { "\"\"" }
+    let dec = decode_expr(d, field.ty, "1", p_shape, "true", prefix)?
+    if field.fallback is .Required {
+        let var_name = if p_shape { "opt_arg_$i" } else { "arg_$i" }
+        out.push("    let $var_name = try { $dec } catch { WireErr { code } => return code }\n")
+        if p_shape { shape_arg_ids.push(i) }
+    } else {
+        let bty = blood_type(d, field.ty)?
+        out.push("    let pres_$i = try { w.read_tag()? } catch { WireErr { code } => return code }\n")
+        if p_shape {
+            out.push("    let opt_arg_$i: Option<Option<$bty>> = if pres_$i == 1 {\n")
+            out.push("        let inner_$i = try { $dec } catch { WireErr { code } => return code }\n")
+            out.push("        if inner_$i is .Some(v_$i) { .Some(.Some(move v_$i)) } else { .None }\n")
+            out.push("    } else { .Some(.None) }\n")
+            shape_arg_ids.push(i)
+        } else {
+            out.push("    let arg_$i: Option<$bty> = if pres_$i == 1 {\n")
+            out.push("        .Some(try { $dec } catch { WireErr { code } => return code })\n")
+            out.push("    } else { .None }\n")
+        }
+    }
+    if field.mode == .Move { "move arg_$i" } else { "arg_$i" }
+}
+
+priv fn emit_computed_default_guards(mut out: str, op: bridge_core.Operation) {
+    for i in 0..op.params.len() {
+        if !(op.params[i].fallback is .Computed) { continue }
+        let later: Vec<str> = []
+        let has_later_req = false
+        for j in (i + 1)..op.params.len() {
+            if op.params[j].fallback is .Required { has_later_req = true }
+            else { later.push("arg_$j.is_some()") }
+        }
+        if has_later_req {
+            out.push("    if arg_$i.is_none() { return 4 }\n")
+        } else if !later.is_empty() {
+            out.push("    if arg_$i.is_none() && (${std.text.join(later, " || ")}) { return 4 }\n")
+        }
+    }
+}
+
 priv fn emit_decode_params(mut out: str, d: bridge_core.Description,
         op: bridge_core.Operation, models: Vec<str>) -> Vec<str> fails { bridge_core.Problem } {
+    let def_count = op_defaulted_param_ids(op).len()
+    if def_count > 6 {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "too_many_defaulted_params",
+            location: op.origin.clone(),
+            message: "Function '${op.origin}' has $def_count defaulted parameters; the native emitter supports at most 6 defaulted parameters per operation.",
+            fix: "Group optional parameters into a struct with defaulted fields or reduce the number of defaulted parameters on '${op.origin}'.",
+        })
+    }
     let has_shape = op_uses_shape(d, op, models)
     let multi_param = op.params.len() > 1
     out.push("    let w = WireIn.new(input)\n")
@@ -239,46 +315,28 @@ priv fn emit_decode_params(mut out: str, d: bridge_core.Description,
     let args: Vec<str> = []
     let shape_arg_ids: Vec<u64> = []
     for i in 0..op.params.len() {
-        let field = op.params[i]
-        if !(field.fallback is .Required) {
-            fail bridge_core.Problem.one(bridge_core.Diagnostic {
-                code: "defaulted_parameter",
-                location: "${op.origin}.${field.name}",
-                message: "Defaulted function parameter '${field.name}' on '${op.origin}' is not supported yet.",
-                fix: "Pass '${field.name}' explicitly without a default value, or wrap optional parameters in a struct with defaulted fields.",
-            })
-        }
-        if !field.refinement.is_empty() {
-            fail native_unsupported(op.origin)
-        }
-        let seen: Vec<str> = []
-        let p_shape = has_shape && type_contains_shape(d, field.ty, models, mut seen)
-        let prefix = if p_shape && multi_param {
-            out.push("    let pref_$i = val_push_key(\"\", ${std.json.encode(field.name)})\n")
-            "pref_$i"
-        } else { "\"\"" }
-        let dec = decode_expr(d, field.ty, "1", p_shape, "true", prefix)?
-        let var_name = if p_shape { "opt_arg_$i" } else { "arg_$i" }
-        out.push("    let $var_name = try { $dec } catch { WireErr { code } => return code }\n")
-        if p_shape { shape_arg_ids.push(i) }
-        args.push(if field.mode == .Move { "move arg_$i" } else { "arg_$i" })
+        args.push(emit_decode_one_param(mut out, d, op, i, has_shape, multi_param, models, mut shape_arg_ids)?)
     }
     out.push("    let fin = try w.finish()\n")
     out.push("    if fin is .Err(e) { return e.code }\n")
     if has_shape {
         out.push("    if acc.has_error() { return send_validation_error(channel, acc) }\n")
         for i in shape_arg_ids {
-            out.push("    let .Some(arg_$i) = opt_arg_$i else { return 11 }\n")
+            let mv = if op.params[i].mode == .Move { "move " } else { "" }
+            out.push("    let .Some(arg_$i) = ${mv}opt_arg_$i else { return 11 }\n")
         }
     }
+    emit_computed_default_guards(mut out, op)
     args
 }
 
 priv fn emit_invoke_to_pair(mut out: str, d: bridge_core.Description,
-        op: bridge_core.Operation, symbol: str, args: Vec<str>, indent: str)
+        op: bridge_core.Operation, symbol: str, prefix_args: Vec<str>, indent: str)
         fails { bridge_core.Problem } {
-    let call_expr = "$symbol(${std.text.join(args, ", ")})"
     if op.failures.is_empty() {
+        let call_expr = emit_call_expr_with_defaults(op, CallDefaultSpec {
+            symbol: symbol.clone(), prefix_args: prefix_args.clone(),
+        }, indent)?
         let result = if op.result == "()" { "_" } else { "result" }
         out.push("${indent}let $result = $call_expr\n")
         out.push("${indent}let w = WireOut.new()\n")
@@ -288,7 +346,8 @@ priv fn emit_invoke_to_pair(mut out: str, d: bridge_core.Description,
     }
     if op.failures.len() == 1 {
         let err_ty = op.failures[0]
-        out.push("${indent}let outcome = try $call_expr\n")
+        let try_call = emit_try_call_expr_with_defaults(op, symbol, prefix_args, [], indent)?
+        out.push("${indent}let outcome = $try_call\n")
         out.push("${indent}let w = WireOut.new()\n")
         out.push("${indent}match outcome {\n")
         out.push("${indent}    .Ok(result) => {\n")
@@ -303,12 +362,15 @@ priv fn emit_invoke_to_pair(mut out: str, d: bridge_core.Description,
         out.push("${indent}}\n")
         return
     }
+    let q_call = emit_call_expr_with_defaults(op, CallDefaultSpec {
+        symbol: symbol.clone(), prefix_args: prefix_args.clone(), qmark: true,
+    }, "${indent}        ")?
     out.push("${indent}let w = WireOut.new()\n")
     out.push("${indent}let failed = false\n")
     out.push("${indent}let enc = try {\n")
     out.push("${indent}    try {\n")
     let result = if op.result == "()" { "_" } else { "result" }
-    out.push("${indent}        let $result = $call_expr?\n")
+    out.push("${indent}        let $result = $q_call\n")
     out.push("${indent}        ${encode_stmt(d, op.result, "result", "1")?}\n")
     out.push("${indent}    } catch {\n")
     emit_failure_catch_arms(mut out, d, op.failures, "${indent}        ", true, false)?
@@ -538,17 +600,20 @@ priv fn stream_closure_arg(d: bridge_core.Description, item_ty: str, stop_mode: 
 }
 
 priv fn emit_stream_invoke(mut out: str, d: bridge_core.Description, op: bridge_core.Operation,
-        symbol: str, args: Vec<str>, stopped_ty: str, indent: str) fails { bridge_core.Problem } {
-    let call_expr = "$symbol(${std.text.join(args, ", ")})"
+        symbol: str, suffix_args: Vec<str>, stopped_ty: str, indent: str) fails { bridge_core.Problem } {
     let has_he = op.host_error
     let has_stopped = !stopped_ty.is_empty()
     if !has_stopped && op.failures.is_empty() && !has_he {
+        let call_expr = emit_call_expr_with_defaults(op, CallDefaultSpec {
+            symbol: symbol.clone(), suffix_args: suffix_args.clone(),
+        }, indent)?
         out.push("${indent}$call_expr\n")
         out.push("${indent}(1, 0, std.bytes.Bytes.new())\n")
         return
     }
     if has_stopped && op.failures.is_empty() && !has_he {
-        out.push("${indent}let outcome = try $call_expr\n")
+        let try_call = emit_try_call_expr_with_defaults(op, symbol, [], suffix_args, indent)?
+        out.push("${indent}let outcome = $try_call\n")
         out.push("${indent}match outcome {\n")
         out.push("${indent}    .Ok(_) => (1, 0, std.bytes.Bytes.new())\n")
         out.push("${indent}    .Err(_) => (23, 0, std.bytes.Bytes.new())\n")
@@ -562,8 +627,11 @@ priv fn emit_stream_invoke(mut out: str, d: bridge_core.Description, op: bridge_
     out.push("${indent}let enc_err: u32 = 0\n")
     if has_he { out.push("${indent}let outer = try {\n") }
     let ci = if has_he { "$indent    " } else { indent.clone() }
+    let q_call = emit_call_expr_with_defaults(op, CallDefaultSpec {
+        symbol: symbol.clone(), suffix_args: suffix_args.clone(), qmark: true,
+    }, "${ci}    ")?
     out.push("${ci}try {\n")
-    out.push("${ci}    $call_expr?\n")
+    out.push("${ci}    $q_call\n")
     out.push("${ci}} catch {\n")
     if has_stopped {
         out.push("${ci}    $stopped_ty { .. } => { stopped = true }\n")
@@ -580,8 +648,9 @@ priv fn emit_stream_invoke(mut out: str, d: bridge_core.Description, op: bridge_
 
 priv fn emit_open_call_expr(mut out: str, d: bridge_core.Description,
         client: bridge_core.ClientFacts, open_op: bridge_core.Operation,
-        call_expr: str, indent: str) fails { bridge_core.Problem } {
+        symbol: str, indent: str) fails { bridge_core.Problem } {
     if open_op.failures.is_empty() {
+        let call_expr = emit_call_expr_with_defaults(open_op, CallDefaultSpec { symbol: symbol.clone() }, indent)?
         out.push("${indent}let state = $call_expr\n")
         out.push("${indent}let shared = std.sync.Shared.new(move state)\n")
         out.push("${indent}match std.hot.try_box_new_shared(move shared) {\n")
@@ -595,7 +664,8 @@ priv fn emit_open_call_expr(mut out: str, d: bridge_core.Description,
     }
     if open_op.failures.len() == 1 {
         let err_ty = open_op.failures[0]
-        out.push("${indent}let outcome = try $call_expr\n")
+        let try_call = emit_try_call_expr_with_defaults(open_op, symbol, [], [], indent)?
+        out.push("${indent}let outcome = $try_call\n")
         out.push("${indent}match outcome {\n")
         out.push("${indent}    .Ok(state) => {\n")
         out.push("${indent}        let shared = std.sync.Shared.new(move state)\n")
@@ -615,13 +685,16 @@ priv fn emit_open_call_expr(mut out: str, d: bridge_core.Description,
         out.push("${indent}}\n")
         return
     }
+    let q_call = emit_call_expr_with_defaults(open_op, CallDefaultSpec {
+        symbol: symbol.clone(), qmark: true,
+    }, "${indent}        ")?
     out.push("${indent}let w = WireOut.new()\n")
     out.push("${indent}let box_id: u64 = 0\n")
     out.push("${indent}let failed = false\n")
     out.push("${indent}let alloc_fail = false\n")
     out.push("${indent}let enc = try {\n")
     out.push("${indent}    try {\n")
-    out.push("${indent}        let state = $call_expr?\n")
+    out.push("${indent}        let state = $q_call\n")
     out.push("${indent}        let shared = std.sync.Shared.new(move state)\n")
     out.push("${indent}        match std.hot.try_box_new_shared(move shared) {\n")
     out.push("${indent}            .Ok(id) => box_id = id\n")
@@ -645,7 +718,7 @@ priv fn emit_client_helpers(mut out: str, d: bridge_core.Description, idx: u64,
         fails { bridge_core.Problem } {
     let state_ty = qualify_path(client.state)
     let open_op = client.open
-    let open_sym = qualify_path(open_op.origin)
+    let open_sym = operation_call_symbol(d, open_op)?
     let close_svcs: Vec<str> = if client.close is .Some(cl) { cl.services.clone() } else { [] }
     let open_svcs = open_op.services.clone()
     for s in close_svcs { if !open_svcs.contains(s) { open_svcs.push(s.clone()) } }
@@ -666,8 +739,7 @@ priv fn emit_client_helpers(mut out: str, d: bridge_core.Description, idx: u64,
         out.push("priv fn open_$idx(cancel_box: u64, channel: u64, input: [u8]) -> u32$open_needs {\n")
         out.push("    let _ = cancel_box\n")
     }
-    let args = emit_decode_params(mut out, d, open_op, models)?
-    let call_expr = "$open_sym(${std.text.join(args, ", ")})"
+    let _ = emit_decode_params(mut out, d, open_op, models)?
     out.push("    let opened: (u32, u64, std.bytes.Bytes) = {\n")
     if open_op.uses_tasks {
         out.push("        scope {\n")
@@ -677,14 +749,14 @@ priv fn emit_client_helpers(mut out: str, d: bridge_core.Description, idx: u64,
         out.push("                me.cancel()\n")
         out.push("            }\n")
         out.push("            let res: (u32, u64, std.bytes.Bytes) = {\n")
-        emit_open_call_expr(mut out, d, client, open_op, call_expr, "                ")?
+        emit_open_call_expr(mut out, d, client, open_op, open_sym, "                ")?
         out.push("            }\n")
         out.push("            c.cancel()\n")
         out.push("            let _ = std.tasks.Task.join(move watcher)\n")
         out.push("            move res\n")
         out.push("        }\n")
     } else {
-        emit_open_call_expr(mut out, d, client, open_op, call_expr, "        ")?
+        emit_open_call_expr(mut out, d, client, open_op, open_sym, "        ")?
     }
     out.push("    }\n")
     out.push("    let (st, box_id, err_buf) = opened\n")
@@ -727,8 +799,10 @@ priv fn emit_client_helpers(mut out: str, d: bridge_core.Description, idx: u64,
     out.push("    }\n")
     if client.close is .Some(close_op) {
         let close_sym = qualify_path(close_op.origin)
+        let close_call = close_op.clone()
+        close_call.params = []
         out.push("    let pair: (u32, std.bytes.Bytes) = {\n")
-        emit_invoke_to_pair(mut out, d, close_op, close_sym, ["move state"], "        ")?
+        emit_invoke_to_pair(mut out, d, close_call, close_sym, ["move state"], "        ")?
         out.push("    }\n")
         out.push("    let (st, buf) = pair\n")
         out.push("    if st == 1 { return 1 }\n")
@@ -763,20 +837,20 @@ priv fn emit_page_validation(mut out: str, after_idx: u64, limit_idx: u64, inden
 }
 
 priv fn emit_method_invoke(mut out: str, d: bridge_core.Description, op: bridge_core.Operation,
-        symbol: str, args: Vec<str>, page_after: Option<u64>, page_limit: Option<u64>,
+        symbol: str, page_after: Option<u64>, page_limit: Option<u64>,
         indent: str) fails { bridge_core.Problem } {
-    let call_expr = "$symbol(${std.text.join(args, ", ")})"
     let is_page = page_after.is_some() && page_limit.is_some()
     let has_he = op.host_error
     if !has_he && !is_page {
         out.push("${indent}let pair: (u32, std.bytes.Bytes) = {\n")
-        emit_invoke_to_pair(mut out, d, op, symbol, args, "$indent    ")?
+        emit_invoke_to_pair(mut out, d, op, symbol, [], "$indent    ")?
         out.push("${indent}}\n")
         out.push("${indent}let (pst, pbuf) = pair\n")
         out.push("${indent}(pst, 0, move pbuf)\n")
         return
     }
     if op.failures.is_empty() && !has_he {
+        let call_expr = emit_call_expr_with_defaults(op, CallDefaultSpec { symbol: symbol.clone() }, indent)?
         let result = if op.result == "()" { "_" } else { "result" }
         out.push("${indent}let $result = $call_expr\n")
         out.push("${indent}let w = WireOut.new()\n")
@@ -790,7 +864,8 @@ priv fn emit_method_invoke(mut out: str, d: bridge_core.Description, op: bridge_
         return
     }
     if op.failures.len() <= 1 && (!has_he || op.failures.is_empty()) {
-        out.push("${indent}let outcome = try $call_expr\n")
+        let try_call = emit_try_call_expr_with_defaults(op, symbol, [], [], indent)?
+        out.push("${indent}let outcome = $try_call\n")
         out.push("${indent}let w = WireOut.new()\n")
         out.push("${indent}match outcome {\n")
         out.push("${indent}    .Ok(result) => {\n")
@@ -820,9 +895,12 @@ priv fn emit_method_invoke(mut out: str, d: bridge_core.Description, op: bridge_
     out.push("${indent}let enc_err: u32 = 0\n")
     if has_he { out.push("${indent}let outer = try {\n") }
     let ci = if has_he { "$indent    " } else { indent.clone() }
+    let q_call = emit_call_expr_with_defaults(op, CallDefaultSpec {
+        symbol: symbol.clone(), qmark: true,
+    }, "${ci}    ")?
     out.push("${ci}try {\n")
     let result = if op.result == "()" { "_" } else { "result" }
-    out.push("${ci}    let $result = $call_expr?\n")
+    out.push("${ci}    let $result = $q_call\n")
     out.push("${ci}    let senc = try {\n")
     if page_after is .Some(ai) && page_limit is .Some(li) {
         emit_page_validation(mut out, ai, li, "$ci        ")
@@ -981,7 +1059,8 @@ priv fn build_exec_params(d: bridge_core.Description, op: bridge_core.Operation,
     let call_args: Vec<str> = []
     for i in 0..op.params.len() {
         let field = op.params[i]
-        let ty = blood_type(d, field.ty)?
+        let base_ty = blood_type(d, field.ty)?
+        let ty = if field.fallback is .Required { base_ty } else { "Option<$base_ty>" }
         if field.mode == .Move {
             exec_params.push("move arg_$i: $ty")
             exec_args.push("move arg_$i")
@@ -1015,7 +1094,7 @@ priv fn emit_client_method(mut out: str, d: bridge_core.Description,
     let ms = collect_method_services(d, client, op, sinks, "")
     let state_ty = qualify_path(client.state)
     let layer_sym = qualify_path(client.layer)
-    let method_sym = qualify_path(op.origin)
+    let method_sym = operation_call_symbol(d, op)?
     let m_base: Vec<str> = ["Return"]
     let exec_base: Vec<str> = []
     if !ms.cb_svcs.is_empty() { m_base.push("Callback"); exec_base.push("Callback") }
@@ -1029,7 +1108,7 @@ priv fn emit_client_method(mut out: str, d: bridge_core.Description,
     if ms.cb_svcs.is_empty() { out.push("    let _ = call_id\n") }
     let (indent, active_batched) = emit_cb_and_sink_provides(mut out, d, op, ms, sinks, "", 1)?
     out.push("${indent}provide { $layer_sym(st) } {\n")
-    emit_method_invoke(mut out, d, op, method_sym, pl.call_args, page_after, page_limit, "$indent    ")?
+    emit_method_invoke(mut out, d, op, method_sym, page_after, page_limit, "$indent    ")?
     out.push("${indent}}\n")
     emit_cb_and_sink_closes(mut out, ms, sinks, active_batched, mut indent)
     out.push("}\n\n")

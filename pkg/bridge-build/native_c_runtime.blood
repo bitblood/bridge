@@ -19,46 +19,61 @@ priv fn emit_ops_index(dispatches: Vec<u32>) -> str {
     "#define OPS_MAX_DISPATCH ${max_d}u\nstatic const int16_t OPS_INDEX[OPS_MAX_DISPATCH + 1] = { ${std.text.join(items, ", ")} };\n"
 }
 
+priv fn append_entry_op_rows(d: bridge_core.Description, entry: bridge_core.Declaration,
+        mut rows: Vec<str>, mut dispatches: Vec<u32>) {
+    if entry.kind == .Client {
+        let ci = client_index_for(d, entry.origin) ?? 0
+        let is_sess: u32 = if ci < d.clients.len() && bridge_core.is_session_client(d.clients[ci]) { 1 } else { 0 }
+        for op in entry.operations {
+            let k: u32 = match op.delivery {
+                .Page { .. } => 4
+                .Stream { .. } => 5
+                .Single => 3
+            }
+            let ut: u32 = if op.uses_tasks { 1 } else { 0 }
+            let hccb: u32 = if !op.callbacks.is_empty() { 1 } else { 0 }
+            let opt: u32 = if op.optional { 1 } else { 0 }
+            rows.push("    { ${op.dispatch}u, $k, $ut, 0, $hccb, $opt, ${ci}u, $is_sess },")
+            dispatches.push(op.dispatch)
+        }
+        return
+    }
+    for op in entry.operations {
+        let k: u32 = if op.delivery is .Stream { .. } { 6 }
+            else if entry.kind == .Quick { 1 }
+            else { 0 }
+        let ut: u32 = if op.uses_tasks { 1 } else { 0 }
+        rows.push("    { ${op.dispatch}u, $k, $ut, 0, 0, 0, 0u, 0 },")
+        dispatches.push(op.dispatch)
+    }
+}
+
 priv fn emit_ops_table(d: bridge_core.Description) -> str {
     let rows: Vec<str> = []
     let dispatches: Vec<u32> = []
     for entry in d.entries {
-        if entry.kind == .Client {
-            let ci = client_index_for(d, entry.origin) ?? 0
-            for op in entry.operations {
-                let k: u32 = match op.delivery {
-                    .Page { .. } => 4
-                    .Stream { .. } => 5
-                    .Single => 3
-                }
-                let ut: u32 = if op.uses_tasks { 1 } else { 0 }
-                let hccb: u32 = if !op.callbacks.is_empty() { 1 } else { 0 }
-                let opt: u32 = if op.optional { 1 } else { 0 }
-                rows.push("    { ${op.dispatch}u, $k, $ut, 0, $hccb, $opt, ${ci}u },")
-                dispatches.push(op.dispatch)
-            }
-        } else {
-            for op in entry.operations {
-                let k: u32 = if op.delivery is .Stream { .. } { 6 }
-                    else if entry.kind == .Quick { 1 }
-                    else { 0 }
-                let ut: u32 = if op.uses_tasks { 1 } else { 0 }
-                rows.push("    { ${op.dispatch}u, $k, $ut, 0, 0, 0, 0u },")
-                dispatches.push(op.dispatch)
-            }
-        }
+        append_entry_op_rows(d, entry, mut rows, mut dispatches)
     }
     for ci in 0..d.clients.len() {
         let open_op = d.clients[ci].open
         let ut: u32 = if open_op.uses_tasks { 1 } else { 0 }
         let binding = client_binding_for(d, d.clients[ci].origin)
         let has_client_cb: u32 = if binding is .Some(b) && !b.callbacks.is_empty() { 1 } else { 0 }
-        rows.push("    { ${open_op.dispatch}u, 2, $ut, $has_client_cb, 0, 0, ${ci}u },")
+        let is_sess: u32 = if bridge_core.is_session_client(d.clients[ci]) { 1 } else { 0 }
+        rows.push("    { ${open_op.dispatch}u, 2, $ut, $has_client_cb, 0, 0, ${ci}u, $is_sess },")
         dispatches.push(open_op.dispatch)
     }
-    let out = "typedef struct {\n    uint32_t dispatch;\n    uint8_t kind;\n    uint8_t uses_tasks;\n    uint8_t has_client_cb;\n    uint8_t has_call_cb;\n    uint8_t call_cb_opt;\n    uint16_t client_idx;\n} op_info_t;\n\n"
+    for hi in 0..d.handles.len() {
+        if d.handles[hi].role is .Opaque { continue }
+        let cidx = d.clients.len() + hi
+        for op in d.handles[hi].operations {
+            rows.push("    { ${op.dispatch}u, 3, 0, 0, 0, 0, ${cidx}u, 1 },")
+            dispatches.push(op.dispatch)
+        }
+    }
+    let out = "typedef struct {\n    uint32_t dispatch;\n    uint8_t kind;\n    uint8_t uses_tasks;\n    uint8_t has_client_cb;\n    uint8_t has_call_cb;\n    uint8_t call_cb_opt;\n    uint16_t client_idx;\n    uint8_t is_session;\n} op_info_t;\n\n"
     if rows.is_empty() {
-        out.push("static const op_info_t OPS[1] = { { 0u, 0, 0, 0, 0, 0, 0u } };\n")
+        out.push("static const op_info_t OPS[1] = { { 0u, 0, 0, 0, 0, 0, 0u, 0 } };\n")
         out.push("#define OPS_COUNT 0u\n")
     } else {
         out.push("static const op_info_t OPS[] = {\n")
@@ -81,7 +96,7 @@ pub fn invoke_source(d: bridge_core.Description, abi: bridge_core.Interface, rt:
     source.push("#define FRAME_LIMIT ${abi.protocol.limits.frame_bytes}u\n")
     for (name, enabled) in [
         ("CLIENTS", f.clients), ("TASKS", f.tasks), ("CALLBACKS", f.callbacks),
-        ("STREAMS", f.streams), ("ARROW", f.arrow),
+        ("STREAMS", f.streams), ("ARROW", f.arrow), ("SESSIONS", f.sessions),
     ] {
         let flag: u32 = if enabled { 1 } else { 0 }
         source.push("#define HAS_$name $flag\n")
@@ -102,6 +117,7 @@ pub fn invoke_source(d: bridge_core.Description, abi: bridge_core.Interface, rt:
     source.push(scheduler_types(abi.protocol.limits))
     source.push(CALLBACKS_C)
     source.push(SCHEDULER_CORE)
+    source.push(SESSIONS_C)
     source.push(SCHEDULER_CLOSE_SYNC)
     source.push(STREAMS_C)
     source.push(INVOKE_PREFIX)
@@ -723,6 +739,9 @@ typedef struct bridge_call bridge_call;
 typedef struct bridge_client bridge_client;
 typedef struct bridge_callback bridge_callback;
 typedef struct bridge_stream bridge_stream;
+#if HAS_SESSIONS
+typedef struct bridge_session bridge_session;
+#endif
 
 struct bridge_callback {
     bridge_callback *hash_next;
@@ -773,6 +792,14 @@ struct bridge_client {
     pthread_mutex_t borrow_lock;
     bridge_call *calls_head;
     bridge_stream *streams_head;
+#if HAS_SESSIONS
+    int is_session;
+    int is_session_child;
+    uint64_t arena_id;
+    bridge_client *parent;
+    uint32_t active_children;
+    bridge_session *session;
+#endif
 };
 
 struct bridge_call {
@@ -865,6 +892,9 @@ static uint64_t stream_serial;
 
 static void retire_closed_client_locked(bridge_client *c) {
     if (!c || !c->close_done || c->active_calls > 0 || c->close_waiters > 0) return;
+#if HAS_SESSIONS
+    if (c->active_children > 0 || c->session != NULL) return;
+#endif
     if (!c->in_closed_list) {
         c->closed_prev = closed_clients_tail;
         c->closed_next = NULL;

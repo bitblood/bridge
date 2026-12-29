@@ -841,6 +841,16 @@ static void close_unclaimed_open(uint32_t client_idx, uint64_t owner_box) {
 }
 #endif
 
+#if HAS_SESSIONS
+static uint32_t session_open_exec(uint32_t client_idx, bridge_callback_v1 client_cb,
+                                  const uint8_t *in_ptr, uint32_t in_size,
+                                  reply_sink_t *out_sink, int32_t *out_trap,
+                                  bridge_client **out_client);
+static uint32_t session_submit_job(bridge_session *s, uint32_t op, uint64_t handle,
+                                   uint64_t channel, const uint8_t *in_ptr, uint32_t in_size);
+static void session_shutdown_sync(bridge_session *s);
+#endif
+
 static uint32_t execute_call(bridge_call *call, const uint8_t *in_ptr, uint32_t in_size,
                              uint8_t *inline_dst, uint32_t inline_cap, bridge_reply_v1 *r) {
     const op_info_t *op = call->op;
@@ -854,9 +864,28 @@ static uint32_t execute_call(bridge_call *call, const uint8_t *in_ptr, uint32_t 
     uint64_t call_box = 0;
     int cancel_box_consumed = 0;
     int entered = 0;
+#if HAS_SESSIONS
+    bridge_client *session_opened_client = NULL;
+#endif
 #if HAS_ARROW
     arrow_borrow_frame abf = { NULL, NULL, 0, 0, NULL, 0, 0 };
     int abf_active = 0;
+#endif
+
+#if HAS_SESSIONS
+    if (op->kind == OP_OPEN && op->is_session) {
+        status = session_open_exec(op->client_idx, call->client_cb, in_ptr, in_size,
+                                   &cch.sink, &trap, &session_opened_client);
+        goto drain;
+    }
+    if ((op->kind == OP_METHOD || op->kind == OP_PAGE) && client && (client->is_session || client->is_session_child)) {
+        bridge_session *sess = client->is_session ? client->session
+                             : (client->parent ? client->parent->session : NULL);
+        uint64_t h_arg = client->is_session_child ? client->arena_id : 0u;
+        status = session_submit_job(sess, op->dispatch, h_arg, (uintptr_t)&cch.sink, in_ptr, in_size);
+        trap = 0;
+        goto drain;
+    }
 #endif
 
     if (rt_enter() != 0) {
@@ -987,6 +1016,9 @@ drain:
     size_t drop_count = 0;
     size_t drop_frames_count = 0;
     uint64_t unclaimed_box = 0;
+#if HAS_SESSIONS
+    bridge_session *unclaimed_sess = NULL;
+#endif
     int already_resolved = 0;
     uint32_t final_outcome = status;
     bridge_client *published = NULL;
@@ -1020,9 +1052,24 @@ drain:
             unclaimed_box = opened_box;
             opened_box = 0;
         }
+#if HAS_SESSIONS
+        if (session_opened_client) {
+            unclaimed_sess = session_opened_client->session;
+            session_opened_client->session = NULL;
+            session_opened_client->state = CLIENT_CLOSED;
+            session_opened_client->close_done = 1;
+            retire_closed_client_locked(session_opened_client);
+            session_opened_client = NULL;
+        }
+#endif
     } else {
         call->resolved = 1;
         call->outcome = status;
+#if HAS_SESSIONS
+        if (op->kind == OP_OPEN && status == SUCCESS && !trap && session_opened_client) {
+            published = session_opened_client;
+        }
+#endif
 #if HAS_CLIENTS
         if (op->kind == OP_OPEN && status == SUCCESS && !trap && opened_box) {
             published = publish_client_locked(op->client_idx, opened_box, call->client_cb);
@@ -1062,6 +1109,9 @@ drain:
     if (unclaimed_box) close_unclaimed_open(op->client_idx, unclaimed_box);
 #else
     (void)unclaimed_box;
+#endif
+#if HAS_SESSIONS
+    if (unclaimed_sess) session_shutdown_sync(unclaimed_sess);
 #endif
 
     if (already_resolved) {

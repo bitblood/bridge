@@ -1,0 +1,749 @@
+namespace bridge_build
+
+// ---------------------------------------------------------------------------
+// Blood native binding emitter for scope-hosted sessions & opaque/child handles
+// ---------------------------------------------------------------------------
+
+priv fn type_contains_handle(d: bridge_core.Description, ty: str, mut seen: Vec<str>) -> bool {
+    if is_builtin(ty) || seen.contains(ty) { return false }
+    seen.push(ty.clone())
+    let .Some(v) = value_by_origin(d, ty) else { return false }
+    match v.kind {
+        .Handle => true
+        .List | .Option | .Patch => !v.args.is_empty() && type_contains_handle(d, v.args[0], mut seen)
+        .Map => v.args.len() >= 2 && type_contains_handle(d, v.args[1], mut seen)
+        .Result => v.args.len() >= 2 && (
+            type_contains_handle(d, v.args[0], mut seen)
+            || type_contains_handle(d, v.args[1], mut seen)
+        )
+        .Record => {
+            for f in v.fields {
+                if type_contains_handle(d, f.ty, mut seen) { return true }
+            }
+            false
+        }
+        .Enum => {
+            for vr in v.variants {
+                for f in vr.fields {
+                    if type_contains_handle(d, f.ty, mut seen) { return true }
+                }
+            }
+            false
+        }
+        .Bytes | .Timestamp | .Duration | .ArrowBatch => false
+    }
+}
+
+priv fn handle_index_for(d: bridge_core.Description, origin: str) -> Option<u64> {
+    for i in 0..d.handles.len() {
+        if d.handles[i].origin == origin { return .Some(i) }
+    }
+    .None
+}
+
+priv fn emit_session_extern_service(mut out: str, prefix: str) {
+    out.push("shareable extern service Session {\n")
+    out.push("    fn ready(session_id: u64) = \"${prefix}session_ready\"\n")
+    out.push("    fn next_job(session_id: u64) -> u64 = \"${prefix}session_next_job\"\n")
+    out.push("    fn job_op(job_id: u64) -> u32 = \"${prefix}session_job_op\"\n")
+    out.push("    fn job_handle(job_id: u64) -> u64 = \"${prefix}session_job_handle\"\n")
+    out.push("    fn job_channel(job_id: u64) -> u64 = \"${prefix}session_job_channel\"\n")
+    out.push("    fn job_in_len(job_id: u64) -> u64 = \"${prefix}session_job_in_len\"\n")
+    out.push("    fn job_in_copy(job_id: u64, mut dst: [u8]) -> u32 = \"${prefix}session_job_in_copy\"\n")
+    out.push("    fn finish_job(job_id: u64, status: u32) = \"${prefix}session_finish_job\"\n")
+    out.push("    fn mint_child(session_id: u64, client_idx: u32, arena_id: u64) -> u64 = \"${prefix}session_mint_child\"\n")
+    out.push("    fn resolve_child(session_id: u64, child_id: u64, expected_client_idx: u32) -> u64 = \"${prefix}session_resolve_child\"\n")
+    out.push("}\n\n")
+}
+
+priv fn session_close_services(d: bridge_core.Description) -> Vec<str> {
+    let svcs: Vec<str> = []
+    for h in d.handles {
+        if h.close is .Some(cl) {
+            for s in cl.services { push_unique_str(mut svcs, s) }
+        }
+    }
+    svcs
+}
+
+priv fn emit_active_session_service(mut out: str, d: bridge_core.Description) {
+    out.push("priv shareable service ActiveSession {\n")
+    for hi in 0..d.handles.len() {
+        let h = d.handles[hi]
+        let q = qualify_path(h.origin)
+        out.push("    fn mint_h$hi(move val: $q) -> u64\n")
+        if h.linear {
+            out.push("    fn get_h$hi(arena_id: u64) -> Option<std.sync.Shared<std.sync.Mutex<Option<$q>>>>\n")
+            out.push("    fn take_h$hi(arena_id: u64) -> Option<std.sync.Shared<std.sync.Mutex<Option<$q>>>>\n")
+        } else {
+            out.push("    fn get_h$hi(id: u64) -> Option<$q>\n")
+            out.push("    fn drop_h$hi(arena_id: u64)\n")
+        }
+    }
+    out.push("}\n\n")
+}
+
+priv fn emit_session_arena_types(mut out: str, d: bridge_core.Description) {
+    for hi in 0..d.handles.len() {
+        let h = d.handles[hi]
+        let q = qualify_path(h.origin)
+        if h.linear {
+            out.push("priv linear struct HSlot$hi {\n    id: u64\n    val: std.sync.Shared<std.sync.Mutex<Option<$q>>>\n}\n\n")
+            let c_svcs = if h.close is .Some(cl) { cl.services.clone() } else { [] }
+            let needs_c = needs_clause([], c_svcs)
+            out.push("priv fn drop_hopt_$hi(move opt: Option<$q>)$needs_c {\n")
+            if h.close is .Some(cl) {
+                let csym = qualify_path(cl.origin)
+                if cl.failures.is_empty() {
+                    out.push("    if move opt is .Some(v) { $csym(move v) }\n")
+                } else {
+                    out.push("    if move opt is .Some(v) { let _ = try $csym(move v) }\n")
+                }
+            } else {
+                out.push("    let _ = move opt\n")
+            }
+            out.push("}\n\n")
+            out.push("priv fn drop_hshared_$hi(move val: std.sync.Shared<std.sync.Mutex<Option<$q>>>)$needs_c {\n")
+            out.push("    std.sync.Shared.release_mutex_with(move val) { move opt => drop_hopt_$hi(move opt) }\n}\n\n")
+        } else {
+            out.push("priv struct HSlot$hi {\n    id: u64\n    val: $q\n}\n\n")
+        }
+    }
+    let has_linear = for h in d.handles { if h.linear { break true } } else { false }
+    let lin_kw = if has_linear { "linear " } else { "" }
+    out.push("priv ${lin_kw}struct SessionArenasState {\n    session_id: u64\n    next_id: u64\n")
+    for hi in 0..d.handles.len() {
+        out.push("    h$hi: Vec<HSlot$hi>\n")
+    }
+    out.push("}\n\n")
+    out.push("priv fn new_session_arenas(session_id: u64) -> std.sync.Mutex<SessionArenasState> {\n")
+    out.push("    std.sync.Mutex.new(SessionArenasState {\n        session_id,\n        next_id: 1,\n")
+    for hi in 0..d.handles.len() {
+        if d.handles[hi].linear {
+            out.push("        h$hi: Vec.new_linear<HSlot$hi>(),\n")
+        } else {
+            out.push("        h$hi: [],\n")
+        }
+    }
+    out.push("    })\n}\n\n")
+    let rel_needs = needs_clause([], session_close_services(d))
+    out.push("priv fn release_session_arenas(move m: std.sync.Mutex<SessionArenasState>)$rel_needs {\n")
+    if has_linear {
+        let fields: Vec<str> = ["h$hi" for hi in 0..d.handles.len() if d.handles[hi].linear]
+        out.push("    let SessionArenasState { ${std.text.join(fields, ", ")}, .. } = std.sync.Mutex.into_inner(move m)\n")
+        for hi in 0..d.handles.len() {
+            if d.handles[hi].linear {
+                out.push("    std.Vec.drain_with(move h$hi) { move slot =>\n")
+                out.push("        let HSlot$hi { val, .. } = move slot\n")
+                out.push("        drop_hshared_$hi(move val)\n    }\n")
+            }
+        }
+    } else {
+        out.push("    let _ = std.sync.Mutex.into_inner(move m)\n")
+    }
+    out.push("}\n\n")
+}
+
+priv fn emit_session_arenas_layer(mut out: str, d: bridge_core.Description) {
+    let base: Vec<str> = ["Session"]
+    let lay_needs = needs_clause(base, session_close_services(d))
+    let c_offset = d.clients.len()
+    out.push("priv layer SessionArenas(sid: u64): ActiveSession$lay_needs {\n")
+    out.push("    let st: std.sync.Mutex<SessionArenasState> = new_session_arenas(sid)\n")
+    out.push("    defer release_session_arenas(move st)\n")
+    for hi in 0..d.handles.len() {
+        let h = d.handles[hi]
+        let q = qualify_path(h.origin)
+        let cidx = c_offset + hi
+        let is_child = !(h.role is .Opaque)
+        if h.linear {
+            out.push("    fn mint_h$hi(move val: $q) -> u64 {\n")
+            out.push("        let sh = std.sync.Shared.new_mutex(Option.Some(move val))\n")
+            out.push("        let aid = st.with { mut s =>\n")
+            out.push("            let id = s.next_id\n            s.next_id += 1\n")
+            out.push("            s.h$hi.push_linear(HSlot$hi { id, val: move sh })\n            id\n        }\n")
+            out.push("        Session.mint_child(sid, ${cidx}u32, aid)\n    }\n")
+            out.push("    fn get_h$hi(arena_id: u64) -> Option<std.sync.Shared<std.sync.Mutex<Option<$q>>>> {\n")
+            out.push("        st.with { mut s =>\n")
+            out.push("            for i in 0..s.h$hi.len() {\n")
+            out.push("                if s.h$hi[i].id == arena_id { return .Some(s.h$hi[i].val.share()) }\n")
+            out.push("            }\n            .None\n        }\n    }\n")
+            out.push("    fn take_h$hi(arena_id: u64) -> Option<std.sync.Shared<std.sync.Mutex<Option<$q>>>> {\n")
+            out.push("        st.with { mut s =>\n")
+            out.push("            let idx: Option<u64> = for i in 0..s.h$hi.len() {\n")
+            out.push("                if s.h$hi[i].id == arena_id { break .Some(i) }\n            } else { .None }\n")
+            out.push("            if idx is .Some(pos) {\n")
+            out.push("                let last = s.h$hi.len() - 1\n")
+            out.push("                if (try s.h$hi.pop_linear()) is .Ok(last_slot) {\n")
+            out.push("                    if pos == last {\n")
+            out.push("                        let HSlot$hi { val, .. } = move last_slot\n                        .Some(move val)\n")
+            out.push("                    } else {\n")
+            out.push("                        let old = std.mem.replace(mut s.h$hi[pos], move last_slot)\n")
+            out.push("                        let HSlot$hi { val, .. } = move old\n                        .Some(move val)\n")
+            out.push("                    }\n                } else { .None }\n            } else { .None }\n        }\n    }\n")
+        } else {
+            out.push("    fn mint_h$hi(move val: $q) -> u64 {\n")
+            out.push("        let aid = st.with { mut s =>\n")
+            out.push("            let id = s.next_id\n            s.next_id += 1\n")
+            out.push("            s.h$hi.push(HSlot$hi { id, val: move val })\n            id\n        }\n")
+            if is_child {
+                out.push("        Session.mint_child(sid, ${cidx}u32, aid)\n    }\n")
+            } else {
+                out.push("        ((sid & 0xFFFF_FFFF) << 32) | (aid & 0xFFFF_FFFF)\n    }\n")
+            }
+            out.push("    fn get_h$hi(id: u64) -> Option<$q> {\n")
+            if is_child {
+                out.push("        let aid = Session.resolve_child(sid, id, ${cidx}u32)\n")
+                out.push("        let lookup = if aid != 0 { aid } else { id }\n")
+            } else {
+                out.push("        if (id >> 32) != (sid & 0xFFFF_FFFF) { return .None }\n")
+                out.push("        let lookup = id & 0xFFFF_FFFF\n")
+            }
+            out.push("        st.with { mut s =>\n")
+            out.push("            for i in 0..s.h$hi.len() {\n")
+            out.push("                if s.h$hi[i].id == lookup { return .Some(s.h$hi[i].val.clone()) }\n")
+            out.push("            }\n            .None\n        }\n    }\n")
+            out.push("    fn drop_h$hi(arena_id: u64) {\n")
+            out.push("        st.with { mut s =>\n")
+            out.push("            let idx: Option<u64> = for i in 0..s.h$hi.len() {\n")
+            out.push("                if s.h$hi[i].id == arena_id { break .Some(i) }\n            } else { .None }\n")
+            out.push("            if idx is .Some(pos) {\n")
+            out.push("                let last = s.h$hi.len() - 1\n")
+            out.push("                if (try s.h$hi.pop()) is .Ok(last_slot) && pos != last {\n")
+            out.push("                    s.h$hi[pos] = move last_slot\n                }\n")
+            out.push("            }\n        }\n    }\n")
+        }
+    }
+    out.push("}\n\n")
+}
+
+priv fn emit_session_handle_method(
+    mut out: str,
+    d: bridge_core.Description,
+    hi: u64,
+    h: bridge_core.HandleFacts,
+    op: bridge_core.Operation,
+    models: Vec<str>,
+    arrow_flag: bool,
+) fails { bridge_core.Problem } {
+    let base: Vec<str> = ["Return", "ActiveSession"]
+    if arrow_flag { base.push("Arrow") }
+    let extra = op.services.clone()
+    if h.linear && h.close is .Some(cl) {
+        for s in cl.services { push_unique_str(mut extra, s) }
+    }
+    let fn_needs = needs_clause(base, extra)
+    out.push("priv fn sess_op_${op.dispatch}(handle_id: u64, channel: u64, input: [u8]) -> u32$fn_needs {\n")
+    let args = emit_decode_params(mut out, d, op, models)?
+    let symbol = operation_call_symbol(d, op)?
+    if h.linear {
+        out.push("    let .Some(rsh) = ActiveSession.get_h$hi(handle_id) else { return 6 }\n")
+        out.push("    let status: u32 = std.sync.Shared.with_mutex(rsh) { mut opt =>\n")
+        out.push("        let taken = std.mem.replace(mut opt, .None)\n")
+        out.push("        if move taken is .Some(recv) {\n")
+        if op.origin == h.stream_read {
+            // Stream read adapter: `read_into(mut r, mut buf) -> u64` => returns `std.bytes.Bytes`
+            out.push("            let sbuf = std.bytes.Bytes.new()\n")
+            if op.failures.is_empty() {
+                out.push("            let _ = $symbol(mut recv, mut sbuf)\n")
+                out.push("            drop_hopt_$hi(std.mem.replace(mut opt, .Some(move recv)))\n")
+                out.push("            let w = WireOut.new()\n")
+                out.push("            let enc_res = try { w.write_bytes(sbuf.view_of(), 1)? }\n")
+                out.push("            if enc_res is .Err(e) { e.code } else { Return.frame(channel, w.buf.view_of()) }\n")
+            } else {
+                out.push("            let call_res = try { let _ = $symbol(mut recv, mut sbuf)? }\n")
+                out.push("            drop_hopt_$hi(std.mem.replace(mut opt, .Some(move recv)))\n")
+                out.push("            match move call_res {\n")
+                out.push("                .Ok(_) => {\n")
+                out.push("                    let w = WireOut.new()\n")
+                out.push("                    let enc_res = try { w.write_bytes(sbuf.view_of(), 1)? }\n")
+                out.push("                    if enc_res is .Err(e) { e.code } else { Return.frame(channel, w.buf.view_of()) }\n")
+                out.push("                }\n")
+                out.push("                .Err(err) => {\n")
+                out.push("                    let w = WireOut.new()\n")
+                out.push("                    let enc_res = try { ${encode_stmt(d, op.failures[0], "err", "1")?} }\n")
+                out.push("                    if enc_res is .Err(e) { e.code } else { let s = Return.frame(channel, w.buf.view_of()); if s == 1 { 2 } else { s } }\n")
+                out.push("                }\n            }\n")
+            }
+        } else {
+            let _ = args
+            let recv_prefix: Vec<str> = [match op.receiver_mode {
+                .Mut => "mut recv"
+                .Move => "move recv"
+                .Read => "recv"
+            }]
+            let restore = if op.receiver_mode is .Move {
+                ""
+            } else {
+                "            drop_hopt_$hi(std.mem.replace(mut opt, .Some(move recv)))\n"
+            }
+            if op.failures.is_empty() {
+                let res_bind = if op.result == "()" { "_" } else { "result" }
+                let call_expr = emit_call_expr_with_defaults(
+                    op, CallDefaultSpec { symbol: symbol.clone(), prefix_args: recv_prefix }, "            ",
+                )?
+                out.push("            let $res_bind = $call_expr\n")
+                out.push(restore)
+                out.push("            let w = WireOut.new()\n")
+                let enc_s = encode_result_stmt(d, op.result, "result")?
+                out.push("            let enc_res = try { $enc_s }\n")
+                out.push("            if enc_res is .Err(e) { e.code } else { Return.frame(channel, w.buf.view_of()) }\n")
+            } else {
+                let call_expr = emit_try_call_expr_with_defaults(op, symbol, recv_prefix, [], "            ")?
+                out.push("            let call_res = $call_expr\n")
+                out.push(restore)
+                out.push("            match move call_res {\n")
+                out.push("                .Ok(result) => {\n")
+                if op.result == "()" { out.push("                    let _ = result\n") }
+                out.push("                    let w = WireOut.new()\n")
+                let enc_s = encode_result_stmt(d, op.result, "result")?
+                out.push("                    let enc_res = try { $enc_s }\n")
+                out.push("                    if enc_res is .Err(e) { e.code } else { Return.frame(channel, w.buf.view_of()) }\n")
+                out.push("                }\n")
+                out.push("                .Err(err) => {\n")
+                out.push("                    let w = WireOut.new()\n")
+                out.push("                    let enc_res = try { ${encode_stmt(d, op.failures[0], "err", "1")?} }\n")
+                out.push("                    if enc_res is .Err(e) { e.code } else { let s = Return.frame(channel, w.buf.view_of()); if s == 1 { 2 } else { s } }\n")
+                out.push("                }\n            }\n")
+            }
+        }
+        out.push("        } else { 6 }\n    }\n")
+        out.push("    drop_hshared_$hi(move rsh)\n    status\n}\n\n")
+        return
+    }
+    let _ = args
+    out.push("    let .Some(recv) = ActiveSession.get_h$hi(handle_id) else { return 6 }\n")
+    let recv_prefix: Vec<str> = [if op.receiver_mode is .Move { "move recv" } else { "recv" }]
+    emit_session_invoke_and_encode(mut out, d, op, symbol, recv_prefix)?
+    out.push("}\n\n")
+}
+
+priv fn encode_result_stmt(d: bridge_core.Description, ty: str, expr: str) -> str fails { bridge_core.Problem } {
+    if ty == "()" { return "w.write_unit(1)?" }
+    if value_by_origin(d, ty) is .Some(v) && (v.kind is .Handle) {
+        let .Some(hi) = handle_index_for(d, v.origin) else { fail native_unsupported(ty) }
+        if v.plain {
+            return "w.write_u64(ActiveSession.mint_h$hi(move $expr), 1)?"
+        }
+        return "w.write_u64(ActiveSession.mint_h$hi($expr.clone()), 1)?"
+    }
+    encode_stmt(d, ty, expr, "1")?
+}
+
+priv fn emit_session_invoke_and_encode(
+    mut out: str,
+    d: bridge_core.Description,
+    op: bridge_core.Operation,
+    symbol: str,
+    prefix_args: Vec<str>,
+) fails { bridge_core.Problem } {
+    if op.failures.is_empty() {
+        let res_bind = if op.result == "()" { "_" } else { "result" }
+        let call_expr = emit_call_expr_with_defaults(
+            op, CallDefaultSpec { symbol: symbol.clone(), prefix_args: prefix_args.clone() }, "    ",
+        )?
+        out.push("    let $res_bind = $call_expr\n")
+        out.push("    let w = WireOut.new()\n")
+        let enc_s = encode_result_stmt(d, op.result, "result")?
+        out.push("    let enc_res = try { $enc_s }\n")
+        out.push("    if enc_res is .Err(e) { return e.code }\n")
+        out.push("    Return.frame(channel, w.buf.view_of())\n")
+        return
+    }
+    let call_expr = emit_try_call_expr_with_defaults(op, symbol, prefix_args, [], "    ")?
+    out.push("    let call_res = $call_expr\n")
+    out.push("    match move call_res {\n")
+    out.push("        .Ok(result) => {\n")
+    if op.result == "()" { out.push("            let _ = result\n") }
+    out.push("            let w = WireOut.new()\n")
+    let enc_s = encode_result_stmt(d, op.result, "result")?
+    out.push("            let enc_res = try { $enc_s }\n")
+    out.push("            if enc_res is .Err(e) { return e.code }\n")
+    out.push("            Return.frame(channel, w.buf.view_of())\n")
+    out.push("        }\n")
+    out.push("        .Err(err) => {\n")
+    out.push("            let w = WireOut.new()\n")
+    out.push("            let enc_res = try { ${encode_stmt(d, op.failures[0], "err", "1")?} }\n")
+    out.push("            if enc_res is .Err(e) { return e.code }\n")
+    out.push("            let s = Return.frame(channel, w.buf.view_of())\n")
+    out.push("            if s == 1 { 2 } else { s }\n")
+    out.push("        }\n    }\n")
+}
+
+priv fn emit_session_root_method(
+    mut out: str,
+    d: bridge_core.Description,
+    ci: u64,
+    cf: bridge_core.ClientFacts,
+    op: bridge_core.Operation,
+    models: Vec<str>,
+    arrow_flag: bool,
+) fails { bridge_core.Problem } {
+    let base: Vec<str> = ["Return", "ActiveSession"]
+    if arrow_flag { base.push("Arrow") }
+    let fn_needs = needs_clause(base, op.services)
+    let recv_param = if cf.handle_type.is_empty() { "" } else { "root: ${qualify_path(cf.handle_type)}, " }
+    out.push("priv fn sess_op_${op.dispatch}(${recv_param}channel: u64, input: [u8]) -> u32$fn_needs {\n")
+    let _ = emit_decode_params(mut out, d, op, models)?
+    let symbol = operation_call_symbol(d, op)?
+    let recv_prefix: Vec<str> = if cf.handle_type.is_empty() {
+        []
+    } else {
+        [if op.receiver_mode is .Move { "root.clone()" } else { "root" }]
+    }
+    emit_session_invoke_and_encode(mut out, d, op, symbol, recv_prefix)?
+    out.push("}\n\n")
+    let _ = ci
+}
+
+priv fn emit_session_close_child(mut out: str, d: bridge_core.Description) fails { bridge_core.Problem } {
+    let c_offset = d.clients.len()
+    let base: Vec<str> = ["Return", "ActiveSession"]
+    let fn_needs = needs_clause(base, session_close_services(d))
+    out.push("priv fn sess_close_child(encoded: u64, channel: u64) -> u32$fn_needs {\n")
+    out.push("    let cidx = (encoded >> 48).to_u32()\n")
+    out.push("    let arena_id = encoded & 0x0000_FFFF_FFFF_FFFF\n")
+    out.push("    match cidx {\n")
+    for hi in 0..d.handles.len() {
+        let h = d.handles[hi]
+        if h.role is .Opaque { continue }
+        let cidx = c_offset + hi
+        if h.linear {
+            out.push("        ${cidx}u32 => {\n")
+            out.push("            if ActiveSession.take_h$hi(arena_id) is .Some(sh) {\n")
+            out.push("                let st: u32 = std.sync.Shared.with_mutex(sh) { mut opt =>\n")
+            out.push("                    let taken = std.mem.replace(mut opt, .None)\n")
+            if h.close is .Some(cl) {
+                let csym = qualify_path(cl.origin)
+                if cl.failures.is_empty() {
+                    out.push("                    if move taken is .Some(v) { $csym(move v) }\n                    1u32\n")
+                } else {
+                    out.push("                    if move taken is .Some(v) {\n")
+                    out.push("                        match (try { $csym(move v)? }) {\n")
+                    out.push("                            .Ok(_) => 1u32\n")
+                    out.push("                            .Err(err) => {\n")
+                    out.push("                                let w = WireOut.new()\n")
+                    out.push("                                let er = try { ${encode_stmt(d, cl.failures[0], "err", "1")?} }\n")
+                    out.push("                                if er is .Err(e) { e.code } else { let s = Return.frame(channel, w.buf.view_of()); if s == 1 { 2u32 } else { s } }\n")
+                    out.push("                            }\n                        }\n")
+                    out.push("                    } else { 1u32 }\n")
+                }
+            } else {
+                out.push("                    drop_hopt_$hi(move taken)\n                    1u32\n")
+            }
+            out.push("                }\n")
+            out.push("                drop_hshared_$hi(move sh)\n                st\n")
+            out.push("            } else { 1u32 }\n        }\n")
+        } else {
+            out.push("        ${cidx}u32 => { ActiveSession.drop_h$hi(arena_id); 1u32 }\n")
+        }
+    }
+    out.push("        _ => 1u32\n    }\n}\n\n")
+}
+
+priv fn session_can_fork(d: bridge_core.Description) -> bool {
+    d.capabilities.contains("Scheduler")
+}
+
+priv fn session_has_unshareable_service(svcs: Vec<str>) -> bool {
+    for s in svcs {
+        if s == "std.sys.Env" || s == "std.sys.Process" || s == "std.sys.Stdio" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn session_can_fork_for(d: bridge_core.Description, svcs: Vec<str>) -> bool {
+    session_can_fork(d) && !session_has_unshareable_service(svcs)
+}
+
+priv fn session_runner_layers(
+    d: bridge_core.Description,
+    cf: bridge_core.ClientFacts,
+    svcs: Vec<str>,
+) -> Vec<str> {
+    let can_fork = session_can_fork_for(d, svcs)
+    let layers = cf.session_providers.clone()
+    if can_fork && !layers.contains("std.tasks.PoolTasks") {
+        let with_tasks: Vec<str> = ["std.tasks.PoolTasks"]
+        for l in layers { with_tasks.push(l.clone()) }
+        layers = with_tasks
+    }
+    layers
+}
+
+priv fn session_runner_services(
+    d: bridge_core.Description,
+    cf: bridge_core.ClientFacts,
+    entry_ops: Vec<bridge_core.Operation>,
+) -> Vec<str> {
+    let svcs: Vec<str> = []
+    for s in cf.open.services { push_unique_str(mut svcs, s) }
+    for op in entry_ops {
+        for s in op.services { push_unique_str(mut svcs, s) }
+    }
+    for h in d.handles {
+        if h.role is .Opaque { continue }
+        for op in h.operations {
+            for s in op.services { push_unique_str(mut svcs, s) }
+        }
+    }
+    for s in session_close_services(d) { push_unique_str(mut svcs, s) }
+    if session_can_fork_for(d, svcs) { push_unique_str(mut svcs, "std.tasks.Tasks") }
+    svcs
+}
+
+priv fn session_layer_arg_count(cf: bridge_core.ClientFacts) -> u64 {
+    let total: u64 = 0
+    for spec in cf.session_layer_args {
+        total += spec.args.len()
+    }
+    total
+}
+
+priv fn find_layer_arg_exprs(
+    cf: bridge_core.ClientFacts,
+    layer: str,
+    decoded_args: Vec<str>,
+) -> Option<Vec<str>> {
+    let offset: u64 = 0
+    for spec in cf.session_layer_args {
+        if spec.layer == layer {
+            let exprs: Vec<str> = []
+            for j in 0..spec.args.len() {
+                exprs.push(decoded_args[offset + j].clone())
+            }
+            return .Some(exprs)
+        }
+        offset += spec.args.len()
+    }
+    .None
+}
+
+priv fn emit_session_open_call(
+    mut out: str,
+    d: bridge_core.Description,
+    open_op: bridge_core.Operation,
+    open_args: Vec<str>,
+) fails { bridge_core.Problem } {
+    let open_sym = operation_call_symbol(d, open_op)?
+    let joined = std.text.join(open_args, ", ")
+    if open_op.failures.is_empty() {
+        out.push("    let root_val = $open_sym($joined)\n")
+        return
+    }
+    out.push("    let open_res = try { $open_sym($joined)? }\n")
+    out.push("    let root_val = match move open_res {\n")
+    out.push("        .Ok(v) => move v\n")
+    out.push("        .Err(err) => {\n")
+    out.push("            let w = WireOut.new()\n")
+    out.push("            let er = try { ${encode_stmt(d, open_op.failures[0], "err", "1")?} }\n")
+    out.push("            if er is .Err(e) { return e.code }\n")
+    out.push("            let s = Return.frame(channel, w.buf.view_of())\n")
+    out.push("            return if s == 1 { 2u32 } else { s }\n")
+    out.push("        }\n    }\n")
+}
+
+priv fn emit_session_runner(
+    mut out: str,
+    d: bridge_core.Description,
+    ci: u64,
+    cf: bridge_core.ClientFacts,
+    models: Vec<str>,
+    arrow_flag: bool,
+) fails { bridge_core.Problem } {
+    let entry_ops: Vec<bridge_core.Operation> = []
+    for e in d.entries {
+        if e.kind == .Client && e.origin == cf.origin {
+            entry_ops = e.operations.clone()
+            break
+        }
+    }
+    let worker_base: Vec<str> = ["Return", "Session", "ActiveSession"]
+    if arrow_flag { worker_base.push("Arrow") }
+    let worker_svcs = session_runner_services(d, cf, entry_ops)
+    let worker_needs = needs_clause(worker_base, worker_svcs)
+    let root_param = if cf.handle_type.is_empty() { "" } else { ", root_val: ${qualify_path(cf.handle_type)}" }
+    let root_arg = if cf.handle_type.is_empty() { "" } else { ", root_val" }
+    out.push("priv fn session_worker_$ci(session_id: u64$root_param)$worker_needs {\n")
+    out.push("    loop {\n")
+    out.push("        let job_id = Session.next_job(session_id)\n")
+    out.push("        if job_id == 0 { break }\n")
+    out.push("        let jop = Session.job_op(job_id)\n")
+    out.push("        let jh = Session.job_handle(job_id)\n")
+    out.push("        let jch = Session.job_channel(job_id)\n")
+    out.push("        let jlen = Session.job_in_len(job_id)\n")
+    out.push("        let jbuf = std.bytes.Bytes.zeroed(jlen)\n")
+    out.push("        if jlen > 0 { let _ = Session.job_in_copy(job_id, mut jbuf.slice_mut(0, jlen)) }\n")
+    out.push("        let jst: u32 = match jop {\n")
+    out.push("            0u32 => sess_close_child(jh, jch)\n")
+    for op in entry_ops {
+        if cf.handle_type.is_empty() {
+            out.push("            ${op.dispatch}u32 => sess_op_${op.dispatch}(jch, jbuf.view_of())\n")
+        } else {
+            out.push("            ${op.dispatch}u32 => sess_op_${op.dispatch}(root_val, jch, jbuf.view_of())\n")
+        }
+    }
+    for h in d.handles {
+        if h.role is .Opaque { continue }
+        for op in h.operations {
+            out.push("            ${op.dispatch}u32 => sess_op_${op.dispatch}(jh, jch, jbuf.view_of())\n")
+        }
+    }
+    out.push("            _ => 14u32\n        }\n")
+    out.push("        Session.finish_job(job_id, jst)\n")
+    out.push("    }\n}\n\n")
+
+    let can_fork = session_can_fork_for(d, worker_svcs)
+    let base: Vec<str> = ["Return", "Session", "ActiveSession"]
+    if arrow_flag { base.push("Arrow") }
+    let fn_needs = needs_clause(base, worker_svcs)
+    let has_param_layers = !cf.session_layer_args.is_empty()
+    if has_param_layers {
+        let layer_n = session_layer_arg_count(cf)
+        let sig_params: Vec<str> = ["session_id: u64", "channel: u64"]
+        let own_call_args: Vec<str> = []
+        if !cf.handle_type.is_empty() {
+            for k in layer_n..cf.open.params.len() {
+                let f = cf.open.params[k]
+                let bty = blood_type(d, f.ty)?
+                if f.mode == .Move {
+                    sig_params.push("move open_arg_$k: $bty")
+                    own_call_args.push("move open_arg_$k")
+                } else {
+                    sig_params.push("open_arg_$k: $bty")
+                    own_call_args.push("open_arg_$k")
+                }
+            }
+        }
+        out.push("priv fn run_session_$ci(${std.text.join(sig_params, ", ")}) -> u32$fn_needs {\n")
+        if !cf.handle_type.is_empty() {
+            if cf.open.failures.is_empty() { out.push("    let _ = channel\n") }
+            emit_session_open_call(mut out, d, cf.open, own_call_args)?
+        } else {
+            out.push("    let _ = channel\n")
+        }
+    } else {
+        out.push("priv fn run_session_$ci(session_id: u64, channel: u64, input: [u8]) -> u32$fn_needs {\n")
+        if !cf.handle_type.is_empty() {
+            let open_args = emit_decode_params(mut out, d, cf.open, models)?
+            emit_session_open_call(mut out, d, cf.open, open_args)?
+        } else {
+            out.push("    let _ = channel\n    let _ = input\n")
+        }
+    }
+    out.push("    Session.ready(session_id)\n")
+    if can_fork {
+        out.push("    scope {\n")
+        out.push("        let w1 = fork { session_worker_$ci(session_id$root_arg) }\n")
+        out.push("        let w2 = fork { session_worker_$ci(session_id$root_arg) }\n")
+        out.push("        let w3 = fork { session_worker_$ci(session_id$root_arg) }\n")
+        out.push("        let w4 = fork { session_worker_$ci(session_id$root_arg) }\n")
+        out.push("        session_worker_$ci(session_id$root_arg)\n")
+        out.push("        let _ = std.tasks.Task.join(move w1)\n")
+        out.push("        let _ = std.tasks.Task.join(move w2)\n")
+        out.push("        let _ = std.tasks.Task.join(move w3)\n")
+        out.push("        let _ = std.tasks.Task.join(move w4)\n")
+        out.push("    }\n")
+    } else {
+        out.push("    session_worker_$ci(session_id$root_arg)\n")
+    }
+    out.push("    1u32\n}\n\n")
+}
+
+priv fn emit_run_session_arm(
+    mut out: str,
+    d: bridge_core.Description,
+    ci: u64,
+    cf: bridge_core.ClientFacts,
+    models: Vec<str>,
+) fails { bridge_core.Problem } {
+    let entry_ops: Vec<bridge_core.Operation> = []
+    for e in d.entries {
+        if e.kind == .Client && e.origin == cf.origin {
+            entry_ops = e.operations.clone()
+            break
+        }
+    }
+    let svcs = session_runner_services(d, cf, entry_ops)
+    let layers = session_runner_layers(d, cf, svcs)
+    out.push("            ${ci}u32 => {\n")
+    if cf.session_layer_args.is_empty() {
+        emit_provide_open(mut out, layers, "                ")
+        out.push("                provide { SessionArenas(session_id) } {\n")
+        out.push("                    run_session_$ci(session_id, open_channel, open_input)\n")
+        out.push("                }\n")
+        emit_provide_close(mut out, layers, "                ")
+        out.push("            }\n")
+        return
+    }
+    out.push("                let input = open_input\n")
+    if op_uses_shape(d, cf.open, models) {
+        out.push("                let channel = open_channel\n")
+    }
+    let decoded_args = emit_decode_params(mut out, d, cf.open, models)?
+    for layer in layers {
+        if find_layer_arg_exprs(cf, layer, decoded_args) is .Some(exprs) {
+            out.push("                provide { ${qualify_path(layer)}(${std.text.join(exprs, ", ")}) } {\n")
+        } else {
+            out.push("                provide { ${qualify_path(layer)} } {\n")
+        }
+    }
+    let call_args: Vec<str> = ["session_id", "open_channel"]
+    if !cf.handle_type.is_empty() {
+        let layer_n = session_layer_arg_count(cf)
+        for k in layer_n..decoded_args.len() {
+            call_args.push(decoded_args[k].clone())
+        }
+    }
+    out.push("                provide { SessionArenas(session_id) } {\n")
+    out.push("                    run_session_$ci(${std.text.join(call_args, ", ")})\n")
+    out.push("                }\n")
+    emit_provide_close(mut out, layers, "                ")
+    out.push("            }\n")
+}
+
+priv fn emit_all_sessions(
+    mut out: str,
+    d: bridge_core.Description,
+    prefix: str,
+    models: Vec<str>,
+    arrow_flag: bool,
+) fails { bridge_core.Problem } {
+    emit_active_session_service(mut out, d)
+    emit_session_arena_types(mut out, d)
+    emit_session_arenas_layer(mut out, d)
+    emit_session_close_child(mut out, d)?
+    for hi in 0..d.handles.len() {
+        let h = d.handles[hi]
+        if h.role is .Opaque { continue }
+        for op in h.operations {
+            emit_session_handle_method(mut out, d, hi, h, op, models, arrow_flag)?
+        }
+    }
+    for ci in 0..d.clients.len() {
+        let cf = d.clients[ci]
+        if !bridge_core.is_session_client(cf) { continue }
+        for e in d.entries {
+            if e.kind == .Client && e.origin == cf.origin {
+                for op in e.operations {
+                    emit_session_root_method(mut out, d, ci, cf, op, models, arrow_flag)?
+                }
+            }
+        }
+        emit_session_runner(mut out, d, ci, cf, models, arrow_flag)?
+    }
+    out.push("@export(\"${prefix}run_session\")\n")
+    out.push("pub fn run_session(session_id: u64, client_idx: u32, open_channel: u64, open_input: [u8]) -> u32 {\n")
+    let ext: Vec<str> = ["Return", "Session"]
+    if arrow_flag { ext.push("Arrow") }
+    out.push("    provide { ${std.text.join(ext, ", ")} } {\n")
+    out.push("        match client_idx {\n")
+    for ci in 0..d.clients.len() {
+        if bridge_core.is_session_client(d.clients[ci]) {
+            emit_run_session_arm(mut out, d, ci, d.clients[ci], models)?
+        }
+    }
+    out.push("            _ => 14u32\n        }\n    }\n}\n")
+}

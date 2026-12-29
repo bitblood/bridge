@@ -1,0 +1,433 @@
+namespace bridge_build
+
+// ---------------------------------------------------------------------------
+// Native compile & C11 runtime execution tests for scope-hosted sessions,
+// child handles, opaque handle tokens, linear streaming handles, and
+// deadlock-free parent-child lifetime pinning.
+// ---------------------------------------------------------------------------
+
+priv fn session_test_blood_source() -> str {
+    """
+namespace kvstore
+
+pub struct StoreErr {
+    pub code: u32
+    pub detail: str
+}
+
+pub struct Revision {
+    priv tag: u64
+}
+
+pub struct WriteRes {
+    pub rev: Revision
+    pub size: u64
+}
+
+pub struct Bucket {
+    priv name: str
+}
+
+pub linear struct Reader {
+    priv data: std.bytes.Bytes
+    priv pos: u64
+}
+
+pub linear struct Writer {
+    priv bucket: str
+    priv key: str
+    priv buf: std.bytes.Bytes
+    priv finished: bool
+}
+
+pub shareable service Store {
+    fn open_bucket(name: str) -> Bucket fails { StoreErr }
+    fn put(bucket: str, key: str, data: [u8]) -> WriteRes fails { StoreErr }
+    fn put_if(bucket: str, key: str, data: [u8], rev: Revision) -> WriteRes fails { StoreErr }
+    fn get(bucket: str, key: str) -> std.bytes.Bytes fails { StoreErr }
+}
+
+priv struct MemState {
+    next_rev: u64
+    revs: Map<str, u64>
+    data: Map<str, std.bytes.Bytes>
+}
+
+pub layer MemLayer: Store {
+    let st: std.sync.Mutex<MemState> = std.sync.Mutex.new(MemState {
+        next_rev: 1,
+        revs: Map.new(),
+        data: Map.new(),
+    })
+
+    fn open_bucket(name: str) -> Bucket fails { StoreErr } {
+        if name.is_empty() { fail StoreErr { code: 1, detail: "empty bucket" } }
+        Bucket { name: name.clone() }
+    }
+
+    fn put(bucket: str, key: str, data: [u8]) -> WriteRes fails { StoreErr } {
+        let full = "$$bucket/$$key"
+        let bytes = std.bytes.Bytes.with_capacity(data.len())
+        bytes.push_bytes(data)
+        let n = bytes.len()
+        let rev = st.with { mut s =>
+            let r = s.next_rev
+            s.next_rev += 1
+            s.revs.insert(full.clone(), r)
+            s.data.insert(full, move bytes)
+            r
+        }
+        WriteRes { rev: Revision { tag: rev }, size: n }
+    }
+
+    fn put_if(bucket: str, key: str, data: [u8], rev: Revision) -> WriteRes fails { StoreErr } {
+        let full = "$$bucket/$$key"
+        let bytes = std.bytes.Bytes.with_capacity(data.len())
+        bytes.push_bytes(data)
+        let n = bytes.len()
+        let res: Option<u64> = st.with { mut s =>
+            let .Some(cur) = s.revs.get_view(full) else { return .None }
+            if cur != rev.tag { return .None }
+            let r = s.next_rev
+            s.next_rev += 1
+            s.revs.insert(full.clone(), r)
+            s.data.insert(full, move bytes)
+            .Some(r)
+        }
+        let .Some(next) = res else { fail StoreErr { code: 2, detail: "rev mismatch" } }
+        WriteRes { rev: Revision { tag: next }, size: n }
+    }
+
+    fn get(bucket: str, key: str) -> std.bytes.Bytes fails { StoreErr } {
+        let full = "$$bucket/$$key"
+        let res: Option<std.bytes.Bytes> = st.with { mut s =>
+            if s.data.get_view(full) is .Some(v) {
+                let copy = std.bytes.Bytes.with_capacity(v.len())
+                copy.push_bytes(v.view_of())
+                .Some(move copy)
+            } else { .None }
+        }
+        let .Some(out) = res else { fail StoreErr { code: 3, detail: "not found" } }
+        move out
+    }
+}
+
+pub fn open_bucket(name: str) -> Bucket needs { Store } fails { StoreErr } {
+    Store.open_bucket(name)?
+}
+
+pub fn Bucket.put(b: Bucket, key: str, data: [u8]) -> WriteRes needs { Store } fails { StoreErr } {
+    Store.put(b.name, key, data)?
+}
+
+pub fn Bucket.put_if(b: Bucket, key: str, data: [u8], rev: Revision) -> WriteRes needs { Store } fails { StoreErr } {
+    Store.put_if(b.name, key, data, rev)?
+}
+
+pub fn Bucket.read_text(b: Bucket, key: str) -> str needs { Store } fails { StoreErr } {
+    let raw = Store.get(b.name, key)?
+    std.text.from_utf8_slice(raw.view_of()) catch { _ => "" }
+}
+
+pub fn Bucket.open_reader(b: Bucket, key: str) -> Reader needs { Store } fails { StoreErr } {
+    let raw = Store.get(b.name, key)?
+    Reader { data: move raw, pos: 0 }
+}
+
+pub fn Bucket.open_writer(b: Bucket, key: str) -> Writer {
+    Writer { bucket: b.name.clone(), key: key.clone(), buf: std.bytes.Bytes.new(), finished: false }
+}
+
+pub fn Reader.read_into(mut r: Reader, mut dst: std.bytes.Bytes) -> u64 {
+    if r.pos >= r.data.len() { return 0 }
+    let end = std.num.min(r.pos + 4, r.data.len())
+    let chunk = r.data.view_of()[r.pos..end]
+    dst.push_bytes(chunk)
+    r.pos = end
+    chunk.len()
+}
+
+pub fn Reader.close(move r: Reader) {
+    let Reader { .. } = move r
+}
+
+pub fn Writer.write(mut w: Writer, data: [u8]) {
+    w.buf.push_bytes(data)
+}
+
+pub fn Writer.finish(mut w: Writer) -> WriteRes needs { Store } fails { StoreErr } {
+    w.finished = true
+    Store.put(w.bucket, w.key, w.buf.view_of())?
+}
+
+pub fn Writer.abort(mut w: Writer) {
+    w.finished = true
+    w.buf.clear()
+}
+
+pub fn Writer.close(move w: Writer) {
+    let Writer { .. } = move w
+}
+"""
+}
+
+priv fn session_find_handle_op(d: bridge_core.Description, origin: str) -> u32 {
+    for h in d.handles {
+        for op in h.operations {
+            if op.origin == origin { return op.dispatch }
+        }
+    }
+    0
+}
+
+priv fn session_c_driver(lib: BuiltLibrary, d: bridge_core.Description) -> str {
+    let open_sess = d.clients[0].open.dispatch
+    let open_bkt = find_dispatch_id(d, "kvstore.open_bucket")
+    let b_put = session_find_handle_op(d, "kvstore.Bucket.put")
+    let b_put_if = session_find_handle_op(d, "kvstore.Bucket.put_if")
+    let b_read = session_find_handle_op(d, "kvstore.Bucket.read_text")
+    let b_open_r = session_find_handle_op(d, "kvstore.Bucket.open_reader")
+    let b_open_w = session_find_handle_op(d, "kvstore.Bucket.open_writer")
+    let r_read = session_find_handle_op(d, "kvstore.Reader.read_into")
+    let w_write = session_find_handle_op(d, "kvstore.Writer.write")
+    let w_finish = session_find_handle_op(d, "kvstore.Writer.finish")
+    let id = lib.interface.identity
+    let sym = lib.symbol
+    """
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "bridge.h"
+
+static bridge_request_v1 make_req(uint32_t sel, uint32_t op) {
+    bridge_request_v1 q = {0};
+    q.version = 1;
+    q.selector = sel;
+    q.operation = op;
+    q.target = "${id.target}";
+    q.api = "${id.api}";
+    q.implementation = "${id.implementation}";
+    q.build = "${id.build}";
+    return q;
+}
+
+static size_t put_str(uint8_t *dst, const char *s) {
+    uint32_t n = (uint32_t)strlen(s);
+    memcpy(dst, &n, 4);
+    memcpy(dst + 4, s, n);
+    return 4 + n;
+}
+
+static uint32_t call_client(uint64_t owner, uint64_t h, uint32_t op,
+                            const uint8_t *in, uint32_t in_len,
+                            uint8_t *out, uint32_t out_cap, uint32_t *out_len) {
+    bridge_request_v1 q = make_req(2, op);
+    q.kind = 1;
+    q.owner = owner;
+    q.handle = h;
+    q.input = in;
+    q.input_size = in_len;
+    q.destination = out;
+    q.capacity = out_cap;
+    bridge_reply_v1 r = {0};
+    uint32_t st = $sym(&q, &r);
+    if (out_len) *out_len = r.size;
+    return st;
+}
+
+static uint32_t close_client(uint64_t owner, uint64_t h) {
+    bridge_request_v1 q = make_req(11, 0);
+    q.kind = 1;
+    q.owner = owner;
+    q.handle = h;
+    bridge_reply_v1 r = {0};
+    return $sym(&q, &r);
+}
+
+#define CHECK(cond, msg) do { if (!(cond)) { printf("FAIL %s\\n", msg); fflush(stdout); return 1; } } while (0)
+
+int main(void) {
+    bridge_request_v1 q1 = make_req(7, ${open_sess}u);
+    bridge_reply_v1 r1 = {0};
+    uint32_t st = $sym(&q1, &r1);
+    if (st != 1) { printf("open s1 st=%u\\n", st); return 1; }
+    uint64_t owner = r1.owner;
+    uint64_t s1 = r1.handle;
+
+    bridge_request_v1 q2 = make_req(7, ${open_sess}u);
+    bridge_reply_v1 r2 = {0};
+    st = $sym(&q2, &r2);
+    if (st != 1) { printf("open s2 st=%u\\n", st); return 1; }
+    uint64_t s2 = r2.handle;
+    CHECK(s1 != s2, "s1!=s2");
+
+    uint8_t in[256], out[256];
+    uint32_t out_len = 0;
+
+    // Open buckets in isolated sessions
+    size_t n = put_str(in, "docs");
+    st = call_client(owner, s1, ${open_bkt}u, in, (uint32_t)n, out, sizeof out, &out_len);
+    if (st != 1 || out_len != 8) { printf("open b1 st=%u len=%u\\n", st, out_len); return 1; }
+    uint64_t b1 = 0; memcpy(&b1, out, 8);
+
+    st = call_client(owner, s2, ${open_bkt}u, in, (uint32_t)n, out, sizeof out, &out_len);
+    if (st != 1) { printf("open b2 st=%u\\n", st); return 1; }
+    uint64_t b2 = 0; memcpy(&b2, out, 8);
+    CHECK(b1 != b2, "b1!=b2");
+
+    // Put isolated values & capture Revision opaque tokens
+    n = put_str(in, "k"); n += put_str(in + n, "from-s1");
+    st = call_client(owner, b1, ${b_put}u, in, (uint32_t)n, out, sizeof out, &out_len);
+    if (st != 1 || out_len != 16) { printf("put b1 st=%u len=%u\\n", st, out_len); return 1; }
+    uint64_t rev1 = 0, sz1 = 0;
+    memcpy(&rev1, out, 8); memcpy(&sz1, out + 8, 8);
+    CHECK(sz1 == 7, "sz1==7");
+
+    n = put_str(in, "k"); n += put_str(in + n, "from-s2");
+    st = call_client(owner, b2, ${b_put}u, in, (uint32_t)n, out, sizeof out, &out_len);
+    if (st != 1) { printf("put b2 st=%u\\n", st); return 1; }
+    uint64_t rev2 = 0; memcpy(&rev2, out, 8);
+
+    // Verify isolation on read_text
+    n = put_str(in, "k");
+    st = call_client(owner, b1, ${b_read}u, in, (uint32_t)n, out, sizeof out, &out_len);
+    if (st != 1) { printf("read b1 st=%u\\n", st); return 1; }
+    uint32_t slen = 0; memcpy(&slen, out, 4);
+    CHECK(slen == 7 && memcmp(out + 4, "from-s1", 7) == 0, "b1==from-s1");
+
+    st = call_client(owner, b2, ${b_read}u, in, (uint32_t)n, out, sizeof out, &out_len);
+    if (st != 1) { printf("read b2 st=%u\\n", st); return 1; }
+    memcpy(&slen, out, 4);
+    CHECK(slen == 7 && memcmp(out + 4, "from-s2", 7) == 0, "b2==from-s2");
+
+    // Cross-session opaque Revision must be rejected (INVALID_HANDLE = 15)
+    n = put_str(in, "k"); n += put_str(in + n, "bad"); memcpy(in + n, &rev2, 8); n += 8;
+    st = call_client(owner, b1, ${b_put_if}u, in, (uint32_t)n, out, sizeof out, &out_len);
+    if (st != 15) { printf("cross rev st=%u\\n", st); return 1; }
+
+    // Same-session opaque Revision succeeds
+    n = put_str(in, "k"); n += put_str(in + n, "updated"); memcpy(in + n, &rev1, 8); n += 8;
+    st = call_client(owner, b1, ${b_put_if}u, in, (uint32_t)n, out, sizeof out, &out_len);
+    if (st != 1) { printf("same rev st=%u\\n", st); return 1; }
+
+    // Streaming Writer -> Reader round-trip
+    n = put_str(in, "streamed");
+    st = call_client(owner, b1, ${b_open_w}u, in, (uint32_t)n, out, sizeof out, &out_len);
+    if (st != 1) { printf("open_w st=%u\\n", st); return 1; }
+    uint64_t wr = 0; memcpy(&wr, out, 8);
+
+    n = put_str(in, "hello ");
+    st = call_client(owner, wr, ${w_write}u, in, (uint32_t)n, out, sizeof out, &out_len);
+    if (st != 1) { printf("w_write1 st=%u\\n", st); return 1; }
+    n = put_str(in, "world");
+    st = call_client(owner, wr, ${w_write}u, in, (uint32_t)n, out, sizeof out, &out_len);
+    if (st != 1) { printf("w_write2 st=%u\\n", st); return 1; }
+    st = call_client(owner, wr, ${w_finish}u, NULL, 0, out, sizeof out, &out_len);
+    if (st != 1) { printf("w_finish st=%u\\n", st); return 1; }
+    st = close_client(owner, wr);
+    if (st != 1) { printf("w_close st=%u\\n", st); return 1; }
+
+    n = put_str(in, "streamed");
+    st = call_client(owner, b1, ${b_open_r}u, in, (uint32_t)n, out, sizeof out, &out_len);
+    if (st != 1) { printf("open_r st=%u\\n", st); return 1; }
+    uint64_t rd = 0; memcpy(&rd, out, 8);
+
+    char acc[64] = {0};
+    size_t acc_len = 0;
+    for (;;) {
+        st = call_client(owner, rd, ${r_read}u, NULL, 0, out, sizeof out, &out_len);
+        if (st != 1) { printf("r_read st=%u\\n", st); return 1; }
+        uint32_t clen = 0; memcpy(&clen, out, 4);
+        if (clen == 0) break;
+        memcpy(acc + acc_len, out + 4, clen);
+        acc_len += clen;
+    }
+    CHECK(acc_len == 11 && memcmp(acc, "hello world", 11) == 0, "stream_match");
+    st = close_client(owner, rd);
+    if (st != 1) { printf("r_close st=%u\\n", st); return 1; }
+    st = call_client(owner, rd, ${r_read}u, NULL, 0, out, sizeof out, &out_len);
+    if (st != 6) { printf("r_after_close st=%u\\n", st); return 1; }
+
+    // Parent-child lifetime pinning: close s1 while b1 is still open!
+    st = close_client(owner, s1);
+    if (st != 1) { printf("close s1 st=%u\\n", st); return 1; }
+    n = put_str(in, "extra");
+    st = call_client(owner, s1, ${open_bkt}u, in, (uint32_t)n, out, sizeof out, &out_len);
+    if (st != 6) { printf("s1_after_close st=%u\\n", st); return 1; }
+    // b1 MUST remain live until b1 itself closes!
+    n = put_str(in, "k");
+    st = call_client(owner, b1, ${b_read}u, in, (uint32_t)n, out, sizeof out, &out_len);
+    if (st != 1) { printf("b1_pinned_read st=%u\\n", st); return 1; }
+    memcpy(&slen, out, 4);
+    CHECK(slen == 7 && memcmp(out + 4, "updated", 7) == 0, "b1==updated");
+
+    // Closing b1 now releases the pinned session s1 cleanly
+    st = close_client(owner, b1);
+    if (st != 1) { printf("close b1 st=%u\\n", st); return 1; }
+    st = call_client(owner, b1, ${b_read}u, in, (uint32_t)n, out, sizeof out, &out_len);
+    if (st != 6) { printf("b1_after_close st=%u\\n", st); return 1; }
+
+    CHECK(close_client(owner, b2) == 1, "close_b2");
+    CHECK(close_client(owner, s2) == 1, "close_s2");
+    printf("session_c_driver_ok\\n");
+    return 0;
+}
+"""
+}
+
+test "native session runtime compiles and runs isolated sessions, child handles, opaque tokens, streaming handles, and parent pinning" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-sess-rt-") catch { _ => { assert false; return } }
+    defer { let _ = try tmp.close() }
+    let root = tmp.path()
+
+    assert (try std.sys.write_text(
+        std.path.join(root, "package.blood"),
+        "Package { name: \"kvstore\" }\n",
+    )) is .Ok(_)
+    assert (try std.sys.write_text(
+        std.path.join(root, "kvstore.blood"),
+        session_test_blood_source(),
+    )) is .Ok(_)
+    assert (try std.sys.write_text(
+        std.path.join(root, "bridge.toml"),
+        """
+[clients.MemStore]
+providers = ["kvstore.MemLayer"]
+methods = ["kvstore.open_bucket"]
+
+[handles."kvstore.Bucket"]
+name = "Bucket"
+
+[handles."kvstore.Reader"]
+name = "Reader"
+stream_read = "kvstore.Reader.read_into"
+close = "kvstore.Reader.close"
+
+[handles."kvstore.Writer"]
+name = "Writer"
+stream_write = "kvstore.Writer.write"
+stream_finish = "kvstore.Writer.finish"
+stream_abort = "kvstore.Writer.abort"
+close = "kvstore.Writer.close"
+""",
+    )) is .Ok(_)
+
+    let req = CliRequest { action: .Generate, project_dir: root.clone() }
+    let p = open_project(req) catch {
+        e => { dbg("open_project failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    defer p.close()
+    let desc = p.description()
+    assert bridge_core.has_sessions(desc)
+    assert desc.handles.len() == 4
+
+    let shared = build_library(p, desc, .Shared) catch {
+        e => { dbg("build_library failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let out = run_c_caller_for_library(shared, session_c_driver(shared, desc))
+    assert out.contains("session_c_driver_ok")
+    }
+}

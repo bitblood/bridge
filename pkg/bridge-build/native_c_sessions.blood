@@ -1,0 +1,407 @@
+namespace bridge_build
+
+// ---------------------------------------------------------------------------
+// C11 scope-hosted session & parent-child handle runtime (`#if HAS_SESSIONS`)
+// ---------------------------------------------------------------------------
+
+priv const SESSIONS_C: str = r#"
+#if HAS_SESSIONS
+typedef struct session_job {
+    struct session_job *next;
+    uint32_t op;
+    uint64_t handle;
+    uint64_t channel;
+    const uint8_t *input;
+    uint64_t input_len;
+    int done;
+    uint32_t status;
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+} session_job;
+
+typedef struct bridge_session {
+    uint64_t session_id;
+    uint32_t client_idx;
+    uint8_t *open_input;
+    uint32_t open_input_size;
+    reply_sink_t open_sink;
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    int open_done;
+    uint32_t open_status;
+    int32_t open_trap;
+    int shutting_down;
+    int exited;
+    int detached_close;
+    session_job *jobs_head;
+    session_job *jobs_tail;
+} bridge_session;
+
+static bridge_session *find_session_by_id(uint64_t session_id) {
+    pthread_mutex_lock(&sched_lock);
+    bridge_client *c = find_client_locked(session_id);
+    bridge_session *s = (c && c->is_session) ? c->session : NULL;
+    pthread_mutex_unlock(&sched_lock);
+    return s;
+}
+
+void SESSION_READY(uint64_t session_id) {
+    bridge_session *s = find_session_by_id(session_id);
+    if (!s) return;
+    pthread_mutex_lock(&s->lock);
+    if (!s->open_done) {
+        s->open_done = 1;
+        s->open_status = SUCCESS;
+        pthread_cond_broadcast(&s->cond);
+    }
+    pthread_mutex_unlock(&s->lock);
+}
+
+uint64_t SESSION_NEXT_JOB(uint64_t session_id) {
+    bridge_session *s = find_session_by_id(session_id);
+    if (!s) return 0;
+    pthread_mutex_lock(&s->lock);
+    while (!s->jobs_head && !s->shutting_down) {
+        pthread_cond_wait(&s->cond, &s->lock);
+    }
+    session_job *job = s->jobs_head;
+    if (job) {
+        s->jobs_head = job->next;
+        if (!s->jobs_head) s->jobs_tail = NULL;
+        job->next = NULL;
+        pthread_mutex_unlock(&s->lock);
+        return (uint64_t)(uintptr_t)job;
+    }
+    pthread_mutex_unlock(&s->lock);
+    return 0;
+}
+
+uint32_t SESSION_JOB_OP(uint64_t job_id) {
+    session_job *job = (session_job *)(uintptr_t)job_id;
+    return job ? job->op : 0u;
+}
+
+uint64_t SESSION_JOB_HANDLE(uint64_t job_id) {
+    session_job *job = (session_job *)(uintptr_t)job_id;
+    return job ? job->handle : 0u;
+}
+
+uint64_t SESSION_JOB_CHANNEL(uint64_t job_id) {
+    session_job *job = (session_job *)(uintptr_t)job_id;
+    return job ? job->channel : 0u;
+}
+
+uint64_t SESSION_JOB_IN_LEN(uint64_t job_id) {
+    session_job *job = (session_job *)(uintptr_t)job_id;
+    return job ? job->input_len : 0u;
+}
+
+uint32_t SESSION_JOB_IN_COPY(uint64_t job_id, uint8_t *dst, uint64_t len) {
+    session_job *job = (session_job *)(uintptr_t)job_id;
+    if (!job || len != job->input_len) return 0u;
+    if (len > 0 && dst && job->input) memcpy(dst, job->input, (size_t)len);
+    return 1u;
+}
+
+void SESSION_FINISH_JOB(uint64_t job_id, uint32_t status) {
+    session_job *job = (session_job *)(uintptr_t)job_id;
+    if (!job) return;
+    pthread_mutex_lock(&job->lock);
+    job->status = status;
+    job->done = 1;
+    pthread_cond_signal(&job->cond);
+    pthread_mutex_unlock(&job->lock);
+}
+
+uint64_t SESSION_MINT_CHILD(uint64_t session_id, uint32_t client_idx, uint64_t arena_id) {
+    pthread_mutex_lock(&sched_lock);
+    bridge_client *parent = find_client_locked(session_id);
+    if (!parent || !parent->is_session || parent->state == CLIENT_CLOSED || parent->state == CLIENT_RETIRED) {
+        pthread_mutex_unlock(&sched_lock);
+        return 0;
+    }
+    bridge_callback_v1 empty_cb = { NULL, NULL };
+    bridge_client *child = publish_client_locked(client_idx, 0, empty_cb);
+    if (!child) {
+        pthread_mutex_unlock(&sched_lock);
+        return 0;
+    }
+    child->is_session_child = 1;
+    child->arena_id = arena_id;
+    child->parent = parent;
+    parent->active_children++;
+    uint64_t cid = child->id;
+    pthread_mutex_unlock(&sched_lock);
+    return cid;
+}
+
+uint64_t SESSION_RESOLVE_CHILD(uint64_t session_id, uint64_t child_id, uint32_t expected_client_idx) {
+    pthread_mutex_lock(&sched_lock);
+    bridge_client *child = find_client_locked(child_id);
+    uint64_t aid = 0;
+    if (child && child->is_session_child && child->state == CLIENT_OPEN
+        && child->client_idx == expected_client_idx
+        && child->parent && child->parent->id == session_id) {
+        aid = child->arena_id;
+    }
+    pthread_mutex_unlock(&sched_lock);
+    return aid;
+}
+
+static void destroy_bridge_session(bridge_session *s) {
+    if (!s) return;
+    free(s->open_input);
+    pthread_cond_destroy(&s->cond);
+    pthread_mutex_destroy(&s->lock);
+    free(s);
+}
+
+static void session_shutdown_sync(bridge_session *s) {
+    if (!s) return;
+    pthread_mutex_lock(&s->lock);
+    s->shutting_down = 1;
+    pthread_cond_broadcast(&s->cond);
+    while (!s->exited) {
+        pthread_cond_wait(&s->cond, &s->lock);
+    }
+    pthread_mutex_unlock(&s->lock);
+    destroy_bridge_session(s);
+}
+
+static void *session_thread_main(void *arg) {
+    bridge_session *s = (bridge_session *)arg;
+    uint32_t st = PROTOCOL_ERROR;
+    int32_t trap = 0;
+    if (rt_enter() == 0) {
+        st = RUN_SESSION(s->session_id, s->client_idx, (uintptr_t)&s->open_sink,
+                         s->open_input, (uint64_t)s->open_input_size);
+        trap = LAST_TRAP();
+        if (trap > 0) rt_detach_after_trap();
+        rt_leave();
+    }
+    int should_free = 0;
+    pthread_mutex_lock(&s->lock);
+    if (!s->open_done) {
+        s->open_done = 1;
+        s->open_status = trap > 0 ? TRAP : st;
+        s->open_trap = trap;
+    }
+    s->exited = 1;
+    should_free = s->detached_close;
+    pthread_cond_broadcast(&s->cond);
+    pthread_mutex_unlock(&s->lock);
+    if (should_free) {
+        pthread_mutex_lock(&sched_lock);
+        bridge_client *owner = find_client_locked(s->session_id);
+        if (owner && owner->session == s) {
+            owner->session = NULL;
+            owner->state = CLIENT_CLOSED;
+            owner->close_done = 1;
+            pthread_cond_broadcast(&owner->close_cond);
+            retire_closed_client_locked(owner);
+        }
+        pthread_mutex_unlock(&sched_lock);
+        destroy_bridge_session(s);
+    }
+    return NULL;
+}
+
+static uint32_t session_submit_job(bridge_session *s, uint32_t op, uint64_t handle,
+                                   uint64_t channel, const uint8_t *in_ptr, uint32_t in_size) {
+    if (!s) return CLOSED;
+    session_job job;
+    memset(&job, 0, sizeof job);
+    job.op = op;
+    job.handle = handle;
+    job.channel = channel;
+    job.input = in_ptr;
+    job.input_len = (uint64_t)in_size;
+    pthread_mutex_init(&job.lock, NULL);
+    pthread_cond_init(&job.cond, NULL);
+
+    pthread_mutex_lock(&s->lock);
+    if (s->shutting_down || s->exited) {
+        pthread_mutex_unlock(&s->lock);
+        pthread_cond_destroy(&job.cond);
+        pthread_mutex_destroy(&job.lock);
+        return CLOSED;
+    }
+    if (s->jobs_tail) s->jobs_tail->next = &job;
+    else s->jobs_head = &job;
+    s->jobs_tail = &job;
+    pthread_cond_signal(&s->cond);
+    pthread_mutex_unlock(&s->lock);
+
+    pthread_mutex_lock(&job.lock);
+    while (!job.done) {
+        pthread_cond_wait(&job.cond, &job.lock);
+    }
+    uint32_t out = job.status;
+    pthread_mutex_unlock(&job.lock);
+    pthread_cond_destroy(&job.cond);
+    pthread_mutex_destroy(&job.lock);
+    return out;
+}
+
+static uint32_t session_open_exec(uint32_t client_idx, bridge_callback_v1 client_cb,
+                                  const uint8_t *in_ptr, uint32_t in_size,
+                                  reply_sink_t *out_sink, int32_t *out_trap,
+                                  bridge_client **out_client) {
+    bridge_session *s = calloc(1, sizeof *s);
+    if (!s) return ALLOCATION_FAILED;
+    if (in_size > 0 && in_ptr) {
+        s->open_input = malloc(in_size);
+        if (!s->open_input) { free(s); return ALLOCATION_FAILED; }
+        memcpy(s->open_input, in_ptr, in_size);
+        s->open_input_size = in_size;
+    }
+    s->client_idx = client_idx;
+    s->open_sink = *out_sink;
+    pthread_mutex_init(&s->lock, NULL);
+    pthread_cond_init(&s->cond, NULL);
+
+    pthread_mutex_lock(&sched_lock);
+    bridge_client *c = publish_client_locked(client_idx, 0, client_cb);
+    if (!c) {
+        pthread_mutex_unlock(&sched_lock);
+        destroy_bridge_session(s);
+        return ALLOCATION_FAILED;
+    }
+    c->is_session = 1;
+    c->session = s;
+    s->session_id = c->id;
+    pthread_mutex_unlock(&sched_lock);
+
+    pthread_t th;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, (size_t)8 * 1024 * 1024);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    int rc = pthread_create(&th, &attr, session_thread_main, s);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        pthread_mutex_lock(&sched_lock);
+        c->session = NULL;
+        c->state = CLIENT_CLOSED;
+        c->close_done = 1;
+        retire_closed_client_locked(c);
+        pthread_mutex_unlock(&sched_lock);
+        destroy_bridge_session(s);
+        return ALLOCATION_FAILED;
+    }
+
+    pthread_mutex_lock(&s->lock);
+    while (!s->open_done) {
+        pthread_cond_wait(&s->cond, &s->lock);
+    }
+    uint32_t ost = s->open_status;
+    int32_t otrap = s->open_trap;
+    if (ost != SUCCESS) {
+        while (!s->exited) {
+            pthread_cond_wait(&s->cond, &s->lock);
+        }
+        *out_sink = s->open_sink;
+        pthread_mutex_unlock(&s->lock);
+        pthread_mutex_lock(&sched_lock);
+        c->session = NULL;
+        c->state = CLIENT_CLOSED;
+        c->close_done = 1;
+        retire_closed_client_locked(c);
+        pthread_mutex_unlock(&sched_lock);
+        destroy_bridge_session(s);
+        *out_trap = otrap;
+        return ost;
+    }
+    pthread_mutex_unlock(&s->lock);
+    *out_client = c;
+    return SUCCESS;
+}
+
+static uint32_t session_close_client_locked(bridge_client *client, const bridge_request_v1 *q, bridge_reply_v1 *r) {
+    if (client->is_session_child) {
+        client->state = CLIENT_CLOSING;
+        client->close_started = 1;
+        while (client->active_calls > 0) {
+            pthread_cond_wait(&client->drain_cond, &sched_lock);
+        }
+        bridge_client *parent = client->parent;
+        bridge_session *s = parent ? parent->session : NULL;
+        uint64_t encoded_handle = ((uint64_t)client->client_idx << 48) | (client->arena_id & 0x0000FFFFFFFFFFFFULL);
+        pthread_mutex_unlock(&sched_lock);
+
+        reply_sink_t err_sink = { NULL, q->destination, q->capacity, 0, 0 };
+        uint32_t st = s ? session_submit_job(s, 0u, encoded_handle, (uintptr_t)&err_sink, NULL, 0u) : SUCCESS;
+
+        pthread_mutex_lock(&sched_lock);
+        client->state = CLIENT_CLOSED;
+        client->close_status = (st == DECLARED_FAILURE) ? DECLARED_FAILURE : SUCCESS;
+        client->close_done = 1;
+        pthread_cond_broadcast(&client->close_cond);
+        client->close_waiters--;
+        retire_closed_client_locked(client);
+
+        bridge_session *deferred = NULL;
+        if (parent && parent->active_children > 0) {
+            parent->active_children--;
+            if (parent->active_children == 0 && parent->state == CLIENT_CLOSING && parent->session) {
+                deferred = parent->session;
+            }
+        }
+        pthread_mutex_unlock(&sched_lock);
+
+        if (deferred) {
+            pthread_mutex_lock(&deferred->lock);
+            deferred->detached_close = 1;
+            deferred->shutting_down = 1;
+            pthread_cond_broadcast(&deferred->cond);
+            pthread_mutex_unlock(&deferred->lock);
+        }
+        if (st == DECLARED_FAILURE && err_sink.written) {
+            return finish_sink(&err_sink, DECLARED_FAILURE, r);
+        }
+        free_sink(&err_sink);
+        return SUCCESS;
+    }
+
+    // Session root close: if active children remain, mark CLOSING (pinning the live session)
+    // and return SUCCESS immediately so single-thread `with store:` blocks never deadlock.
+    client->state = CLIENT_CLOSING;
+    client->close_started = 1;
+    while (client->active_calls > 0) {
+        pthread_cond_wait(&client->drain_cond, &sched_lock);
+    }
+    if (client->active_children > 0) {
+        client->close_status = SUCCESS;
+        client->close_done = 1;
+        pthread_cond_broadcast(&client->close_cond);
+        client->close_waiters--;
+        pthread_mutex_unlock(&sched_lock);
+        return SUCCESS;
+    }
+    bridge_session *s = client->session;
+    client->session = NULL;
+    pthread_mutex_unlock(&sched_lock);
+
+    if (s) {
+        pthread_mutex_lock(&s->lock);
+        s->shutting_down = 1;
+        pthread_cond_broadcast(&s->cond);
+        while (!s->exited) {
+            pthread_cond_wait(&s->cond, &s->lock);
+        }
+        pthread_mutex_unlock(&s->lock);
+        destroy_bridge_session(s);
+    }
+
+    pthread_mutex_lock(&sched_lock);
+    client->state = CLIENT_CLOSED;
+    client->close_status = SUCCESS;
+    client->close_done = 1;
+    pthread_cond_broadcast(&client->close_cond);
+    client->close_waiters--;
+    retire_closed_client_locked(client);
+    pthread_mutex_unlock(&sched_lock);
+    return SUCCESS;
+}
+#endif
+"#
