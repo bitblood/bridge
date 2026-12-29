@@ -107,7 +107,8 @@ static size_t stop_client_streams_locked(bridge_client *client, bridge_stream *s
                                          bridge_call **targets, uint64_t *boxes, size_t max_boxes,
                                          bridge_callback **cbs, size_t max_cbs, size_t *cb_count_out,
                                          uint64_t *drop_fids, size_t max_drops, size_t *drop_count_out,
-                                         frame **drop_frames, size_t max_drop_frames, size_t *drop_frames_count_out) {
+                                         frame **drop_frames, size_t max_drop_frames, size_t *drop_frames_count_out,
+                                         int *more_out) {
     size_t n = 0;
     size_t cbn = 0;
     size_t dn = 0;
@@ -126,26 +127,41 @@ static size_t stop_client_streams_locked(bridge_client *client, bridge_stream *s
             if (cur->offered_frame) {
                 if (drop_frames && dfn < max_drop_frames) {
                     drop_frames[dfn++] = cur->offered_frame;
+                    cur->offered_frame = NULL;
+                } else if (more_out) {
+                    *more_out = 1;
                 }
-                cur->offered_frame = NULL;
             }
-            if (cur->offered_frame_id && drop_fids && dn < max_drops) {
-                drop_fids[dn++] = cur->offered_frame_id;
+            if (cur->offered_frame_id) {
+                if (drop_fids && dn < max_drops) {
+                    drop_fids[dn++] = cur->offered_frame_id;
+                    cur->offered_frame_id = 0;
+                } else if (more_out) {
+                    *more_out = 1;
+                }
             }
-            cur->offered_frame_id = 0;
-            cur->offered_frame_size = 0;
-            cur->handoff = HANDOFF_IDLE;
+            if (!cur->offered_frame && !cur->offered_frame_id) {
+                cur->offered_frame_size = 0;
+                cur->handoff = HANDOFF_IDLE;
+            }
         }
-        if (cbs && cbn < max_cbs) {
-            cbn += collect_call_cb_cancels_locked(&cur->call, cbs + cbn, max_cbs - cbn);
+        if (cbs) {
+            if (cbn < max_cbs) {
+                cbn += collect_call_cb_cancels_locked(&cur->call, cbs + cbn, max_cbs - cbn);
+            }
+            if (cbn >= max_cbs && more_out) *more_out = 1;
         }
 #if HAS_TASKS
-        if (cur->call.host_cancel_box && !cur->call.cancel_fired && n < max_boxes) {
-            cur->call.cancel_fired = 1;
-            cur->call.cancel_in_flight++;
-            targets[n] = &cur->call;
-            boxes[n] = cur->call.host_cancel_box;
-            n++;
+        if (cur->call.host_cancel_box && !cur->call.cancel_fired) {
+            if (n < max_boxes) {
+                cur->call.cancel_fired = 1;
+                cur->call.cancel_in_flight++;
+                targets[n] = &cur->call;
+                boxes[n] = cur->call.host_cancel_box;
+                n++;
+            } else if (more_out) {
+                *more_out = 1;
+            }
         }
 #else
         (void)targets; (void)boxes; (void)max_boxes;
@@ -442,17 +458,8 @@ leave_runtime:
 drain:
     free_snapshot(&s->call);
 
-    bridge_call *stop_targets[64];
-    uint64_t stop_boxes[64];
-    bridge_callback *stop_cbs[64];
-    uint64_t drop_fids[16];
-    frame *drop_frames[16];
     frame *drop_of = NULL;
     frame *drop_tf = NULL;
-    size_t stop_count = 0;
-    size_t stop_cb_count = 0;
-    size_t drop_count = 0;
-    size_t drop_frames_count = 0;
 
     pthread_mutex_lock(&sched_lock);
     s->active_invocation = 0;
@@ -464,17 +471,7 @@ drain:
     if (is_trap && client) {
         client->state = CLIENT_RETIRED;
         if (!client->close_trap_code) client->close_trap_code = (uint32_t)trap;
-        size_t cn = stop_client_calls_locked(client, &s->call, CRASHED,
-                                             stop_targets, stop_boxes, 64,
-                                             stop_cbs, 64, &stop_cb_count);
-        size_t scb = 0;
-        size_t sn = stop_client_streams_locked(client, s, CRASHED,
-                                               stop_targets + cn, stop_boxes + cn, 64 - cn,
-                                               stop_cbs + stop_cb_count, 64 - stop_cb_count, &scb,
-                                               drop_fids, 16, &drop_count,
-                                               drop_frames, 16, &drop_frames_count);
-        stop_count = cn + sn;
-        stop_cb_count += scb;
+        stop_and_drain_client_locked(client, &s->call, s, CRASHED);
     }
 
     if (!s->has_terminal && !s->stopped_by_dispose) {
@@ -524,13 +521,6 @@ drain:
 
     if (drop_of) free_frame(drop_of, 1);
     if (drop_tf) free_frame(drop_tf, 1);
-    for (size_t i = 0; i < drop_frames_count; i++) free_frame(drop_frames[i], 1);
-    for (size_t i = 0; i < drop_count; i++) discard_frame_by_id(drop_fids[i]);
-    if (stop_cb_count) {
-        finish_cb_cancels(stop_cbs, stop_cb_count);
-        if (client) drain_client_cb_cancels(client, NULL);
-    }
-    if (stop_count) finish_cancel_fires(stop_targets, stop_boxes, stop_count);
     return is_trap ? 1 : 0;
 }
 
@@ -1080,11 +1070,12 @@ static size_t stop_client_streams_locked(bridge_client *client, bridge_stream *s
                                          bridge_call **targets, uint64_t *boxes, size_t max_boxes,
                                          bridge_callback **cbs, size_t max_cbs, size_t *cb_count_out,
                                          uint64_t *drop_fids, size_t max_drops, size_t *drop_count_out,
-                                         frame **drop_frames, size_t max_drop_frames, size_t *drop_frames_count_out) {
+                                         frame **drop_frames, size_t max_drop_frames, size_t *drop_frames_count_out,
+                                         int *more_out) {
     (void)client; (void)skip_stream; (void)reason;
     (void)targets; (void)boxes; (void)max_boxes;
     (void)cbs; (void)max_cbs; (void)drop_fids; (void)max_drops;
-    (void)drop_frames; (void)max_drop_frames;
+    (void)drop_frames; (void)max_drop_frames; (void)more_out;
     if (cb_count_out) *cb_count_out = 0;
     if (drop_count_out) *drop_count_out = 0;
     if (drop_frames_count_out) *drop_frames_count_out = 0;

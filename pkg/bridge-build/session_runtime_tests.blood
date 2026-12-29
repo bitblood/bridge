@@ -129,6 +129,11 @@ pub fn Bucket.read_text(b: Bucket, key: str) -> str needs { Store } fails { Stor
     std.text.from_utf8_slice(raw.view_of()) catch { _ => "" }
 }
 
+pub fn Bucket.copy_from(dst: Bucket, src: Bucket, key: str) -> WriteRes needs { Store } fails { StoreErr } {
+    let raw = Store.get(src.name, key)?
+    Store.put(dst.name, key, raw.view_of())?
+}
+
 pub fn Bucket.open_reader(b: Bucket, key: str) -> Reader needs { Store } fails { StoreErr } {
     let raw = Store.get(b.name, key)?
     Reader { data: move raw, pos: 0 }
@@ -186,6 +191,7 @@ priv fn session_c_driver(lib: BuiltLibrary, d: bridge_core.Description) -> str {
     let b_put = session_find_handle_op(d, "kvstore.Bucket.put")
     let b_put_if = session_find_handle_op(d, "kvstore.Bucket.put_if")
     let b_read = session_find_handle_op(d, "kvstore.Bucket.read_text")
+    let b_copy = session_find_handle_op(d, "kvstore.Bucket.copy_from")
     let b_open_r = session_find_handle_op(d, "kvstore.Bucket.open_reader")
     let b_open_w = session_find_handle_op(d, "kvstore.Bucket.open_writer")
     let r_read = session_find_handle_op(d, "kvstore.Reader.read_into")
@@ -272,12 +278,24 @@ int main(void) {
     if (st != 1 || out_len != 8) { printf("open b1 st=%u len=%u\\n", st, out_len); return 1; }
     uint64_t b1 = 0; memcpy(&b1, out, 8);
 
+    // Sibling buckets inside the SAME session s1 (must stay completely isolated!)
+    n = put_str(in, "archive");
+    st = call_client(owner, s1, ${open_bkt}u, in, (uint32_t)n, out, sizeof out, &out_len);
+    if (st != 1 || out_len != 8) { printf("open b1b st=%u len=%u\\n", st, out_len); return 1; }
+    uint64_t b1b = 0; memcpy(&b1b, out, 8);
+
+    n = put_str(in, "staging");
+    st = call_client(owner, s1, ${open_bkt}u, in, (uint32_t)n, out, sizeof out, &out_len);
+    if (st != 1 || out_len != 8) { printf("open b1c st=%u len=%u\\n", st, out_len); return 1; }
+    uint64_t b1c = 0; memcpy(&b1c, out, 8);
+
+    n = put_str(in, "docs");
     st = call_client(owner, s2, ${open_bkt}u, in, (uint32_t)n, out, sizeof out, &out_len);
     if (st != 1) { printf("open b2 st=%u\\n", st); return 1; }
     uint64_t b2 = 0; memcpy(&b2, out, 8);
-    CHECK(b1 != b2, "b1!=b2");
+    CHECK(b1 != b2 && b1 != b1b && b1b != b1c, "distinct_handles");
 
-    // Put isolated values & capture Revision opaque tokens
+    // Put isolated values across sibling buckets in s1 & separate session s2
     n = put_str(in, "k"); n += put_str(in + n, "from-s1");
     st = call_client(owner, b1, ${b_put}u, in, (uint32_t)n, out, sizeof out, &out_len);
     if (st != 1 || out_len != 16) { printf("put b1 st=%u len=%u\\n", st, out_len); return 1; }
@@ -285,22 +303,89 @@ int main(void) {
     memcpy(&rev1, out, 8); memcpy(&sz1, out + 8, 8);
     CHECK(sz1 == 7, "sz1==7");
 
+    n = put_str(in, "k"); n += put_str(in + n, "from-archive");
+    st = call_client(owner, b1b, ${b_put}u, in, (uint32_t)n, out, sizeof out, &out_len);
+    if (st != 1 || out_len != 16) { printf("put b1b st=%u len=%u\\n", st, out_len); return 1; }
+    uint64_t rev1b = 0; memcpy(&rev1b, out, 8);
+
+    n = put_str(in, "k"); n += put_str(in + n, "from-staging");
+    st = call_client(owner, b1c, ${b_put}u, in, (uint32_t)n, out, sizeof out, &out_len);
+    if (st != 1 || out_len != 16) { printf("put b1c st=%u len=%u\\n", st, out_len); return 1; }
+
     n = put_str(in, "k"); n += put_str(in + n, "from-s2");
     st = call_client(owner, b2, ${b_put}u, in, (uint32_t)n, out, sizeof out, &out_len);
     if (st != 1) { printf("put b2 st=%u\\n", st); return 1; }
     uint64_t rev2 = 0; memcpy(&rev2, out, 8);
 
-    // Verify isolation on read_text
+    // Verify sibling isolation on read_text
     n = put_str(in, "k");
     st = call_client(owner, b1, ${b_read}u, in, (uint32_t)n, out, sizeof out, &out_len);
     if (st != 1) { printf("read b1 st=%u\\n", st); return 1; }
     uint32_t slen = 0; memcpy(&slen, out, 4);
     CHECK(slen == 7 && memcmp(out + 4, "from-s1", 7) == 0, "b1==from-s1");
 
+    st = call_client(owner, b1b, ${b_read}u, in, (uint32_t)n, out, sizeof out, &out_len);
+    if (st != 1) { printf("read b1b st=%u\\n", st); return 1; }
+    memcpy(&slen, out, 4);
+    CHECK(slen == 12 && memcmp(out + 4, "from-archive", 12) == 0, "b1b==from-archive");
+
+    st = call_client(owner, b1c, ${b_read}u, in, (uint32_t)n, out, sizeof out, &out_len);
+    if (st != 1) { printf("read b1c st=%u\\n", st); return 1; }
+    memcpy(&slen, out, 4);
+    CHECK(slen == 12 && memcmp(out + 4, "from-staging", 12) == 0, "b1c==from-staging");
+
     st = call_client(owner, b2, ${b_read}u, in, (uint32_t)n, out, sizeof out, &out_len);
     if (st != 1) { printf("read b2 st=%u\\n", st); return 1; }
     memcpy(&slen, out, 4);
     CHECK(slen == 7 && memcmp(out + 4, "from-s2", 7) == 0, "b2==from-s2");
+
+    // Cross-bucket copy inside s1: copy from b1c into b1b
+    memcpy(in, &b1c, 8); n = 8 + put_str(in + 8, "k");
+    st = call_client(owner, b1b, ${b_copy}u, in, (uint32_t)n, out, sizeof out, &out_len);
+    if (st != 1) { printf("copy b1c->b1b st=%u\\n", st); return 1; }
+    n = put_str(in, "k");
+    st = call_client(owner, b1b, ${b_read}u, in, (uint32_t)n, out, sizeof out, &out_len);
+    if (st != 1) { printf("read b1b after copy st=%u\\n", st); return 1; }
+    memcpy(&slen, out, 4);
+    CHECK(slen == 12 && memcmp(out + 4, "from-staging", 12) == 0, "b1b==copied-staging");
+    // b1 must still be untouched!
+    st = call_client(owner, b1, ${b_read}u, in, (uint32_t)n, out, sizeof out, &out_len);
+    if (st != 1) { printf("read b1 after copy st=%u\\n", st); return 1; }
+    memcpy(&slen, out, 4);
+    CHECK(slen == 7 && memcmp(out + 4, "from-s1", 7) == 0, "b1_untouched");
+
+    // Cross-session child handle argument MUST be rejected (INVALID_HANDLE = 15)
+    memcpy(in, &b2, 8); n = 8 + put_str(in + 8, "k");
+    st = call_client(owner, b1b, ${b_copy}u, in, (uint32_t)n, out, sizeof out, &out_len);
+    if (st != 15) { printf("cross child copy st=%u\\n", st); return 1; }
+
+    // Closed child handle argument MUST be rejected (INVALID_HANDLE = 15, no arena-id fallback!)
+    CHECK(close_client(owner, b1c) == 1, "close_b1c");
+    memcpy(in, &b1c, 8); n = 8 + put_str(in + 8, "k");
+    st = call_client(owner, b1b, ${b_copy}u, in, (uint32_t)n, out, sizeof out, &out_len);
+    if (st != 15) { printf("closed child copy st=%u\\n", st); return 1; }
+
+    // Re-opening after close reuses the freed arena slot with a bumped generation;
+    // the newly opened bucket must stay isolated and the old closed handle must stay rejected.
+    n = put_str(in, "reused");
+    st = call_client(owner, s1, ${open_bkt}u, in, (uint32_t)n, out, sizeof out, &out_len);
+    if (st != 1 || out_len != 8) { printf("open reused st=%u\\n", st); return 1; }
+    uint64_t b1d = 0; memcpy(&b1d, out, 8);
+    CHECK(b1d != b1c, "reused_distinct_id");
+    n = put_str(in, "k"); n += put_str(in + n, "from-reused");
+    st = call_client(owner, b1d, ${b_put}u, in, (uint32_t)n, out, sizeof out, &out_len);
+    if (st != 1) { printf("put b1d st=%u\\n", st); return 1; }
+    n = put_str(in, "k");
+    st = call_client(owner, b1d, ${b_read}u, in, (uint32_t)n, out, sizeof out, &out_len);
+    if (st != 1) { printf("read b1d st=%u\\n", st); return 1; }
+    memcpy(&slen, out, 4);
+    CHECK(slen == 11 && memcmp(out + 4, "from-reused", 11) == 0, "b1d==from-reused");
+    memcpy(in, &b1c, 8); n = 8 + put_str(in + 8, "k");
+    st = call_client(owner, b1d, ${b_copy}u, in, (uint32_t)n, out, sizeof out, &out_len);
+    if (st != 15) { printf("stale_after_reuse st=%u\\n", st); return 1; }
+    CHECK(close_client(owner, b1d) == 1, "close_b1d");
+    CHECK(close_client(owner, b1b) == 1, "close_b1b");
+    (void)rev1b;
 
     // Cross-session opaque Revision must be rejected (INVALID_HANDLE = 15)
     n = put_str(in, "k"); n += put_str(in + n, "bad"); memcpy(in + n, &rev2, 8); n += 8;
@@ -429,5 +514,707 @@ close = "kvstore.Writer.close"
     }
     let out = run_c_caller_for_library(shared, session_c_driver(shared, desc))
     assert out.contains("session_c_driver_ok")
+    }
+}
+
+priv fn session_autoscale_blood_source() -> str {
+    """
+namespace parstore
+
+pub struct Counter {
+    priv tag: u64
+}
+
+pub shareable service BarrierSvc {
+    fn open_counter() -> Counter
+    fn arrive(target: u64) -> u64
+}
+
+priv struct BarrierState {
+    arrived: u64
+    peak: u64
+    in_flight: u64
+}
+
+pub layer BarrierLayer: BarrierSvc {
+    let st: std.sync.Mutex<BarrierState> = std.sync.Mutex.new(BarrierState {
+        arrived: 0,
+        peak: 0,
+        in_flight: 0,
+    })
+
+    fn open_counter() -> Counter { Counter { tag: 1 } }
+
+    fn arrive(target: u64) -> u64 {
+        let _ = st.with { mut s =>
+            s.arrived += 1
+            s.in_flight += 1
+            if s.in_flight > s.peak { s.peak = s.in_flight }
+            0u64
+        }
+        loop {
+            let done = st.with { mut s => s.arrived >= target }
+            if done { break }
+            std.tasks.fiber_yield()
+        }
+        st.with { mut s =>
+            let p = s.peak
+            s.in_flight -= 1
+            p
+        }
+    }
+}
+
+pub fn open_counter() -> Counter needs { BarrierSvc } {
+    BarrierSvc.open_counter()
+}
+
+pub fn Counter.arrive(c: Counter, target: u64) -> u64 needs { BarrierSvc } {
+    let _ = c
+    BarrierSvc.arrive(target)
+}
+"""
+}
+
+priv fn session_autoscale_c_driver(lib: BuiltLibrary, d: bridge_core.Description, count: u32) -> str {
+    let open_sess = d.clients[0].open.dispatch
+    let open_cnt = find_dispatch_id(d, "parstore.open_counter")
+    let arrive_op = session_find_handle_op(d, "parstore.Counter.arrive")
+    let id = lib.interface.identity
+    let sym = lib.symbol
+    """
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "bridge.h"
+
+static bridge_request_v1 make_req(uint32_t sel, uint32_t op) {
+    bridge_request_v1 q = {0};
+    q.version = 1;
+    q.selector = sel;
+    q.operation = op;
+    q.target = "${id.target}";
+    q.api = "${id.api}";
+    q.implementation = "${id.implementation}";
+    q.build = "${id.build}";
+    return q;
+}
+
+typedef struct {
+    uint64_t owner;
+    uint64_t handle;
+    uint64_t target;
+    uint32_t status;
+    uint64_t peak;
+} worker_arg;
+
+static void *call_arrive(void *p) {
+    worker_arg *a = (worker_arg *)p;
+    uint8_t in[8], out[64];
+    memcpy(in, &a->target, 8);
+    bridge_request_v1 q = make_req(2, ${arrive_op}u);
+    q.kind = 1;
+    q.owner = a->owner;
+    q.handle = a->handle;
+    q.input = in;
+    q.input_size = 8;
+    q.destination = out;
+    q.capacity = sizeof out;
+    bridge_reply_v1 r = {0};
+    a->status = $sym(&q, &r);
+    if (a->status == 1 && r.size == 8) memcpy(&a->peak, out, 8);
+    return NULL;
+}
+
+int main(void) {
+    bridge_request_v1 qo = make_req(7, ${open_sess}u);
+    bridge_reply_v1 ro = {0};
+    if ($sym(&qo, &ro) != 1) return 1;
+    uint64_t owner = ro.owner, sid = ro.handle;
+
+    uint8_t out[64];
+    bridge_request_v1 qc = make_req(2, ${open_cnt}u);
+    qc.kind = 1; qc.owner = owner; qc.handle = sid;
+    qc.destination = out; qc.capacity = sizeof out;
+    bridge_reply_v1 rc = {0};
+    if ($sym(&qc, &rc) != 1 || rc.size != 8) return 2;
+    uint64_t ch = 0; memcpy(&ch, out, 8);
+
+    // Simultaneous calls must rendezvous on the same session barrier.
+    enum { N = $count };
+    pthread_t th[N];
+    worker_arg args[N];
+    for (int i = 0; i < N; i++) {
+        args[i] = (worker_arg){ owner, ch, (uint64_t)N, 0, 0 };
+        if (pthread_create(&th[i], NULL, call_arrive, &args[i]) != 0) return 3;
+    }
+    uint64_t max_peak = 0;
+    for (int i = 0; i < N; i++) {
+        pthread_join(th[i], NULL);
+        if (args[i].status != 1) { printf("worker %d st=%u\\n", i, args[i].status); return 4; }
+        if (args[i].peak > max_peak) max_peak = args[i].peak;
+    }
+    if (max_peak < (uint64_t)N) { printf("peak=%llu\\n", (unsigned long long)max_peak); return 5; }
+
+    bridge_request_v1 qcl1 = make_req(11, 0);
+    qcl1.kind = 1; qcl1.owner = owner; qcl1.handle = ch;
+    bridge_reply_v1 rcl1 = {0};
+    if ($sym(&qcl1, &rcl1) != 1) return 6;
+    bridge_request_v1 qcl2 = make_req(11, 0);
+    qcl2.kind = 1; qcl2.owner = owner; qcl2.handle = sid;
+    bridge_reply_v1 rcl2 = {0};
+    if ($sym(&qcl2, &rcl2) != 1) return 7;
+    printf("autoscale_${count}_ok peak=%llu\\n", (unsigned long long)max_peak);
+    return 0;
+}
+"""
+}
+
+priv fn run_autoscale_barrier_case(limits_toml: str, count: u32, expect_auto: bool, expect_ordinary: u64)
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-sess-scale-") catch { _ => { assert false; return } }
+    defer { let _ = try tmp.close() }
+    let root = tmp.path()
+
+    assert (try std.sys.write_text(
+        std.path.join(root, "package.blood"),
+        "Package { name: \"parstore\", caps: [.Scheduler] }\n",
+    )) is .Ok(_)
+    assert (try std.sys.write_text(
+        std.path.join(root, "parstore.blood"),
+        session_autoscale_blood_source(),
+    )) is .Ok(_)
+    assert (try std.sys.write_text(
+        std.path.join(root, "bridge.toml"),
+        """
+$limits_toml
+[clients.ParSession]
+providers = ["parstore.BarrierLayer"]
+methods = ["parstore.open_counter"]
+
+[handles."parstore.Counter"]
+name = "Counter"
+""",
+    )) is .Ok(_)
+
+    let req = CliRequest { action: .Generate, project_dir: root.clone() }
+    let p = open_project(req) catch {
+        e => { dbg("open_project failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    defer p.close()
+    let desc = p.description()
+    let shared = build_library(p, desc, .Shared) catch {
+        e => { dbg("build_library failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    assert shared.interface.protocol.limits.auto_ordinary_calls == expect_auto
+    assert shared.interface.protocol.limits.ordinary_calls == expect_ordinary
+    let out = run_c_caller_for_library(shared, session_autoscale_c_driver(shared, desc, count))
+    assert out.contains("autoscale_${count}_ok")
+}
+
+test "native session auto-scales past 5 workers and respects [limits] fixed and auto concurrency" {
+    provide { std.sys.Host } {
+        // Default limit (32): 12-way barrier proves auto-scaling past old fixed 5-worker cap
+        run_autoscale_barrier_case("", 12, false, 32)
+        // Explicit [limits] > 32: 36-way barrier proves ORDINARY_LIMIT and SESSION_MAX_WORKERS both scale past 32
+        run_autoscale_barrier_case("[limits]\nmax_concurrent_calls = 40\n", 36, false, 40)
+        // Runtime CPU-scaled [limits] max_concurrent_calls = "auto": clamp(cpus * 4, 32, 256)
+        run_autoscale_barrier_case("[limits]\nmax_concurrent_calls = \"auto\"\n", 12, true, 256)
+    }
+}
+
+priv fn session_many_open_c_driver(lib: BuiltLibrary, d: bridge_core.Description, count: u32) -> str {
+    let open_sess = d.clients[0].open.dispatch
+    let open_cnt = find_dispatch_id(d, "parstore.open_counter")
+    let id = lib.interface.identity
+    let sym = lib.symbol
+    """
+#if !defined(_POSIX_C_SOURCE) && !defined(__APPLE__)
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+#include "bridge.h"
+
+static bridge_request_v1 make_req(uint32_t sel, uint32_t op) {
+    bridge_request_v1 q = {0};
+    q.version = 1;
+    q.selector = sel;
+    q.operation = op;
+    q.target = "${id.target}";
+    q.api = "${id.api}";
+    q.implementation = "${id.implementation}";
+    q.build = "${id.build}";
+    return q;
+}
+
+static uint64_t now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+int main(void) {
+    enum { N = $count };
+    uint64_t owners[N], sids[N], handles[N];
+    for (int i = 0; i < N; i++) {
+        bridge_request_v1 qo = make_req(7, ${open_sess}u);
+        bridge_reply_v1 ro = {0};
+        if ($sym(&qo, &ro) != 1) { printf("open %d failed\\n", i); return 1; }
+        owners[i] = ro.owner;
+        sids[i] = ro.handle;
+    }
+
+    // First call across all N simultaneously open sessions must not stall PoolTasks.
+    uint64_t t0 = now_ms();
+    for (int i = 0; i < N; i++) {
+        uint8_t out[64];
+        bridge_request_v1 qc = make_req(2, ${open_cnt}u);
+        qc.kind = 1; qc.owner = owners[i]; qc.handle = sids[i];
+        qc.destination = out; qc.capacity = sizeof out;
+        bridge_reply_v1 rc = {0};
+        if ($sym(&qc, &rc) != 1 || rc.size != 8) { printf("sweep1 %d failed\\n", i); return 2; }
+        memcpy(&handles[i], out, 8);
+    }
+    uint64_t dt1 = now_ms() - t0;
+
+    for (int i = 0; i < N; i++) {
+        bridge_request_v1 qcl1 = make_req(11, 0);
+        qcl1.kind = 1; qcl1.owner = owners[i]; qcl1.handle = handles[i];
+        bridge_reply_v1 rcl1 = {0};
+        if ($sym(&qcl1, &rcl1) != 1) return 3;
+        bridge_request_v1 qcl2 = make_req(11, 0);
+        qcl2.kind = 1; qcl2.owner = owners[i]; qcl2.handle = sids[i];
+        bridge_reply_v1 rcl2 = {0};
+        if ($sym(&qcl2, &rcl2) != 1) return 4;
+    }
+    if (dt1 > 500u) {
+        printf("many_sessions_stalled dt1=%llu ms\\n", (unsigned long long)dt1);
+        return 5;
+    }
+    printf("many_sessions_ok dt1=%llu ms\\n", (unsigned long long)dt1);
+    return 0;
+}
+"""
+}
+
+test "many simultaneously open fork-capable sessions do not starve Blood PoolTasks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bridge-sess-many-") catch { _ => { assert false; return } }
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+
+        assert (try std.sys.write_text(
+            std.path.join(root, "package.blood"),
+            "Package { name: \"parstore\", caps: [.Scheduler] }\n",
+        )) is .Ok(_)
+        assert (try std.sys.write_text(
+            std.path.join(root, "parstore.blood"),
+            session_autoscale_blood_source(),
+        )) is .Ok(_)
+        assert (try std.sys.write_text(
+            std.path.join(root, "bridge.toml"),
+            """
+[clients.ParSession]
+providers = ["parstore.BarrierLayer"]
+methods = ["parstore.open_counter"]
+
+[handles."parstore.Counter"]
+name = "Counter"
+""",
+        )) is .Ok(_)
+
+        let req = CliRequest { action: .Generate, project_dir: root.clone() }
+        let p = open_project(req) catch {
+            e => { dbg("open_project failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}"); assert false; return }
+        }
+        defer p.close()
+        let desc = p.description()
+        let shared = build_library(p, desc, .Shared) catch {
+            e => { dbg("build_library failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}"); assert false; return }
+        }
+        let out = run_c_caller_for_library(shared, session_many_open_c_driver(shared, desc, 32))
+        assert out.contains("many_sessions_ok")
+    }
+}
+
+priv fn close_overflow_blood_source() -> str {
+    """
+namespace workload
+
+pub struct WaitState {
+    pub started: std.sync.Atomic<i64>
+}
+
+pub service Waiter {
+    fn hold() -> bool
+    fn count() -> i64
+    fn feed(emit: (i64) -> bool)
+}
+
+pub fn start() -> WaitState {
+    WaitState { started: std.sync.Atomic.new<i64>(0) }
+}
+
+pub layer Live(state: view WaitState): Waiter needs { std.tasks.Tasks } {
+    fn hold() -> bool {
+        state.bump()
+        (try std.tasks.sleep(std.time.millis(4000))) is .Err(_)
+    }
+    fn count() -> i64 { state.how_many() }
+    fn feed(emit: (i64) -> bool) {
+        let _ = emit(42)
+        let _ = emit(43)
+    }
+}
+
+priv fn WaitState.bump(s: WaitState) {
+    let _ = s.started.fetch_add(1, .SeqCst)
+}
+
+priv fn WaitState.how_many(s: WaitState) -> i64 {
+    s.started.load(.SeqCst)
+}
+"""
+}
+
+priv fn close_overflow_c_driver(lib: BuiltLibrary, d: bridge_core.Description) -> str {
+    let open_op = d.clients[0].open.dispatch
+    let hold_op = find_dispatch_id(d, "workload.Waiter.hold")
+    let count_op = find_dispatch_id(d, "workload.Waiter.count")
+    let feed_op = find_dispatch_id(d, "workload.Waiter.feed")
+    let id = lib.interface.identity
+    let sym = lib.symbol
+    """
+#if !defined(_POSIX_C_SOURCE) && !defined(__APPLE__)
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+#include "bridge.h"
+
+static void sleep_ms(long ms) {
+    struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
+    nanosleep(&ts, NULL);
+}
+
+static bridge_request_v1 make_req(uint32_t sel, uint32_t op) {
+    bridge_request_v1 q = {0};
+    q.version = 1;
+    q.selector = sel;
+    q.operation = op;
+    q.target = "${id.target}";
+    q.api = "${id.api}";
+    q.implementation = "${id.implementation}";
+    q.build = "${id.build}";
+    return q;
+}
+
+static uint64_t now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+typedef struct {
+    uint64_t owner;
+    uint64_t client;
+    uint32_t status;
+} hold_arg;
+
+static void *run_hold(void *p) {
+    hold_arg *a = (hold_arg *)p;
+    uint8_t out[16];
+    bridge_request_v1 q = make_req(2, ${hold_op}u);
+    q.kind = 1; q.owner = a->owner; q.handle = a->client;
+    q.destination = out; q.capacity = sizeof out;
+    bridge_reply_v1 r = {0};
+    a->status = $sym(&q, &r);
+    return NULL;
+}
+
+int main(void) {
+    // Part 1: 70 active sleeping calls (>64) must all be cancelled immediately on close().
+    bridge_request_v1 qo = make_req(7, ${open_op}u);
+    bridge_reply_v1 ro = {0};
+    if ($sym(&qo, &ro) != 1) return 1;
+    uint64_t owner = ro.owner, cid = ro.handle;
+
+    enum { N_CALLS = 70 };
+    pthread_t th[N_CALLS];
+    hold_arg args[N_CALLS];
+    for (int i = 0; i < N_CALLS; i++) {
+        args[i] = (hold_arg){ owner, cid, 0 };
+        if (pthread_create(&th[i], NULL, run_hold, &args[i]) != 0) return 2;
+    }
+    for (int tries = 0; tries < 200; tries++) {
+        uint8_t out[16];
+        bridge_request_v1 qc = make_req(2, ${count_op}u);
+        qc.kind = 1; qc.owner = owner; qc.handle = cid;
+        qc.destination = out; qc.capacity = sizeof out;
+        bridge_reply_v1 rc = {0};
+        if ($sym(&qc, &rc) == 1 && rc.size == 8) {
+            int64_t cnt = 0;
+            memcpy(&cnt, out, 8);
+            if (cnt >= N_CALLS) break;
+        }
+        sleep_ms(10);
+    }
+
+    uint64_t t0 = now_ms();
+    bridge_request_v1 qcl = make_req(11, 0);
+    qcl.kind = 1; qcl.owner = owner; qcl.handle = cid;
+    bridge_reply_v1 rcl = {0};
+    if ($sym(&qcl, &rcl) != 1) return 3;
+    uint64_t close_ms = now_ms() - t0;
+    for (int i = 0; i < N_CALLS; i++) pthread_join(th[i], NULL);
+    if (close_ms > 1000u) {
+        printf("close_slow_over_64 close_ms=%llu\\n", (unsigned long long)close_ms);
+        return 4;
+    }
+
+    // Part 2: 24 live streams (>16) with offered frames must all be discarded on close().
+    bridge_request_v1 qo2 = make_req(7, ${open_op}u);
+    bridge_reply_v1 ro2 = {0};
+    if ($sym(&qo2, &ro2) != 1) return 5;
+    uint64_t cid2 = ro2.handle;
+
+    enum { N_STREAMS = 24 };
+    uint64_t sh[N_STREAMS];
+    uint64_t fids[N_STREAMS];
+    for (int i = 0; i < N_STREAMS; i++) {
+        bridge_request_v1 qs = make_req(16, ${feed_op}u);
+        qs.kind = 1; qs.owner = owner; qs.handle = cid2;
+        bridge_reply_v1 rs = {0};
+        uint32_t st = $sym(&qs, &rs);
+        if (st != 1 || rs.kind != 3) { printf("stream_start %d st=%u\\n", i, st); return 6; }
+        sh[i] = rs.handle;
+
+        bridge_request_v1 qd = make_req(17, 0);
+        qd.kind = 3; qd.owner = owner; qd.handle = sh[i];
+        bridge_reply_v1 rd = {0};
+        uint32_t dst = $sym(&qd, &rd);
+        if (dst != 21) { printf("stream_demand %d st=%u\\n", i, dst); return 7; }
+
+        bridge_request_v1 qi = make_req(18, 0);
+        qi.kind = 3; qi.owner = owner; qi.handle = sh[i];
+        bridge_reply_v1 ri = {0};
+        uint32_t ist = $sym(&qi, &ri);
+        if (ist != 21 || ri.kind != 5 || ri.handle == 0) { printf("stream_item %d st=%u\\n", i, ist); return 8; }
+        fids[i] = ri.handle;
+    }
+
+    bridge_request_v1 qcl2 = make_req(11, 0);
+    qcl2.kind = 1; qcl2.owner = owner; qcl2.handle = cid2;
+    bridge_reply_v1 rcl2 = {0};
+    if ($sym(&qcl2, &rcl2) != 1) return 9;
+
+    int leaked = 0;
+    for (int i = 0; i < N_STREAMS; i++) {
+        bridge_request_v1 qsz = make_req(4, 0);
+        qsz.kind = 5; qsz.owner = owner; qsz.handle = fids[i];
+        bridge_reply_v1 rsz = {0};
+        if ($sym(&qsz, &rsz) != 15) leaked++;
+        bridge_request_v1 qrel = make_req(22, 0);
+        qrel.kind = 3; qrel.owner = owner; qrel.handle = sh[i];
+        bridge_reply_v1 rrel = {0};
+        (void)$sym(&qrel, &rrel);
+    }
+    if (leaked > 0) {
+        printf("leaked_stream_frames=%d\\n", leaked);
+        return 10;
+    }
+    printf("close_overflow_ok close_ms=%llu\\n", (unsigned long long)close_ms);
+    return 0;
+}
+"""
+}
+
+test "client close cancels more than 64 active calls and discards more than 16 offered stream frames" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bridge-close-overflow-") catch { _ => { assert false; return } }
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+
+        assert (try std.sys.write_text(
+            std.path.join(root, "package.blood"),
+            "Package { name: \"workload\", caps: [.Scheduler] }\n",
+        )) is .Ok(_)
+        assert (try std.sys.write_text(
+            std.path.join(root, "workload.blood"),
+            close_overflow_blood_source(),
+        )) is .Ok(_)
+        assert (try std.sys.write_text(
+            std.path.join(root, "bridge.toml"),
+            """
+[limits]
+max_concurrent_calls = 80
+max_live_streams = 32
+
+[clients."workload.Waiter"]
+open = "workload.start"
+layer = "workload.Live"
+
+[bindings."workload.Waiter.feed"]
+stream = true
+""",
+        )) is .Ok(_)
+
+        let req = CliRequest { action: .Generate, project_dir: root.clone() }
+        let p = open_project(req) catch {
+            e => { dbg("open_project failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}"); assert false; return }
+        }
+        defer p.close()
+        let desc = p.description()
+        let shared = build_library(p, desc, .Shared) catch {
+            e => { dbg("build_library failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}"); assert false; return }
+        }
+        let out = run_c_caller_for_library(shared, close_overflow_c_driver(shared, desc))
+        assert out.contains("close_overflow_ok")
+    }
+}
+
+test "native_runtime_digest includes SESSIONS_C when description has sessions" {
+    let d = bridge_core.Description {
+        versions: bridge_core.versions(),
+        package: "sess",
+        version: "0.1.0",
+        entries: [],
+        clients: [
+            bridge_core.ClientFacts {
+                origin: "sess.Store",
+                layer: "",
+                state: "",
+                by_view: false,
+                shareable: true,
+                needs_cleanup: false,
+                open: bridge_core.Operation { origin: "sess.Store.open", params: [], result: "()" },
+                session_providers: ["sess.Layer"],
+            },
+        ],
+    }
+    let parts = native_runtime_digest_parts(d, bridge_core.protocol())
+    assert parts.contains(SESSIONS_C)
+}
+
+test "opaque handle wire IDs are isolated across distinct opaque types in the same session" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bridge-opaque-iso-") catch { _ => { assert false; return } }
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+
+        let src = """
+namespace tokiso
+
+pub struct TokenA { priv id: u64 }
+pub struct TokenB { priv id: u64 }
+
+pub shareable service TokSvc {
+    fn make_a() -> TokenA
+    fn make_b() -> TokenB
+    fn read_b(b: TokenB) -> u64
+}
+
+pub layer TokLayer: TokSvc {
+    fn make_a() -> TokenA { TokenA { id: 101 } }
+    fn make_b() -> TokenB { TokenB { id: 202 } }
+    fn read_b(b: TokenB) -> u64 { b.id }
+}
+
+pub fn make_a() -> TokenA needs { TokSvc } { TokSvc.make_a() }
+pub fn make_b() -> TokenB needs { TokSvc } { TokSvc.make_b() }
+pub fn read_b(b: TokenB) -> u64 needs { TokSvc } { TokSvc.read_b(b) }
+"""
+        assert (try std.sys.write_text(std.path.join(root, "package.blood"), "Package { name: \"tokiso\", caps: [.Scheduler] }\n")) is .Ok(_)
+        assert (try std.sys.write_text(std.path.join(root, "tokiso.blood"), src)) is .Ok(_)
+        assert (try std.sys.write_text(std.path.join(root, "bridge.toml"), """
+[clients.TokSession]
+providers = ["tokiso.TokLayer"]
+methods = ["tokiso.make_a", "tokiso.make_b", "tokiso.read_b"]
+""")) is .Ok(_)
+
+        let req = CliRequest { action: .Generate, project_dir: root.clone() }
+        let p = open_project(req) catch {
+            e => { dbg("open_project failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}"); assert false; return }
+        }
+        defer p.close()
+        let desc = p.description()
+        let shared = build_library(p, desc, .Shared) catch {
+            e => { dbg("build_library failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}"); assert false; return }
+        }
+        let open_op = desc.clients[0].open.dispatch
+        let make_a_op = find_dispatch_id(desc, "tokiso.make_a")
+        let make_b_op = find_dispatch_id(desc, "tokiso.make_b")
+        let read_b_op = find_dispatch_id(desc, "tokiso.read_b")
+        let id = shared.interface.identity
+        let sym = shared.symbol
+        let driver = """
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "bridge.h"
+
+static bridge_request_v1 make_req(uint32_t sel, uint32_t op) {
+    bridge_request_v1 q = {0};
+    q.version = 1; q.selector = sel; q.operation = op;
+    q.target = "${id.target}"; q.api = "${id.api}";
+    q.implementation = "${id.implementation}"; q.build = "${id.build}";
+    return q;
+}
+
+int main(void) {
+    bridge_request_v1 qo = make_req(7, ${open_op}u);
+    bridge_reply_v1 ro = {0};
+    if ($sym(&qo, &ro) != 1) return 1;
+    uint64_t owner = ro.owner, sid = ro.handle;
+
+    uint8_t out[16];
+    bridge_request_v1 qa = make_req(2, ${make_a_op}u);
+    qa.kind = 1; qa.owner = owner; qa.handle = sid; qa.destination = out; qa.capacity = sizeof out;
+    bridge_reply_v1 ra = {0};
+    if ($sym(&qa, &ra) != 1 || ra.size != 8) return 2;
+    uint64_t tok_a = 0; memcpy(&tok_a, out, 8);
+
+    bridge_request_v1 qb = make_req(2, ${make_b_op}u);
+    qb.kind = 1; qb.owner = owner; qb.handle = sid; qb.destination = out; qb.capacity = sizeof out;
+    bridge_reply_v1 rb = {0};
+    if ($sym(&qb, &rb) != 1 || rb.size != 8) return 3;
+    uint64_t tok_b = 0; memcpy(&tok_b, out, 8);
+
+    if (tok_a == tok_b) { printf("opaque_id_collision tok_a=%llu tok_b=%llu\\n", (unsigned long long)tok_a, (unsigned long long)tok_b); return 4; }
+
+    // Valid TokenB must succeed with 202.
+    uint8_t in[8]; memcpy(in, &tok_b, 8);
+    bridge_request_v1 qok = make_req(2, ${read_b_op}u);
+    qok.kind = 1; qok.owner = owner; qok.handle = sid; qok.input = in; qok.input_size = 8; qok.destination = out; qok.capacity = sizeof out;
+    bridge_reply_v1 rok = {0};
+    if ($sym(&qok, &rok) != 1 || rok.size != 8) return 5;
+    uint64_t val = 0; memcpy(&val, out, 8);
+    if (val != 202) return 6;
+
+    // Cross-type TokenA passed to read_b must fail with INVALID_HANDLE (15).
+    memcpy(in, &tok_a, 8);
+    bridge_request_v1 qbad = make_req(2, ${read_b_op}u);
+    qbad.kind = 1; qbad.owner = owner; qbad.handle = sid; qbad.input = in; qbad.input_size = 8; qbad.destination = out; qbad.capacity = sizeof out;
+    bridge_reply_v1 rbad = {0};
+    uint32_t bad_st = $sym(&qbad, &rbad);
+    if (bad_st != 15) { printf("cross_type_accepted st=%u\\n", bad_st); return 7; }
+
+    bridge_request_v1 qcl = make_req(11, 0);
+    qcl.kind = 1; qcl.owner = owner; qcl.handle = sid;
+    bridge_reply_v1 rcl = {0};
+    if ($sym(&qcl, &rcl) != 1) return 8;
+    printf("opaque_iso_ok\\n");
+    return 0;
+}
+"""
+        let out = run_c_caller_for_library(shared, driver)
+        assert out.contains("opaque_iso_ok")
     }
 }

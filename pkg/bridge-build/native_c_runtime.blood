@@ -88,7 +88,7 @@ priv fn emit_ops_table(d: bridge_core.Description) -> str {
 /// Emits zero Arrow C Data Interface code when `bridge_core.uses_arrow(d)` is false.
 pub fn invoke_source(d: bridge_core.Description, abi: bridge_core.Interface, rt: str) -> str {
     let f = native_features(d)
-    let source = "#if !defined(_POSIX_C_SOURCE) && !defined(__APPLE__)\n#define _POSIX_C_SOURCE 200809L\n#endif\n#include \"exports.h\"\n#include <stddef.h>\n"
+    let source = "#if !defined(_POSIX_C_SOURCE) && !defined(__APPLE__)\n#define _POSIX_C_SOURCE 200809L\n#endif\n#include \"exports.h\"\n#include <stddef.h>\n#include <unistd.h>\n"
     source.push(abi.declarations)
     source.push(layout_checks(abi.request))
     source.push(layout_checks(abi.reply))
@@ -698,7 +698,12 @@ static uint32_t handle_arrow_release(const bridge_request_v1 *q) {
 
 priv fn scheduler_types(limits: bridge_core.Limits) -> str {
     let out = "\nenum {\n"
-    out.push("    ORDINARY_LIMIT = ${limits.ordinary_calls},\n")
+    if limits.auto_ordinary_calls {
+        out.push("    ORDINARY_LIMIT_MIN = 32,\n")
+        out.push("    ORDINARY_LIMIT_MAX = 256,\n")
+    } else {
+        out.push("    ORDINARY_LIMIT = ${limits.ordinary_calls},\n")
+    }
     out.push("    NESTED_LIMIT = ${limits.nested_calls},\n")
     out.push("    LIVE_LIMIT = ${limits.live_producers},\n")
     out.push("    WAITING_CALLS_LIMIT = ${limits.waiting_calls},\n")
@@ -714,6 +719,22 @@ priv fn scheduler_types(limits: bridge_core.Limits) -> str {
 };
 
 "#)
+    if limits.auto_ordinary_calls {
+        out.push(r#"static _Atomic uint32_t ordinary_limit_cached = 0;
+static inline uint32_t ordinary_limit_value(void) {
+    uint32_t v = atomic_load_explicit(&ordinary_limit_cached, memory_order_relaxed);
+    if (v) return v;
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    uint64_t scaled = (n > 0) ? ((uint64_t)n * 4u) : (uint64_t)ORDINARY_LIMIT_MIN;
+    if (scaled < (uint64_t)ORDINARY_LIMIT_MIN) scaled = (uint64_t)ORDINARY_LIMIT_MIN;
+    if (scaled > (uint64_t)ORDINARY_LIMIT_MAX) scaled = (uint64_t)ORDINARY_LIMIT_MAX;
+    v = (uint32_t)scaled;
+    atomic_store_explicit(&ordinary_limit_cached, v, memory_order_relaxed);
+    return v;
+}
+#define ORDINARY_LIMIT ordinary_limit_value()
+"#)
+    }
     let waiting = byte_expression(limits.waiting_bytes, "u")
     out.push("#define WAITING_BYTES_LIMIT ((uint64_t)$waiting)\n")
     out.push(SCHEDULER_TYPES)
@@ -934,7 +955,8 @@ static size_t stop_client_streams_locked(bridge_client *client, bridge_stream *s
                                          bridge_call **targets, uint64_t *boxes, size_t max_boxes,
                                          bridge_callback **cbs, size_t max_cbs, size_t *cb_count_out,
                                          uint64_t *drop_fids, size_t max_drops, size_t *drop_count_out,
-                                         frame **drop_frames, size_t max_drop_frames, size_t *drop_frames_count_out);
+                                         frame **drop_frames, size_t max_drop_frames, size_t *drop_frames_count_out,
+                                         int *more_out);
 
 static inline const op_info_t *find_op(uint32_t dispatch) {
 #ifdef OPS_MAX_DISPATCH

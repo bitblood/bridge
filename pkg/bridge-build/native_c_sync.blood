@@ -167,7 +167,14 @@ static uint32_t handle_close(const bridge_request_v1 *q, bridge_reply_v1 *r) {
     }
 
     if (client->state == CLIENT_RETIRED && !client->close_started) {
+#if HAS_SESSIONS
+        if (client->is_session || client->is_session_child) {
+            for (size_t i = 0; i < edge_n; i++) remove_wait_edge_locked(&edges[i]);
+            return session_close_client_locked(client, q, r);
+        }
+#endif
         client->close_started = 1;
+        stop_and_drain_client_locked(client, NULL, NULL, CRASHED);
         while (client->active_calls > 0) {
             pthread_cond_wait(&client->drain_cond, &sched_lock);
         }
@@ -197,35 +204,7 @@ static uint32_t handle_close(const bridge_request_v1 *q, bridge_reply_v1 *r) {
 #endif
         client->state = CLIENT_CLOSING;
         client->close_started = 1;
-        bridge_call *stop_targets[64];
-        uint64_t stop_boxes[64];
-        bridge_callback *stop_cbs[64];
-        uint64_t drop_fids[16];
-        frame *drop_frames[16];
-        size_t stop_cb_count = 0;
-        size_t drop_count = 0;
-        size_t drop_frames_count = 0;
-        size_t cn = stop_client_calls_locked(client, NULL, CLOSED, stop_targets, stop_boxes, 64,
-                                             stop_cbs, 64, &stop_cb_count);
-        size_t scb = 0;
-        size_t sn = stop_client_streams_locked(client, NULL, CLOSED,
-                                               stop_targets + cn, stop_boxes + cn, 64 - cn,
-                                               stop_cbs + stop_cb_count, 64 - stop_cb_count, &scb,
-                                               drop_fids, 16, &drop_count,
-                                               drop_frames, 16, &drop_frames_count);
-        size_t stop_count = cn + sn;
-        stop_cb_count += scb;
-        pthread_mutex_unlock(&sched_lock);
-
-        for (size_t i = 0; i < drop_frames_count; i++) free_frame(drop_frames[i], 1);
-        for (size_t i = 0; i < drop_count; i++) discard_frame_by_id(drop_fids[i]);
-        if (stop_cb_count) {
-            finish_cb_cancels(stop_cbs, stop_cb_count);
-            drain_client_cb_cancels(client, NULL);
-        }
-        if (stop_count) finish_cancel_fires(stop_targets, stop_boxes, stop_count);
-
-        pthread_mutex_lock(&sched_lock);
+        stop_and_drain_client_locked(client, NULL, NULL, CLOSED);
         while (client->active_calls > 0) {
             pthread_cond_wait(&client->drain_cond, &sched_lock);
         }
@@ -516,6 +495,41 @@ static uint32_t handle_sync_call(const bridge_request_v1 *q, bridge_reply_v1 *r,
             pthread_mutex_unlock(&sched_lock);
             return CLOSED;
         }
+#if HAS_SESSIONS
+        if (client->is_session_child && client->parent && client->parent->state == CLIENT_RETIRED) {
+            pthread_mutex_unlock(&sched_lock);
+            return CRASHED;
+        }
+        if ((client->is_session || client->is_session_child) && !op->has_client_cb && !op->has_call_cb
+            && try_admit_locked(pool)) {
+            bridge_session *sess = client->is_session ? client->session
+                                 : (client->parent ? client->parent->session : NULL);
+            uint64_t h_arg = client->is_session_child ? client->arena_id : 0u;
+            client->active_calls++;
+            pthread_mutex_unlock(&sched_lock);
+
+            call_channel_t cch = { { NULL, q->destination, q->capacity, 0, 0 }, 0 };
+            int32_t trap = 0;
+            uint32_t st = session_submit_job(sess, op->dispatch, h_arg, (uintptr_t)&cch.sink, q->input, q->input_size, &trap);
+
+            pthread_mutex_lock(&sched_lock);
+            if (client->active_calls > 0) client->active_calls--;
+            if (client->active_calls == 0) {
+                pthread_cond_broadcast(&client->drain_cond);
+                retire_closed_client_locked(client);
+            }
+            release_slot_and_promote_locked(pool);
+            pthread_mutex_unlock(&sched_lock);
+            if (st == SUCCESS || st == DECLARED_FAILURE || st == VALIDATION_FAILURE) {
+                return finish_sink(&cch.sink, st, r);
+            }
+            free_sink(&cch.sink);
+            if (st == TRAP && trap > 0) {
+                r->trap_code = (uint32_t)trap;
+            }
+            return st;
+        }
+#endif
         local.client = client;
         if (call_serial == UINT64_MAX) {
             pthread_mutex_unlock(&sched_lock);
@@ -524,7 +538,8 @@ static uint32_t handle_sync_call(const bridge_request_v1 *q, bridge_reply_v1 *r,
         local.id = ++call_serial;
         call_table_insert_locked(&local);
         client_link_call_locked(client, &local);
-    } else if (op->uses_tasks) {
+    }
+    if (is_client_op || op->uses_tasks) {
         pthread_cond_init(&local.cond, NULL);
         local.cond_inited = 1;
     }
@@ -546,7 +561,10 @@ static uint32_t handle_sync_call(const bridge_request_v1 *q, bridge_reply_v1 *r,
         return BUSY;
     }
     if (q->input_size > 0) {
-        if (client) client_unlink_call_locked(client, &local);
+        if (client) {
+            client_unlink_call_locked(client, &local);
+            local.client = NULL;
+        }
         pthread_mutex_unlock(&sched_lock);
         uint8_t *snap = malloc(q->input_size);
         if (!snap) {
@@ -557,7 +575,14 @@ static uint32_t handle_sync_call(const bridge_request_v1 *q, bridge_reply_v1 *r,
         }
         memcpy(snap, q->input, q->input_size);
         pthread_mutex_lock(&sched_lock);
-        if (client) {
+        if (is_client_op) {
+            client = find_client_locked(q->handle);
+            if (!client) {
+                destroy_call_locked(&local);
+                pthread_mutex_unlock(&sched_lock);
+                free(snap);
+                return CLOSED;
+            }
             if (client->state == CLIENT_RETIRED) {
                 destroy_call_locked(&local);
                 pthread_mutex_unlock(&sched_lock);
@@ -570,6 +595,15 @@ static uint32_t handle_sync_call(const bridge_request_v1 *q, bridge_reply_v1 *r,
                 free(snap);
                 return CLOSED;
             }
+#if HAS_SESSIONS
+            if (client->is_session_child && client->parent && client->parent->state == CLIENT_RETIRED) {
+                destroy_call_locked(&local);
+                pthread_mutex_unlock(&sched_lock);
+                free(snap);
+                return CRASHED;
+            }
+#endif
+            local.client = client;
             client_link_call_locked(client, &local);
         }
         local.snapshot = snap;
@@ -618,6 +652,17 @@ static uint32_t handle_sync_call(const bridge_request_v1 *q, bridge_reply_v1 *r,
         pthread_mutex_unlock(&sched_lock);
         return out;
     }
+#if HAS_SESSIONS
+    if (client && client->is_session_child && client->parent && client->parent->state == CLIENT_RETIRED) {
+        if (local.has_slot) {
+            local.has_slot = 0;
+            release_slot_and_promote_locked(pool);
+        }
+        destroy_call_locked(&local);
+        pthread_mutex_unlock(&sched_lock);
+        return CRASHED;
+    }
+#endif
     local.state = CALL_RUNNING;
     if (client) client->active_calls++;
     pthread_mutex_unlock(&sched_lock);

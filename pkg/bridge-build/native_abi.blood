@@ -438,8 +438,8 @@ priv fn standard_commands(include_arrow: bool) -> Vec<bridge_core.NativeCommand>
 }
 
 /// Construct the full native `Interface` contract for a library identity.
-pub fn describe_native(identity: bridge_core.LibraryIdentity, include_arrow: bool)
-        -> bridge_core.Interface {
+pub fn describe_native(identity: bridge_core.LibraryIdentity, include_arrow: bool,
+        protocol: bridge_core.Protocol = bridge_core.protocol()) -> bridge_core.Interface {
     let prefix = "b${identity.build}_"
     let invoke = "${prefix}invoke"
     let request = request_layout()
@@ -451,7 +451,7 @@ pub fn describe_native(identity: bridge_core.LibraryIdentity, include_arrow: boo
         reply: reply.clone(),
     }
     bridge_core.Interface {
-        protocol: bridge_core.protocol(),
+        protocol: protocol.clone(),
         identity: identity.clone(),
         prefix,
         invoke,
@@ -659,8 +659,8 @@ priv struct BuildInputs {
     recipe: BuildRecipe
 }
 
-priv fn native_runtime_digest(d: bridge_core.Description) -> str {
-    let p = bridge_core.protocol()
+priv fn native_runtime_digest_parts(d: bridge_core.Description,
+        p: bridge_core.Protocol = bridge_core.protocol()) -> Vec<str> {
     let parts: Vec<str> = [
         "bridge-native-v2",
         frame_store(p),
@@ -674,6 +674,9 @@ priv fn native_runtime_digest(d: bridge_core.Description) -> str {
         emit_ops_table(d),
         wire_runtime(p.limits),
     ]
+    if bridge_core.has_sessions(d) {
+        parts.push(SESSIONS_C.clone())
+    }
     if bridge_core.uses_arrow(d) {
         parts.push(arrow_runtime(p))
         parts.push(INVOKE_ARROW_CASES.clone())
@@ -681,15 +684,21 @@ priv fn native_runtime_digest(d: bridge_core.Description) -> str {
     if uses_shape(d) {
         parts.push(SHAPE_VALIDATION_RUNTIME.clone())
     }
-    if (try native_exports_with_limits(d, "bridge_id_", "binding", p.limits)) is .Ok(glue) {
+    if (try native_exports(d, "bridge_id_", "binding", .Some(p.limits.clone()))) is .Ok(glue) {
         parts.push(move glue)
     }
-    std.enc.hex_str(std.hash.blake3(std.text.join(parts, "\n---\n")))
+    parts
+}
+
+priv fn native_runtime_digest(d: bridge_core.Description,
+        p: bridge_core.Protocol = bridge_core.protocol()) -> str {
+    std.enc.hex_str(std.hash.blake3(std.text.join(native_runtime_digest_parts(d, p), "\n---\n")))
 }
 
 /// Compute the 4-tier BLAKE3 `LibraryIdentity` (`target`, `api`, `implementation`, `build`).
 pub fn native_fingerprints(d: bridge_core.Description, inputs: Vec<Input>, compiler: Compiler,
-        kind: Library, target: Target) -> bridge_core.LibraryIdentity {
+        kind: Library, target: Target, protocol: bridge_core.Protocol = bridge_core.protocol())
+        -> bridge_core.LibraryIdentity {
     let api = native_api_hash(d)
     let ordered = inputs.clone()
     ordered.sort_by { a, b =>
@@ -697,7 +706,7 @@ pub fn native_fingerprints(d: bridge_core.Description, inputs: Vec<Input>, compi
         else { std.text.cmp(a.package, b.package) }
     }
     let implementation = native_hash(ImplementationInputs {
-        emitter: native_runtime_digest(d),
+        emitter: native_runtime_digest(d, protocol),
         api: api.clone(),
         package: d.package.clone(),
         version: d.version.clone(),
@@ -710,7 +719,7 @@ pub fn native_fingerprints(d: bridge_core.Description, inputs: Vec<Input>, compi
         compiler: compiler.clone(),
         library: kind,
         target: target.clone(),
-        protocol: bridge_core.protocol(),
+        protocol: protocol.clone(),
         recipe,
     })
     bridge_core.LibraryIdentity {
@@ -724,14 +733,16 @@ pub fn native_fingerprints(d: bridge_core.Description, inputs: Vec<Input>, compi
 priv fn native_identity(p: Project, d: bridge_core.Description, kind: Library, target: Target)
         -> bridge_core.LibraryIdentity fails { bridge_core.Problem } {
     verify_native_selection(p.description, d)?
-    native_fingerprints(d, p.inputs, p.compiler, kind, target)
+    let protocol = apply_limits_config(bridge_core.protocol(), p.config.limits)
+    native_fingerprints(d, p.inputs, p.compiler, kind, target, protocol)
 }
 
 /// Compute the native `Interface` for an explicit `Target` without probing the host again.
 pub fn native_interface_for_target(p: Project, d: bridge_core.Description, kind: Library,
         target: Target) -> bridge_core.Interface fails { bridge_core.Problem } {
+    let protocol = apply_limits_config(bridge_core.protocol(), p.config.limits)
     let id = native_identity(p, d, kind, target)?
-    let abi = describe_native(id, bridge_core.uses_arrow(d))
-    let _ = native_exports(d, abi.prefix, "binding")?
+    let abi = describe_native(id, bridge_core.uses_arrow(d), protocol)
+    let _ = native_exports(d, abi.prefix, "binding", .Some(abi.protocol.limits.clone()))?
     abi
 }

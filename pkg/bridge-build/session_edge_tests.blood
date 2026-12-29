@@ -1,0 +1,407 @@
+namespace bridge_build
+
+// ---------------------------------------------------------------------------
+// Adversarial regression tests for session runtime edge cases:
+//   1. Trap inside a fork-capable session job returns TRAP (never deadlocks)
+//   2. Concurrent close(parent) + close(last_child) while root call is active
+//   3. ADMIT + CLOSE + >64 client closes + COMPLETE (no UAF)
+//   4. Concurrent close(child) returning DECLARED_FAILURE delivers full error
+//      payload to all closers
+// ---------------------------------------------------------------------------
+
+priv fn session_edge_blood_source() -> str {
+    """
+namespace edge
+
+pub enum CloseErr {
+    Failed { msg: str }
+}
+
+pub linear struct Child {
+    priv id: u64
+    priv fail_close: bool
+}
+
+pub shareable service EdgeSvc {
+    fn open_child(fail_close: bool) -> Child
+    fn slow_root() -> u64
+    fn trap_now() -> u64
+    fn ping(c: Child) -> u64
+    fn close_child(move c: Child) fails { CloseErr }
+}
+
+pub layer EdgeLayer: EdgeSvc needs { std.tasks.Tasks } {
+    fn open_child(fail_close: bool) -> Child {
+        Child { id: 7, fail_close }
+    }
+    fn slow_root() -> u64 {
+        let _ = try std.tasks.sleep(std.time.millis(120))
+        42
+    }
+    fn trap_now() -> u64 {
+        assert false
+        1
+    }
+    fn ping(c: Child) -> u64 { c.id }
+    fn close_child(move c: Child) fails { CloseErr } {
+        let Child { fail_close, .. } = move c
+        let _ = try std.tasks.sleep(std.time.millis(60))
+        if fail_close {
+            fail .Failed { msg: "close-failed-payload" }
+        }
+    }
+}
+
+pub fn open_child(fail_close: bool) -> Child needs { EdgeSvc } { EdgeSvc.open_child(fail_close) }
+pub fn slow_root() -> u64 needs { EdgeSvc } { EdgeSvc.slow_root() }
+pub fn trap_now() -> u64 needs { EdgeSvc } { EdgeSvc.trap_now() }
+pub fn Child.ping(c: Child) -> u64 needs { EdgeSvc } { EdgeSvc.ping(c) }
+pub fn Child.close(move c: Child) needs { EdgeSvc } fails { CloseErr } { EdgeSvc.close_child(move c)? }
+"""
+}
+
+priv fn session_edge_c_driver(lib: BuiltLibrary, d: bridge_core.Description) -> str {
+    let open_sess = d.clients[0].open.dispatch
+    let open_child = find_dispatch_id(d, "edge.open_child")
+    let slow_root = find_dispatch_id(d, "edge.slow_root")
+    let trap_now = find_dispatch_id(d, "edge.trap_now")
+    let child_ping = session_find_handle_op(d, "edge.Child.ping")
+    let id = lib.interface.identity
+    let sym = lib.symbol
+    """
+#if !defined(_POSIX_C_SOURCE) && !defined(__APPLE__)
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+#include "bridge.h"
+
+static void sleep_ms(long ms) {
+    struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
+    nanosleep(&ts, NULL);
+}
+
+static bridge_request_v1 make_req(uint32_t sel, uint32_t op) {
+    bridge_request_v1 q = {0};
+    q.version = 1; q.selector = sel; q.operation = op;
+    q.target = "${id.target}"; q.api = "${id.api}";
+    q.implementation = "${id.implementation}"; q.build = "${id.build}";
+    return q;
+}
+
+typedef struct {
+    uint64_t owner;
+    uint64_t handle;
+    uint32_t op;
+    uint32_t sel;
+    uint32_t status;
+    uint32_t size;
+} call_arg;
+
+static void *run_call(void *p) {
+    call_arg *a = (call_arg *)p;
+    uint8_t out[256];
+    bridge_request_v1 q = make_req(a->sel, a->op);
+    q.kind = 1; q.owner = a->owner; q.handle = a->handle;
+    q.destination = out; q.capacity = sizeof out;
+    bridge_reply_v1 r = {0};
+    a->status = $sym(&q, &r);
+    a->size = r.size;
+    return NULL;
+}
+
+static uint64_t open_child_handle(uint64_t owner, uint64_t sid, uint8_t fail_close) {
+    uint8_t out[16];
+    bridge_request_v1 q = make_req(2, ${open_child}u);
+    q.kind = 1; q.owner = owner; q.handle = sid;
+    q.input = &fail_close; q.input_size = 1;
+    q.destination = out; q.capacity = sizeof out;
+    bridge_reply_v1 r = {0};
+    if ($sym(&q, &r) != 1 || r.size != 8) return 0;
+    uint64_t h = 0; memcpy(&h, out, 8);
+    return h;
+}
+
+int main(void) {
+    // 1. Trap inside a fork-capable session job must return TRAP (0) and never deadlock.
+    {
+        bridge_request_v1 qo = make_req(7, ${open_sess}u);
+        bridge_reply_v1 ro = {0};
+        if ($sym(&qo, &ro) != 1) return 1;
+        uint64_t owner = ro.owner, sid = ro.handle;
+
+        uint8_t out[64];
+        bridge_request_v1 qt = make_req(2, ${trap_now}u);
+        qt.kind = 1; qt.owner = owner; qt.handle = sid;
+        qt.destination = out; qt.capacity = sizeof out;
+        bridge_reply_v1 rt = {0};
+        uint32_t tst = $sym(&qt, &rt);
+        if (tst != 0 || rt.trap_code == 0) {
+            printf("trap_fail st=%u trap=%u\\n", tst, rt.trap_code);
+            return 2;
+        }
+        bridge_request_v1 qcl = make_req(11, 0);
+        qcl.kind = 1; qcl.owner = owner; qcl.handle = sid;
+        bridge_reply_v1 rcl = {0};
+        if ($sym(&qcl, &rcl) != 1) { printf("close_after_trap st\\n"); return 3; }
+    }
+
+    // 2. Concurrent close(parent) + close(last_child) while root call is active (no UAF/double-free).
+    for (int iter = 0; iter < 5; iter++) {
+        bridge_request_v1 qo = make_req(7, ${open_sess}u);
+        bridge_reply_v1 ro = {0};
+        if ($sym(&qo, &ro) != 1) return 10;
+        uint64_t owner = ro.owner, sid = ro.handle;
+        uint64_t ch = open_child_handle(owner, sid, 0);
+        if (!ch) return 11;
+
+        call_arg slow_a = { owner, sid, ${slow_root}u, 2, 0, 0 };
+        call_arg close_p = { owner, sid, 0, 11, 0, 0 };
+        pthread_t t_slow, t_cp;
+        pthread_create(&t_slow, NULL, run_call, &slow_a);
+        sleep_ms(20);
+        pthread_create(&t_cp, NULL, run_call, &close_p);
+        sleep_ms(20);
+
+        bridge_request_v1 qcc = make_req(11, 0);
+        qcc.kind = 1; qcc.owner = owner; qcc.handle = ch;
+        bridge_reply_v1 rcc = {0};
+        if ($sym(&qcc, &rcc) != 1) return 12;
+
+        pthread_join(t_cp, NULL);
+        pthread_join(t_slow, NULL);
+        if (close_p.status != 1) return 13;
+    }
+
+    // 3. ADMIT on child + CLOSE(child) + >64 client closes + COMPLETE(call_id) must not UAF.
+    {
+        bridge_request_v1 qo = make_req(7, ${open_sess}u);
+        bridge_reply_v1 ro = {0};
+        if ($sym(&qo, &ro) != 1) return 20;
+        uint64_t owner = ro.owner, sid = ro.handle;
+        uint64_t ch = open_child_handle(owner, sid, 0);
+        if (!ch) return 21;
+
+        bridge_request_v1 qa = make_req(8, ${child_ping}u);
+        qa.kind = 1; qa.owner = owner; qa.handle = ch;
+        bridge_reply_v1 ra = {0};
+        uint32_t ast = $sym(&qa, &ra);
+        if (ast != 19 && ast != 18) return 22;
+        uint64_t call_id = ra.handle;
+
+        bridge_request_v1 qcc = make_req(11, 0);
+        qcc.kind = 1; qcc.owner = owner; qcc.handle = ch;
+        bridge_reply_v1 rcc = {0};
+        if ($sym(&qcc, &rcc) != 1) return 23;
+
+        for (int i = 0; i < 72; i++) {
+            uint64_t tmp = open_child_handle(owner, sid, 0);
+            if (!tmp) return 24;
+            bridge_request_v1 qt = make_req(11, 0);
+            qt.kind = 1; qt.owner = owner; qt.handle = tmp;
+            bridge_reply_v1 rt = {0};
+            if ($sym(&qt, &rt) != 1) return 25;
+        }
+
+        uint8_t out[16];
+        bridge_request_v1 qcomp = make_req(9, 0);
+        qcomp.kind = 2; qcomp.owner = owner; qcomp.handle = call_id;
+        qcomp.destination = out; qcomp.capacity = sizeof out;
+        bridge_reply_v1 rcomp = {0};
+        uint32_t cst = $sym(&qcomp, &rcomp);
+        if (cst != 6) { printf("admit_close_complete st=%u\\n", cst); return 26; }
+
+        bridge_request_v1 qcl = make_req(11, 0);
+        qcl.kind = 1; qcl.owner = owner; qcl.handle = sid;
+        bridge_reply_v1 rcl = {0};
+        if ($sym(&qcl, &rcl) != 1) return 27;
+    }
+
+    // 4. Concurrent close(fail_child) delivers full DECLARED_FAILURE error payload to both closers.
+    {
+        bridge_request_v1 qo = make_req(7, ${open_sess}u);
+        bridge_reply_v1 ro = {0};
+        if ($sym(&qo, &ro) != 1) return 30;
+        uint64_t owner = ro.owner, sid = ro.handle;
+        uint64_t ch = open_child_handle(owner, sid, 1);
+        if (!ch) return 31;
+
+        call_arg c1 = { owner, ch, 0, 11, 0, 0 };
+        call_arg c2 = { owner, ch, 0, 11, 0, 0 };
+        pthread_t t1, t2;
+        pthread_create(&t1, NULL, run_call, &c1);
+        sleep_ms(10);
+        pthread_create(&t2, NULL, run_call, &c2);
+        pthread_join(t1, NULL);
+        pthread_join(t2, NULL);
+        if (c1.status != 2 || c2.status != 2 || c1.size == 0 || c2.size != c1.size) {
+            printf("concurrent_close_err c1=(%u,%u) c2=(%u,%u)\\n", c1.status, c1.size, c2.status, c2.size);
+            return 32;
+        }
+        bridge_request_v1 qcl = make_req(11, 0);
+        qcl.kind = 1; qcl.owner = owner; qcl.handle = sid;
+        bridge_reply_v1 rcl = {0};
+        if ($sym(&qcl, &rcl) != 1) return 33;
+    }
+
+    // 5. ADMIT + COMPLETE trap_now() must preserve TRAP (0) + trap_code > 0 (not swallowed to CRASHED).
+    {
+        bridge_request_v1 qo = make_req(7, ${open_sess}u);
+        bridge_reply_v1 ro = {0};
+        if ($sym(&qo, &ro) != 1) return 40;
+        uint64_t owner = ro.owner, sid = ro.handle;
+
+        bridge_request_v1 qa = make_req(8, ${trap_now}u);
+        qa.kind = 1; qa.owner = owner; qa.handle = sid;
+        bridge_reply_v1 ra = {0};
+        uint32_t ast = $sym(&qa, &ra);
+        if (ast != 19 && ast != 18) return 41;
+        uint64_t call_id = ra.handle;
+
+        uint8_t out[64];
+        bridge_request_v1 qc = make_req(9, 0);
+        qc.kind = 2; qc.owner = owner; qc.handle = call_id;
+        qc.destination = out; qc.capacity = sizeof out;
+        bridge_reply_v1 rc = {0};
+        uint32_t cst = $sym(&qc, &rc);
+        if (cst != 0 || rc.trap_code == 0) {
+            printf("admit_trap_swallowed st=%u trap=%u\\n", cst, rc.trap_code);
+            return 42;
+        }
+        bridge_request_v1 qcl = make_req(11, 0);
+        qcl.kind = 1; qcl.owner = owner; qcl.handle = sid;
+        bridge_reply_v1 rcl = {0};
+        if ($sym(&qcl, &rcl) != 1) return 43;
+    }
+
+    // 6. Trap with open child -> close(parent) -> child.ping() must return CRASHED (10) (not CLOSED/UAF) -> close(child) cleans up.
+    {
+        bridge_request_v1 qo = make_req(7, ${open_sess}u);
+        bridge_reply_v1 ro = {0};
+        if ($sym(&qo, &ro) != 1) return 50;
+        uint64_t owner = ro.owner, sid = ro.handle;
+        uint64_t ch = open_child_handle(owner, sid, 0);
+        if (!ch) return 51;
+
+        uint8_t out[64];
+        bridge_request_v1 qt = make_req(2, ${trap_now}u);
+        qt.kind = 1; qt.owner = owner; qt.handle = sid;
+        qt.destination = out; qt.capacity = sizeof out;
+        bridge_reply_v1 rt = {0};
+        if ($sym(&qt, &rt) != 0 || rt.trap_code == 0) return 52;
+
+        bridge_request_v1 qcp = make_req(11, 0);
+        qcp.kind = 1; qcp.owner = owner; qcp.handle = sid;
+        bridge_reply_v1 rcp = {0};
+        if ($sym(&qcp, &rcp) != 1) return 53;
+
+        bridge_request_v1 qp = make_req(2, ${child_ping}u);
+        qp.kind = 1; qp.owner = owner; qp.handle = ch;
+        qp.destination = out; qp.capacity = sizeof out;
+        bridge_reply_v1 rp = {0};
+        uint32_t pst = $sym(&qp, &rp);
+        if (pst != 10) { printf("child_after_trap_close_parent st=%u\\n", pst); return 54; }
+
+        bridge_request_v1 qcc = make_req(11, 0);
+        qcc.kind = 1; qcc.owner = owner; qcc.handle = ch;
+        bridge_reply_v1 rcc = {0};
+        if ($sym(&qcc, &rcc) != 1) return 55;
+    }
+
+    printf("session_edge_all_ok\\n");
+    return 0;
+}
+"""
+}
+
+test "session provider layer needing std.sys.Env compiles without worker_violation by disabling fork" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bridge-sess-env-") catch { _ => { assert false; return } }
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+
+        let src = """
+namespace env_sess
+
+pub service EnvSvc {
+    fn get_key(k: str) -> str
+}
+
+pub layer EnvLayer: EnvSvc needs { std.sys.Env } {
+    fn get_key(k: str) -> str {
+        std.sys.Env.var(k) ?? "missing"
+    }
+}
+
+pub fn get_key(k: str) -> str needs { EnvSvc } {
+    EnvSvc.get_key(k)
+}
+"""
+        assert (try std.sys.write_text(
+            std.path.join(root, "package.blood"),
+            "Package { name: \"env_sess\", caps: [.Scheduler, .Env] }\n",
+        )) is .Ok(_)
+        assert (try std.sys.write_text(std.path.join(root, "env_sess.blood"), src)) is .Ok(_)
+        assert (try std.sys.write_text(std.path.join(root, "bridge.toml"), """
+[clients.EnvSession]
+providers = ["std.sys.SystemEnv", "env_sess.EnvLayer"]
+methods = ["env_sess.get_key"]
+""")) is .Ok(_)
+
+        let req = CliRequest { action: .Generate, project_dir: root.clone() }
+        let p = open_project(req) catch {
+            e => { dbg("open_project failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}"); assert false; return }
+        }
+        defer p.close()
+        let desc = p.description()
+        assert desc.clients.len() == 1
+        assert !desc.clients[0].shareable
+        let _ = build_library(p, desc, .Shared) catch {
+            e => { dbg("build_library failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}"); assert false; return }
+        }
+    }
+}
+
+test "session runtime handles job traps, concurrent parent/child close, admit+close+retire, and concurrent close error payload" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bridge-sess-edge-") catch { _ => { assert false; return } }
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+
+        assert (try std.sys.write_text(
+            std.path.join(root, "package.blood"),
+            "Package { name: \"edge\", caps: [.Scheduler] }\n",
+        )) is .Ok(_)
+        assert (try std.sys.write_text(
+            std.path.join(root, "edge.blood"),
+            session_edge_blood_source(),
+        )) is .Ok(_)
+        assert (try std.sys.write_text(
+            std.path.join(root, "bridge.toml"),
+            """
+[clients.EdgeSession]
+providers = ["edge.EdgeLayer"]
+methods = ["edge.open_child", "edge.slow_root", "edge.trap_now"]
+
+[handles."edge.Child"]
+name = "Child"
+close = "edge.Child.close"
+""",
+        )) is .Ok(_)
+
+        let req = CliRequest { action: .Generate, project_dir: root.clone() }
+        let p = open_project(req) catch {
+            e => { dbg("open_project failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}"); assert false; return }
+        }
+        defer p.close()
+        let desc = p.description()
+        let shared = build_library(p, desc, .Shared) catch {
+            e => { dbg("build_library failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}"); assert false; return }
+        }
+        let out = run_c_caller_for_library(shared, session_edge_c_driver(shared, desc))
+        assert out.contains("session_edge_all_ok")
+    }
+}
