@@ -1,6 +1,6 @@
 namespace bridge_core
 
-pub const BLOOD_VERSION: str = "0.0.25"
+pub const BLOOD_VERSION: str = "0.0.26"
 pub const VERSION: str = "0.1.0"
 
 /// Versions travel with every fragment, including those from an external package.
@@ -24,9 +24,11 @@ pub fn versions() -> Versions {
             "callbacks",
             "clients",
             "failures",
+            "handles",
             "pages",
             "plain_enums",
             "quick",
+            "sessions",
             "shape",
             "streams",
         ],
@@ -47,6 +49,7 @@ pub struct Span {
 pub enum Mode {
     Read
     Move
+    Mut
 }
 
 @derive(std.Json, std.Eq)
@@ -88,6 +91,33 @@ pub enum ValueKind {
     Timestamp
     Duration
     ArrowBatch
+    Handle
+}
+
+/// Host-facing role of a session-owned opaque handle type.
+@derive(Copy, std.Json, std.Eq)
+pub enum HandleRole {
+    Opaque
+    Handle
+    Reader
+    Writer
+}
+
+/// Metadata for a session-owned handle type (`[handles."<Type>"]` or
+/// auto-discovered opaque private-field token).
+@derive(std.Json, std.Eq)
+pub struct HandleFacts {
+    pub origin: str
+    pub name: str = ""
+    pub role: HandleRole = .Opaque
+    pub linear: bool = false
+    pub close: Option<Operation> = .None
+    pub operations: Vec<Operation> = []
+    pub stream_read: str = ""
+    pub stream_write: str = ""
+    pub stream_finish: str = ""
+    pub stream_abort: str = ""
+    pub doc: str = ""
 }
 
 /// One named value per definition or concrete container. Recursive edges are keys.
@@ -125,6 +155,12 @@ pub struct Operation {
     pub delivery: Delivery = .Single
     pub uses_tasks: bool = false
     pub dispatch: u32 = 0
+    pub receiver_mode: Mode = .Read
+    /// Underlying Blood function path when `origin` is a monomorphized generic
+    /// instantiation (e.g. `origin = "pkg.parse<pkg.User>"`, `call_target = "pkg.parse"`).
+    pub call_target: str = ""
+    /// Concrete Blood type arguments for a monomorphized generic function.
+    pub type_args: Vec<str> = []
 }
 
 @derive(std.Json, std.Eq)
@@ -176,6 +212,15 @@ pub struct Sink {
     pub operations: Vec<Operation>
 }
 
+/// Parameterized layer constructor metadata for a scope-hosted session.
+/// Its `args` are also prepended to `ClientFacts.open.params` so host SDKs
+/// expose them as parameters on `Client.open(...)`.
+@derive(std.Json, std.Eq)
+pub struct SessionProviderLayer {
+    pub layer: str
+    pub args: Vec<Field> = []
+}
+
 /// State remains opaque. The project probe verifies its shareability and reports
 /// only the first offending path on failure.
 @derive(std.Json, std.Eq)
@@ -190,6 +235,12 @@ pub struct ClientFacts {
     pub open: Operation
     pub close: Option<Operation> = .None
     pub services: Vec<str> = []
+    /// Non-empty for scope-hosted sessions (`provide { ... } { ... }`).
+    pub session_providers: Vec<str> = []
+    /// Constructor arguments for any parameterized layer in `session_providers`.
+    pub session_layer_args: Vec<SessionProviderLayer> = []
+    /// Root Blood handle type returned by `open` for a scope-hosted session (or `""`).
+    pub handle_type: str = ""
 }
 
 @derive(std.Json, std.Eq)
@@ -220,6 +271,7 @@ pub struct PackageInfo {
     /// Roots and named data verified as public in the compiler's symbol map.
     pub public_origins: Vec<str> = []
     pub clients: Vec<ClientFacts> = []
+    pub handles: Vec<HandleFacts> = []
     pub sinks: Vec<Sink> = []
     pub providers: Vec<Provider> = []
     pub values: Vec<Value> = []
@@ -237,6 +289,7 @@ pub struct Description {
     pub entries: Vec<Declaration>
     pub callbacks: Vec<Declaration> = []
     pub clients: Vec<ClientFacts> = []
+    pub handles: Vec<HandleFacts> = []
     pub values: Vec<Value> = []
     pub sources: Vec<Source> = []
     pub providers: Vec<Provider> = []

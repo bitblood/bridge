@@ -237,3 +237,228 @@ priv fn sample_str_for_rules(vals: Vec<Validation>) -> str {
     }
     s
 }
+
+
+// ---------------------------------------------------------------------------
+// Shared bounded typed example builder & metadata canonicalization (P05)
+// ---------------------------------------------------------------------------
+
+/// Maximum nesting depth when synthesizing a typed sample value.
+pub const MAX_SAMPLE_DEPTH: u64 = 8
+
+/// Named field-value pair inside a synthesized sample record or enum variant.
+@derive(std.Json, std.Eq)
+pub struct SampleField {
+    pub origin: str
+    pub name: str
+    pub value: SampleValue
+}
+
+/// Pure, target-independent typed sample value synthesized from IR metadata.
+@derive(std.Json, std.Eq)
+pub enum SampleValue {
+    Unit
+    Bool { value: bool }
+    Int { ty: str, value: i64 }
+    Float { ty: str, value: f64 }
+    Str { value: str }
+    Bytes { values: Vec<u8> }
+    Timestamp { epoch_nanos: i64 }
+    Duration { nanos: i64 }
+    EmptyList { item_ty: str }
+    EmptyMap { key_ty: str, val_ty: str }
+    OptionNone { inner_ty: str }
+    PatchUnset { inner_ty: str }
+    ResultOk { ok_ty: str, err_ty: str, value: SampleValue }
+    Record { origin: str, fields: Vec<SampleField> }
+    PlainEnum { origin: str, variant: str }
+    PlainValueEnum { origin: str, variant: str, value: SampleValue }
+    TaggedEnum { origin: str, variant: str, fields: Vec<SampleField> }
+}
+
+/// Outcome of synthesizing a single typed `SampleValue`.
+@derive(std.Json, std.Eq)
+pub enum SampleValueResult {
+    Value { value: SampleValue }
+    Omit { reason: str }
+}
+
+/// One positional argument in a synthesized sample operation call.
+@derive(std.Json, std.Eq)
+pub struct SampleArg {
+    pub origin: str
+    pub name: str
+    pub ty: str
+    pub required: bool
+    pub value: Option<SampleValue>
+}
+
+/// One synthesized logical call for an operation.
+@derive(std.Json, std.Eq)
+pub struct SampleCall {
+    pub origin: str
+    pub args: Vec<SampleArg>
+    pub uses_tasks: bool
+    pub result_ty: str
+    pub delivery: Delivery
+}
+
+/// Outcome of synthesizing a logical `SampleCall` for an operation.
+@derive(std.Json, std.Eq)
+pub enum SampleCallResult {
+    Call { call: SampleCall }
+    Omit { reason: str }
+}
+
+priv fn is_client_handle_type(d: Description, ty: str) -> bool {
+    for c in d.clients {
+        if c.origin == ty || c.state == ty { return true }
+    }
+    for e in d.entries {
+        if e.kind is .Client && e.origin == ty { return true }
+    }
+    false
+}
+
+priv fn build_sample_fields(d: Description, owner_origin: str, fields: Vec<Field>,
+        visiting: Vec<str>, depth: u64) -> Result<Vec<SampleField>, str> {
+    let out: Vec<SampleField> = []
+    for f in fields {
+        if !(f.fallback is .Required) { continue }
+        let vals = sample_field_validations(d, owner_origin, f.name)
+        match build_sample_value_with_rules(d, f.ty, vals, visiting, depth) {
+            .Value { value } => out.push(SampleField { origin: "$owner_origin.${f.name}", name: f.name.clone(), value })
+            .Omit { reason } => return .Err(reason)
+        }
+    }
+    .Ok(out)
+}
+
+priv fn build_sample_record(d: Description, v: Value, visiting: Vec<str>, depth: u64) -> SampleValueResult {
+    let short = last_segment(v.origin)
+    if visiting.contains(v.origin) { return .Omit { reason: "cannot synthesize recursive type `$short`" } }
+    if depth >= MAX_SAMPLE_DEPTH { return .Omit { reason: "exceeded maximum sample nesting depth for `$short`" } }
+    let next_visiting = visiting.clone()
+    next_visiting.push(v.origin.clone())
+    match build_sample_fields(d, v.origin, v.fields, next_visiting, depth + 1) {
+        .Ok(fields) => .Value { value: .Record { origin: v.origin.clone(), fields } }
+        .Err(reason) => .Omit { reason }
+    }
+}
+
+priv fn build_sample_enum(d: Description, v: Value, visiting: Vec<str>, depth: u64) -> SampleValueResult {
+    let short = last_segment(v.origin)
+    if v.variants.is_empty() { return .Omit { reason: "cannot synthesize empty enum `$short`" } }
+    if visiting.contains(v.origin) { return .Omit { reason: "cannot synthesize recursive type `$short`" } }
+    if is_plain_enum(v) {
+        return .Value { value: .PlainEnum { origin: v.origin.clone(), variant: v.variants[0].name.clone() } }
+    }
+    if depth >= MAX_SAMPLE_DEPTH { return .Omit { reason: "exceeded maximum sample nesting depth for `$short`" } }
+    let next_visiting = visiting.clone()
+    next_visiting.push(v.origin.clone())
+    if is_plain_value_enum(v) {
+        let last_reason = "cannot synthesize plain enum `$short`"
+        for vr in v.variants {
+            if vr.fields.is_empty() { continue }
+            match build_sample_value_inner(d, vr.fields[0].ty, next_visiting, depth + 1) {
+                .Value { value } => return .Value { value: .PlainValueEnum { origin: v.origin.clone(), variant: vr.name.clone(), value } }
+                .Omit { reason } => { last_reason = reason }
+            }
+        }
+        return .Omit { reason: last_reason }
+    }
+    let last_reason = "cannot synthesize enum `$short`"
+    for vr in v.variants {
+        match build_sample_fields(d, "${v.origin}.${vr.name}", vr.fields, next_visiting, depth + 1) {
+            .Ok(fields) => return .Value { value: .TaggedEnum { origin: v.origin.clone(), variant: vr.name.clone(), fields } }
+            .Err(reason) => { last_reason = reason }
+        }
+    }
+    .Omit { reason: last_reason }
+}
+
+priv fn build_sample_value_inner(d: Description, ty: str, visiting: Vec<str>, depth: u64) -> SampleValueResult {
+    match ty {
+        "()" => .Value { value: .Unit }
+        "bool" => .Value { value: .Bool { value: true } }
+        "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" => .Value { value: .Int { ty: ty.clone(), value: 1 } }
+        "f32" | "f64" => .Value { value: .Float { ty: ty.clone(), value: 1.5 } }
+        "str" => .Value { value: .Str { value: "Ada" } }
+        _ => {
+            if is_client_handle_type(d, ty) {
+                return .Omit { reason: "cannot synthesize a standalone handle for `${last_segment(ty)}`" }
+            }
+            let .Some(v) = find_value(d, ty) else {
+                return .Omit { reason: "cannot synthesize a standalone value for unknown type `$ty`" }
+            }
+            match v.kind {
+                .Bytes => .Value { value: .Bytes { values: [1, 2, 3] } }
+                .Timestamp => .Value { value: .Timestamp { epoch_nanos: 0 } }
+                .Duration => .Value { value: .Duration { nanos: 0 } }
+                .ArrowBatch => .Omit { reason: "cannot synthesize a standalone `ArrowBatch` value" }
+                .Handle => .Omit { reason: "cannot synthesize a standalone handle value for `${v.origin}`" }
+                .List => .Value { value: .EmptyList { item_ty: v.args.get_cloned(0) ?? "" } }
+                .Map => .Value { value: .EmptyMap { key_ty: v.args.get_cloned(0) ?? "str", val_ty: v.args.get_cloned(1) ?? "" } }
+                .Option => if v.args.is_empty() {
+                    .Omit { reason: "cannot synthesize a standalone value for `${v.origin}`" }
+                } else {
+                    .Value { value: .OptionNone { inner_ty: v.args[0].clone() } }
+                }
+                .Patch => if v.args.is_empty() {
+                    .Omit { reason: "cannot synthesize a standalone value for `${v.origin}`" }
+                } else {
+                    .Value { value: .PatchUnset { inner_ty: v.args[0].clone() } }
+                }
+                .Result => {
+                    if v.args.len() < 2 { return .Omit { reason: "cannot synthesize a standalone value for `${v.origin}`" } }
+                    if depth >= MAX_SAMPLE_DEPTH { return .Omit { reason: "exceeded maximum sample nesting depth for `${v.origin}`" } }
+                    match build_sample_value_inner(d, v.args[0], visiting, depth + 1) {
+                        .Value { value } => .Value { value: .ResultOk { ok_ty: v.args[0].clone(), err_ty: v.args[1].clone(), value } }
+                        .Omit { reason } => .Omit { reason }
+                    }
+                }
+                .Record => build_sample_record(d, v, visiting, depth)
+                .Enum => build_sample_enum(d, v, visiting, depth)
+            }
+        }
+    }
+}
+
+/// Synthesize one pure, bounded typed sample value for `ty` in `d`.
+pub fn build_sample_value(d: Description, ty: str) -> SampleValueResult {
+    build_sample_value_inner(d, ty, [], 0)
+}
+
+/// Synthesize one logical sample call for `op`, covering all visible parameters.
+pub fn build_sample_call(d: Description, op: Operation) -> SampleCallResult {
+    let vp = visible_params(op)
+    let trailing = trailing_defaulted_record(d, op)
+    let last_idx = if vp.is_empty() { 0 } else { vp.len() - 1 }
+    let args: Vec<SampleArg> = []
+    for i in 0..vp.len() {
+        let p = vp[i]
+        let p_origin = "${op.origin}.${p.name}"
+        if trailing is .Some(tr) && i == last_idx {
+            args.push(SampleArg { origin: p_origin, name: p.name.clone(), ty: p.ty.clone(), required: false, value: .Some(.Record { origin: tr.origin.clone(), fields: [] }) })
+            continue
+        }
+        if !(p.fallback is .Required) {
+            args.push(SampleArg { origin: p_origin, name: p.name.clone(), ty: p.ty.clone(), required: false, value: .None })
+            continue
+        }
+        match build_sample_value(d, p.ty) {
+            .Value { value } => args.push(SampleArg { origin: p_origin, name: p.name.clone(), ty: p.ty.clone(), required: true, value: .Some(value) })
+            .Omit { reason } => return .Omit { reason }
+        }
+    }
+    .Call { call: SampleCall { origin: op.origin.clone(), args, uses_tasks: op.uses_tasks, result_ty: op.result.clone(), delivery: op.delivery.clone() } }
+}
+
+/// Canonicalize rendered signatures, examples, omitted reasons, and imports in-place.
+pub fn canonicalize_rendered_metadata(mut signatures: Vec<Signature>, mut examples: Vec<Example>,
+        mut omitted_reasons: Vec<str>, mut imports: Vec<str>) {
+    signatures.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
+    examples.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
+    omitted_reasons.sort()
+    imports.sort()
+}

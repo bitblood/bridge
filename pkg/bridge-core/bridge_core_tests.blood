@@ -84,9 +84,9 @@ pub fn sample_stream_bool_fn(count: u32, emit: (u64) -> bool) -> () {
 // 1. IR & Versions tests
 // ---------------------------------------------------------------------------
 
-test "versions advertises Blood 0.0.25, producer 0.1.0, schema 1, abi 1, and arrow" {
+test "versions advertises Blood 0.0.26, producer 0.1.0, schema 1, abi 1, and arrow" {
     let v = versions()
-    assert v.blood == "0.0.25"
+    assert v.blood == "0.0.26"
     assert v.producer == "0.1.0"
     assert v.schema == 1
     assert v.abi == 1
@@ -95,9 +95,11 @@ test "versions advertises Blood 0.0.25, producer 0.1.0, schema 1, abi 1, and arr
         "callbacks",
         "clients",
         "failures",
+        "handles",
         "pages",
         "plain_enums",
         "quick",
+        "sessions",
         "shape",
         "streams",
     ]
@@ -955,5 +957,134 @@ test "resolve supports per-operation provider overrides and rich ambiguity diagn
             assert d.fix.contains("providers = [\"profiles.LocalUsers\"]")
         }
         .Ok(_) => assert false
+    }
+}
+
+priv fn make_borrow_schema(data_def: std.meta.DefInfo) -> std.meta.Schema {
+    let fn_def = std.meta.DefInfo {
+        name: "process",
+        has_origin: true,
+        shape: .Fn {
+            sig: std.meta.FnSig {
+                name: "process",
+                params: [std.meta.ParamSig {
+                    name: "input",
+                    ty: std.meta.Ty { id: 0 },
+                    convention: .Read,
+                    attrs: [],
+                    refined: .None,
+                }],
+                return_type: std.meta.Ty { id: 1 },
+                fails: [],
+                needs: [],
+            },
+            doc: "",
+        },
+        path: "demo.process",
+        generic_path: "",
+        type_args: [],
+    }
+    std.meta.Schema {
+        target: std.meta.Def { id: 0 },
+        trait_def: std.meta.Def { id: 2 },
+        defs: [fn_def, data_def.clone()],
+        types: [
+            .Named { def: std.meta.Def { id: 1 }, args: [] },
+            .Unit,
+            .Scalar { kind: .U8 },
+            .Slice { elem: std.meta.Ty { id: 2 } },
+            .Str,
+        ],
+        implemented: [],
+        uses: [],
+    }
+}
+
+test "derive Api and QuickApi refuse borrowed struct and enum fields via std.meta.Field.may_borrow" {
+    let borrowed_struct = std.meta.DefInfo {
+        name: "BorrowedBuf",
+        has_origin: true,
+        shape: .Struct {
+            linear: false,
+            fields: [std.meta.Field {
+                name: "bytes",
+                ty: std.meta.Ty { id: 3 },
+                born: "bytes",
+                attrs: [],
+                refined: .None,
+                may_borrow: true,
+            }],
+        },
+        path: "demo.BorrowedBuf",
+        generic_path: "",
+        type_args: [],
+    }
+    let struct_schema = make_borrow_schema(borrowed_struct)
+    match derive_api(struct_schema) {
+        .Refuse { field, reason } => {
+            assert field == ""
+            assert reason == "demo.BorrowedBuf: Borrowed field 'bytes' cannot cross Bridge; use an owned value instead."
+        }
+        _ => assert false
+    }
+    match derive_quick_api(struct_schema) {
+        .Refuse { field, reason } => {
+            assert field == ""
+            assert reason == "demo.BorrowedBuf: Borrowed field 'bytes' cannot cross Bridge; use an owned value instead."
+        }
+        _ => assert false
+    }
+
+    let borrowed_enum = std.meta.DefInfo {
+        name: "BorrowedChoice",
+        has_origin: true,
+        shape: .Enum {
+            linear: false,
+            variants: [std.meta.Variant {
+                name: "Slice",
+                fields: [std.meta.Field {
+                    name: "slice",
+                    ty: std.meta.Ty { id: 3 },
+                    born: "slice",
+                    attrs: [],
+                    refined: .None,
+                    may_borrow: true,
+                }],
+                attrs: [],
+            }],
+        },
+        path: "demo.BorrowedChoice",
+        generic_path: "",
+        type_args: [],
+    }
+    match derive_api(make_borrow_schema(borrowed_enum)) {
+        .Refuse { field, reason } => {
+            assert field == ""
+            assert reason == "demo.BorrowedChoice.Slice: Borrowed field 'slice' cannot cross Bridge; use an owned value instead."
+        }
+        _ => assert false
+    }
+
+    let owned_struct = std.meta.DefInfo {
+        name: "OwnedRec",
+        has_origin: true,
+        shape: .Struct {
+            linear: false,
+            fields: [std.meta.Field {
+                name: "label",
+                ty: std.meta.Ty { id: 4 },
+                born: "label",
+                attrs: [],
+                refined: .None,
+                may_borrow: false,
+            }],
+        },
+        path: "demo.OwnedRec",
+        generic_path: "",
+        type_args: [],
+    }
+    match derive_api(make_borrow_schema(owned_struct)) {
+        .Items { items, .. } => assert items.len() == 1
+        _ => assert false
     }
 }

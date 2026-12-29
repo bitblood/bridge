@@ -8,6 +8,7 @@ pub fn resolve(parts: Vec<Fragment>, info: PackageInfo) -> Description fails { P
         package: info.name.clone(),
         version: if info.version.is_empty() { "0.0.0" } else { info.version.clone() },
         entries: [],
+        handles: info.handles.clone(),
         sources: info.sources.clone(),
         providers: info.providers.clone(),
         capabilities: info.capabilities.clone(),
@@ -52,6 +53,7 @@ priv fn collect_fragments(parts: Vec<Fragment>, info: PackageInfo, mut d: Descri
 priv fn sort_description(mut d: Description) {
     d.entries.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
     d.callbacks.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
+    d.handles.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
     d.values.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
     d.sources.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
     d.providers.sort_by { a, b => std.text.cmp(a.service, b.service) }
@@ -132,13 +134,32 @@ priv fn resolve_client(mut entry: Declaration, callbacks: Vec<Declaration>, info
         })
     }
     let facts = find_unique_client_facts(entry.origin, binding, info.clients)?
+    if !facts.session_providers.is_empty() {
+        for op in mut entry.operations {
+            op.uses_tasks = false
+        }
+        facts.open.uses_tasks = false
+        return facts
+    }
     validate_client_state(entry.origin, binding, facts)?
     validate_client_close(entry.origin, binding, facts)?
     let supplied: Vec<str> = []
     bind_callbacks(binding.callbacks, false, callbacks, entry.origin, mut supplied)?
     resolve_client_ops(mut entry.operations, binding, callbacks, info.sinks, mut supplied)?
-    let tasks = uses_tasks(facts.services, info.providers, supplied, entry.origin)?
-    for op in mut entry.operations { op.uses_tasks = tasks }
+    let client_tasks = uses_tasks(facts.services, info.providers, supplied, entry.origin)?
+    for i in 0..entry.operations.len() {
+        let op_provs = entry.operations[i].providers.clone()
+        if op_provs.is_empty() {
+            entry.operations[i].uses_tasks = client_tasks
+        } else {
+            let eff = effective_providers(op_provs, info.providers)
+            let roots = facts.services.clone()
+            let op_svcs = entry.operations[i].services.clone()
+            let op_origin = entry.operations[i].origin.clone()
+            for s in op_svcs { if !roots.contains(s) { roots.push(s.clone()) } }
+            entry.operations[i].uses_tasks = uses_tasks(roots, eff, supplied, op_origin)?
+        }
+    }
     facts.open.uses_tasks = uses_tasks(facts.open.services, info.providers, [], facts.open.origin)?
     if facts.close is .Some(close) {
         let cooperative = uses_tasks(close.services, info.providers, [], close.origin)?
@@ -330,7 +351,12 @@ priv fn visit_service(name: str, providers: Vec<Provider>, supplied: Vec<str>, o
     }
     let found = [p.clone() for p in providers if p.service == name]
     let bound = supplied.contains(name)
-    if found.len() > 1 || (bound && !found.is_empty()) {
+    let base_count: u64 = 0
+    for p in found {
+        if !p.services.contains(name) { base_count += 1 }
+    }
+    let delegating_stack = found.len() > 1 && base_count <= 1
+    if (found.len() > 1 && !delegating_stack) || (bound && !found.is_empty()) {
         found.sort_by { a, b => std.text.cmp(a.layer, b.layer) }
         let layers = std.text.join(["  ${p.layer}" for p in found], "\n")
         let first = found[0].layer
@@ -356,7 +382,11 @@ priv fn visit_service(name: str, providers: Vec<Provider>, supplied: Vec<str>, o
             })
         }
         path.push(name.clone())
-        for child in found[0].services { visit_service(child, providers, supplied, origin, mut path, mut done)? }
+        for p in found {
+            for child in p.services {
+                if child != name { visit_service(child, providers, supplied, origin, mut path, mut done)? }
+            }
+        }
         let _ = path.pop() ?? ""
     }
     done.push(name.clone())
@@ -432,8 +462,9 @@ priv fn visit_op(mut r: Reachable, mut op: Operation) {
     }
 }
 
-priv fn visit_values(mut r: Reachable, values: Vec<Value>) fails { Problem } {
+priv fn visit_values_and_handles(mut r: Reachable, values: Vec<Value>, mut handles: Vec<HandleFacts>) fails { Problem } {
     let at: u64 = 0
+    let visited_handles: Vec<str> = []
     while at < r.values.len() {
         let key = r.values[at].clone()
         let found = false
@@ -441,6 +472,20 @@ priv fn visit_values(mut r: Reachable, values: Vec<Value>) fails { Problem } {
             if v.origin != key { continue }
             found = true
             record_value_edges(v, mut r)
+            if v.kind is .Handle && !visited_handles.contains(key) {
+                visited_handles.push(key.clone())
+                include(mut r.features, "handles")
+                for h in mut handles {
+                    if h.origin != key { continue }
+                    include(mut r.origins, h.origin)
+                    for op in mut h.operations { visit_op(mut r, mut op) }
+                    if h.close is .Some(cl) {
+                        let cleanup = cl.clone()
+                        dispatch(mut r, mut cleanup)
+                        h.close = .Some(cleanup)
+                    }
+                }
+            }
             break
         }
         if !found {
@@ -520,7 +565,11 @@ priv fn visit_entry(mut entry: Declaration, selection: Selection, mut r: Reachab
 }
 
 priv fn visit_client(mut client: ClientFacts, mut r: Reachable) {
-    include(mut r.origins, client.layer)
+    if !client.layer.is_empty() { include(mut r.origins, client.layer) }
+    if !client.session_providers.is_empty() {
+        include(mut r.features, "sessions")
+        for lp in client.session_providers { include(mut r.origins, lp) }
+    }
     for name in client.services { include(mut r.services, name) }
     dispatch(mut r, mut client.open)
     for field in client.open.params { add_type(mut r, field.ty) }
@@ -554,8 +603,9 @@ priv fn filter_description(move d: Description, selection: Selection) -> Descrip
     for client in mut d.clients { visit_client(mut client, mut r) }
     d.callbacks.retain { c => r.callbacks.contains(c.origin) }
     for cb in mut d.callbacks { visit_callback(mut cb, mut r) }
-    visit_values(mut r, d.values)?
+    visit_values_and_handles(mut r, d.values, mut d.handles)?
     d.values.retain { v => r.values.contains(v.origin) }
+    d.handles.retain { h => r.values.contains(h.origin) }
     expand_providers(d.providers, mut r)
     d.providers.retain { p => r.services.contains(p.service) }
     d.sources.retain { s => relevant(s.origin, r) }

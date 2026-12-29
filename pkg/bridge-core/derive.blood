@@ -340,6 +340,15 @@ priv fn type_key(s: std.meta.Schema, ty: std.meta.Ty, origin: str, mut values: V
             }
             named_type(s, def, origin, mut values)?
         }
+        .Slice { elem } => {
+            if type_key(s, elem, origin, mut values)? != "u8" {
+                fail refused(origin, "Use a concrete owned public value.")
+            }
+            let key = "std.Vec<u8>"
+            let has = for v in values { if v.origin == key { break true } } else { false }
+            if !has { values.push(Value { origin: key.clone(), kind: .Bytes, args: ["u8"] }) }
+            key
+        }
         _ => fail refused(origin, "Use a concrete owned public value.")
     }
 }
@@ -385,6 +394,7 @@ priv fn named_type(s: std.meta.Schema, def: std.meta.Def, origin: str, mut value
 
 priv fn builtin_named_kind(name: str) -> Option<ValueKind> {
     match name {
+        "std.bytes.Bytes" => .Some(.Bytes)
         "std.time.Timestamp" => .Some(.Timestamp)
         "std.time.Duration" => .Some(.Duration)
         "bridge_core.ArrowBatch" => .Some(.ArrowBatch)
@@ -475,6 +485,9 @@ priv fn fields_of(s: std.meta.Schema, origin: str, fields: Vec<std.meta.Field>, 
     let out: Vec<Field> = []
     for f in fields {
         if f.private { fail refused(origin, "Make ${f.name} public or expose a public record.") }
+        if f.may_borrow {
+            fail refused(origin, "Borrowed field '${f.name}' cannot cross Bridge; use an owned value instead.")
+        }
         let ty = type_key(s, f.ty, "$origin.${f.name}", mut values)?
         let rule = if f.refined is .Some(r) { r.rule.clone() } else { "" }
         out.push(Field {
