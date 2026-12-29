@@ -436,7 +436,35 @@ priv fn verify_recorded_file(path: str, expected: FileRecord, mut scratch: std.b
     "${id.dev}/${id.high}/${id.low}"
 }
 
-priv fn verified_paths(dir: str, display_root: str, inv: Inventory, complete: bool) -> Vec<str>
+priv struct VerifiedTree {
+    paths: Vec<str> = []
+    cache_dirs: Vec<str> = []
+    cache_files: Vec<str> = []
+}
+
+priv fn is_runtime_cache_entry(language: str, rel: str, name: str, kind: std.sys.FileKind) -> bool {
+    match kind {
+        .Dir => match language {
+            "python" => name == "__pycache__" || name == ".pytest_cache" || name == ".mypy_cache"
+                || name == ".ruff_cache" || name == ".eggs" || name.ends_with(".egg-info")
+            "node" => rel.is_empty() && name == "node_modules"
+            "rust" => rel.is_empty() && name == "target"
+            _ => false
+        }
+        .File => language == "python" && (name.ends_with(".pyc") || name.ends_with(".pyo"))
+        _ => false
+    }
+}
+
+priv fn has_recorded_prefix(inv: Inventory, prefix: str) -> bool {
+    let index = std.slice.partition_point(inv.files, { f => std.text.cmp(f.path, prefix) is .Less })
+    match inv.files.get_view(index) {
+        .Some(first) => first.path.starts_with(prefix)
+        .None => false
+    }
+}
+
+priv fn verified_paths(dir: str, display_root: str, inv: Inventory, complete: bool, ignore_caches: bool) -> VerifiedTree
         needs { std.sys.Fs } fails { bridge_core.Problem, std.sys.IoError } {
     let top = std.sys.Fs.list_lossless(dir)?
     if !top.invalid.is_empty() {
@@ -458,16 +486,16 @@ priv fn verified_paths(dir: str, display_root: str, inv: Inventory, complete: bo
             })
         }
     }
-    let paths: Vec<str> = []
+    let tree = VerifiedTree {}
     let root = "$dir/files"
-    if !complete && !std.sys.Fs.exists(root)? { return paths }
+    if !complete && !std.sys.Fs.exists(root)? { return tree }
     check_directory(root)?
     let pending: Vec<str> = [""]
     let ids: Vec<str> = []
     let scratch = std.bytes.Bytes.new()
     while !pending.is_empty() {
         let rel = pending.pop() ?? ""
-        verify_subdir(root, display_root, rel, inv, mut pending, mut ids, mut paths, mut scratch)?
+        verify_subdir(root, display_root, rel, inv, ignore_caches, mut pending, mut ids, mut tree, mut scratch)?
     }
     if complete && ids.len() != inv.files.len() {
         fail output_issue("missing_file", "An SDK source or target artifact is missing.")
@@ -476,11 +504,11 @@ priv fn verified_paths(dir: str, display_root: str, inv: Inventory, complete: bo
     for i in 1..ids.len() {
         if ids[i] == ids[i - 1] { fail output_issue("unsafe_output", "Two SDK entries are hard links.") }
     }
-    paths
+    tree
 }
 
-priv fn verify_subdir(root: str, display_root: str, rel: str, inv: Inventory, mut pending: Vec<str>,
-        mut ids: Vec<str>, mut paths: Vec<str>, mut scratch: std.bytes.Bytes)
+priv fn verify_subdir(root: str, display_root: str, rel: str, inv: Inventory, ignore_caches: bool,
+        mut pending: Vec<str>, mut ids: Vec<str>, mut tree: VerifiedTree, mut scratch: std.bytes.Bytes)
         needs { std.sys.Fs } fails { bridge_core.Problem, std.sys.IoError } {
     let folder = std.path.join(root, rel)
     let listing = std.sys.Fs.list_lossless(folder)?
@@ -505,17 +533,11 @@ priv fn verify_subdir(root: str, display_root: str, rel: str, inv: Inventory, mu
                 fix: "Remove '$path' from the SDK directory, or run generate --out bridge-clean in a new directory.",
             })
             .Dir => {
-                let prefix = "$path/"
-                let index = std.slice.partition_point(inv.files, { f => std.text.cmp(f.path, prefix) is .Less })
-                let .Some(first) = inv.files.get_view(index) else {
-                    fail bridge_core.Problem.one(bridge_core.Diagnostic {
-                        code: "unknown_file",
-                        location: display_path,
-                        message: "The SDK contains an unrecorded directory: $path.",
-                        fix: "Remove '$path' from the SDK directory, or run generate --out bridge-clean in a new directory.",
-                    })
-                }
-                if !first.path.starts_with(prefix) {
+                if !has_recorded_prefix(inv, "$path/") {
+                    if ignore_caches && is_runtime_cache_entry(inv.language, rel, item.name, .Dir) {
+                        tree.cache_dirs.push(full)
+                        continue
+                    }
                     fail bridge_core.Problem.one(bridge_core.Diagnostic {
                         code: "unknown_file",
                         location: display_path,
@@ -527,26 +549,37 @@ priv fn verify_subdir(root: str, display_root: str, rel: str, inv: Inventory, mu
             }
             .File => {
                 let index = std.slice.binary_search_by(inv.files, { f => std.text.cmp(f.path, path) }) catch {
-                    NotFound { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
-                        code: "unknown_file",
-                        location: display_path,
-                        message: "The SDK contains an unrecorded file: $path.",
-                        fix: "Remove '$path' from the SDK directory, or run generate --out bridge-clean in a new directory.",
-                    })
+                    NotFound { .. } => {
+                        if ignore_caches && is_runtime_cache_entry(inv.language, rel, item.name, .File) {
+                            tree.cache_files.push(full)
+                            continue
+                        }
+                        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                            code: "unknown_file",
+                            location: display_path,
+                            message: "The SDK contains an unrecorded file: $path.",
+                            fix: "Remove '$path' from the SDK directory, or run generate --out bridge-clean in a new directory.",
+                        })
+                    }
                 }
                 ids.push(verify_recorded_file(full, inv.files[index], mut scratch)?)
             }
         }
-        paths.push(full)
+        tree.paths.push(full)
     }
+}
+
+priv fn verified_generation_mode(dir: str, display_root: str, key: str, ignore_caches: bool) -> Inventory
+        needs { std.sys.Fs } fails { bridge_core.Problem, std.sys.IoError } {
+    check_directory(dir)?
+    let inv = read_inventory_file(dir, key)?
+    let _ = verified_paths(dir, display_root, inv, true, ignore_caches)?
+    inv
 }
 
 priv fn verified_generation(dir: str, display_root: str, key: str) -> Inventory
         needs { std.sys.Fs } fails { bridge_core.Problem, std.sys.IoError } {
-    check_directory(dir)?
-    let inv = read_inventory_file(dir, key)?
-    let _ = verified_paths(dir, display_root, inv, true)?
-    inv
+    verified_generation_mode(dir, display_root, key, true)?
 }
 
 priv fn stage_output_file(dir: str, f: bridge_core.File) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -603,7 +636,7 @@ priv fn publish_locked(d: Destination, g: Generation, inv: Inventory) -> Publish
         }
     }
     std.sys.Fs.remove("$dir/.staging")?
-    let verified = verified_generation(dir, d.root, key)?
+    let verified = verified_generation_mode(dir, d.root, key, false)?
     let link = "${d.base}/$key/files"
     if old.is_empty() {
         std.sys.Fs.symlink(link, d.root)?
@@ -796,7 +829,10 @@ priv fn reclaim_generation(d: Destination, key: str)
     defer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
     let inv = read_inventory_file(dir, key)?
-    let paths = verified_paths(dir, d.root, inv, false)?
+    let tree = verified_paths(dir, d.root, inv, false, true)?
+    for cdir in tree.cache_dirs { remove_staging_dir(cdir)? }
+    for cfile in tree.cache_files { std.sys.Fs.remove(cfile)? }
+    let paths = tree.paths
     while !paths.is_empty() {
         if (try paths.pop()) is .Ok(path) { std.sys.Fs.remove(path)? }
     }

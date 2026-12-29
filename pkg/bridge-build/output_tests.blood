@@ -1,0 +1,85 @@
+namespace bridge_build
+
+test "check_output and publish_output ignore language runtime caches while detecting unexpected or modified files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bridge-cache-ignore-")?
+        defer { let _ = try tmp.close() }
+
+        // 1. Python SDK caches
+        let py_dir = std.path.join(tmp.path(), "py-sdk")
+        let py_gen = sample_generation("demo.greet", "greet", "def greet(x: int) -> str", "Say hi", [
+            bridge_core.File { path: "demo/__init__.py", bytes: std.bytes.of_str("def greet(x: int) -> str: ...\n") },
+        ])
+        let pub1 = publish_output(py_dir, move py_gen)?
+        std.sys.Fs.make_dir_all(std.path.join(py_dir, "demo/__pycache__"))?
+        std.sys.write_text(std.path.join(py_dir, "demo/__pycache__/__init__.cpython-314.pyc"), "bytecode")?
+        std.sys.Fs.make_dir_all(std.path.join(py_dir, ".pytest_cache/v"))?
+        std.sys.write_text(std.path.join(py_dir, ".pytest_cache/v/lastfailed"), "{}")?
+
+        let py_exp = sample_generation("demo.greet", "greet", "def greet(x: int) -> str", "Say hi", [
+            bridge_core.File { path: "demo/__init__.py", bytes: std.bytes.of_str("def greet(x: int) -> str: ...\n") },
+        ])
+        py_exp.artifact.files = []
+        let chk_py = check_output(py_dir, py_exp, false)?
+        assert chk_py.status == 0 && !chk_py.stale
+
+        // Re-publishing with __pycache__ present must succeed and reclaim the old generation
+        let py_gen2 = sample_generation("demo.greet", "greet", "def greet(x: int) -> str", "Say hi v2", [
+            bridge_core.File { path: "demo/__init__.py", bytes: std.bytes.of_str("def greet(x: int) -> str: ...\n") },
+        ])
+        let pub2 = publish_output(py_dir, move py_gen2)?
+        assert pub2.generation_key != pub1.generation_key
+        let old_state = std.path.join(std.path.join(tmp.path(), ".py-sdk.bridge"), pub1.generation_key)
+        assert !std.sys.Fs.exists(old_state)?
+
+        // Unexpected source file in Python SDK must still fail check_output
+        std.sys.write_text(std.path.join(py_dir, "demo/rogue.py"), "x = 1\n")?
+        let py_exp2 = sample_generation("demo.greet", "greet", "def greet(x: int) -> str", "Say hi v2", [
+            bridge_core.File { path: "demo/__init__.py", bytes: std.bytes.of_str("def greet(x: int) -> str: ...\n") },
+        ])
+        py_exp2.artifact.files = []
+        let chk_rogue = check_output(py_dir, py_exp2, false)?
+        assert chk_rogue.status == 1 && chk_rogue.stale
+        std.sys.Fs.remove(std.path.join(py_dir, "demo/rogue.py"))?
+
+        // Symlink named __pycache__ must still be rejected as unsafe_output (status 2)
+        std.sys.Fs.symlink("/tmp", std.path.join(py_dir, "demo/__pycache__"))?
+        let chk_sym = check_output(py_dir, py_exp2, false)?
+        assert chk_sym.status == 2
+        std.sys.Fs.remove(std.path.join(py_dir, "demo/__pycache__"))?
+
+        // 2. Node SDK top-level node_modules
+        let node_dir = std.path.join(tmp.path(), "node-sdk")
+        let node_gen = sample_generation("demo.greet", "greet", "function greet(x: number): string", "Say hi", [
+            bridge_core.File { path: "index.mjs", bytes: std.bytes.of_str("export function greet() {}\n") },
+        ])
+        node_gen.language = "node"
+        let _ = publish_output(node_dir, move node_gen)?
+        std.sys.Fs.make_dir_all(std.path.join(node_dir, "node_modules/pkg"))?
+        std.sys.write_text(std.path.join(node_dir, "node_modules/pkg/index.js"), "")?
+        let node_exp = sample_generation("demo.greet", "greet", "function greet(x: number): string", "Say hi", [
+            bridge_core.File { path: "index.mjs", bytes: std.bytes.of_str("export function greet() {}\n") },
+        ])
+        node_exp.language = "node"
+        node_exp.artifact.files = []
+        let chk_node = check_output(node_dir, node_exp, false)?
+        assert chk_node.status == 0 && !chk_node.stale
+
+        // 3. Rust SDK top-level target/
+        let rust_dir = std.path.join(tmp.path(), "rust-sdk")
+        let rust_gen = sample_generation("demo.greet", "greet", "pub fn greet(x: i64) -> String", "Say hi", [
+            bridge_core.File { path: "src/lib.rs", bytes: std.bytes.of_str("pub fn greet() {}\n") },
+        ])
+        rust_gen.language = "rust"
+        let _ = publish_output(rust_dir, move rust_gen)?
+        std.sys.Fs.make_dir_all(std.path.join(rust_dir, "target/debug"))?
+        std.sys.write_text(std.path.join(rust_dir, "target/debug/libdemo.rlib"), "")?
+        let rust_exp = sample_generation("demo.greet", "greet", "pub fn greet(x: i64) -> String", "Say hi", [
+            bridge_core.File { path: "src/lib.rs", bytes: std.bytes.of_str("pub fn greet() {}\n") },
+        ])
+        rust_exp.language = "rust"
+        rust_exp.artifact.files = []
+        let chk_rust = check_output(rust_dir, rust_exp, false)?
+        assert chk_rust.status == 0 && !chk_rust.stale
+    }
+}
