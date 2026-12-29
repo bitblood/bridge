@@ -31,14 +31,18 @@ priv fn node_render_addon_c_impl(
     out.push("#include <pthread.h>\n")
     out.push("#include <stdatomic.h>\n")
     out.push("#include <stdbool.h>\n")
+    out.push("#include <unistd.h>\n")
     push_c_abi_header(mut out, abi)
 
     out.push(c_full_enums(abi.protocol, []))
     let limits = abi.protocol.limits
+    let auto_flag: u32 = if limits.auto_ordinary_calls { 1 } else { 0 }
+    out.push("#define LIMIT_ORDINARY_AUTO $auto_flag\n")
     out.push(c_enum([
         "LIMIT_FRAME_BYTES = ${bridge_build.byte_expression(limits.frame_bytes, "")}",
         "LIMIT_ORDINARY_THREADS = ${limits.ordinary_calls}",
         "LIMIT_NESTED_THREADS = ${limits.nested_calls}",
+        "LIMIT_LIVE_STREAMS = ${limits.live_producers}",
         "INLINE_IN_CAP = 4096", "INLINE_OUT_CAP = 4096", "SMALL_INLINE_CAP = 256",
     ]))
     if include_arrow {
@@ -328,9 +332,7 @@ typedef struct addon_call_s {
     uint64_t owner;
     uint64_t client_handle;
     uint64_t req_id;
-    uint32_t operation;
     int pool;
-    bool is_direct_dispatch;
     bool is_open;
     bool has_call_cb;
     bool queued;
@@ -338,9 +340,6 @@ typedef struct addon_call_s {
     bool unrefed_on_cancel;
     env_state_t *env_state;
     napi_threadsafe_function pending_client_cb_tsfn;
-    uint8_t *heap_input;
-    uint32_t input_size;
-    uint8_t small_input[SMALL_INLINE_CAP];
 } addon_call_t;
 
 typedef struct worker_pool_s {
@@ -353,6 +352,23 @@ typedef struct worker_pool_s {
     uint32_t queued_count;
     uint32_t max_threads;
 } worker_pool_t;
+
+static uint32_t ordinary_pool_max_threads(void) {
+#if LIMIT_ORDINARY_AUTO
+    static _Atomic uint32_t cached = 0;
+    uint32_t v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v) return v;
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    uint64_t scaled = (n > 0) ? ((uint64_t)n * 4u) : 32u;
+    if (scaled < 32u) scaled = 32u;
+    if (scaled > 256u) scaled = 256u;
+    v = (uint32_t)scaled;
+    atomic_store_explicit(&cached, v, memory_order_relaxed);
+    return v;
+#else
+    return (uint32_t)LIMIT_ORDINARY_THREADS;
+#endif
+}
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static worker_pool_t g_pools[2] = {
@@ -453,7 +469,7 @@ static struct {
     .started_threads = 0,
     .busy_threads = 0,
     .queued_count = 0,
-    .max_threads = 8,
+    .max_threads = LIMIT_LIVE_STREAMS,
 };
 
 static cb_reg_t *find_cb_reg_locked(cb_reg_t *head, uint64_t key) {
@@ -815,30 +831,35 @@ static napi_value js_dispatch_async(napi_env env, napi_callback_info info) {
         napi_create_uint32(env, ST_ALLOCATION_FAILED, &v_st);
         return v_st;
     }
-    if (byte_len > 0) {
-        if (byte_len <= SMALL_INLINE_CAP) {
-            memcpy(job->small_input, data, byte_len);
-        } else {
-            job->heap_input = (uint8_t *)malloc(byte_len);
-            if (!job->heap_input) {
-                free(job);
-                napi_create_uint32(env, ST_ALLOCATION_FAILED, &v_st);
-                return v_st;
-            }
-            memcpy(job->heap_input, data, byte_len);
-        }
+
+    bridge_request_v1 q = make_request(SEL_ADMIT);
+    q.operation = operation;
+    q.input = (const uint8_t *)data;
+    q.input_size = (uint32_t)byte_len;
+    q.capacity = 0;
+
+    env_ref_done_tsfn(env, es);
+    pthread_mutex_lock(&g_lock);
+    bridge_reply_v1 r;
+    memset(&r, 0, sizeof(r));
+    uint32_t st = BRIDGE_INVOKE_FN(&q, &r);
+    if ((st != ST_ADMITTED && st != ST_QUEUED) || !identity_matches(&r) || r.kind != HANDLE_CALL || r.handle == 0) {
+        pthread_mutex_unlock(&g_lock);
+        env_unref_done_tsfn(env, es);
+        free(job);
+        napi_create_uint32(env, (st == ST_ADMITTED || st == ST_QUEUED) ? ST_PROTOCOL_ERROR : st, &v_st);
+        return v_st;
     }
+    record_owner(r.owner);
+    job->call_id = r.handle;
+    job->owner = r.owner;
     job->req_id = (uint64_t)req_d;
-    job->operation = operation;
-    job->input_size = (uint32_t)byte_len;
     job->pool = 0;
-    job->is_direct_dispatch = true;
     job->queued = true;
     job->env_state = es;
-    env_ref_done_tsfn(env, es);
 
-    pthread_mutex_lock(&g_lock);
     worker_pool_t *pool = &g_pools[0];
+    pool->max_threads = ordinary_pool_max_threads();
     job->prev = pool->tail;
     job->next = NULL;
     if (pool->tail) pool->tail->next = job;
@@ -854,6 +875,27 @@ static napi_value js_dispatch_async(napi_env env, napi_callback_info info) {
         } else {
             break;
         }
+    }
+    if (pool->started_threads == 0) {
+        if (job->prev) job->prev->next = job->next;
+        else pool->head = job->next;
+        if (job->next) job->next->prev = job->prev;
+        else pool->tail = job->prev;
+        if (pool->queued_count > 0) pool->queued_count--;
+        uint64_t cid = job->call_id;
+        uint64_t own = job->owner;
+        pthread_mutex_unlock(&g_lock);
+        env_unref_done_tsfn(env, es);
+        bridge_request_v1 cq = make_request(SEL_CANCEL);
+        cq.kind = HANDLE_CALL;
+        cq.owner = own;
+        cq.handle = cid;
+        bridge_reply_v1 cr;
+        memset(&cr, 0, sizeof(cr));
+        (void)BRIDGE_INVOKE_FN(&cq, &cr);
+        free(job);
+        napi_create_uint32(env, ST_ALLOCATION_FAILED, &v_st);
+        return v_st;
     }
     pthread_cond_signal(&pool->cv);
     pthread_mutex_unlock(&g_lock);
@@ -934,6 +976,21 @@ static napi_value js_admit_call(napi_env env, napi_callback_info info) {
         napi_unref_threadsafe_function(env, cb_tsfn);
     }
 
+    addon_call_t *job = (addon_call_t *)calloc(1, sizeof(addon_call_t));
+    if (!job) {
+        if (cb_tsfn) napi_release_threadsafe_function(cb_tsfn, napi_tsfn_abort);
+        return make_admit_reply(env, ST_ALLOCATION_FAILED, 0);
+    }
+    cb_reg_t *call_reg = NULL;
+    if (!is_open && has_cb_fn) {
+        call_reg = (cb_reg_t *)calloc(1, sizeof(cb_reg_t));
+        if (!call_reg) {
+            free(job);
+            if (cb_tsfn) napi_release_threadsafe_function(cb_tsfn, napi_tsfn_abort);
+            return make_admit_reply(env, ST_ALLOCATION_FAILED, 0);
+        }
+    }
+
     bridge_request_v1 q = make_request(SEL_ADMIT);
     q.operation = operation;
     q.input = (const uint8_t *)data;
@@ -947,29 +1004,23 @@ static napi_value js_admit_call(napi_env env, napi_callback_info info) {
     if (has_cb_fn) {
         q.callback = addon_bridge_callback;
     }
+
+    env_ref_done_tsfn(env, es);
+    pthread_mutex_lock(&g_lock);
     bridge_reply_v1 r;
     memset(&r, 0, sizeof(r));
     uint32_t st = BRIDGE_INVOKE_FN(&q, &r);
     if ((st != ST_ADMITTED && st != ST_QUEUED) || !identity_matches(&r) || r.kind != HANDLE_CALL || r.handle == 0) {
+        pthread_mutex_unlock(&g_lock);
+        env_unref_done_tsfn(env, es);
+        free(call_reg);
+        free(job);
         if (cb_tsfn) napi_release_threadsafe_function(cb_tsfn, napi_tsfn_abort);
         return make_admit_reply(env, (st == ST_ADMITTED || st == ST_QUEUED) ? ST_PROTOCOL_ERROR : st, 0);
     }
 
     record_owner(r.owner);
     uint64_t call_id = r.handle;
-
-    addon_call_t *job = (addon_call_t *)calloc(1, sizeof(addon_call_t));
-    if (!job) {
-        bridge_request_v1 cq = make_request(SEL_CANCEL);
-        cq.kind = HANDLE_CALL;
-        cq.owner = r.owner;
-        cq.handle = call_id;
-        bridge_reply_v1 cr;
-        memset(&cr, 0, sizeof(cr));
-        (void)BRIDGE_INVOKE_FN(&cq, &cr);
-        if (cb_tsfn) napi_release_threadsafe_function(cb_tsfn, napi_tsfn_abort);
-        return make_admit_reply(env, ST_ALLOCATION_FAILED, 0);
-    }
 
     int pool_idx = (depth == 1) ? 1 : 0;
     job->call_id = call_id;
@@ -984,20 +1035,16 @@ static napi_value js_admit_call(napi_env env, napi_callback_info info) {
     if (is_open && has_cb_fn) {
         job->pending_client_cb_tsfn = cb_tsfn;
     }
-    env_ref_done_tsfn(env, es);
 
-    pthread_mutex_lock(&g_lock);
-    if (job->has_call_cb) {
-        cb_reg_t *reg = (cb_reg_t *)calloc(1, sizeof(cb_reg_t));
-        if (reg) {
-            reg->key = call_id;
-            reg->env_state = es;
-            reg->tsfn = cb_tsfn;
-            reg->next = g_call_cbs;
-            g_call_cbs = reg;
-        }
+    if (call_reg) {
+        call_reg->key = call_id;
+        call_reg->env_state = es;
+        call_reg->tsfn = cb_tsfn;
+        call_reg->next = g_call_cbs;
+        g_call_cbs = call_reg;
     }
     worker_pool_t *pool = &g_pools[pool_idx];
+    if (pool_idx == 0) pool->max_threads = ordinary_pool_max_threads();
     job->prev = pool->tail;
     job->next = NULL;
     if (pool->tail) pool->tail->next = job;
@@ -1013,6 +1060,32 @@ static napi_value js_admit_call(napi_env env, napi_callback_info info) {
         } else {
             break;
         }
+    }
+    if (pool->started_threads == 0) {
+        if (job->prev) job->prev->next = job->next;
+        else pool->head = job->next;
+        if (job->next) job->next->prev = job->prev;
+        else pool->tail = job->prev;
+        if (pool->queued_count > 0) pool->queued_count--;
+        cb_reg_t *rem_cb = job->has_call_cb ? remove_cb_reg_locked(&g_call_cbs, call_id) : NULL;
+        uint64_t own = job->owner;
+        pthread_mutex_unlock(&g_lock);
+        env_unref_done_tsfn(env, es);
+        bridge_request_v1 cq = make_request(SEL_CANCEL);
+        cq.kind = HANDLE_CALL;
+        cq.owner = own;
+        cq.handle = call_id;
+        bridge_reply_v1 cr;
+        memset(&cr, 0, sizeof(cr));
+        (void)BRIDGE_INVOKE_FN(&cq, &cr);
+        if (rem_cb) {
+            release_tsfn_safe(rem_cb->env_state, rem_cb->tsfn);
+            free(rem_cb);
+        } else if (job->pending_client_cb_tsfn) {
+            release_tsfn_safe(es, job->pending_client_cb_tsfn);
+        }
+        free(job);
+        return make_admit_reply(env, ST_ALLOCATION_FAILED, 0);
     }
     pthread_cond_signal(&pool->cv);
     pthread_mutex_unlock(&g_lock);
@@ -1040,7 +1113,7 @@ static napi_value js_cancel_call(napi_env env, napi_callback_info info) {
     pthread_mutex_lock(&g_lock);
     for (int p = 0; p < 2 && !removed; p++) {
         for (addon_call_t *cur = g_pools[p].head; cur != NULL; cur = cur->next) {
-            if (!cur->is_direct_dispatch && cur->call_id == call_id) {
+            if (cur->call_id == call_id) {
                 cur->cancelled = true;
                 if (cur->prev) cur->prev->next = cur->next;
                 else g_pools[p].head = cur->next;
@@ -1061,7 +1134,7 @@ static napi_value js_cancel_call(napi_env env, napi_callback_info info) {
     if (!removed) {
         for (int p = 0; p < 2; p++) {
             for (addon_call_t *act = g_pools[p].active_head; act != NULL; act = act->active_next) {
-                if (!act->is_direct_dispatch && act->call_id == call_id) {
+                if (act->call_id == call_id) {
                     act->cancelled = true;
                     if (!act->unrefed_on_cancel && act->env_state == es) {
                         act->unrefed_on_cancel = true;
@@ -1103,7 +1176,6 @@ static napi_value js_cancel_call(napi_env env, napi_callback_info info) {
         } else if (es && !removed->unrefed_on_cancel) {
             env_unref_done_tsfn(env, es);
         }
-        free(removed->heap_input);
         free(removed);
     }
 

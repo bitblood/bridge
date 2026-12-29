@@ -88,7 +88,7 @@ static void env_cleanup_hook(void *arg) {
                 cur->queued = false;
                 if (g_pools[p].queued_count > 0) g_pools[p].queued_count--;
                 dropped_head = cur;
-                if (!cur->is_direct_dispatch && cur->call_id != 0) {
+                if (cur->call_id != 0) {
                     PUSH_ITEM(cancel_calls, cancel_calls_n, cancel_calls_cap, uint64_t, cur->call_id);
                 }
             }
@@ -97,7 +97,7 @@ static void env_cleanup_hook(void *arg) {
         for (addon_call_t *act = g_pools[p].active_head; act != NULL; act = act->active_next) {
             if (act->env_state == es) {
                 act->cancelled = true;
-                if (!act->is_direct_dispatch && act->call_id != 0) {
+                if (act->call_id != 0) {
                     PUSH_ITEM(cancel_calls, cancel_calls_n, cancel_calls_cap, uint64_t, act->call_id);
                 }
             }
@@ -227,7 +227,6 @@ static void env_cleanup_hook(void *arg) {
         if (job->pending_client_cb_tsfn) {
             napi_release_threadsafe_function(job->pending_client_cb_tsfn, napi_tsfn_abort);
         }
-        free(job->heap_input);
         free(job);
     }
 
@@ -257,25 +256,13 @@ static void execute_addon_call(addon_call_t *job, bool unlink_active) {
     memset(&r, 0, sizeof(r));
     uint32_t st = 0;
 
-    if (job->is_direct_dispatch) {
-        bridge_request_v1 q = make_request(SEL_DISPATCH);
-        q.operation = job->operation;
-        if (job->input_size > 0) {
-            q.input = job->heap_input ? job->heap_input : job->small_input;
-            q.input_size = job->input_size;
-        }
-        q.destination = stack_out;
-        q.capacity = INLINE_OUT_CAP;
-        st = BRIDGE_INVOKE_FN(&q, &r);
-    } else {
-        bridge_request_v1 q = make_request(SEL_COMPLETE);
-        q.kind = HANDLE_CALL;
-        q.owner = job->owner;
-        q.handle = job->call_id;
-        q.destination = stack_out;
-        q.capacity = INLINE_OUT_CAP;
-        st = BRIDGE_INVOKE_FN(&q, &r);
-    }
+    bridge_request_v1 q = make_request(SEL_COMPLETE);
+    q.kind = HANDLE_CALL;
+    q.owner = job->owner;
+    q.handle = job->call_id;
+    q.destination = stack_out;
+    q.capacity = INLINE_OUT_CAP;
+    st = BRIDGE_INVOKE_FN(&q, &r);
 
     bool was_unrefed = false;
     if (unlink_active) {
@@ -291,9 +278,6 @@ static void execute_addon_call(addon_call_t *job, bool unlink_active) {
     } else {
         was_unrefed = job->unrefed_on_cancel;
     }
-
-    free(job->heap_input);
-    job->heap_input = NULL;
 
     call_result_t *res = (call_result_t *)calloc(1, sizeof(call_result_t));
     if (!res) {

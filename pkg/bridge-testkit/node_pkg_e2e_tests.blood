@@ -602,3 +602,98 @@ test "e2e node package offline tarball install (result mode) passes T01, F01, RE
         run_node_pkg_e2e("result", "calc-result-sdk")
     }
 }
+
+priv const NODE_MIXED_QUEUE_SOURCE: str = r#"
+namespace mixq
+
+pub fn busy_work(n: i64) -> i64 {
+    let acc: i64 = 0
+    for i in 0..5000000 {
+        acc = (acc + i.to_i64() + n) % 1000000007
+    }
+    acc
+}
+"#
+
+priv const NODE_MIXED_QUEUE_SCRIPT: str = r#"
+import assert from "node:assert/strict";
+import { pathToFileURL } from "node:url";
+
+const sdk = await import(pathToFileURL(process.env.BRIDGE_NODE_ENTRY).href);
+
+// 1. Mixed AbortSignal and plain calls must never deadlock (sig, plain, sig at limit=2).
+const ac = new AbortController();
+const mix = [
+  sdk.busyWork(1n, { signal: ac.signal }),
+  sdk.busyWork(2n, { signal: ac.signal }),
+  sdk.busyWork(3n),
+  sdk.busyWork(4n),
+  sdk.busyWork(5n, { signal: ac.signal }),
+  sdk.busyWork(6n, { signal: ac.signal }),
+];
+const timer = setTimeout(() => {
+  console.error("DEADLOCK: mixed signal/plain calls hung");
+  process.exit(124);
+}, 8000);
+const vals = await Promise.all(mix);
+clearTimeout(timer);
+assert.equal(vals.length, 6);
+
+// 2. Plain (no-signal) calls must enforce max_waiting_calls (limit=2, waiting=4 => >6 rejects BusyError).
+const flood = [];
+for (let i = 0; i < 20; i++) {
+  flood.push(sdk.busyWork(BigInt(i)));
+}
+const settled = await Promise.allSettled(flood);
+const busyCount = settled.filter((r) => r.status === "rejected" && r.reason instanceof sdk.BusyError).length;
+const okCount = settled.filter((r) => r.status === "fulfilled").length;
+assert.ok(busyCount > 0, `expected BusyError from plain calls exceeding max_waiting_calls, got ok=${okCount} busy=${busyCount}`);
+assert.equal(okCount + busyCount, 20, "every call must either succeed or fail with BusyError");
+console.log(`node_mixed_queue_ok ok=${okCount} busy=${busyCount}`);
+"#
+
+test "e2e node mixed signal and plain calls do not deadlock and enforce waiting limits" {
+    provide { std.sys.Host } {
+        let .Some(node_bin) = node_pkg_resolve_tool("node") else {
+            dbg("node not found on PATH")
+            assert false
+            return
+        }
+        let toml = """
+exports = ["mixq.*"]
+
+[limits]
+max_concurrent_calls = 2
+max_waiting_calls = 4
+
+[targets.node]
+package = "mixq-sdk"
+formatter = "none"
+"""
+        let root = create_temp_workspace(
+            "bridge-e2e-node-mixq",
+            "mixq",
+            [WorkspaceFile { path: "mixq.blood", content: NODE_MIXED_QUEUE_SOURCE }],
+            toml,
+        ) catch {
+            e => { dbg("${e.diagnostics[0].message}"); assert false; return }
+        }
+        defer remove_temp_workspace(root)
+
+        let sdk_dir = node_pkg_build_and_publish(root, "out/node") catch {
+            e => { dbg("${e.diagnostics[0].code}: ${e.diagnostics[0].message}"); assert false; return }
+        }
+        let entry = std.path.join(sdk_dir, "dist/index.js")
+        let env = node_pkg_env_without_blood(["BRIDGE_NODE_ENTRY=$entry"])
+        let run = node_pkg_run(
+            node_bin,
+            ["--input-type=module", "-e", NODE_MIXED_QUEUE_SCRIPT],
+            root,
+            env,
+        ) catch {
+            e => { dbg("${e.diagnostics[0].message}"); assert false; return }
+        }
+        node_pkg_assert_ok("node mixed queue", run)
+        assert node_pkg_output_text(run).contains("node_mixed_queue_ok")
+    }
+}

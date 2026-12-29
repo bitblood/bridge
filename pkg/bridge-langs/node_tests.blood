@@ -797,3 +797,56 @@ priv fn run_node_f5_to_f10_and_a4_test() needs { std.sys.Fs, std.sys.Process, st
     let ok_zod_res = try node_esm_syntax_check(r_zod_res, "a4-zod-result")
     assert ok_zod_res is .Ok(_)
 }
+
+test "node record error kind base class widens name for subclasses" {
+    let d = bridge_core.Description {
+        versions: base_versions([]),
+        package: "store",
+        version: "0.1.0",
+        values: [
+            bridge_core.Value {
+                origin: "store.ErrorKind",
+                kind: .Enum,
+                variants: [
+                    bridge_core.Variant { name: "NotFound", fields: [], positional: false, doc: "" },
+                    bridge_core.Variant { name: "PermissionDenied", fields: [], positional: false, doc: "" },
+                ],
+            },
+            bridge_core.Value {
+                origin: "store.StoreError",
+                kind: .Record,
+                fields: [
+                    bridge_core.Field { name: "kind", ty: "store.ErrorKind" },
+                    bridge_core.Field { name: "message", ty: "str" },
+                ],
+            },
+        ],
+        entries: [
+            bridge_core.Declaration {
+                origin: "store.get",
+                kind: .Function,
+                operations: [
+                    bridge_core.Operation {
+                        origin: "store.get",
+                        params: [bridge_core.Field { name: "key", ty: "str" }],
+                        result: "str",
+                        failures: ["store.StoreError"],
+                        dispatch: 1,
+                    },
+                ],
+            },
+        ],
+    }
+    let config = bridge_build.TargetConfig { target: .Node }
+    let rendered = render_target(.Node, d, config, sample_abi(false)) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    let dts = find_rendered_text(rendered, "dist/index.d.ts")
+    assert dts.contains("export class StoreError extends Error {\n  override readonly name: string;\n")
+    assert !dts.contains("override readonly name: \"StoreError\";")
+    assert dts.contains("export class NotFoundError extends StoreError {\n  override readonly name: \"NotFoundError\";\n")
+    assert dts.contains("export class PermissionDeniedError extends StoreError {\n  override readonly name: \"PermissionDeniedError\";\n")
+}
