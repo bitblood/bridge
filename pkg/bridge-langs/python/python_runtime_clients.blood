@@ -39,9 +39,9 @@ pub fn py_render_runtime_clients(needs: bridge_core.RuntimeNeeds, has_arrow: boo
 priv fn py_render_on_fork(has_callbacks: bool) -> str {
     let out = "\n\ndef _on_fork_child() -> None:\n"
     if has_callbacks {
-        out.push("    global _origin_pid, _forked_after_tasks, _accel, _load_lock, _worker_lock, _cb_lock, _close_edge_lock, _host_err_lock\n")
+        out.push("    global _origin_pid, _forked_after_tasks, _accel, _load_lock, _admit_lock, _ordinary_pool, _worker_lock, _cb_lock, _close_edge_lock, _host_err_lock\n")
     } else {
-        out.push("    global _origin_pid, _forked_after_tasks, _accel, _load_lock, _worker_lock\n")
+        out.push("    global _origin_pid, _forked_after_tasks, _accel, _load_lock, _admit_lock, _ordinary_pool, _worker_lock\n")
     }
     out.push("    if _accel_mod is not None:\n")
     out.push("        try:\n")
@@ -53,6 +53,8 @@ priv fn py_render_on_fork(has_callbacks: bool) -> str {
     out.push("        _forked_after_tasks = True\n")
     out.push("    _origin_pid = os.getpid()\n")
     out.push("    _load_lock = threading.Lock()\n")
+    out.push("    _admit_lock = threading.Lock()\n")
+    out.push("    _ordinary_pool = _BoundedPool(_ORDINARY_POOL_MAX)\n")
     out.push("    _worker_lock = threading.Lock()\n")
     out.push("    _idle_workers.clear()\n")
     if has_callbacks {
@@ -128,6 +130,15 @@ priv fn py_render_client_close(has_callbacks: bool) -> str {
     } else {
         out.push("    _close_handle_raw(owner, handle)\n")
     }
+    out.push("\n\ndef _finalize_close(owner: int, handle: int) -> None:\n")
+    out.push("    if _accel is None and _loaded_invoke is None:\n        return\n")
+    out.push("    if sys is None or sys.is_finalizing():\n")
+    out.push("        try:\n            _close_and_unregister_raw(owner, handle)\n")
+    out.push("        except BaseException:\n            pass\n        return\n")
+    out.push("    try:\n        _run_daemon(_close_and_unregister_raw, owner, handle)\n")
+    out.push("    except BaseException:\n")
+    out.push("        try:\n            _close_and_unregister_raw(owner, handle)\n")
+    out.push("        except BaseException:\n            pass\n")
     out.push("\n\ndef _finish_close_worker(\n")
     out.push("    owner: int, handle: int, explicit_cb_id: int,\n")
     out.push("    decode_close_fail: Callable[[bytes], BaseException] | None, is_async: bool,\n")
@@ -135,6 +146,8 @@ priv fn py_render_client_close(has_callbacks: bool) -> str {
     out.push("    a = _accel\n")
     out.push("    if a is not None:\n")
     out.push("        st, data, trap = a.close_client(owner, handle, explicit_cb_id)\n")
+    out.push("        if st != _ST_REENTRANT and st != _ST_INVALID_HANDLE:\n")
+    out.push("            _evict_closed_client_calls(handle)\n")
     if has_callbacks {
         out.push("        if st != _ST_REENTRANT:\n")
         out.push("            with _cb_lock:\n")
@@ -145,6 +158,8 @@ priv fn py_render_client_close(has_callbacks: bool) -> str {
     out.push("        return None if st == _ST_SUCCESS else _status_to_error_accel(st, 0, 0, data, trap, decode_close_fail, is_async)\n")
     out.push("    invoke_fn = _ensure_loaded()\n")
     out.push("    st, rep = _close_handle_raw(owner, handle, explicit_cb_id)\n")
+    out.push("    if st != _ST_REENTRANT and st != _ST_INVALID_HANDLE:\n")
+    out.push("        _evict_closed_client_calls(handle)\n")
     if has_callbacks {
         out.push("    if st != _ST_REENTRANT:\n")
         out.push("        with _cb_lock:\n")
@@ -243,6 +258,7 @@ priv fn py_render_client_calls(has_callbacks: bool) -> str {
     out.push("    invoke_fn: Any = None\n    rep: Any = None\n    r_kind = 0\n    r_owner = 0\n    r_handle = 0\n    r_data: bytes | None = None\n    r_trap = 0\n")
     if has_callbacks {
         out.push("    try:\n")
+        out.push("        with state_lock:\n            if state[0]:\n                return\n")
         out.push("        if a is not None:\n")
         out.push("            status, r_kind, r_owner, r_handle, r_data, r_trap = a.complete_call(call_owner, call_id, is_open)\n")
         out.push("        else:\n")
@@ -265,6 +281,7 @@ priv fn py_render_client_calls(has_callbacks: bool) -> str {
         out.push("                    if not cids:\n")
         out.push("                        _client_active_calls.pop(client_handle, None)\n")
     } else {
+        out.push("    with state_lock:\n        if state[0]:\n            return\n")
         out.push("    if a is not None:\n")
         out.push("        status, r_kind, r_owner, r_handle, r_data, r_trap = a.complete_call(call_owner, call_id, is_open)\n")
         out.push("    else:\n")
@@ -310,16 +327,29 @@ priv fn py_render_run_call_admit_setup(has_callbacks: bool) -> str {
         out.push("    depth = ctx[1] if ctx is not None else 0\n")
         out.push("    ancestors = ctx[2] if ctx is not None else frozenset()\n")
         out.push("    cb_ptr = _BRIDGE_CB_PTR if (has_cb or call_cb_handler is not None) else 0\n")
-        out.push("    call_owner, call_id = _admit_call(op_id, payload, client_owner, client_handle, cb_ptr, depth, uses_tasks)\n")
-        out.push("    with _cb_lock:\n")
-        out.push("        _active_call_ctx[call_id] = (depth, ancestors)\n")
-        out.push("        if client_handle:\n")
-        out.push("            _client_active_calls.setdefault(client_handle, []).append(call_id)\n")
-        out.push("        if call_cb_handler is not None:\n")
-        out.push("            _call_callbacks[call_id] = call_cb_handler\n")
+        out.push("    is_ord = depth == 0\n")
+        out.push("    call_owner = 0\n    call_id = 0\n    admitted = False\n    started = False\n")
+        out.push("    state_lock = threading.Lock()\n")
+        out.push("    try:\n")
+        out.push("        if is_ord:\n            _admit_lock.acquire()\n")
+        out.push("        try:\n")
+        out.push("            call_owner, call_id = _admit_call(op_id, payload, client_owner, client_handle, cb_ptr, depth, uses_tasks)\n")
+        out.push("            admitted = True\n")
+        out.push("            with _cb_lock:\n")
+        out.push("                _active_call_ctx[call_id] = (depth, ancestors)\n")
+        out.push("                if client_handle:\n")
+        out.push("                    _client_active_calls.setdefault(client_handle, []).append(call_id)\n")
+        out.push("                if call_cb_handler is not None:\n")
+        out.push("                    _call_callbacks[call_id] = call_cb_handler\n")
     } else {
-        out.push("    depth = 0\n    ancestors: frozenset[int] = frozenset()\n")
-        out.push("    call_owner, call_id = _admit_call(op_id, payload, client_owner, client_handle, 0, 0, uses_tasks)\n")
+        out.push("    depth = 0\n    ancestors: frozenset[int] = frozenset()\n    is_ord = True\n")
+        out.push("    call_owner = 0\n    call_id = 0\n    admitted = False\n    started = False\n")
+        out.push("    state_lock = threading.Lock()\n")
+        out.push("    try:\n")
+        out.push("        _admit_lock.acquire()\n")
+        out.push("        try:\n")
+        out.push("            call_owner, call_id = _admit_call(op_id, payload, client_owner, client_handle, 0, 0, uses_tasks)\n")
+        out.push("            admitted = True\n")
     }
     out
 }
@@ -348,7 +378,7 @@ priv fn py_render_run_call_clients(has_callbacks: bool) -> str {
         out.push("                    _client_active_calls.pop(client_handle, None)\n")
     }
     let cleanup_stmt = if has_callbacks {
-        "        if not started:\n            _cleanup_unstarted_call(call_id, client_handle)\n"
+        "        if admitted and not started:\n            _cleanup_unstarted_call(call_id, client_handle)\n"
     } else {
         ""
     }
@@ -404,6 +434,8 @@ priv fn py_render_run_call_clients(has_callbacks: bool) -> str {
         out.push("    if not is_open and not is_page and not uses_tasks and not has_cb and call_cb_handler is None and client_handle:\n")
         out.push("        return _call_client_direct_sync(op_id, payload, decode_ok, decode_fail, client_owner, client_handle)\n")
     }
+    out.push("    done_ev = threading.Event()\n    state: list[Any] = [False, None, None]\n\n")
+    out.push("    def on_done(val: Any, exc: BaseException | None) -> None:\n        state[1], state[2] = val, exc\n        done_ev.set()\n\n")
     out.push(setup)
     out.push(PY_RT_RUN_CALL_SYNC_BODY)
     out.push(cleanup_stmt)
@@ -415,6 +447,14 @@ priv fn py_render_run_call_clients(has_callbacks: bool) -> str {
     out.push(cb_param)
     out.push(") -> Any:\n")
     out.push("    loop = asyncio.get_running_loop()\n")
+    out.push("    fut: asyncio.Future[Any] = loop.create_future()\n    state: list[Any] = [False]\n\n")
+    out.push("    def deliver(val: Any, exc: BaseException | None) -> None:\n")
+    out.push("        if fut.done():\n            if is_open and exc is None and isinstance(val, tuple):\n                _run_daemon(_close_and_unregister_raw, val[0], val[1])\n            return\n")
+    out.push("        if exc is not None:\n            fut.set_exception(exc)\n        else:\n            fut.set_result(val)\n\n")
+    out.push("    def on_done(val: Any, exc: BaseException | None) -> None:\n")
+    out.push("        if loop.is_closed():\n            if is_open and exc is None and isinstance(val, tuple):\n                _close_and_unregister_raw(val[0], val[1])\n            return\n")
+    out.push("        try:\n            loop.call_soon_threadsafe(deliver, val, exc)\n")
+    out.push("        except RuntimeError:\n            if is_open and exc is None and isinstance(val, tuple):\n                _close_and_unregister_raw(val[0], val[1])\n\n")
     out.push(setup)
     out.push(PY_RT_RUN_CALL_ASYNC_BODY)
     out.push(cleanup_stmt)
@@ -429,9 +469,100 @@ _origin_pid = os.getpid()
 _parent_used_tasks = False
 _forked_after_tasks = False
 
+_admit_lock = threading.Lock()
 _worker_lock = threading.Lock()
 _idle_workers: list[queue.SimpleQueue[Any]] = []
 _MAX_IDLE_WORKERS = 64
+
+
+class _BoundedPool:
+    __slots__ = ("_max", "_lock", "_cv", "_queue", "_started", "_busy")
+
+    def __init__(self, max_workers: int) -> None:
+        self._max = max(1, max_workers)
+        self._lock = threading.Lock()
+        self._cv = threading.Condition(self._lock)
+        self._queue: collections.deque[tuple[int, Callable[..., Any], tuple[Any, ...]]] = collections.deque()
+        self._started = 0
+        self._busy = 0
+
+    def _worker(self) -> None:
+        while True:
+            with self._cv:
+                while not self._queue:
+                    self._cv.wait()
+                _ch, fn, args = self._queue.popleft()
+                self._busy += 1
+            try:
+                fn(*args)
+            except BaseException:
+                pass
+            finally:
+                fn = args = None  # type: ignore[assignment]
+                with self._cv:
+                    self._busy -= 1
+
+    def submit(self, fn: Callable[..., Any], *args: Any, client_handle: int = 0) -> None:
+        spawn = False
+        with self._cv:
+            needed = min(self._max, self._busy + len(self._queue) + 1)
+            if self._started < needed:
+                self._started += 1
+                spawn = True
+            else:
+                self._queue.append((client_handle, fn, args))
+                self._cv.notify()
+                return
+        if spawn:
+            try:
+                t = threading.Thread(target=self._worker, daemon=True, name="blood-bridge")
+                t.start()
+            except Exception:
+                with self._cv:
+                    self._started -= 1
+                    if self._started > 0:
+                        self._queue.append((client_handle, fn, args))
+                        self._cv.notify()
+                        return
+                raise
+            except BaseException:
+                with self._cv:
+                    self._started -= 1
+                raise
+            with self._cv:
+                self._queue.append((client_handle, fn, args))
+                self._cv.notify()
+
+    def evict_client(self, client_handle: int) -> list[tuple[Callable[..., Any], tuple[Any, ...]]]:
+        if not client_handle:
+            return []
+        evicted: list[tuple[Callable[..., Any], tuple[Any, ...]]] = []
+        with self._cv:
+            if not self._queue:
+                return evicted
+            kept: collections.deque[tuple[int, Callable[..., Any], tuple[Any, ...]]] = collections.deque()
+            for item in self._queue:
+                if item[0] == client_handle:
+                    evicted.append((item[1], item[2]))
+                else:
+                    kept.append(item)
+            self._queue = kept
+        return evicted
+
+
+_ordinary_pool = _BoundedPool(_ORDINARY_POOL_MAX)
+
+
+def _evict_closed_client_calls(client_handle: int) -> None:
+    if not client_handle:
+        return
+    with _admit_lock:
+        evicted = _ordinary_pool.evict_client(client_handle)
+    for fn, args in evicted:
+        try:
+            fn(*args)
+        except BaseException:
+            pass
 
 
 def _worker_loop(q: queue.SimpleQueue[Any]) -> None:
@@ -453,7 +584,10 @@ def _worker_loop(q: queue.SimpleQueue[Any]) -> None:
         return
 
 
-def _run_daemon(fn: Callable[..., Any], *args: Any) -> None:
+def _run_daemon(fn: Callable[..., Any], *args: Any, _pool: str = "aux", _client_handle: int = 0) -> None:
+    if _pool == "ordinary":
+        _ordinary_pool.submit(fn, *args, client_handle=_client_handle)
+        return
     q: queue.SimpleQueue[Any] | None = None
     with _worker_lock:
         if _idle_workers:
@@ -981,6 +1115,9 @@ def _complete_worker(
     decode_fail: Callable[[bytes], BaseException] | None,
     state: list[Any], state_lock: threading.Lock, on_done: Callable[[Any, BaseException | None], None],
 ) -> None:
+    with state_lock:
+        if state[0]:
+            return
     a = _accel
     invoke_fn: Any = None
     rep: Any = None
@@ -1031,7 +1168,6 @@ def _run_call_sync(
     op_id: int, payload: bytes, decode_ok: Callable[[bytes], Any] | None,
     decode_fail: Callable[[bytes], BaseException] | None, *, uses_tasks: bool = False,
 ) -> Any:
-    call_owner, call_id = _admit_call(op_id, payload, uses_tasks)
     done_ev = threading.Event()
     state_lock = threading.Lock()
     state: list[Any] = [False, None, None]
@@ -1040,18 +1176,26 @@ def _run_call_sync(
         state[1], state[2] = val, exc
         done_ev.set()
 
+    call_owner = 0
+    call_id = 0
+    admitted = False
     try:
-        _run_daemon(
-            _complete_worker, call_owner, call_id, False,
-            decode_ok, decode_fail, state, state_lock, on_done,
-        )
+        with _admit_lock:
+            call_owner, call_id = _admit_call(op_id, payload, uses_tasks)
+            admitted = True
+            _run_daemon(
+                _complete_worker, call_owner, call_id, False,
+                decode_ok, decode_fail, state, state_lock, on_done,
+                _pool="ordinary",
+            )
         while not done_ev.wait(timeout=0.05):
             pass
     except BaseException:
-        with state_lock:
-            already, state[0] = state[0], True
-        if not already:
-            _cancel_call_raw(call_owner, call_id)
+        if admitted:
+            with state_lock:
+                already, state[0] = state[0], True
+            if not already:
+                _cancel_call_raw(call_owner, call_id)
         raise
     if state[2] is not None:
         raise state[2]
@@ -1063,7 +1207,6 @@ async def _run_call_async(
     decode_fail: Callable[[bytes], BaseException] | None, *, uses_tasks: bool = False,
 ) -> Any:
     loop = asyncio.get_running_loop()
-    call_owner, call_id = _admit_call(op_id, payload, uses_tasks)
     fut: asyncio.Future[Any] = loop.create_future()
     state_lock = threading.Lock()
     state: list[Any] = [False]
@@ -1084,17 +1227,25 @@ async def _run_call_async(
         except RuntimeError:
             pass
 
+    call_owner = 0
+    call_id = 0
+    admitted = False
     try:
-        _run_daemon(
-            _complete_worker, call_owner, call_id, True,
-            decode_ok, decode_fail, state, state_lock, on_done,
-        )
+        with _admit_lock:
+            call_owner, call_id = _admit_call(op_id, payload, uses_tasks)
+            admitted = True
+            _run_daemon(
+                _complete_worker, call_owner, call_id, True,
+                decode_ok, decode_fail, state, state_lock, on_done,
+                _pool="ordinary",
+            )
         return await fut
     except BaseException:
-        with state_lock:
-            already, state[0] = state[0], True
-        if not already:
-            _cancel_call_raw(call_owner, call_id)
+        if admitted:
+            with state_lock:
+                already, state[0] = state[0], True
+            if not already:
+                _cancel_call_raw(call_owner, call_id)
         raise
 "#
 
@@ -1188,74 +1339,47 @@ priv const PY_RT_COMPLETE_DECODE_CLIENT: str = r#"
         exc = err
 "#
 
-priv const PY_RT_RUN_CALL_SYNC_BODY: str = r#"
-    done_ev = threading.Event()
-    state_lock = threading.Lock()
-    state: list[Any] = [False, None, None]
-
-    def on_done(val: Any, exc: BaseException | None) -> None:
-        state[1], state[2] = val, exc
-        done_ev.set()
-
-    started = False
-    try:
-        _run_daemon(
-            _complete_worker, call_owner, call_id, client_handle, is_open, False,
-            depth, ancestors, decode_ok, decode_fail, state, state_lock, on_done,
-        )
-        started = True
+priv const PY_RT_RUN_CALL_SYNC_BODY: str = r#"            _run_daemon(
+                _complete_worker, call_owner, call_id, client_handle, is_open, False,
+                depth, ancestors, decode_ok, decode_fail, state, state_lock, on_done,
+                _pool="ordinary" if is_ord else "aux",
+                _client_handle=client_handle,
+            )
+            started = True
+        finally:
+            if is_ord:
+                _admit_lock.release()
         while not done_ev.wait(timeout=0.05):
             pass
     except BaseException:
-        with state_lock:
-            already, state[0] = state[0], True
-        if not already:
-            _cancel_call_raw(call_owner, call_id)
-        elif is_open and state[2] is None and isinstance(state[1], tuple):
-            _close_handle_raw(state[1][0], state[1][1])
+        if admitted:
+            with state_lock:
+                already, state[0] = state[0], True
+            if not already:
+                _cancel_call_raw(call_owner, call_id)
+            elif is_open and state[2] is None and isinstance(state[1], tuple):
+                _close_handle_raw(state[1][0], state[1][1])
 "#
 
-priv const PY_RT_RUN_CALL_ASYNC_BODY: str = r#"
-    fut: asyncio.Future[Any] = loop.create_future()
-    state_lock = threading.Lock()
-    state: list[Any] = [False]
-
-    def deliver(val: Any, exc: BaseException | None) -> None:
-        if fut.done():
-            if is_open and exc is None and isinstance(val, tuple):
-                _run_daemon(_close_and_unregister_raw, val[0], val[1])
-            return
-        if exc is not None:
-            fut.set_exception(exc)
-        else:
-            fut.set_result(val)
-
-    def on_done(val: Any, exc: BaseException | None) -> None:
-        if loop.is_closed():
-            if is_open and exc is None and isinstance(val, tuple):
-                _close_and_unregister_raw(val[0], val[1])
-            return
-        try:
-            loop.call_soon_threadsafe(deliver, val, exc)
-        except RuntimeError:
-            if is_open and exc is None and isinstance(val, tuple):
-                _close_and_unregister_raw(val[0], val[1])
-
-    started = False
-    try:
-        _run_daemon(
-            _complete_worker, call_owner, call_id, client_handle, is_open, True,
-            depth, ancestors, decode_ok, decode_fail, state, state_lock, on_done,
-        )
-        started = True
+priv const PY_RT_RUN_CALL_ASYNC_BODY: str = r#"            _run_daemon(
+                _complete_worker, call_owner, call_id, client_handle, is_open, True,
+                depth, ancestors, decode_ok, decode_fail, state, state_lock, on_done,
+                _pool="ordinary" if is_ord else "aux",
+                _client_handle=client_handle,
+            )
+            started = True
+        finally:
+            if is_ord:
+                _admit_lock.release()
         return await fut
     except BaseException:
-        with state_lock:
-            already, state[0] = state[0], True
-        if not already:
-            _cancel_call_raw(call_owner, call_id)
-        elif is_open and fut.done() and not fut.cancelled() and fut.exception() is None:
-            res_val = fut.result()
-            if isinstance(res_val, tuple):
-                _run_daemon(_close_handle_raw, res_val[0], res_val[1])
+        if admitted:
+            with state_lock:
+                already, state[0] = state[0], True
+            if not already:
+                _cancel_call_raw(call_owner, call_id)
+            elif is_open and fut.done() and not fut.cancelled() and fut.exception() is None:
+                res_val = fut.result()
+                if isinstance(res_val, tuple):
+                    _run_daemon(_close_handle_raw, res_val[0], res_val[1])
 "#

@@ -594,6 +594,88 @@ try:
 finally:
     rt._arrow_release_raw = orig_release
     rt._accel = orig_accel
+
+# 6. 300 concurrent _run_call_async calls bound OS worker threads to MAX_ORDINARY_CALLS
+import threading, time
+orig_admit2 = rt._admit_call
+orig_accel2 = rt._accel
+peak_threads = [0]
+try:
+    call_seq = [0]
+    def fake_admit2(*args, **kwargs):
+        call_seq[0] += 1
+        return (1, call_seq[0])
+    class SlowAccel:
+        def complete_call(self, owner, cid, is_open):
+            cur = threading.active_count()
+            if cur > peak_threads[0]:
+                peak_threads[0] = cur
+            time.sleep(0.02)
+            return (1, 0, owner, 0, b"", 0)
+    rt._admit_call = fake_admit2
+    rt._accel = SlowAccel()
+    async def run_burst():
+        return await asyncio.gather(*(rt._run_call_async(2, b"", lambda b: 1, None) for _ in range(300)))
+    res = asyncio.run(run_burst())
+    assert len(res) == 300
+    assert peak_threads[0] <= rt.MAX_ORDINARY_CALLS + 16, f"unbounded threads: peak={peak_threads[0]}, limit={rt.MAX_ORDINARY_CALLS}"
+
+    # 7. _on_fork_child resets _ordinary_pool and _admit_lock so post-fork calls never deadlock
+    assert rt._ordinary_pool._started > 0
+    rt._on_fork_child()
+    assert rt._ordinary_pool._started == 0
+    rt._accel = SlowAccel()
+    res_post_fork = asyncio.run(rt._run_call_async(2, b"", lambda b: 99, None))
+    assert res_post_fork == 99
+
+    # 8. _BoundedPool.evict_client removes queued items for a closed client immediately
+    p = rt._BoundedPool(1)
+    ran = []
+    gate = threading.Event()
+    p.submit(lambda: gate.wait(2.0), client_handle=10)
+    p.submit(lambda: ran.append("evicted"), client_handle=20)
+    p.submit(lambda: ran.append("kept"), client_handle=30)
+    evicted = p.evict_client(20)
+    assert len(evicted) == 1
+    evicted[0][0](*evicted[0][1])
+    assert ran == ["evicted"]
+    gate.set()
+
+    # 9. _BoundedPool.submit falls back to existing worker when Thread.start raises and _started > 0
+    p2 = rt._BoundedPool(2)
+    done_fb = threading.Event()
+    p2.submit(lambda: time.sleep(0.03))
+    orig_start = threading.Thread.start
+    try:
+        def boom_start(self):
+            raise RuntimeError("can't start new thread")
+        threading.Thread.start = boom_start
+        p2.submit(lambda: done_fb.set())
+    finally:
+        threading.Thread.start = orig_start
+    assert done_fb.wait(2.0), "expected fallback execution on existing worker"
+
+    # 10. BaseException (KeyboardInterrupt) right after _admit_call cancels cleanly without UnboundLocalError
+    ki_cancelled = []
+    orig_cancel3 = rt._cancel_call_raw
+    orig_daemon3 = rt._run_daemon
+    try:
+        rt._cancel_call_raw = lambda ow, cid: ki_cancelled.append(cid)
+        def ki_daemon(*args, **kwargs):
+            raise KeyboardInterrupt("injected")
+        rt._run_daemon = ki_daemon
+        try:
+            asyncio.run(rt._run_call_async(2, b"", lambda b: 1, None))
+            raise AssertionError("expected KeyboardInterrupt")
+        except KeyboardInterrupt:
+            pass
+        assert len(ki_cancelled) == 1
+    finally:
+        rt._cancel_call_raw = orig_cancel3
+        rt._run_daemon = orig_daemon3
+finally:
+    rt._admit_call = orig_admit2
+    rt._accel = orig_accel2
 "#, "bridge-py-runtime-fixes-")
     }
 }
