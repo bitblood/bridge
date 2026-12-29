@@ -88,8 +88,8 @@ priv fn rust_check_op_common(op: bridge_core.Operation) fails { bridge_core.Prob
         fail rust_unsupported(op.origin, "multiple declared failure types on one function")
     }
     for p in op.params {
-        if !(p.fallback is .Required) || !p.refinement.is_empty() {
-            fail rust_unsupported(op.origin, "defaulted or refined parameters")
+        if !p.refinement.is_empty() {
+            fail rust_unsupported(op.origin, "refined parameters")
         }
     }
 }
@@ -115,11 +115,21 @@ priv fn rust_check_surface(d: bridge_core.Description) fails { bridge_core.Probl
             rust_check_op_common(op)?
         }
     }
+    for h in d.handles {
+        for op in h.operations {
+            rust_check_op_common(op)?
+        }
+        if h.close is .Some(cl) {
+            if cl.failures.len() > 1 {
+                fail rust_unsupported(cl.origin, "multiple declared failure types on close")
+            }
+        }
+    }
     let state: Map<str, u8> = Map.new()
     for v in d.values {
         rust_check_layout(d, v.origin, mut state)?
         match v.kind {
-            .Patch | .Timestamp | .Duration => fail rust_unsupported(v.origin, v.origin)
+            .Patch => fail rust_unsupported(v.origin, v.origin)
             .Enum => if v.variants.is_empty() { fail rust_unsupported(v.origin, "empty enums") }
             _ => ()
         }
@@ -201,8 +211,8 @@ pub fn rust_plan_names(d: bridge_core.Description, settings: RustSettings)
     let names: Map<str, str> = Map.new()
     let checks: Vec<bridge_core.Name> = []
     push_reserved_names(mut checks, "crate", "rust", [
-        "runtime", "__bridge_verify", "ValidationIssue", "Wire", "Writer", "Reader", "Error",
-        "PageIter", "StreamIter", "ArrowBatch", "ArrowSchema", "ArrowArray",
+        "runtime", "__bridge_verify", "ValidationIssue", "__BridgeWire", "__BridgeWriter",
+        "__BridgeReader", "Error", "PageIter", "StreamIter", "ArrowBatch", "ArrowSchema", "ArrowArray",
         "String", "Vec", "Option", "Result", "Ok", "Err", "Some", "None", "std", "bool", "str",
         "u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "f32", "f64",
     ])
@@ -237,6 +247,10 @@ pub fn rust_plan_names(d: bridge_core.Description, settings: RustSettings)
         }
     }
     for v in d.values {
+        if v.kind is .Handle {
+            rust_plan_handle_names(d, settings, v, mut names, mut checks)?
+            continue
+        }
         if !(v.kind is .Record || v.kind is .Enum) { continue }
         rust_name(mut names, mut checks, settings, "crate", v.origin, bridge_core.default_failure_type_name(v.origin))?
         rust_field_names(mut names, mut checks, settings, v.origin, v.fields)?
@@ -251,4 +265,40 @@ pub fn rust_plan_names(d: bridge_core.Description, settings: RustSettings)
     }
     bridge_core.validate_names(checks)?
     names
+}
+
+priv fn rust_plan_handle_names(
+    d: bridge_core.Description,
+    settings: RustSettings,
+    v: bridge_core.Value,
+    mut names: Map<str, str>,
+    mut checks: Vec<bridge_core.Name>,
+) fails { bridge_core.Problem } {
+    if bridge_core.is_session_root_handle_only(d, v.origin) { return }
+    let hf = bridge_core.find_handle_facts(d, v.origin)
+    let raw = if hf is .Some(h) && !h.name.is_empty() {
+        h.name.clone()
+    } else {
+        bridge_core.last_segment(v.origin)
+    }
+    rust_name(mut names, mut checks, settings, "crate", v.origin, bridge_core.to_pascal_case(raw))?
+    let .Some(h) = hf else { return }
+    if h.role is .Opaque { return }
+    let reserved: Vec<str> = ["close", "from_native"]
+    if h.role is .Reader { reserved.push("read_chunk") }
+    if h.role is .Writer {
+        reserved.push("write_chunk")
+        if !h.stream_finish.is_empty() { reserved.push("finish") }
+        if !h.stream_abort.is_empty() { reserved.push("abort") }
+    }
+    push_reserved_names(mut checks, v.origin, "rust", reserved)
+    for op in h.operations {
+        if rust_handle_op_is_stream_special(h, op.origin) {
+            rust_field_names(mut names, mut checks, settings, op.origin, op.params)?
+            continue
+        }
+        let mname = bridge_core.to_snake_case(bridge_core.last_segment(op.origin))
+        rust_name(mut names, mut checks, settings, v.origin, op.origin, mname)?
+        rust_field_names(mut names, mut checks, settings, op.origin, bridge_core.visible_params(op))?
+    }
 }

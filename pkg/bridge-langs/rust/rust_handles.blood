@@ -1,0 +1,217 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Session-owned opaque tokens, managed child handles, and streaming
+// std::io::Read / std::io::Write adapters for the Rust backend.
+// ---------------------------------------------------------------------------
+
+priv fn rust_handle_op_is_stream_special(h: bridge_core.HandleFacts, op_origin: str) -> bool {
+    match h.role {
+        .Reader => !h.stream_read.is_empty() && op_origin == h.stream_read
+        .Writer => (!h.stream_write.is_empty() && op_origin == h.stream_write)
+            || (!h.stream_finish.is_empty() && op_origin == h.stream_finish)
+            || (!h.stream_abort.is_empty() && op_origin == h.stream_abort)
+        _ => false
+    }
+}
+
+priv fn rust_find_handle_op(h: bridge_core.HandleFacts, origin: str) -> Option<bridge_core.Operation> {
+    if origin.is_empty() { return .None }
+    for op in h.operations {
+        if op.origin == origin { return .Some(op.clone()) }
+    }
+    .None
+}
+
+priv fn rust_handle_close_err(d: bridge_core.Description, names: Map<str, str>,
+        h: bridge_core.HandleFacts) -> str fails { bridge_core.Problem } {
+    let failures: Vec<str> = if h.close is .Some(cl) { cl.failures.clone() } else { [] }
+    rust_err_type(d, names, failures)?
+}
+
+priv fn rust_emit_opaque_handle(mut src: str, name: str) {
+    src.push("\n#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]\npub struct $name {\n    handle: u64,\n}\n")
+    src.push("\nimpl __BridgeWire for $name {\n")
+    src.push("    fn encode_value(&self, out: &mut __BridgeWriter) -> Result<(), &'static str> {\n")
+    src.push("        self.handle.encode_value(out)\n    }\n")
+    src.push("    fn decode_value(input: &mut __BridgeReader<'_>) -> Result<Self, &'static str> {\n")
+    src.push("        Ok(Self { handle: u64::decode_value(input)? })\n    }\n}\n")
+}
+
+priv fn rust_emit_managed_wire_and_debug(mut src: str, name: str) {
+    src.push("\nimpl std::fmt::Debug for $name {\n")
+    src.push("    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n")
+    src.push("        f.debug_struct(${std.json.encode(name)}).finish_non_exhaustive()\n    }\n}\n")
+    src.push("\nimpl __BridgeWire for $name {\n")
+    src.push("    fn encode_value(&self, out: &mut __BridgeWriter) -> Result<(), &'static str> {\n")
+    src.push("        let id = self.inner.handle_id();\n")
+    src.push("        if id == 0 { return Err(\"closed handle\"); }\n")
+    src.push("        id.encode_value(out)\n    }\n")
+    src.push("    fn decode_value(input: &mut __BridgeReader<'_>) -> Result<Self, &'static str> {\n")
+    src.push("        let id = u64::decode_value(input)?;\n")
+    src.push("        if id == 0 { return Err(\"invalid handle\"); }\n")
+    src.push("        Ok(Self::from_native(runtime::NativeClient::from_child_handle(id)))\n    }\n}\n")
+}
+
+priv fn rust_emit_handle_sync_body(mut src: str, names: Map<str, str>,
+        validated: Vec<str>, op: bridge_core.Operation, prefix_line: str) {
+    let vis = bridge_core.visible_params(op)
+    rust_emit_validate_params(mut src, names, validated, op.origin, vis, "        ")
+    if !prefix_line.is_empty() {
+        src.push("        $prefix_line\n")
+    }
+    let w = rust_emit_encode_params(mut src, names, op.origin, vis, "        ", false)
+    src.push("        self.inner.invoke_sync(${op.dispatch}, $w)\n    }\n")
+}
+
+priv fn rust_emit_handle_method(mut src: str, d: bridge_core.Description, names: Map<str, str>,
+        validated: Vec<str>, hname: str, op: bridge_core.Operation,
+        mut signatures: Vec<bridge_core.Signature>) fails { bridge_core.Problem } {
+    rust_emit_client_method(mut src, d, names, validated, false, false, hname, op, mut signatures)?
+}
+
+priv fn rust_emit_managed_handle(mut src: str, d: bridge_core.Description, names: Map<str, str>,
+        validated: Vec<str>, h: bridge_core.HandleFacts, name: str,
+        mut signatures: Vec<bridge_core.Signature>) fails { bridge_core.Problem } {
+    let close_err = rust_handle_close_err(d, names, h)?
+    src.push("\npub struct $name {\n    inner: runtime::NativeClient,\n}\n")
+    rust_emit_managed_wire_and_debug(mut src, name)
+    src.push("\nimpl $name {\n")
+    src.push("    fn from_native(inner: runtime::NativeClient) -> Self {\n        Self { inner }\n    }\n")
+    src.push("\n    pub fn close(mut self) -> Result<(), $close_err> {\n        self.inner.close_now()\n    }\n")
+    for op in h.operations {
+        rust_emit_handle_method(mut src, d, names, validated, name, op, mut signatures)?
+    }
+    src.push("}\n")
+}
+
+priv fn rust_emit_reader_handle(mut src: str, d: bridge_core.Description, names: Map<str, str>,
+        validated: Vec<str>, h: bridge_core.HandleFacts, name: str,
+        mut signatures: Vec<bridge_core.Signature>) fails { bridge_core.Problem } {
+    let close_err = rust_handle_close_err(d, names, h)?
+    let rop_opt = rust_find_handle_op(h, h.stream_read)
+    src.push("\npub struct $name {\n    inner: runtime::NativeClient,\n    buf: Vec<u8>,\n    pos: usize,\n}\n")
+    rust_emit_managed_wire_and_debug(mut src, name)
+    src.push("\nimpl $name {\n")
+    src.push("    fn from_native(inner: runtime::NativeClient) -> Self {\n        Self { inner, buf: Vec::new(), pos: 0 }\n    }\n")
+    src.push("\n    pub fn close(mut self) -> Result<(), $close_err> {\n        self.inner.close_now()\n    }\n")
+    if rop_opt is .Some(rop) {
+        let rerr = rust_err_type(d, names, rop.failures)?
+        let rsig = "pub fn read_chunk(&self) -> Result<Vec<u8>, $rerr>"
+        rust_emit_op_header(d, rop, mut signatures, rsig, "$name.read_chunk", "    ", mut src)
+        src.push("        self.inner.invoke_sync(${rop.dispatch}, __BridgeWriter::new())\n    }\n")
+    }
+    for op in h.operations {
+        if rust_handle_op_is_stream_special(h, op.origin) { continue }
+        rust_emit_handle_method(mut src, d, names, validated, name, op, mut signatures)?
+    }
+    src.push("}\n")
+    if rop_opt.is_some() {
+        src.push("\nimpl std::io::Read for $name {\n")
+        src.push("    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {\n")
+        src.push("        if out.is_empty() { return Ok(0); }\n")
+        src.push("        if self.pos >= self.buf.len() {\n")
+        src.push("            self.buf = self.read_chunk().map_err(std::io::Error::other)?;\n")
+        src.push("            self.pos = 0;\n")
+        src.push("            if self.buf.is_empty() { return Ok(0); }\n        }\n")
+        src.push("        let n = std::cmp::min(out.len(), self.buf.len() - self.pos);\n")
+        src.push("        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);\n")
+        src.push("        self.pos += n;\n        Ok(n)\n    }\n}\n")
+    }
+}
+
+priv fn rust_emit_writer_lifecycle_method(mut src: str, d: bridge_core.Description,
+        names: Map<str, str>, validated: Vec<str>, name: str, method: str,
+        op: bridge_core.Operation, mut signatures: Vec<bridge_core.Signature>)
+        fails { bridge_core.Problem } {
+    let params: Vec<str> = ["&mut self"]
+    for p in op.params {
+        let pn = rust_host(names, "${op.origin}.${p.name}")
+        params.push("$pn: ${rust_param_type(d, names, p)?}")
+    }
+    let ret = rust_type(d, names, op.result)?
+    let err = rust_err_type(d, names, op.failures)?
+    let sig = "pub fn $method(${std.text.join(params, ", ")}) -> Result<$ret, $err>"
+    rust_emit_op_header(d, op, mut signatures, sig, "$name.$method", "    ", mut src)
+    rust_emit_handle_sync_body(mut src, names, validated, op, "self.finished = true;")
+}
+
+priv fn rust_emit_writer_handle(mut src: str, d: bridge_core.Description, names: Map<str, str>,
+        validated: Vec<str>, h: bridge_core.HandleFacts, name: str,
+        mut signatures: Vec<bridge_core.Signature>) fails { bridge_core.Problem } {
+    let close_err = rust_handle_close_err(d, names, h)?
+    let wop_opt = rust_find_handle_op(h, h.stream_write)
+    let fop_opt = rust_find_handle_op(h, h.stream_finish)
+    let aop_opt = rust_find_handle_op(h, h.stream_abort)
+    let auto_abort = if aop_opt is .Some(aop) { aop.params.is_empty() } else { false }
+    let fin_attr = if auto_abort { "" } else { "    #[allow(dead_code)]\n" }
+    src.push("\npub struct $name {\n    inner: runtime::NativeClient,\n${fin_attr}    finished: bool,\n}\n")
+    rust_emit_managed_wire_and_debug(mut src, name)
+    src.push("\nimpl $name {\n")
+    src.push("    fn from_native(inner: runtime::NativeClient) -> Self {\n        Self { inner, finished: false }\n    }\n")
+    if wop_opt is .Some(wop) {
+        let wret = rust_type(d, names, wop.result)?
+        let werr = rust_err_type(d, names, wop.failures)?
+        let wsig = "pub fn write_chunk(&self, data: &[u8]) -> Result<$wret, $werr>"
+        rust_emit_op_header(d, wop, mut signatures, wsig, "$name.write_chunk", "    ", mut src)
+        src.push("        let mut buf = __BridgeWriter::new();\n")
+        src.push("        buf.encode_bytes(data).map_err(Error::Protocol)?;\n")
+        src.push("        self.inner.invoke_sync(${wop.dispatch}, buf)\n    }\n")
+    }
+    if fop_opt is .Some(fop) {
+        rust_emit_writer_lifecycle_method(mut src, d, names, validated, name, "finish", fop, mut signatures)?
+    }
+    if aop_opt is .Some(aop) {
+        rust_emit_writer_lifecycle_method(mut src, d, names, validated, name, "abort", aop, mut signatures)?
+    }
+    src.push("\n    pub fn close(mut self) -> Result<(), $close_err> {\n")
+    if auto_abort {
+        src.push("        if !self.finished {\n            let _ = self.abort();\n        }\n")
+    }
+    src.push("        self.inner.close_now()\n    }\n")
+    for op in h.operations {
+        if rust_handle_op_is_stream_special(h, op.origin) { continue }
+        rust_emit_handle_method(mut src, d, names, validated, name, op, mut signatures)?
+    }
+    src.push("}\n")
+    if wop_opt is .Some(wop) {
+        let call = if wop.result == "()" {
+            "self.write_chunk(buf).map_err(std::io::Error::other)?;"
+        } else {
+            "let _ = self.write_chunk(buf).map_err(std::io::Error::other)?;"
+        }
+        src.push("\nimpl std::io::Write for $name {\n")
+        src.push("    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {\n")
+        src.push("        $call\n        Ok(buf.len())\n    }\n")
+        src.push("    fn flush(&mut self) -> std::io::Result<()> {\n        Ok(())\n    }\n}\n")
+    }
+    if auto_abort {
+        src.push("\nimpl Drop for $name {\n")
+        src.push("    fn drop(&mut self) {\n")
+        src.push("        if !self.finished {\n            let _ = self.abort();\n        }\n    }\n}\n")
+    }
+}
+
+priv fn rust_emit_handle(mut src: str, d: bridge_core.Description, names: Map<str, str>,
+        validated: Vec<str>, v: bridge_core.Value, mut signatures: Vec<bridge_core.Signature>)
+        fails { bridge_core.Problem } {
+    if bridge_core.is_session_root_handle_only(d, v.origin) { return }
+    let name = rust_host(names, v.origin)
+    let hf = bridge_core.find_handle_facts(d, v.origin)
+    signatures.push(bridge_core.Signature {
+        origin: v.origin.clone(),
+        name: name.clone(),
+        signature: "pub struct $name",
+        docs: doc_of(d, v.origin, v.doc),
+    })
+    let .Some(h) = hf else {
+        rust_emit_opaque_handle(mut src, name)
+        return
+    }
+    match h.role {
+        .Opaque => rust_emit_opaque_handle(mut src, name)
+        .Handle => rust_emit_managed_handle(mut src, d, names, validated, h, name, mut signatures)?
+        .Reader => rust_emit_reader_handle(mut src, d, names, validated, h, name, mut signatures)?
+        .Writer => rust_emit_writer_handle(mut src, d, names, validated, h, name, mut signatures)?
+    }
+}
