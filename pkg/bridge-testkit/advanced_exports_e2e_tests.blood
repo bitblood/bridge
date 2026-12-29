@@ -1,0 +1,321 @@
+namespace bridge_testkit
+
+// ---------------------------------------------------------------------------
+// Cross-language 4-target E2E test for:
+//   1. Defaulted function & handle method parameters
+//   2. Parameterized session layers (`provide { Layer(cfg) }`)
+//   3. Explicit generic function instantiations (`pkg.fn<T>`)
+// ---------------------------------------------------------------------------
+
+priv const ADV_E2E_SOURCE: str = r#"
+namespace advdemo
+
+pub struct Item {
+    pub label: str
+    pub weight: u64
+}
+
+pub struct Wrapped<T> {
+    pub inner: T
+}
+
+pub struct StoreConfig {
+    pub prefix: str
+    pub upper: bool = false
+}
+
+pub struct BoxHandle {
+    priv name: str
+}
+
+pub shareable service Store {
+    fn open_box(name: str) -> BoxHandle
+    fn format_entry(box_name: str, key: str, tag: str) -> str
+}
+
+pub layer PrefixedStore(cfg: StoreConfig): Store {
+    fn open_box(name: str) -> BoxHandle {
+        BoxHandle { name: name.clone() }
+    }
+
+    fn format_entry(box_name: str, key: str, tag: str) -> str {
+        let raw = "${cfg.prefix}/$box_name/$key:$tag"
+        if cfg.upper { "UPPER:$raw" } else { raw }
+    }
+}
+
+pub fn greet(name: str, prefix: str = "Hello", times: u32 = 1) -> str {
+    let out = ""
+    for i in 0..times.to_u64() {
+        if i > 0 { out.push(" ") }
+        out.push("$prefix,$name")
+    }
+    out
+}
+
+pub fn identity<T>(move value: T) -> T {
+    move value
+}
+
+pub fn singleton<T>(move value: T) -> Vec<T> {
+    [move value]
+}
+
+pub fn open_box(name: str) -> BoxHandle needs { Store } {
+    Store.open_box(name)
+}
+
+pub fn BoxHandle.format_key(b: BoxHandle, key: str, tag: str = "v1") -> str needs { Store } {
+    Store.format_entry(b.name, key, tag)
+}
+"#
+
+priv const ADV_E2E_TOML: str = r#"
+exports = [
+    "advdemo.greet",
+    "advdemo.identity<i64>",
+    "advdemo.identity<str>",
+    "advdemo.singleton<advdemo.Item>",
+]
+
+[clients.ConfiguredStore]
+providers = ["advdemo.PrefixedStore"]
+methods = ["advdemo.open_box"]
+
+[handles."advdemo.BoxHandle"]
+name = "BoxHandle"
+
+[targets.python]
+package = "advdemo"
+models = "native"
+formatter = "none"
+
+[targets.node]
+package = "advdemo-node"
+models = "native"
+errors = "throw"
+formatter = "none"
+
+[targets.go]
+module = "example.com/advdemo"
+package = "advdemo"
+models = "native"
+formatter = "none"
+
+[targets.rust]
+package = "advdemo"
+"#
+
+priv const ADV_E2E_PY: str = r#"
+import advdemo
+
+# 1. Defaulted function params (all omitted, partial, all supplied)
+assert advdemo.greet("Ada") == "Hello,Ada"
+assert advdemo.greet("Ada", "Hi") == "Hi,Ada"
+assert advdemo.greet("Ada", times=2) == "Hello,Ada Hello,Ada"
+assert advdemo.greet("Ada", "Yo", 3) == "Yo,Ada Yo,Ada Yo,Ada"
+
+# 2. Explicit generic instantiations
+assert advdemo.identity_i64(42) == 42
+assert advdemo.identity_str("blood") == "blood"
+dups = advdemo.singleton_item(advdemo.Item(label="x", weight=7))
+assert len(dups) == 1 and dups[0].label == "x" and dups[0].weight == 7
+
+# 3. Parameterized session layers + defaulted handle method param
+with advdemo.ConfiguredStore(advdemo.StoreConfig(prefix="alpha")) as s1, \
+     advdemo.ConfiguredStore(advdemo.StoreConfig(prefix="beta", upper=True)) as s2:
+    with s1.open_box("docs") as b1, s2.open_box("docs") as b2:
+        assert b1.format_key("k") == "alpha/docs/k:v1"
+        assert b1.format_key("k", "v2") == "alpha/docs/k:v2"
+        assert b2.format_key("k") == "UPPER:beta/docs/k:v1"
+
+print("ADV_E2E_PY_OK")
+"#
+
+priv const ADV_E2E_NODE: str = r#"
+const sdk = await import(process.env.BRIDGE_NODE_SDK);
+
+if ((await sdk.greet("Ada")) !== "Hello,Ada") throw new Error("greet default");
+if ((await sdk.greet("Ada", { times: 2 })) !== "Hello,Ada Hello,Ada") throw new Error("greet times");
+if ((await sdk.greet("Ada", { prefix: "Hi", times: 2 })) !== "Hi,Ada Hi,Ada") throw new Error("greet full");
+
+if ((await sdk.identityI64(42n)) !== 42n) throw new Error("id i64");
+if ((await sdk.identityStr("blood")) !== "blood") throw new Error("id str");
+const dups = await sdk.singletonItem({ label: "x", weight: 7n });
+if (dups.length !== 1 || dups[0].label !== "x") throw new Error("singleton item");
+
+const s1 = await sdk.ConfiguredStore.open({ prefix: "alpha" });
+const s2 = await sdk.ConfiguredStore.open({ prefix: "beta", upper: true });
+const b1 = await s1.openBox("docs");
+const b2 = await s2.openBox("docs");
+if ((await b1.formatKey("k")) !== "alpha/docs/k:v1") throw new Error("b1 default");
+if ((await b1.formatKey("k", { tag: "v2" })) !== "alpha/docs/k:v2") throw new Error("b1 explicit");
+if ((await b2.formatKey("k")) !== "UPPER:beta/docs/k:v1") throw new Error("b2 upper");
+await b1.close();
+await b2.close();
+await s1.close();
+await s2.close();
+console.log("ADV_E2E_NODE_OK");
+"#
+
+priv const ADV_E2E_GO_MOD: str = r#"module example.com/advconsumer
+
+go 1.26
+
+require example.com/advdemo v0.0.0
+
+replace example.com/advdemo => ../advdemo-go-sdk
+"#
+
+priv const ADV_E2E_GO_TEST: str = r#"package consumer
+
+import (
+	"context"
+	"testing"
+
+	advdemo "example.com/advdemo"
+)
+
+func TestAdvancedExportsGo(t *testing.T) {
+	ctx := context.Background()
+	if got, err := advdemo.Greet("Ada", nil, nil); err != nil || got != "Hello,Ada" {
+		t.Fatalf("greet default: %q %v", got, err)
+	}
+	hi := "Hi"
+	two := uint32(2)
+	if got, err := advdemo.Greet("Ada", &hi, &two); err != nil || got != "Hi,Ada Hi,Ada" {
+		t.Fatalf("greet full: %q %v", got, err)
+	}
+	if got, err := advdemo.IdentityI64(42); err != nil || got != 42 {
+		t.Fatalf("identity i64: %d %v", got, err)
+	}
+	if got, err := advdemo.IdentityStr("blood"); err != nil || got != "blood" {
+		t.Fatalf("identity str: %q %v", got, err)
+	}
+	dups, err := advdemo.SingletonItem(advdemo.Item{Label: "x", Weight: 7})
+	if err != nil || len(dups) != 1 || dups[0].Weight != 7 {
+		t.Fatalf("singleton item: %+v %v", dups, err)
+	}
+
+	s1, err := advdemo.OpenConfiguredStore(ctx, advdemo.StoreConfig{Prefix: "alpha"})
+	if err != nil {
+		t.Fatalf("open s1: %v", err)
+	}
+	defer s1.Close()
+	upper := true
+	s2, err := advdemo.OpenConfiguredStore(ctx, advdemo.StoreConfig{Prefix: "beta", Upper: &upper})
+	if err != nil {
+		t.Fatalf("open s2: %v", err)
+	}
+	defer s2.Close()
+
+	b1, err := s1.OpenBox(ctx, "docs")
+	if err != nil {
+		t.Fatalf("open b1: %v", err)
+	}
+	defer b1.Close(ctx)
+	b2, err := s2.OpenBox(ctx, "docs")
+	if err != nil {
+		t.Fatalf("open b2: %v", err)
+	}
+	defer b2.Close(ctx)
+
+	if got, err := b1.FormatKey(ctx, "k", nil); err != nil || got != "alpha/docs/k:v1" {
+		t.Fatalf("b1 default: %q %v", got, err)
+	}
+	v2 := "v2"
+	if got, err := b1.FormatKey(ctx, "k", &v2); err != nil || got != "alpha/docs/k:v2" {
+		t.Fatalf("b1 explicit: %q %v", got, err)
+	}
+	if got, err := b2.FormatKey(ctx, "k", nil); err != nil || got != "UPPER:beta/docs/k:v1" {
+		t.Fatalf("b2 upper: %q %v", got, err)
+	}
+}
+"#
+
+priv const ADV_E2E_RUST_MAIN: str = r#"
+use advdemo::{ConfiguredStore, Item, StoreConfig};
+
+fn main() {
+    assert_eq!(advdemo::greet("Ada".to_string(), None, None).unwrap(), "Hello,Ada");
+    assert_eq!(
+        advdemo::greet("Ada".to_string(), Some("Hi".to_string()), Some(2)).unwrap(),
+        "Hi,Ada Hi,Ada"
+    );
+    assert_eq!(advdemo::identity_i64(42).unwrap(), 42);
+    assert_eq!(advdemo::identity_str("blood".to_string()).unwrap(), "blood");
+    let dups = advdemo::singleton_item(Item { label: "x".to_string(), weight: 7 }).unwrap();
+    assert_eq!(dups.len(), 1);
+    assert_eq!(dups[0].weight, 7);
+
+    let s1 = ConfiguredStore::open(StoreConfig { prefix: "alpha".to_string(), upper: false }).unwrap();
+    let s2 = ConfiguredStore::open(StoreConfig { prefix: "beta".to_string(), upper: true }).unwrap();
+    let b1 = s1.open_box("docs".to_string()).unwrap();
+    let b2 = s2.open_box("docs".to_string()).unwrap();
+    assert_eq!(b1.format_key("k".to_string(), None).unwrap(), "alpha/docs/k:v1");
+    assert_eq!(b1.format_key("k".to_string(), Some("v2".to_string())).unwrap(), "alpha/docs/k:v2");
+    assert_eq!(b2.format_key("k".to_string(), None).unwrap(), "UPPER:beta/docs/k:v1");
+    b1.close().unwrap();
+    b2.close().unwrap();
+    s1.close().unwrap();
+    s2.close().unwrap();
+    println!("ADV_E2E_RUST_OK");
+}
+"#
+
+test "e2e defaulted params, parameterized session layers, and generic instantiations run in Python, Node, Go and Rust" {
+    provide { std.sys.Host } {
+        let .Some(python_bin) = e2e_resolve_tool("python3") else { assert false; return }
+        let .Some(node_bin) = e2e_resolve_tool("node") else { assert false; return }
+        let .Some(go_bin) = e2e_resolve_tool("go") else { assert false; return }
+
+        let root = create_temp_workspace(
+            "bridge-e2e-adv",
+            "advdemo",
+            [WorkspaceFile { path: "advdemo.blood", content: ADV_E2E_SOURCE }],
+            ADV_E2E_TOML,
+        )?
+        defer remove_temp_workspace(root)
+
+        // Python
+        let py_out = build_and_publish_target(root, .Python, "out/python") catch {
+            e => { dbg("adv py build failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}"); assert false; return }
+        }
+        let .Some(whl) = find_wheel_file(py_out) else { assert false; return }
+        let site = std.path.join(root, "py-site")
+        std.sys.Fs.make_dir_all(site)?
+        let py_env = consumer_env_without_blood(["PYTHONPATH=$site", "PYTHONDONTWRITEBYTECODE=1"])
+        let u = paging_stream_run_bounded(python_bin, ["-m", "zipfile", "-e", whl, site], root, py_env)?
+        assert_consumer_ok("adv py unpack", u)
+        let py_res = paging_stream_run_bounded(python_bin, ["-c", ADV_E2E_PY], root, py_env)?
+        assert_consumer_ok("adv py run", py_res)
+        assert (std.text.from_utf8(py_res.stdout) ?? "").contains("ADV_E2E_PY_OK")
+
+        // Node
+        let node_out = build_and_publish_target(root, .Node, "out/node")?
+        let sdk_entry = std.path.join(std.path.join(node_out, "dist"), "index.js")
+        let node_env = consumer_env_without_blood(["BRIDGE_NODE_SDK=$sdk_entry"])
+        let node_res = paging_stream_run_bounded(node_bin, ["--input-type=module", "-e", ADV_E2E_NODE], root, node_env)?
+        assert_consumer_ok("adv node run", node_res)
+        assert (std.text.from_utf8(node_res.stdout) ?? "").contains("ADV_E2E_NODE_OK")
+
+        // Go
+        let go_sdk = std.path.join(root, "advdemo-go-sdk")
+        let _ = go_mod_build_and_publish(root, go_sdk)?
+        let go_app = std.path.join(root, "go-consumer")
+        std.sys.Fs.make_dir_all(go_app)?
+        go_mod_write_file(std.path.join(go_app, "go.mod"), ADV_E2E_GO_MOD)
+        go_mod_write_file(std.path.join(go_app, "adv_test.go"), ADV_E2E_GO_TEST)
+        let go_res = paging_stream_run_bounded(go_bin, ["test", "-v", "./..."], go_app, go_mod_env_without_blood([]))?
+        assert_consumer_ok("adv go run", go_res)
+        assert (std.text.from_utf8(go_res.stdout) ?? "").contains("TestAdvancedExportsGo")
+
+        // Rust
+        if e2e_resolve_tool("cargo") is .Some(cargo_bin) {
+            let rust_out = build_and_publish_target(root, .Rust, "out/rust")?
+            let rust_app = std.path.join(root, "rust-consumer")
+            let rust_stdout = run_rust_consumer_crate(cargo_bin, rust_app, "advdemo", rust_out, ADV_E2E_RUST_MAIN, .None, "adv rust run")?
+            assert rust_stdout.contains("ADV_E2E_RUST_OK")
+        }
+    }
+}

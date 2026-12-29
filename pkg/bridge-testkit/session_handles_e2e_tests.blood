@@ -1,0 +1,581 @@
+namespace bridge_testkit
+
+// ---------------------------------------------------------------------------
+// Cross-language 4-target E2E test for scope-hosted sessions, child handles,
+// opaque tokens, parent-child pinning, streaming Reader/Writer (>16 MiB),
+// typed errors, and runtime-cache-safe `bridge check` after execution.
+// ---------------------------------------------------------------------------
+
+priv const SESS_E2E_SOURCE: str = r#"
+namespace vault
+
+@derive(Copy, Eq)
+pub enum ErrorKind { NotFound, AlreadyExists, Conflict }
+
+pub struct Error {
+    pub kind: ErrorKind
+    pub operation: str
+    pub message: str
+}
+
+pub struct Revision {
+    priv tag: u64
+}
+
+pub struct WriteRes {
+    pub rev: Revision
+    pub bytes_written: u64
+}
+
+pub struct Container {
+    priv name: str
+}
+
+pub linear struct Reader {
+    priv data: std.bytes.Bytes
+    priv pos: u64
+}
+
+pub linear struct Writer {
+    priv container: str
+    priv key: str
+    priv buf: std.bytes.Bytes
+}
+
+pub shareable service Store {
+    fn open_container(name: str) -> Container fails { Error }
+    fn put(container: str, key: str, data: [u8], create_only: bool) -> WriteRes fails { Error }
+    fn put_if(container: str, key: str, data: [u8], rev: Revision) -> WriteRes fails { Error }
+    fn get(container: str, key: str) -> std.bytes.Bytes fails { Error }
+}
+
+priv struct MemState {
+    next_rev: u64
+    revs: Map<str, u64>
+    data: Map<str, std.bytes.Bytes>
+}
+
+pub layer MemStoreLayer: Store {
+    let st: std.sync.Mutex<MemState> = std.sync.Mutex.new(MemState {
+        next_rev: 1,
+        revs: Map.new(),
+        data: Map.new(),
+    })
+
+    fn open_container(name: str) -> Container fails { Error } {
+        if name.is_empty() {
+            fail Error { kind: .Conflict, operation: "open_container", message: "empty name" }
+        }
+        Container { name: name.clone() }
+    }
+
+    fn put(container: str, key: str, data: [u8], create_only: bool) -> WriteRes fails { Error } {
+        let full = "$container/$key"
+        let bytes = std.bytes.Bytes.with_capacity(data.len())
+        bytes.push_bytes(data)
+        let n = bytes.len()
+        let res: Option<u64> = st.with { mut s =>
+            if create_only && s.revs.get_view(full).is_some() { return .None }
+            let r = s.next_rev
+            s.next_rev += 1
+            s.revs.insert(full.clone(), r)
+            s.data.insert(full, move bytes)
+            .Some(r)
+        }
+        let .Some(rev) = res else {
+            fail Error { kind: .AlreadyExists, operation: "create", message: "key exists" }
+        }
+        WriteRes { rev: Revision { tag: rev }, bytes_written: n }
+    }
+
+    fn put_if(container: str, key: str, data: [u8], rev: Revision) -> WriteRes fails { Error } {
+        let full = "$container/$key"
+        let bytes = std.bytes.Bytes.with_capacity(data.len())
+        bytes.push_bytes(data)
+        let n = bytes.len()
+        let res: Option<u64> = st.with { mut s =>
+            let .Some(cur) = s.revs.get_view(full) else { return .None }
+            if cur != rev.tag { return .None }
+            let r = s.next_rev
+            s.next_rev += 1
+            s.revs.insert(full.clone(), r)
+            s.data.insert(full, move bytes)
+            .Some(r)
+        }
+        let .Some(next) = res else {
+            fail Error { kind: .Conflict, operation: "put_if", message: "revision mismatch" }
+        }
+        WriteRes { rev: Revision { tag: next }, bytes_written: n }
+    }
+
+    fn get(container: str, key: str) -> std.bytes.Bytes fails { Error } {
+        let full = "$container/$key"
+        let res: Option<std.bytes.Bytes> = st.with { mut s =>
+            if s.data.get_view(full) is .Some(v) {
+                let copy = std.bytes.Bytes.with_capacity(v.len())
+                copy.push_bytes(v.view_of())
+                .Some(move copy)
+            } else { .None }
+        }
+        let .Some(out) = res else {
+            fail Error { kind: .NotFound, operation: "read", message: "key not found" }
+        }
+        move out
+    }
+}
+
+pub fn open_container(name: str) -> Container needs { Store } fails { Error } {
+    Store.open_container(name)?
+}
+
+pub fn Container.create(c: Container, key: str, data: [u8]) -> WriteRes needs { Store } fails { Error } {
+    Store.put(c.name, key, data, true)?
+}
+
+pub fn Container.put_if(c: Container, key: str, data: [u8], rev: Revision) -> WriteRes needs { Store } fails { Error } {
+    Store.put_if(c.name, key, data, rev)?
+}
+
+pub fn Container.read_text(c: Container, key: str) -> str needs { Store } fails { Error } {
+    let raw = Store.get(c.name, key)?
+    std.text.from_utf8_slice(raw.view_of()) catch { _ => "" }
+}
+
+pub fn Container.open_reader(c: Container, key: str) -> Reader needs { Store } fails { Error } {
+    let raw = Store.get(c.name, key)?
+    Reader { data: move raw, pos: 0 }
+}
+
+pub fn Container.open_writer(c: Container, key: str) -> Writer {
+    Writer { container: c.name.clone(), key: key.clone(), buf: std.bytes.Bytes.new() }
+}
+
+pub fn Reader.read_into(mut r: Reader, mut dst: std.bytes.Bytes) -> u64 {
+    if r.pos >= r.data.len() { return 0 }
+    let end = std.num.min(r.pos + 65536, r.data.len())
+    let chunk = r.data.view_of()[r.pos..end]
+    dst.push_bytes(chunk)
+    r.pos = end
+    chunk.len()
+}
+
+pub fn Reader.close(move r: Reader) {
+    let Reader { .. } = move r
+}
+
+pub fn Writer.write(mut w: Writer, data: [u8]) {
+    w.buf.push_bytes(data)
+}
+
+pub fn Writer.finish(mut w: Writer) -> WriteRes needs { Store } fails { Error } {
+    Store.put(w.container, w.key, w.buf.view_of(), false)?
+}
+
+pub fn Writer.abort(mut w: Writer) {
+    w.buf.clear()
+}
+
+pub fn Writer.close(move w: Writer) {
+    let Writer { .. } = move w
+}
+"#
+
+priv const SESS_E2E_TOML: str = r#"
+[clients.VaultSession]
+providers = ["vault.MemStoreLayer"]
+methods = ["vault.open_container"]
+
+[handles."vault.Container"]
+name = "Container"
+
+[handles."vault.Reader"]
+name = "Reader"
+stream_read = "vault.Reader.read_into"
+close = "vault.Reader.close"
+
+[handles."vault.Writer"]
+name = "Writer"
+stream_write = "vault.Writer.write"
+stream_finish = "vault.Writer.finish"
+stream_abort = "vault.Writer.abort"
+close = "vault.Writer.close"
+
+[targets.python]
+package = "vaultsdk"
+models = "native"
+formatter = "none"
+
+[targets.node]
+package = "vaultsdk-node"
+models = "native"
+errors = "throw"
+formatter = "none"
+
+[targets.go]
+module = "example.com/vaultsdk"
+package = "vaultsdk"
+models = "native"
+formatter = "none"
+
+[targets.rust]
+package = "vaultsdk"
+"#
+
+priv const SESS_E2E_PY: str = r#"
+import vaultsdk
+
+# Two independent sessions in the same process + opaque Revision + typed errors
+with vaultsdk.VaultSession() as s1, vaultsdk.VaultSession() as s2:
+    with s1.open_container("docs") as c1, s2.open_container("docs") as c2:
+        w1 = c1.create("k", "héllo-s1 🚀".encode("utf-8"))
+        w2 = c2.create("k", b"from-s2")
+        assert c1.read_text("k") == "héllo-s1 🚀"
+        assert c2.read_text("k") == "from-s2"
+
+        # Duplicate create raises typed AlreadyExistsError
+        try:
+            c1.create("k", b"dup")
+            raise AssertionError("expected AlreadyExistsError")
+        except vaultsdk.AlreadyExistsError as e:
+            assert e.operation == "create"
+
+        # Opaque Revision round-trip + cross-session rejection
+        w1b = c1.put_if("k", b"updated", w1.rev)
+        assert c1.read_text("k") == "updated"
+        try:
+            c1.put_if("k", b"bad", w2.rev)
+            raise AssertionError("expected ProtocolError/InvalidHandle for cross-session revision")
+        except vaultsdk.BridgeError:
+            pass
+
+        # Streaming >16 MiB upload & download (18 MiB in 64 KiB chunks)
+        chunk = bytes([0x5A]) * 65536
+        total_chunks = 288  # 18 MiB > 16 MiB single-frame limit
+        with c1.open_writer("big.bin") as wr:
+            for _ in range(total_chunks):
+                wr.write(chunk)
+            wr_res = wr.finish()
+            assert wr_res.bytes_written == 65536 * total_chunks
+
+        total_read = 0
+        with c1.open_reader("big.bin") as rd:
+            for part in rd:
+                total_read += len(part)
+        assert total_read == 65536 * total_chunks, total_read
+
+        # Unfinished writer auto-aborts on context exit (key never published)
+        with c1.open_writer("aborted.bin") as wr:
+            wr.write(b"partial")
+        try:
+            c1.read_text("aborted.bin")
+            raise AssertionError("expected NotFoundError")
+        except vaultsdk.NotFoundError:
+            pass
+
+# Parent-child pinning: closing session while child container is still open
+s3 = vaultsdk.VaultSession()
+c3 = s3.open_container("pin")
+c3.create("note", b"alive")
+s3.close()
+assert c3.read_text("note") == "alive"
+c3.close()
+try:
+    c3.read_text("note")
+    raise AssertionError("expected ClosedError")
+except vaultsdk.ClosedError:
+    pass
+
+print("SESS_E2E_PY_OK")
+"#
+
+priv const SESS_E2E_NODE: str = r#"
+const sdk = await import(process.env.BRIDGE_NODE_SDK);
+
+const s1 = await sdk.VaultSession.open();
+const s2 = await sdk.VaultSession.open();
+const c1 = await s1.openContainer("docs");
+const c2 = await s2.openContainer("docs");
+
+const enc = new TextEncoder();
+const w1 = await c1.create("k", enc.encode("héllo-node"));
+const w2 = await c2.create("k", enc.encode("from-s2"));
+if ((await c1.readText("k")) !== "héllo-node") throw new Error("bad c1");
+if ((await c2.readText("k")) !== "from-s2") throw new Error("bad c2");
+
+let dupCaught = false;
+try {
+  await c1.create("k", enc.encode("dup"));
+} catch (err) {
+  dupCaught = err instanceof sdk.AlreadyExistsError;
+}
+if (!dupCaught) throw new Error("expected AlreadyExistsError");
+
+await c1.putIf("k", enc.encode("updated"), w1.rev);
+if ((await c1.readText("k")) !== "updated") throw new Error("putIf failed");
+
+// Streaming >16 MiB (18 MiB in 64 KiB chunks) via Writer & Reader
+const chunk = new Uint8Array(65536);
+chunk.fill(0x42);
+const totalChunks = 288;
+const wr = await c1.openWriter("big.bin");
+for (let i = 0; i < totalChunks; i++) {
+  await wr.write(chunk);
+}
+const wres = await wr.finish();
+if (wres.bytesWritten !== BigInt(65536 * totalChunks)) throw new Error("bad bytesWritten");
+await wr.close();
+
+let readTotal = 0;
+const rd = await c1.openReader("big.bin");
+for await (const part of rd) {
+  readTotal += part.byteLength;
+}
+await rd.close();
+if (readTotal !== 65536 * totalChunks) throw new Error("bad stream read: " + readTotal);
+
+// Parent-child pinning
+await s1.close();
+if ((await c1.readText("k")) !== "updated") throw new Error("pinned child failed");
+await c1.close();
+await c2.close();
+await s2.close();
+console.log("SESS_E2E_NODE_OK");
+"#
+
+priv const SESS_E2E_GO_MOD: str = r#"module example.com/vaultconsumer
+
+go 1.26
+
+require example.com/vaultsdk v0.0.0
+
+replace example.com/vaultsdk => ../vaultsdk-go-sdk
+"#
+
+priv const SESS_E2E_GO_TEST: str = r#"package consumer
+
+import (
+	"context"
+	"errors"
+	"io"
+	"testing"
+
+	vaultsdk "example.com/vaultsdk"
+)
+
+func TestSessionHandlesAndLargeStreams(t *testing.T) {
+	ctx := context.Background()
+	s1, err := vaultsdk.OpenVaultSession(ctx)
+	if err != nil {
+		t.Fatalf("open s1: %v", err)
+	}
+	s2, err := vaultsdk.OpenVaultSession(ctx)
+	if err != nil {
+		t.Fatalf("open s2: %v", err)
+	}
+	defer s2.Close()
+
+	c1, err := s1.OpenContainer(ctx, "docs")
+	if err != nil {
+		t.Fatalf("open c1: %v", err)
+	}
+	c2, err := s2.OpenContainer(ctx, "docs")
+	if err != nil {
+		t.Fatalf("open c2: %v", err)
+	}
+	defer c2.Close(ctx)
+
+	w1, err := c1.Create(ctx, "k", []byte("héllo-go"))
+	if err != nil {
+		t.Fatalf("create c1: %v", err)
+	}
+	if _, err := c2.Create(ctx, "k", []byte("from-s2")); err != nil {
+		t.Fatalf("create c2: %v", err)
+	}
+	if _, err := c1.Create(ctx, "k", []byte("dup")); !errors.Is(err, vaultsdk.ErrAlreadyExists) {
+		t.Fatalf("expected ErrAlreadyExists, got %v", err)
+	}
+	if _, err := c1.PutIf(ctx, "k", []byte("updated"), w1.Rev); err != nil {
+		t.Fatalf("put_if: %v", err)
+	}
+
+	// Streaming >16 MiB via io.WriteCloser and io.ReadCloser
+	wr, err := c1.OpenWriter(ctx, "big.bin")
+	if err != nil {
+		t.Fatalf("open writer: %v", err)
+	}
+	var _ io.WriteCloser = wr
+	chunk := make([]byte, 65536)
+	for i := range chunk {
+		chunk[i] = 0x33
+	}
+	const totalChunks = 288
+	for i := 0; i < totalChunks; i++ {
+		if n, err := wr.Write(chunk); err != nil || n != len(chunk) {
+			t.Fatalf("write %d: n=%d err=%v", i, n, err)
+		}
+	}
+	res, err := wr.Finish(ctx)
+	if err != nil || res.BytesWritten != uint64(65536*totalChunks) {
+		t.Fatalf("finish: res=%+v err=%v", res, err)
+	}
+	if err := wr.Close(); err != nil {
+		t.Fatalf("wr close: %v", err)
+	}
+
+	rd, err := c1.OpenReader(ctx, "big.bin")
+	if err != nil {
+		t.Fatalf("open reader: %v", err)
+	}
+	var _ io.ReadCloser = rd
+	got, err := io.ReadAll(rd)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if len(got) != 65536*totalChunks {
+		t.Fatalf("got %d bytes, want %d", len(got), 65536*totalChunks)
+	}
+	if err := rd.Close(); err != nil {
+		t.Fatalf("rd close: %v", err)
+	}
+
+	// Parent-child pinning: close s1 while c1 stays alive
+	if err := s1.Close(); err != nil {
+		t.Fatalf("close s1: %v", err)
+	}
+	txt, err := c1.ReadText(ctx, "k")
+	if err != nil || txt != "updated" {
+		t.Fatalf("pinned read: txt=%q err=%v", txt, err)
+	}
+	if err := c1.Close(ctx); err != nil {
+		t.Fatalf("close c1: %v", err)
+	}
+}
+"#
+
+priv const SESS_E2E_RUST_MAIN: str = r#"
+use std::io::{Read, Write};
+use vaultsdk::{Error, VaultSession};
+
+fn main() {
+    let s1 = VaultSession::open().expect("open s1");
+    let s2 = VaultSession::open().expect("open s2");
+    let c1 = s1.open_container("docs".to_string()).expect("open c1");
+    let c2 = s2.open_container("docs".to_string()).expect("open c2");
+
+    let w1 = c1.create("k".to_string(), b"hello-rust".to_vec()).expect("create c1");
+    let _w2 = c2.create("k".to_string(), b"from-s2".to_vec()).expect("create c2");
+    assert_eq!(c1.read_text("k".to_string()).expect("read c1"), "hello-rust");
+    assert_eq!(c2.read_text("k".to_string()).expect("read c2"), "from-s2");
+
+    match c1.create("k".to_string(), b"dup".to_vec()) {
+        Err(Error::Declared(e)) => assert!(e.is_already_exists()),
+        other => panic!("expected AlreadyExists, got {other:?}"),
+    }
+
+    let _ = c1.put_if("k".to_string(), b"updated".to_vec(), w1.rev).expect("put_if");
+    assert_eq!(c1.read_text("k".to_string()).expect("read updated"), "updated");
+
+    // Streaming >16 MiB via std::io::Write & std::io::Read
+    let mut wr = c1.open_writer("big.bin".to_string()).expect("open_writer");
+    let chunk = vec![0x77u8; 65536];
+    let total_chunks = 288usize;
+    for _ in 0..total_chunks {
+        wr.write_all(&chunk).expect("write_all");
+    }
+    let wres = wr.finish().expect("finish");
+    assert_eq!(wres.bytes_written, (65536 * total_chunks) as u64);
+    wr.close().expect("wr close");
+
+    let mut rd = c1.open_reader("big.bin".to_string()).expect("open_reader");
+    let mut total_read = 0usize;
+    let mut buf = vec![0u8; 32768];
+    loop {
+        let n = rd.read(&mut buf).expect("read");
+        if n == 0 {
+            break;
+        }
+        total_read += n;
+    }
+    assert_eq!(total_read, 65536 * total_chunks);
+    rd.close().expect("rd close");
+
+    // Parent-child pinning: close s1 while c1 remains open
+    s1.close().expect("close s1");
+    assert_eq!(c1.read_text("k".to_string()).expect("pinned read"), "updated");
+    c1.close().expect("close c1");
+    c2.close().expect("close c2");
+    s2.close().expect("close s2");
+    println!("SESS_E2E_RUST_OK");
+}
+"#
+
+test "e2e sessions, child handles, opaque tokens, >16 MiB streaming Reader/Writer and parent pinning run in Python, Node, Go and Rust" {
+    provide { std.sys.Host } {
+        let .Some(python_bin) = e2e_resolve_tool("python3") else { assert false; return }
+        let .Some(node_bin) = e2e_resolve_tool("node") else { assert false; return }
+        let .Some(go_bin) = e2e_resolve_tool("go") else { assert false; return }
+
+        let root = create_temp_workspace(
+            "bridge-e2e-sessions",
+            "vault",
+            [WorkspaceFile { path: "vault.blood", content: SESS_E2E_SOURCE }],
+            SESS_E2E_TOML,
+        )?
+        defer remove_temp_workspace(root)
+
+        // Python: unpack wheel, run full consumer script, AND compile py_out to create real __pycache__
+        let py_out = build_and_publish_target(root, .Python, "out/python")?
+        let .Some(whl) = find_wheel_file(py_out) else { assert false; return }
+        let site = std.path.join(root, "py-site")
+        std.sys.Fs.make_dir_all(site)?
+        let py_env = consumer_env_without_blood(["PYTHONPATH=$site"])
+        let u = paging_stream_run_bounded(python_bin, ["-m", "zipfile", "-e", whl, site], root, py_env)?
+        assert_consumer_ok("session handles py unpack", u)
+        let py_res = paging_stream_run_bounded(python_bin, ["-c", SESS_E2E_PY], root, py_env)?
+        assert_consumer_ok("session handles py run", py_res)
+        assert (std.text.from_utf8(py_res.stdout) ?? "").contains("SESS_E2E_PY_OK")
+
+        // Create real Python __pycache__ inside published out/python and verify check_output ignores it!
+        let py_compile = paging_stream_run_bounded(
+            python_bin, ["-m", "compileall", "-q", py_out.clone()], root, consumer_env_without_blood([]),
+        )?
+        assert_consumer_ok("session handles py compileall", py_compile)
+        let req = bridge_build.CliRequest {
+            action: .Check,
+            project_dir: root.clone(),
+            targets: [.Python],
+        }
+        let proj = bridge_build.open_project(req)?
+        defer proj.close()
+        let host = bridge_build.host_target(root)?
+        let chk = fe_check_one_with_config(proj, host, proj.config(), .Python, py_out)?
+        assert !chk.stale
+
+        // Node.js
+        let node_out = build_and_publish_target(root, .Node, "out/node")?
+        let sdk_entry = std.path.join(std.path.join(node_out, "dist"), "index.js")
+        let node_env = consumer_env_without_blood(["BRIDGE_NODE_SDK=$sdk_entry"])
+        let node_res = paging_stream_run_bounded(node_bin, ["--input-type=module", "-e", SESS_E2E_NODE], root, node_env)?
+        assert_consumer_ok("session handles node run", node_res)
+        assert (std.text.from_utf8(node_res.stdout) ?? "").contains("SESS_E2E_NODE_OK")
+
+        // Go
+        let go_sdk = std.path.join(root, "vaultsdk-go-sdk")
+        let _ = go_mod_build_and_publish(root, go_sdk)?
+        let go_app = std.path.join(root, "go-consumer")
+        std.sys.Fs.make_dir_all(go_app)?
+        go_mod_write_file(std.path.join(go_app, "go.mod"), SESS_E2E_GO_MOD)
+        go_mod_write_file(std.path.join(go_app, "session_test.go"), SESS_E2E_GO_TEST)
+        let go_res = paging_stream_run_bounded(go_bin, ["test", "-v", "./..."], go_app, go_mod_env_without_blood([]))?
+        assert_consumer_ok("session handles go run", go_res)
+        assert (std.text.from_utf8(go_res.stdout) ?? "").contains("TestSessionHandlesAndLargeStreams")
+
+        // Rust (when cargo is available)
+        if e2e_resolve_tool("cargo") is .Some(cargo_bin) {
+            let rust_out = build_and_publish_target(root, .Rust, "out/rust")?
+            let rust_app = std.path.join(root, "rust-consumer")
+            let rust_stdout = run_rust_consumer_crate(cargo_bin, rust_app, "vaultsdk", rust_out, SESS_E2E_RUST_MAIN, .None, "session handles rust run")?
+            assert rust_stdout.contains("SESS_E2E_RUST_OK")
+        }
+    }
+}

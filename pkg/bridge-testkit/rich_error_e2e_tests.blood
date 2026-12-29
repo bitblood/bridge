@@ -1,0 +1,300 @@
+namespace bridge_testkit
+
+priv const RICH_ERR_SOURCE: str = r#"
+namespace richdemo
+
+@derive(Copy, Eq)
+pub enum ErrorKind { NotFound, AlreadyExists, Closed, Protocol, OutcomeUnknown }
+
+pub struct Error {
+    pub kind: ErrorKind,
+    pub operation: str,
+    pub message: str,
+    pub provider: Option<str> = .None,
+    pub status_code: Option<u16> = .None,
+    pub hint: Option<str> = .None,
+}
+
+pub struct Payload {
+    pub data: std.bytes.Bytes,
+    pub updated_at: Option<std.time.Timestamp> = .None,
+    pub ttl: std.time.Duration,
+}
+
+pub fn echo_payload(input: [u8], updated_at: Option<std.time.Timestamp>, ttl: std.time.Duration) -> Payload {
+    let buf = std.bytes.Bytes.with_capacity(input.len())
+    buf.push_bytes(input)
+    Payload { data: move buf, updated_at, ttl }
+}
+
+pub fn trigger_error(code: str) -> str fails { Error } {
+    match code {
+        "not_found" => fail Error {
+            kind: .NotFound,
+            operation: "read_text",
+            message: "object does not exist",
+            provider: .Some("local"),
+            status_code: .Some(404),
+            hint: .Some("write before reading"),
+        }
+        "exists" => fail Error {
+            kind: .AlreadyExists,
+            operation: "create",
+            message: "already exists",
+        }
+        "closed" => fail Error {
+            kind: .Closed,
+            operation: "read",
+            message: "handle closed",
+        }
+        "unknown" => fail Error {
+            kind: .OutcomeUnknown,
+            operation: "write",
+            message: "connection reset after send",
+            provider: .Some("s3"),
+            status_code: .Some(503),
+        }
+        _ => "ok:$code"
+    }
+}
+"#
+
+priv const RICH_ERR_TOML: str = r#"
+exports = ["richdemo.echo_payload", "richdemo.trigger_error"]
+
+[targets.python]
+package = "richdemo"
+models = "native"
+formatter = "none"
+
+[targets.node]
+package = "richdemo-sdk"
+models = "native"
+errors = "throw"
+formatter = "none"
+
+[targets.go]
+module = "example.com/richdemo"
+package = "richdemo"
+models = "native"
+formatter = "none"
+
+[targets.rust]
+package = "richdemo"
+"#
+
+priv const RICH_ERR_PY: str = r#"
+import datetime
+import richdemo
+
+# Binary Bytes + Timestamp + Duration round-trip
+ts = datetime.datetime(2026, 6, 1, 12, 0, 0, tzinfo=datetime.timezone.utc)
+ttl = datetime.timedelta(seconds=30)
+p = richdemo.echo_payload(b"\x00\x01hello\xff", ts, ttl)
+assert p.data == b"\x00\x01hello\xff", p.data
+assert p.ttl == ttl, p.ttl
+assert p.updated_at is not None
+
+# Rich structured error with kind subclasses + collision safety for ClosedError/ProtocolError
+try:
+    richdemo.trigger_error("not_found")
+    raise AssertionError("expected NotFoundError")
+except richdemo.NotFoundError as exc:
+    assert isinstance(exc, richdemo.RichdemoError)
+    assert exc.kind == richdemo.ErrorKind.NotFound
+    assert exc.operation == "read_text"
+    assert exc.message == "object does not exist"
+    assert exc.provider == "local"
+    assert exc.status_code == 404
+    assert exc.hint == "write before reading"
+    assert "object does not exist" in str(exc)
+
+try:
+    richdemo.trigger_error("unknown")
+    raise AssertionError("expected OutcomeUnknownError")
+except richdemo.OutcomeUnknownError as exc:
+    assert exc.kind == richdemo.ErrorKind.OutcomeUnknown
+    assert exc.status_code == 503
+
+# Closed variant must NOT shadow Bridge's ClosedError
+assert richdemo.ClosedError is not richdemo.RichdemoClosedError
+try:
+    richdemo.trigger_error("closed")
+    raise AssertionError("expected RichdemoClosedError")
+except richdemo.RichdemoClosedError as exc:
+    assert isinstance(exc, richdemo.RichdemoError)
+    assert exc.kind == richdemo.ErrorKind.Closed
+
+print("RICH_ERR_PY_OK")
+"#
+
+priv const RICH_ERR_NODE: str = r#"
+const sdk = await import(process.env.BRIDGE_NODE_SDK);
+const raw = new Uint8Array([0, 1, 104, 105, 255]);
+const p = await sdk.echoPayload(raw, undefined, 5000);
+if (p.data.length !== 5 || p.data[0] !== 0 || p.data[4] !== 255) throw new Error("bad bytes");
+
+let caught = false;
+try {
+  await sdk.triggerError("not_found");
+} catch (err) {
+  caught = true;
+  if (!(err instanceof sdk.NotFoundError)) throw new Error("not NotFoundError: " + err?.constructor?.name);
+  if (!(err instanceof sdk.RichdemoError)) throw new Error("not RichdemoError");
+  if (err.operation !== "read_text") throw new Error("bad op: " + err.operation);
+  if (err.message !== "object does not exist") throw new Error("bad msg: " + err.message);
+  if (err.statusCode !== 404) throw new Error("bad status: " + err.statusCode);
+  if (err.hint !== "write before reading") throw new Error("bad hint: " + err.hint);
+}
+if (!caught) throw new Error("did not catch NotFoundError");
+
+let caughtUnknown = false;
+try {
+  await sdk.triggerError("unknown");
+} catch (err) {
+  caughtUnknown = true;
+  if (!(err instanceof sdk.OutcomeUnknownError)) throw new Error("not OutcomeUnknownError");
+  if (err.provider !== "s3") throw new Error("bad provider");
+}
+if (!caughtUnknown) throw new Error("did not catch OutcomeUnknownError");
+
+console.log("RICH_ERR_NODE_OK");
+"#
+
+priv const RICH_ERR_GO_MOD: str = r#"module example.com/richconsumer
+
+go 1.26
+
+require example.com/richdemo v0.0.0
+
+replace example.com/richdemo => ../richdemo-go-sdk
+"#
+
+priv const RICH_ERR_GO_TEST: str = r#"package consumer
+
+import (
+	"bytes"
+	"errors"
+	"testing"
+	"time"
+
+	richdemo "example.com/richdemo"
+)
+
+func TestRichErrorsAndBytes(t *testing.T) {
+	in := []byte{0, 1, 2, 255}
+	p, err := richdemo.EchoPayload(in, nil, 2*time.Second)
+	if err != nil {
+		t.Fatalf("EchoPayload failed: %v", err)
+	}
+	if !bytes.Equal(p.Data, in) || p.TTL != 2*time.Second {
+		t.Fatalf("unexpected payload: %+v", p)
+	}
+	_, err = richdemo.TriggerError("not_found")
+	if !errors.Is(err, richdemo.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+	var re *richdemo.RichdemoError
+	if !errors.As(err, &re) {
+		t.Fatalf("expected *RichdemoError, got %T", err)
+	}
+	if re.Operation != "read_text" || re.Provider == nil || *re.Provider != "local" || re.StatusCode == nil || *re.StatusCode != 404 {
+		t.Fatalf("unexpected fields: %+v", re)
+	}
+	_, err = richdemo.TriggerError("unknown")
+	if !errors.Is(err, richdemo.ErrOutcomeUnknown) {
+		t.Fatalf("expected ErrOutcomeUnknown, got %v", err)
+	}
+}
+"#
+
+priv const RICH_ERR_RUST_MAIN: str = r#"
+use richdemo::{Duration, Error, ErrorKind, Timestamp};
+
+fn main() {
+    let p = richdemo::echo_payload(
+        vec![0u8, 1, 2, 255],
+        Some(Timestamp::from_nanos(1_700_000_000_000_000_000)),
+        Duration::from_nanos(5_000_000_000),
+    ).expect("echo_payload");
+    assert_eq!(p.data, vec![0u8, 1, 2, 255]);
+    assert_eq!(p.updated_at, Some(Timestamp::from_nanos(1_700_000_000_000_000_000)));
+    assert_eq!(p.ttl, Duration::from_nanos(5_000_000_000));
+
+    match richdemo::trigger_error("not_found".to_string()) {
+        Err(Error::Declared(e)) => {
+            assert!(e.is_not_found());
+            assert_eq!(e.kind, ErrorKind::NotFound);
+            assert_eq!(e.operation, "read_text");
+            assert_eq!(e.provider.as_deref(), Some("local"));
+            assert_eq!(e.status_code, Some(404));
+            assert!(e.to_string().contains("object does not exist"));
+        }
+        other => panic!("expected NotFound, got {other:?}"),
+    }
+
+    match richdemo::trigger_error("unknown".to_string()) {
+        Err(Error::Declared(e)) => {
+            assert!(e.is_outcome_unknown());
+            assert_eq!(e.status_code, Some(503));
+        }
+        other => panic!("expected OutcomeUnknown, got {other:?}"),
+    }
+    println!("RICH_ERR_RUST_OK");
+}
+"#
+
+test "e2e std.bytes.Bytes, Timestamp, Duration and rich structured errors run in Python, Node, Go and Rust" {
+    provide { std.sys.Host } {
+        let .Some(python_bin) = e2e_resolve_tool("python3") else { assert false; return }
+        let .Some(node_bin) = e2e_resolve_tool("node") else { assert false; return }
+        let .Some(go_bin) = e2e_resolve_tool("go") else { assert false; return }
+
+        let root = create_temp_workspace(
+            "bridge-e2e-rich-err",
+            "richdemo",
+            [WorkspaceFile { path: "richdemo.blood", content: RICH_ERR_SOURCE }],
+            RICH_ERR_TOML,
+        )?
+        defer remove_temp_workspace(root)
+
+        // Python
+        let py_out = build_and_publish_target(root, .Python, "out/python")?
+        let .Some(whl) = find_wheel_file(py_out) else { assert false; return }
+        let site = std.path.join(root, "py-site")
+        std.sys.Fs.make_dir_all(site)?
+        let py_env = consumer_env_without_blood(["PYTHONPATH=$site", "PYTHONDONTWRITEBYTECODE=1"])
+        let u = paging_stream_run_bounded(python_bin, ["-m", "zipfile", "-e", whl, site], root, py_env)?
+        assert_consumer_ok("rich err py unpack", u)
+        let py_res = paging_stream_run_bounded(python_bin, ["-c", RICH_ERR_PY], root, py_env)?
+        assert_consumer_ok("rich err py run", py_res)
+        assert (std.text.from_utf8(py_res.stdout) ?? "").contains("RICH_ERR_PY_OK")
+
+        // Node
+        let node_out = build_and_publish_target(root, .Node, "out/node")?
+        let sdk_entry = std.path.join(std.path.join(node_out, "dist"), "index.js")
+        let node_env = consumer_env_without_blood(["BRIDGE_NODE_SDK=$sdk_entry"])
+        let node_res = paging_stream_run_bounded(node_bin, ["--input-type=module", "-e", RICH_ERR_NODE], root, node_env)?
+        assert_consumer_ok("rich err node run", node_res)
+        assert (std.text.from_utf8(node_res.stdout) ?? "").contains("RICH_ERR_NODE_OK")
+
+        // Go
+        let go_sdk = std.path.join(root, "richdemo-go-sdk")
+        let _ = go_mod_build_and_publish(root, go_sdk)?
+        let go_app = std.path.join(root, "go-consumer")
+        std.sys.Fs.make_dir_all(go_app)?
+        go_mod_write_file(std.path.join(go_app, "go.mod"), RICH_ERR_GO_MOD)
+        go_mod_write_file(std.path.join(go_app, "rich_test.go"), RICH_ERR_GO_TEST)
+        let go_res = paging_stream_run_bounded(go_bin, ["test", "-v", "./..."], go_app, go_mod_env_without_blood([]))?
+        assert_consumer_ok("rich err go run", go_res)
+        assert (std.text.from_utf8(go_res.stdout) ?? "").contains("TestRichErrorsAndBytes")
+
+        // Rust (when cargo is available)
+        if e2e_resolve_tool("cargo") is .Some(cargo_bin) {
+            let rust_out = build_and_publish_target(root, .Rust, "out/rust")?
+            let rust_app = std.path.join(root, "rust-consumer")
+            let rust_stdout = run_rust_consumer_crate(cargo_bin, rust_app, "richdemo", rust_out, RICH_ERR_RUST_MAIN, .None, "rich err rust run")?
+            assert rust_stdout.contains("RICH_ERR_RUST_OK")
+        }
+    }
+}
