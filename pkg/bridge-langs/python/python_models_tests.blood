@@ -597,3 +597,105 @@ finally:
 "#, "bridge-py-runtime-fixes-")
     }
 }
+
+test "python defaulted function, client open, and handle method parameters emit UNSET presence codecs" {
+    let d = bridge_core.Description {
+        versions: bridge_core.versions(),
+        package: "greeter",
+        version: "0.1.0",
+        entries: [
+            bridge_core.Declaration {
+                origin: "greeter.greet",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "greeter.greet",
+                    params: [
+                        bridge_core.Field { name: "name", ty: "str" },
+                        bridge_core.Field { name: "prefix", ty: "str", fallback: .Literal { kind: "str", value: "Hello" } },
+                        bridge_core.Field { name: "times", ty: "u32", fallback: .Literal { kind: "u32", value: "1" } },
+                    ],
+                    result: "str",
+                    dispatch: 1,
+                }],
+            },
+            bridge_core.Declaration {
+                origin: "greeter.Session",
+                kind: .Client,
+                client: .Some(bridge_core.Binding {
+                    open: "greeter.Session.open",
+                    layer: "",
+                    close: "",
+                }),
+                operations: [bridge_core.Operation {
+                    origin: "greeter.open_fmt",
+                    params: [],
+                    result: "greeter.Formatter",
+                    dispatch: 3,
+                }],
+            },
+        ],
+        clients: [bridge_core.ClientFacts {
+            origin: "greeter.Session",
+            layer: "",
+            state: "",
+            by_view: false,
+            shareable: true,
+            needs_cleanup: true,
+            open: bridge_core.Operation {
+                origin: "greeter.Session.open",
+                params: [bridge_core.Field { name: "seed", ty: "u64", fallback: .Literal { kind: "u64", value: "0" } }],
+                result: "()",
+                dispatch: 2,
+            },
+            session_providers: ["greeter.Mem"],
+        }],
+        handles: [bridge_core.HandleFacts {
+            origin: "greeter.Formatter",
+            role: .Handle,
+            operations: [bridge_core.Operation {
+                origin: "greeter.Formatter.format",
+                params: [
+                    bridge_core.Field { name: "text", ty: "str" },
+                    bridge_core.Field { name: "width", ty: "u32", fallback: .Literal { kind: "u32", value: "80" } },
+                ],
+                result: "str",
+                dispatch: 4,
+            }],
+        }],
+        values: [
+            bridge_core.Value { origin: "greeter.Formatter", kind: .Handle, plain: true },
+        ],
+    }
+    let rendered = render_target(.Python, d, bridge_build.TargetConfig { target: .Python }, pack_test_abi(false)) catch {
+        _ => { assert false; return }
+    }
+    let init_py = find_rendered_text(rendered, "greeter/__init__.py")
+    let clients_py = find_rendered_text(rendered, "greeter/_clients.py")
+    assert init_py.contains("def greet(name: str, prefix: str | UnsetType = UNSET, times: int | UnsetType = UNSET) -> str:")
+    assert init_py.contains("if _a1 is UNSET:")
+    assert init_py.contains("_w.raw_u8(0)")
+    assert init_py.contains("_w.raw_u8(1)")
+    assert clients_py.contains("def __init__(self, seed: int | UnsetType = UNSET) -> None:")
+    assert clients_py.contains("def format(self, text: str, width: int | UnsetType = UNSET) -> str:")
+
+    provide { std.sys.Host } {
+        py_test_run_script(rendered.files, r#"
+import greeter
+from greeter import UNSET, _clients
+
+# Verify exact wire presence bytes for standalone op encoder
+b_omitted = greeter._encode_op_1("World", UNSET, UNSET)
+assert b_omitted == b"\x05\x00\x00\x00World\x00\x00", b_omitted
+b_partial = greeter._encode_op_1("World", UNSET, 3)
+assert b_partial == b"\x05\x00\x00\x00World\x00\x01\x03\x00\x00\x00", b_partial
+b_all = greeter._encode_op_1("World", "Hi", 2)
+assert b_all == b"\x05\x00\x00\x00World\x01\x02\x00\x00\x00Hi\x01\x02\x00\x00\x00", b_all
+
+# Verify exact wire presence bytes for handle method encoder
+h_omitted = _clients._encode_op_4("abc", UNSET)
+assert h_omitted == b"\x03\x00\x00\x00abc\x00", h_omitted
+h_supplied = _clients._encode_op_4("abc", 40)
+assert h_supplied == b"\x03\x00\x00\x00abc\x01\x28\x00\x00\x00", h_supplied
+"#, "bridge-py-defaulted-")
+    }
+}

@@ -1,0 +1,813 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Python SDK scope-hosted session handles, opaque tokens & streaming
+// Reader / Writer handle adapters
+// ---------------------------------------------------------------------------
+
+/// True when `origin` is a top-level `.Client` declaration (including session clients)
+/// or a session client's root-only `handle_type`.
+pub fn py_is_client_entry(d: bridge_core.Description, origin: str) -> bool {
+    if bridge_core.is_session_root_handle_only(d, origin) { return true }
+    for entry in d.entries {
+        if (entry.kind is .Client) && entry.origin == origin {
+            return true
+        }
+    }
+    false
+}
+
+/// True when `origin` is a managed child handle (`.Handle`, `.Reader`, or `.Writer`),
+/// excluding top-level `.Client` entries.
+pub fn py_is_managed_handle(d: bridge_core.Description, origin: str) -> bool {
+    if py_is_client_entry(d, origin) { return false }
+    if bridge_core.find_handle_facts(d, origin) is .Some(h) {
+        return !(h.role is .Opaque)
+    }
+    false
+}
+
+/// True when `origin` is an opaque handle value (`.Opaque` or untyped handle token),
+/// excluding top-level `.Client` entries and managed child handles.
+pub fn py_is_opaque_handle(d: bridge_core.Description, origin: str) -> bool {
+    if py_is_client_entry(d, origin) { return false }
+    let .Some(v) = bridge_core.find_value(d, origin) else { return false }
+    if !(v.kind is .Handle) { return false }
+    !py_is_managed_handle(d, origin)
+}
+
+/// True when `d` contains at least one managed child handle.
+pub fn py_has_managed_handles(d: bridge_core.Description) -> bool {
+    for v in d.values {
+        if (v.kind is .Handle) && py_is_managed_handle(d, v.origin) {
+            return true
+        }
+    }
+    false
+}
+
+/// Ensure client runtime support is enabled whenever sessions or handles exist.
+pub fn py_effective_needs(
+    d: bridge_core.Description,
+    needs: bridge_core.RuntimeNeeds,
+) -> bridge_core.RuntimeNeeds {
+    let eff = needs
+    if bridge_core.has_handles(d) || bridge_core.has_sessions(d) {
+        eff.has_clients = true
+        eff.has_async_or_tasks = true
+    }
+    eff
+}
+
+priv fn py_type_has_managed_handle_walk(
+    d: bridge_core.Description,
+    ty: str,
+    mut seen: Vec<str>,
+) -> bool {
+    if seen.contains(ty) { return false }
+    seen.push(ty.clone())
+    let .Some(v) = bridge_core.find_value(d, ty) else { return false }
+    match v.kind {
+        .Handle => py_is_managed_handle(d, v.origin)
+        .List | .Option | .Patch => !v.args.is_empty()
+            && py_type_has_managed_handle_walk(d, v.args[0], mut seen)
+        .Map => v.args.len() >= 2
+            && py_type_has_managed_handle_walk(d, v.args[1], mut seen)
+        .Result => v.args.len() >= 2 && (
+            py_type_has_managed_handle_walk(d, v.args[0], mut seen)
+            || py_type_has_managed_handle_walk(d, v.args[1], mut seen)
+        )
+        .Record => {
+            for f in v.fields {
+                if py_type_has_managed_handle_walk(d, f.ty, mut seen) { return true }
+            }
+            false
+        }
+        .Enum => {
+            for vr in v.variants {
+                for f in vr.fields {
+                    if py_type_has_managed_handle_walk(d, f.ty, mut seen) { return true }
+                }
+            }
+            false
+        }
+        .Bytes | .Timestamp | .Duration | .ArrowBatch => false
+    }
+}
+
+/// True when `ty` is or transitively contains a managed child handle.
+pub fn py_type_has_managed_handle(d: bridge_core.Description, ty: str) -> bool {
+    let seen: Vec<str> = []
+    py_type_has_managed_handle_walk(d, ty, mut seen)
+}
+
+/// Handle-mode formatting for `py_type_expr_with_handles`.
+@derive(Copy, std.Eq)
+pub enum PyHandleMode {
+    Sync
+    Async
+    Both
+}
+
+/// Map a Blood type key to a PEP 484 Python type expression, selecting sync,
+/// async, or union (`Sync | Async`) spelling for managed handle types.
+pub fn py_type_expr_with_handles(
+    d: bridge_core.Description,
+    plan: PyNaming,
+    settings: PySettings,
+    ty: str,
+    mode: PyHandleMode,
+) -> str {
+    match ty {
+        "()" => "None"
+        "bool" => py_builtin_type(plan, "bool")
+        "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" => py_builtin_type(plan, "int")
+        "f32" | "f64" => py_builtin_type(plan, "float")
+        "str" => py_builtin_type(plan, "str")
+        _ => {
+            let .Some(v) = bridge_core.find_value(d, ty) else { return "Any" }
+            match v.kind {
+                .Bytes => py_builtin_type(plan, "bytes")
+                .Timestamp => if settings.types == "exact" {
+                    py_builtin_type(plan, "int")
+                } else {
+                    "${py_datetime_mod(plan)}.datetime"
+                }
+                .Duration => if settings.types == "exact" {
+                    py_builtin_type(plan, "int")
+                } else {
+                    "${py_datetime_mod(plan)}.timedelta"
+                }
+                .ArrowBatch => "ArrowBatch"
+                .List => "${py_builtin_type(plan, "list")}[${py_type_expr_with_handles(d, plan, settings, v.args[0], mode)}]"
+                .Map => "${py_builtin_type(plan, "dict")}[${py_builtin_type(plan, "str")}, ${py_type_expr_with_handles(d, plan, settings, v.args[1], mode)}]"
+                .Option => {
+                    let inner = py_type_expr_with_handles(d, plan, settings, v.args[0], mode)
+                    if py_is_ambig_option_inner(d, v.args[0]) { "Some[$inner] | None" } else { "$inner | None" }
+                }
+                .Patch => "${py_type_expr_with_handles(d, plan, settings, v.args[0], mode)} | None | UnsetType"
+                .Result => "Ok[${py_type_expr_with_handles(d, plan, settings, v.args[0], mode)}] | Err[${py_type_expr_with_handles(d, plan, settings, v.args[1], mode)}]"
+                .Record | .Enum => py_host_type(plan, v.origin)
+                .Handle => {
+                    let sync_cls = py_host_type(plan, v.origin)
+                    if !py_is_managed_handle(d, v.origin) {
+                        sync_cls
+                    } else {
+                        let async_cls = py_async_client_name(plan, v.origin)
+                        match mode {
+                            .Sync => sync_cls
+                            .Async => async_cls
+                            .Both => "$sync_cls | $async_cls"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn py_field_input_type_with_handles(
+    d: bridge_core.Description,
+    plan: PyNaming,
+    settings: PySettings,
+    f: bridge_core.Field,
+    mode: PyHandleMode,
+) -> str {
+    if py_is_opt_opt_default_none(d, f) {
+        let .Some(outer) = bridge_core.find_value(d, f.ty) else { return "Any" }
+        let .Some(inner) = bridge_core.find_value(d, outer.args[0]) else { return "Any" }
+        let leaf = py_type_expr_with_handles(d, plan, settings, inner.args[0], mode)
+        return "$leaf | None | UnsetType"
+    }
+    let base = py_type_expr_with_handles(d, plan, settings, f.ty, mode)
+    if !(f.fallback is .Required) && !base.contains("UnsetType") {
+        "$base | UnsetType"
+    } else {
+        base
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Name planning for `ValueKind.Handle`
+// ---------------------------------------------------------------------------
+
+priv fn py_reader_reserved_methods() -> Vec<str> {
+    ["read_chunk", "read", "__iter__", "__next__", "__aiter__", "__anext__"]
+}
+
+/// Register module-level class names and per-handle method/parameter names for a handle value.
+pub fn py_plan_handle_value(
+    d: bridge_core.Description,
+    settings: PySettings,
+    v: bridge_core.Value,
+    mut names: Map<str, str>,
+    mut async_clients: Map<str, str>,
+    mut checks: Vec<bridge_core.Name>,
+) {
+    if py_is_client_entry(d, v.origin) { return }
+    let facts = bridge_core.find_handle_facts(d, v.origin)
+    let default_cls = if facts is .Some(hf) && !hf.name.is_empty() {
+        hf.name.clone()
+    } else {
+        bridge_core.to_pascal_case(bridge_core.last_segment(v.origin))
+    }
+    let sync_cls = bridge_core.lookup_rename(settings.renames, v.origin) ?? default_cls
+    names.insert(v.origin.clone(), sync_cls.clone())
+    checks.push(bridge_core.Name {
+        origin: v.origin.clone(),
+        scope: "module",
+        spelling: sync_cls.clone(),
+    })
+
+    let .Some(h) = facts else { return }
+    if h.role is .Opaque { return }
+
+    let async_cls = "Async$sync_cls"
+    async_clients.insert(v.origin.clone(), async_cls.clone())
+    checks.push(bridge_core.Name {
+        origin: "${v.origin}#async",
+        scope: "module",
+        spelling: async_cls,
+    })
+
+    let method_scope = "methods:${v.origin}"
+    push_reserved_names(mut checks, method_scope, "python", py_hard_keywords())
+    push_reserved_names(mut checks, method_scope, "Handle", py_client_reserved_methods())
+    if h.role is .Reader {
+        push_reserved_names(mut checks, method_scope, "Reader", py_reader_reserved_methods())
+    }
+    for op in h.operations {
+        let pscope = "handle_params:${v.origin}:${op.origin}"
+        if (h.role is .Reader) && !h.stream_read.is_empty() && op.origin == h.stream_read {
+            py_plan_op_params(d, settings, op, pscope, true, mut names, mut checks)
+            continue
+        }
+        let m_name = bridge_core.lookup_rename(settings.renames, op.origin)
+            ?? bridge_core.to_snake_case(bridge_core.last_segment(op.origin))
+        names.insert(op.origin.clone(), m_name.clone())
+        checks.push(bridge_core.Name {
+            origin: op.origin.clone(),
+            scope: method_scope.clone(),
+            spelling: m_name,
+        })
+        py_plan_op_params(d, settings, op, pscope, true, mut names, mut checks)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Opaque handle class & handle wire codecs (`__init__.py`)
+// ---------------------------------------------------------------------------
+
+/// Emit an immutable lightweight wrapper class for an opaque handle token (`role == .Opaque`).
+pub fn py_emit_opaque_handle_class(
+    mut out: str,
+    plan: PyNaming,
+    cls_name: str,
+    doc: str,
+) {
+    let int_ty = py_builtin_type(plan, "int")
+    let str_ty = py_builtin_type(plan, "str")
+    let bool_ty = py_builtin_type(plan, "bool")
+    out.push("class $cls_name:\n")
+    py_push_doc(mut out, "    ", doc)
+    out.push("    __slots__ = (\"_handle\",)\n\n")
+    out.push("    def __init__(self, handle: $int_ty) -> None:\n")
+    out.push("        _builtins.object.__setattr__(self, \"_handle\", handle)\n\n")
+    out.push("    def __setattr__(self, name: $str_ty, value: Any) -> None:\n")
+    out.push("        raise _builtins.AttributeError(\"$cls_name is immutable.\")\n\n")
+    out.push("    def __delattr__(self, name: $str_ty) -> None:\n")
+    out.push("        raise _builtins.AttributeError(\"$cls_name is immutable.\")\n\n")
+    out.push("    def __repr__(self) -> $str_ty:\n")
+    out.push("        return f\"$cls_name({self._handle})\"\n\n")
+    out.push("    def __eq__(self, other: Any) -> $bool_ty:\n")
+    out.push("        if not _builtins.isinstance(other, $cls_name):\n")
+    out.push("            return _builtins.NotImplemented\n")
+    out.push("        return self._handle == other._handle\n\n")
+    out.push("    def __hash__(self) -> $int_ty:\n")
+    out.push("        return _builtins.hash(($cls_name, self._handle))\n\n")
+}
+
+/// Emit the body of `_enc_<idx>` for a `ValueKind.Handle` value.
+pub fn py_emit_handle_encoder(
+    mut out: str,
+    d: bridge_core.Description,
+    plan: PyNaming,
+    v: bridge_core.Value,
+) {
+    let sync_cls = py_host_type(plan, v.origin)
+    if py_is_opaque_handle(d, v.origin) {
+        out.push("    if not _builtins.isinstance(val, $sync_cls):\n")
+        out.push("        raise ArgumentError(\"Expected $sync_cls.\")\n")
+        out.push("    w.write_u64(val._handle, depth)\n\n")
+        return
+    }
+    let async_cls = py_async_client_name(plan, v.origin)
+    out.push("    if not _builtins.isinstance(val, ($sync_cls, $async_cls)):\n")
+    out.push("        raise ArgumentError(\"Expected $sync_cls.\")\n")
+    out.push("    _check_fork_pid(val._pid)\n")
+    out.push("    if val._closed or val._handle == 0:\n")
+    out.push("        raise ClosedError(\"$sync_cls is closed.\")\n")
+    out.push("    w.write_u64(val._handle, depth)\n\n")
+}
+
+/// Emit the body of `_dec_<idx>` for a `ValueKind.Handle` value.
+pub fn py_emit_handle_decoder(
+    mut out: str,
+    d: bridge_core.Description,
+    plan: PyNaming,
+    v: bridge_core.Value,
+) {
+    let sync_cls = py_host_type(plan, v.origin)
+    if py_is_opaque_handle(d, v.origin) {
+        out.push("    return $sync_cls(r.read_u64(depth))\n\n")
+        return
+    }
+    let async_cls = py_async_client_name(plan, v.origin)
+    out.push("    _hid = r.read_u64(depth)\n")
+    out.push("    if _hid == 0:\n")
+    out.push("        raise ProtocolError(\"Invalid zero handle in native reply.\")\n")
+    out.push("    _owner = _runtime._loaded_owner\n")
+    out.push("    if _owner == 0 and _runtime._accel is not None:\n")
+    out.push("        _owner = _builtins.int(_runtime._accel.owner())\n")
+    out.push("        _runtime._loaded_owner = _owner\n")
+    out.push("    if r.is_async:\n")
+    out.push("        return $async_cls(_owner, _hid)\n")
+    out.push("    return $sync_cls(_owner, _hid)\n\n")
+}
+
+// ---------------------------------------------------------------------------
+// Managed child handle classes & streaming Reader / Writer adapters (`_clients.py`)
+// ---------------------------------------------------------------------------
+
+priv fn py_emit_handle_op_codecs(
+    mut out: str,
+    d: bridge_core.Description,
+    plan: PyNaming,
+    h: bridge_core.HandleFacts,
+) -> (Map<u32, Vec<str>>, Map<u32, str>) {
+    let bytes_ty = py_builtin_type(plan, "bytes")
+    let enc_params: Map<u32, Vec<str>> = Map.new()
+    let fail_refs: Map<u32, str> = Map.new()
+    for op in h.operations {
+        let disp = op.dispatch
+        fail_refs.insert(disp, py_emit_failure_decoder(mut out, d, plan, "_decode_fail_$disp", op.failures))
+        enc_params.insert(disp, py_emit_op_encoder(mut out, d, plan, op, "_encode_op_$disp"))
+        out.push("def _decode_ok_$disp(data: $bytes_ty) -> Any:\n    r = _WireReader(data)\n    val = ${py_decode_expr(d, op.result, "1")}\n    r.finish()\n    return val\n\n")
+        if py_type_has_managed_handle(d, op.result) {
+            out.push("def _decode_ok_${disp}_async(data: $bytes_ty) -> Any:\n    r = _WireReader(data, is_async=True)\n    val = ${py_decode_expr(d, op.result, "1")}\n    r.finish()\n    return val\n\n")
+        }
+    }
+    (enc_params, fail_refs)
+}
+
+priv fn py_writer_abort_method_name(plan: PyNaming, h: bridge_core.HandleFacts) -> str {
+    if !(h.role is .Writer) || h.stream_abort.is_empty() { return "" }
+    for op in h.operations {
+        if op.origin == h.stream_abort && bridge_core.visible_params(op).is_empty() {
+            return py_host_name(plan, op.origin)
+        }
+    }
+    ""
+}
+
+priv fn py_find_stream_read_op(h: bridge_core.HandleFacts) -> Option<bridge_core.Operation> {
+    if !(h.role is .Reader) || h.stream_read.is_empty() { return .None }
+    for op in h.operations {
+        if op.origin == h.stream_read {
+            return .Some(op.clone())
+        }
+    }
+    .None
+}
+
+priv fn py_emit_handle_lifecycle(
+    mut out: str,
+    plan: PyNaming,
+    cls_name: str,
+    role: bridge_core.HandleRole,
+    is_async: bool,
+    close_fail_ref: str,
+    abort_method: str,
+) {
+    let int_ty = py_builtin_type(plan, "int")
+    let bool_ty = py_builtin_type(plan, "bool")
+    out.push("    def __init__(self, _owner: $int_ty, _handle: $int_ty) -> None:\n")
+    out.push("        self._pid: $int_ty = _os.getpid()\n")
+    out.push("        self._owner: $int_ty = _owner\n")
+    out.push("        self._handle: $int_ty = _handle\n")
+    out.push("        self._closed: $bool_ty = False\n")
+    if is_async {
+        out.push("        self._loop: _asyncio.AbstractEventLoop | None = None\n")
+    }
+    if role is .Reader {
+        out.push("        self._buf: _builtins.bytearray = _builtins.bytearray()\n")
+    }
+    if role is .Writer {
+        out.push("        self._finished: $bool_ty = False\n")
+    }
+    out.push("\n")
+    if is_async {
+        out.push("    async def __aenter__(self) -> $cls_name:\n")
+        out.push("        _check_fork_pid(self._pid)\n")
+        out.push("        if self._closed or self._handle == 0:\n")
+        out.push("            raise ClosedError(\"$cls_name is closed.\")\n")
+        out.push("        self._loop = _asyncio.get_running_loop()\n")
+        out.push("        return self\n\n")
+        out.push("    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:\n")
+        if !abort_method.is_empty() {
+            out.push("        if not self._closed and not self._finished:\n")
+            out.push("            try:\n")
+            out.push("                await self.$abort_method()\n")
+            out.push("            except _builtins.BaseException:\n")
+            out.push("                pass\n")
+        }
+        out.push("        try:\n")
+        out.push("            await self.close()\n")
+        out.push("        except _builtins.BaseException as _close_exc:\n")
+        out.push("            _combine_exit_errors(exc_val, _close_exc)\n\n")
+        out.push("    async def close(self) -> None:\n")
+        out.push("        _check_fork_pid(self._pid)\n")
+        out.push("        if self._closed or self._handle == 0:\n")
+        out.push("            self._closed = True\n")
+        out.push("            return\n")
+        out.push("        try:\n")
+        out.push("            await _close_async(self._owner, self._handle, $close_fail_ref)\n")
+        out.push("        except ReentrancyError:\n")
+        out.push("            raise\n")
+        out.push("        except _builtins.BaseException:\n")
+        out.push("            self._closed = True\n")
+        out.push("            raise\n")
+        out.push("        else:\n")
+        out.push("            self._closed = True\n\n")
+    } else {
+        out.push("    def __enter__(self) -> $cls_name:\n")
+        out.push("        _check_fork_pid(self._pid)\n")
+        out.push("        if self._closed or self._handle == 0:\n")
+        out.push("            raise ClosedError(\"$cls_name is closed.\")\n")
+        out.push("        return self\n\n")
+        out.push("    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:\n")
+        if !abort_method.is_empty() {
+            out.push("        if not self._closed and not self._finished:\n")
+            out.push("            try:\n")
+            out.push("                self.$abort_method()\n")
+            out.push("            except _builtins.BaseException:\n")
+            out.push("                pass\n")
+        }
+        out.push("        try:\n")
+        out.push("            self.close()\n")
+        out.push("        except _builtins.BaseException as _close_exc:\n")
+        out.push("            _combine_exit_errors(exc_val, _close_exc)\n\n")
+        out.push("    def close(self) -> None:\n")
+        out.push("        _check_fork_pid(self._pid)\n")
+        out.push("        if self._closed or self._handle == 0:\n")
+        out.push("            self._closed = True\n")
+        out.push("            return\n")
+        out.push("        try:\n")
+        out.push("            _close_sync(self._owner, self._handle, $close_fail_ref)\n")
+        out.push("        except ReentrancyError:\n")
+        out.push("            raise\n")
+        out.push("        except _builtins.BaseException:\n")
+        out.push("            self._closed = True\n")
+        out.push("            raise\n")
+        out.push("        else:\n")
+        out.push("            self._closed = True\n\n")
+    }
+    out.push("    def __del__(self) -> None:\n")
+    out.push("        if _builtins.getattr(self, \"_pid\", 0) != _os.getpid():\n")
+    out.push("            return\n")
+    out.push("        if _builtins.getattr(self, \"_handle\", 0) and not _builtins.getattr(self, \"_closed\", True):\n")
+    out.push("            _warnings.warn(\n")
+    out.push("                \"Unclosed Bridge $cls_name; close it explicitly or use a context manager.\",\n")
+    out.push("                _builtins.ResourceWarning,\n")
+    out.push("                stacklevel=2,\n")
+    out.push("            )\n")
+    out.push("            self._closed = True\n")
+    out.push("            _run_daemon(_close_and_unregister_raw, self._owner, self._handle)\n\n")
+}
+
+/// Format a method docstring with an appended `Raises:` list when `op` has declared failures.
+pub fn py_method_doc_with_raises(
+    d: bridge_core.Description,
+    plan: PyNaming,
+    op: bridge_core.Operation,
+) -> str {
+    let mdoc = doc_of(d, op.origin, op.doc)
+    if !op.failures.is_empty() {
+        let fnames = [py_host_type(plan, f) for f in op.failures]
+        if !mdoc.is_empty() { mdoc.push("\n\n") }
+        mdoc.push("Raises: ${std.text.join(fnames, ", ")}")
+    }
+    mdoc
+}
+
+/// Append keyword-only trailing defaulted record parameters to a signature parameter list.
+pub fn py_push_trailing_sig_params(
+    d: bridge_core.Description,
+    plan: PyNaming,
+    settings: PySettings,
+    rec: bridge_core.Value,
+    hmode: PyHandleMode,
+    mut parts: Vec<str>,
+) {
+    parts.push("*")
+    for f in rec.fields {
+        let f_name = py_host_name(plan, "${rec.origin}.${f.name}")
+        let f_ty = py_field_input_type_with_handles(d, plan, settings, f, hmode)
+        parts.push("$f_name: $f_ty = UNSET")
+    }
+}
+
+/// Push sync and async method `Signature` entries for an operation on a client or handle class.
+pub fn py_push_method_signatures(
+    desc: bridge_core.Description,
+    plan: PyNaming,
+    settings: PySettings,
+    sync_cls: str,
+    async_cls: str,
+    op: bridge_core.Operation,
+    mut signatures: Vec<bridge_core.Signature>,
+) {
+    let m_name = py_host_name(plan, op.origin)
+    signatures.push(bridge_core.Signature {
+        origin: op.origin.clone(),
+        name: "$sync_cls.$m_name",
+        signature: py_method_signature_text(desc, plan, settings, op, false),
+        docs: doc_of(desc, op.origin, op.doc),
+    })
+    signatures.push(bridge_core.Signature {
+        origin: "${op.origin}#async",
+        name: "$async_cls.$m_name",
+        signature: py_method_signature_text(desc, plan, settings, op, true),
+        docs: doc_of(desc, op.origin, op.doc),
+    })
+}
+
+priv fn py_emit_reader_adapter(
+    mut out: str,
+    plan: PyNaming,
+    cls_name: str,
+    rop: bridge_core.Operation,
+    is_async: bool,
+    fref: str,
+) {
+    let bytes_ty = py_builtin_type(plan, "bytes")
+    let int_ty = py_builtin_type(plan, "int")
+    let disp = rop.dispatch
+    let ut = if rop.uses_tasks { "True" } else { "False" }
+    let def_kw = if is_async { "async def" } else { "def" }
+    let aw = if is_async { "await " } else { "" }
+    let call_fn = if is_async { "await _run_call_async" } else { "_run_call_sync" }
+    let iter_m = if is_async { "__aiter__" } else { "__iter__" }
+    let next_m = if is_async { "__anext__" } else { "__next__" }
+    let stop_exc = if is_async { "StopAsyncIteration" } else { "StopIteration" }
+
+    out.push("    $def_kw read_chunk(self) -> $bytes_ty:\n")
+    out.push("        _check_fork_pid(self._pid)\n")
+    out.push("        if self._closed or self._handle == 0:\n")
+    out.push("            raise ClosedError(\"$cls_name is closed.\")\n")
+    out.push("        return $call_fn(\n")
+    out.push("            $disp, b\"\", _decode_ok_$disp, $fref,\n")
+    out.push("            client_owner=self._owner, client_handle=self._handle, uses_tasks=$ut,\n")
+    out.push("        )\n\n")
+    out.push("    $def_kw read(self, size: $int_ty = -1) -> $bytes_ty:\n")
+    out.push("        _check_fork_pid(self._pid)\n")
+    out.push("        if self._closed or self._handle == 0:\n")
+    out.push("            raise ClosedError(\"$cls_name is closed.\")\n")
+    out.push("        if size == 0:\n")
+    out.push("            return b\"\"\n")
+    out.push("        if size < 0:\n")
+    out.push("            _out = _builtins.bytearray(self._buf)\n")
+    out.push("            self._buf.clear()\n")
+    out.push("            while True:\n")
+    out.push("                _chunk = ${aw}self.read_chunk()\n")
+    out.push("                if not _chunk:\n")
+    out.push("                    break\n")
+    out.push("                _out.extend(_chunk)\n")
+    out.push("            return _builtins.bytes(_out)\n")
+    out.push("        while _builtins.len(self._buf) < size:\n")
+    out.push("            _chunk = ${aw}self.read_chunk()\n")
+    out.push("            if not _chunk:\n")
+    out.push("                break\n")
+    out.push("            self._buf.extend(_chunk)\n")
+    out.push("        _res = _builtins.bytes(self._buf[:size])\n")
+    out.push("        del self._buf[:size]\n")
+    out.push("        return _res\n\n")
+    out.push("    def $iter_m(self) -> $cls_name:\n")
+    out.push("        return self\n\n")
+    out.push("    $def_kw $next_m(self) -> $bytes_ty:\n")
+    out.push("        if self._buf:\n")
+    out.push("            _res = _builtins.bytes(self._buf)\n")
+    out.push("            self._buf.clear()\n")
+    out.push("            return _res\n")
+    out.push("        _chunk = ${aw}self.read_chunk()\n")
+    out.push("        if not _chunk:\n")
+    out.push("            raise _builtins.$stop_exc\n")
+    out.push("        return _chunk\n\n")
+}
+
+priv fn py_emit_handle_method(
+    mut out: str,
+    d: bridge_core.Description,
+    plan: PyNaming,
+    settings: PySettings,
+    cls_name: str,
+    h: bridge_core.HandleFacts,
+    op: bridge_core.Operation,
+    is_async: bool,
+    ep: Vec<str>,
+    fref: str,
+) {
+    let disp = op.dispatch
+    let ut = if op.uses_tasks { "True" } else { "False" }
+    let sig = py_method_signature_text(d, plan, settings, op, is_async)
+    let mdoc = py_method_doc_with_raises(d, plan, op)
+    let dec_fn = if is_async && py_type_has_managed_handle(d, op.result) {
+        "_decode_ok_${disp}_async"
+    } else {
+        "_decode_ok_$disp"
+    }
+    let method_params = ep.clone()
+    method_params.push("self")
+    let alloc = py_new_local_alloc(method_params, ["_encode_op_$disp", dec_fn.clone(), fref.clone()])
+    let payload_var = py_claim_local(mut alloc, "_payload")
+    let res_var = py_claim_local(mut alloc, "_res")
+    let marks_finished = (h.role is .Writer) && (
+        (!h.stream_finish.is_empty() && op.origin == h.stream_finish)
+        || (!h.stream_abort.is_empty() && op.origin == h.stream_abort)
+    )
+    let call = if is_async { "await _run_call_async" } else { "_run_call_sync" }
+
+    out.push("    $sig:\n")
+    py_push_doc(mut out, "        ", mdoc)
+    out.push("        _check_fork_pid(self._pid)\n")
+    out.push("        if self._closed or self._handle == 0:\n")
+    out.push("            raise ClosedError(\"$cls_name is closed.\")\n")
+    out.push("        $payload_var = _encode_op_$disp(${std.text.join(ep, ", ")})\n")
+    if marks_finished {
+        out.push("        $res_var = $call(\n")
+        out.push("            $disp, $payload_var, $dec_fn, $fref,\n")
+        out.push("            client_owner=self._owner, client_handle=self._handle, uses_tasks=$ut,\n")
+        out.push("        )\n")
+        out.push("        self._finished = True\n")
+        out.push("        return $res_var\n\n")
+    } else {
+        out.push("        return $call(\n")
+        out.push("            $disp, $payload_var, $dec_fn, $fref,\n")
+        out.push("            client_owner=self._owner, client_handle=self._handle, uses_tasks=$ut,\n")
+        out.push("        )\n\n")
+    }
+}
+
+priv fn py_emit_one_managed_handle(
+    mut out: str,
+    d: bridge_core.Description,
+    plan: PyNaming,
+    settings: PySettings,
+    vi: u64,
+    v: bridge_core.Value,
+    h: bridge_core.HandleFacts,
+) {
+    let sync_cls = py_host_type(plan, v.origin)
+    let async_cls = py_async_client_name(plan, v.origin)
+    let close_fail_ref = if h.close is .Some(cl) {
+        py_emit_failure_decoder(mut out, d, plan, "_decode_hclose_fail_$vi", cl.failures)
+    } else {
+        "None"
+    }
+    let (method_enc_params, method_fail_refs) = py_emit_handle_op_codecs(mut out, d, plan, h)
+    let abort_method = py_writer_abort_method_name(plan, h)
+    let stream_read_op = py_find_stream_read_op(h)
+    let hdoc = doc_of(d, v.origin, if h.doc.is_empty() { v.doc } else { h.doc })
+
+    for is_async in [false, true] {
+        let cls_name = if is_async { async_cls } else { sync_cls }
+        out.push("class $cls_name:\n")
+        py_push_doc(mut out, "    ", hdoc)
+        py_emit_handle_lifecycle(mut out, plan, cls_name, h.role, is_async, close_fail_ref, abort_method)
+        if stream_read_op is .Some(rop) {
+            let rfref = method_fail_refs.lookup(rop.dispatch) ?? "None"
+            py_emit_reader_adapter(mut out, plan, cls_name, rop, is_async, rfref)
+        }
+        for op in h.operations {
+            if (h.role is .Reader) && !h.stream_read.is_empty() && op.origin == h.stream_read {
+                continue
+            }
+            let ep = method_enc_params.lookup(op.dispatch) ?? []
+            let fref = method_fail_refs.lookup(op.dispatch) ?? "None"
+            py_emit_handle_method(mut out, d, plan, settings, cls_name, h, op, is_async, ep, fref)
+        }
+    }
+}
+
+/// Emit all managed child handle classes (sync & async) into `_clients.py`.
+pub fn py_emit_managed_handles(
+    mut out: str,
+    d: bridge_core.Description,
+    plan: PyNaming,
+    settings: PySettings,
+) {
+    for vi in 0..d.values.len() {
+        let v = d.values[vi]
+        if !(v.kind is .Handle) || py_is_client_entry(d, v.origin) { continue }
+        let .Some(h) = bridge_core.find_handle_facts(d, v.origin) else { continue }
+        if h.role is .Opaque { continue }
+        py_emit_one_managed_handle(mut out, d, plan, settings, vi, v, h)
+    }
+}
+
+/// Collect public signatures and import names for opaque and managed handles.
+pub fn py_collect_handle_metadata(
+    desc: bridge_core.Description,
+    plan: PyNaming,
+    settings: PySettings,
+    mut signatures: Vec<bridge_core.Signature>,
+    mut imports: Vec<str>,
+) {
+    let bytes_ty = py_builtin_type(plan, "bytes")
+    let int_ty = py_builtin_type(plan, "int")
+    for v in desc.values {
+        if !(v.kind is .Handle) || py_is_client_entry(desc, v.origin) { continue }
+        let sync_cls = py_host_type(plan, v.origin)
+        let facts = bridge_core.find_handle_facts(desc, v.origin)
+        if facts is .Some(h) && !(h.role is .Opaque) {
+            let async_cls = py_async_client_name(plan, v.origin)
+            let hdoc = doc_of(desc, v.origin, if h.doc.is_empty() { v.doc } else { h.doc })
+            imports.push(sync_cls.clone())
+            imports.push(async_cls.clone())
+            signatures.push(bridge_core.Signature {
+                origin: v.origin.clone(),
+                name: sync_cls.clone(),
+                signature: "class $sync_cls",
+                docs: hdoc.clone(),
+            })
+            signatures.push(bridge_core.Signature {
+                origin: "${v.origin}#async",
+                name: async_cls.clone(),
+                signature: "class $async_cls",
+                docs: hdoc,
+            })
+            if (h.role is .Reader) && !h.stream_read.is_empty() {
+                signatures.push(bridge_core.Signature {
+                    origin: "${h.stream_read}#read_chunk",
+                    name: "$sync_cls.read_chunk",
+                    signature: "def read_chunk(self) -> $bytes_ty",
+                    docs: "",
+                })
+                signatures.push(bridge_core.Signature {
+                    origin: "${h.stream_read}#read",
+                    name: "$sync_cls.read",
+                    signature: "def read(self, size: $int_ty = -1) -> $bytes_ty",
+                    docs: "",
+                })
+                signatures.push(bridge_core.Signature {
+                    origin: "${h.stream_read}#async_read_chunk",
+                    name: "$async_cls.read_chunk",
+                    signature: "async def read_chunk(self) -> $bytes_ty",
+                    docs: "",
+                })
+                signatures.push(bridge_core.Signature {
+                    origin: "${h.stream_read}#async_read",
+                    name: "$async_cls.read",
+                    signature: "async def read(self, size: $int_ty = -1) -> $bytes_ty",
+                    docs: "",
+                })
+            }
+            for op in h.operations {
+                if (h.role is .Reader) && !h.stream_read.is_empty() && op.origin == h.stream_read {
+                    continue
+                }
+                py_push_method_signatures(desc, plan, settings, sync_cls, async_cls, op, mut signatures)
+            }
+        } else {
+            imports.push(sync_cls.clone())
+            signatures.push(bridge_core.Signature {
+                origin: v.origin.clone(),
+                name: sync_cls.clone(),
+                signature: "class $sync_cls",
+                docs: doc_of(desc, v.origin, v.doc),
+            })
+        }
+    }
+}
+
+priv fn py_push_op_sig_params(
+    d: bridge_core.Description,
+    plan: PyNaming,
+    settings: PySettings,
+    op_origin: str,
+    params: Vec<bridge_core.Field>,
+    count: u64,
+    hmode: PyHandleMode,
+    mut parts: Vec<str>,
+) {
+    for i in 0..count {
+        let p = params[i]
+        let p_name = py_host_name(plan, "$op_origin.${p.name}")
+        let p_ty = py_field_input_type_with_handles(d, plan, settings, p, hmode)
+        if !(p.fallback is .Required) {
+            parts.push("$p_name: $p_ty = UNSET")
+        } else {
+            parts.push("$p_name: $p_ty")
+        }
+    }
+}

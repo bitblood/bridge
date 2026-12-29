@@ -230,6 +230,7 @@ priv fn py_render_client_calls(has_callbacks: bool) -> str {
     out.push("    decode_fail: Callable[[bytes], BaseException] | None,\n")
     out.push("    state: list[Any], state_lock: threading.Lock, on_done: Callable[[Any, BaseException | None], None],\n")
     out.push(") -> None:\n")
+    out.push("    global _loaded_owner\n")
     out.push("    a = _accel\n")
     if has_callbacks {
         out.push("    prev = (\n")
@@ -356,10 +357,13 @@ priv fn py_render_run_call_clients(has_callbacks: bool) -> str {
     out.push("    decode_fail: Callable[[bytes], BaseException] | None,\n")
     out.push("    client_owner: int, client_handle: int,\n")
     out.push(") -> Any:\n")
+    out.push("    global _loaded_owner\n")
     out.push("    a = _accel\n")
     out.push("    if a is not None:\n")
     out.push("        st, data, trap = a.call_client_inline(op_id, payload, client_owner, client_handle)\n")
     out.push("        if st == _ST_SUCCESS:\n")
+    out.push("            if client_owner:\n")
+    out.push("                _loaded_owner = client_owner\n")
     out.push("            return decode_ok(data) if decode_ok is not None else None\n")
     out.push("        raise _status_to_error_accel(st, 0, 0, data, trap, decode_fail, False)\n")
     out.push("    invoke_fn = _ensure_loaded()\n")
@@ -375,6 +379,8 @@ priv fn py_render_run_call_clients(has_callbacks: bool) -> str {
     out.push("    rep = _BridgeReplyV1()\n")
     out.push("    st = int(invoke_fn(ctypes.byref(req), ctypes.byref(rep)))\n")
     out.push("    if st == _ST_SUCCESS:\n")
+    out.push("        if client_owner:\n")
+    out.push("            _loaded_owner = client_owner\n")
     out.push("        data = _extract_inline_or_take(invoke_fn, rep, out_buf)\n")
     out.push("        return decode_ok(data) if decode_ok is not None else None\n")
     out.push("    if st == _ST_DECLARED_FAILURE:\n")
@@ -1153,8 +1159,11 @@ priv const PY_RT_COMPLETE_DECODE_CLIENT: str = r#"
                     if r_kind != _HANDLE_CLIENT or not r_owner or not r_handle:
                         exc = ProtocolError("Native OPEN did not return a valid Client handle.")
                     else:
+                        _loaded_owner = int(r_owner)
                         val = (r_owner, r_handle)
                 else:
+                    if r_owner:
+                        _loaded_owner = int(r_owner)
                     if r_data is None:
                         exc = ProtocolError("Native reply missing payload.")
                     else:
@@ -1166,8 +1175,11 @@ priv const PY_RT_COMPLETE_DECODE_CLIENT: str = r#"
                 if rep.kind != _HANDLE_CLIENT or not rep.owner or not rep.handle:
                     exc = ProtocolError("Native OPEN did not return a valid Client handle.")
                 else:
+                    _loaded_owner = int(rep.owner)
                     val = (int(rep.owner), int(rep.handle))
             else:
+                if rep.owner:
+                    _loaded_owner = int(rep.owner)
                 frame = _take_frame(invoke_fn, rep)
                 val = decode_ok(frame) if decode_ok is not None else None
         else:

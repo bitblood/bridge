@@ -1,0 +1,659 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Unit & Python 3 execution tests for scope-hosted sessions, managed child
+// handles, opaque tokens, and streaming Reader / Writer adapters
+// ---------------------------------------------------------------------------
+
+priv fn py_handles_test_abi() -> bridge_core.Interface {
+    let id = bridge_core.LibraryIdentity {
+        target: "darwin-arm64",
+        api: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        implementation: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        build: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    }
+    bridge_build.describe_native(id, false)
+}
+
+priv fn py_handles_test_find_file(r: bridge_core.Rendered, path: str) -> str {
+    for f in r.files {
+        if f.path == path {
+            return std.text.from_utf8(f.bytes) ?? ""
+        }
+    }
+    ""
+}
+
+priv fn py_handles_sample_handles() -> Vec<bridge_core.HandleFacts> {
+    let bucket_put_op = bridge_core.Operation {
+        origin: "kv.Bucket.put",
+        params: [
+            bridge_core.Field { name: "key", ty: "str" },
+            bridge_core.Field { name: "value", ty: "std.bytes.Bytes" },
+        ],
+        result: "kv.Revision",
+        failures: ["kv.Error"],
+        dispatch: 4,
+    }
+    let bucket_get_at_op = bridge_core.Operation {
+        origin: "kv.Bucket.get_at",
+        params: [
+            bridge_core.Field { name: "key", ty: "str" },
+            bridge_core.Field { name: "rev", ty: "kv.Revision" },
+        ],
+        result: "std.bytes.Bytes",
+        failures: ["kv.Error"],
+        dispatch: 5,
+    }
+    let bucket_open_reader_op = bridge_core.Operation {
+        origin: "kv.Bucket.open_reader",
+        params: [bridge_core.Field { name: "key", ty: "str" }],
+        result: "kv.Reader",
+        failures: ["kv.Error"],
+        dispatch: 6,
+    }
+    let bucket_open_writer_op = bridge_core.Operation {
+        origin: "kv.Bucket.open_writer",
+        params: [bridge_core.Field { name: "key", ty: "str" }],
+        result: "kv.Writer",
+        failures: ["kv.Error"],
+        dispatch: 7,
+    }
+    let bucket_open_pair_op = bridge_core.Operation {
+        origin: "kv.Bucket.open_pair",
+        params: [bridge_core.Field { name: "key", ty: "str" }],
+        result: "kv.ReadBundle",
+        dispatch: 8,
+    }
+    let reader_read_into_op = bridge_core.Operation {
+        origin: "kv.Reader.read_into",
+        params: [],
+        result: "std.bytes.Bytes",
+        failures: ["kv.Error"],
+        dispatch: 9,
+        receiver_mode: .Mut,
+    }
+    let reader_size_op = bridge_core.Operation {
+        origin: "kv.Reader.size",
+        params: [],
+        result: "u64",
+        dispatch: 10,
+    }
+    let reader_close_op = bridge_core.Operation {
+        origin: "kv.Reader.close",
+        params: [],
+        result: "()",
+        dispatch: 11,
+        receiver_mode: .Move,
+    }
+    let writer_write_op = bridge_core.Operation {
+        origin: "kv.Writer.write",
+        params: [bridge_core.Field { name: "chunk", ty: "std.bytes.Bytes" }],
+        result: "()",
+        failures: ["kv.Error"],
+        dispatch: 12,
+        receiver_mode: .Mut,
+    }
+    let writer_finish_op = bridge_core.Operation {
+        origin: "kv.Writer.finish",
+        params: [],
+        result: "kv.Revision",
+        failures: ["kv.Error"],
+        dispatch: 13,
+        receiver_mode: .Move,
+    }
+    let writer_abort_op = bridge_core.Operation {
+        origin: "kv.Writer.abort",
+        params: [],
+        result: "()",
+        dispatch: 14,
+        receiver_mode: .Move,
+    }
+    let writer_close_op = bridge_core.Operation {
+        origin: "kv.Writer.close",
+        params: [],
+        result: "()",
+        dispatch: 15,
+        receiver_mode: .Move,
+    }
+    [
+        bridge_core.HandleFacts {
+            origin: "kv.Revision",
+            role: .Opaque,
+            linear: false,
+            doc: "Opaque revision token.",
+        },
+        bridge_core.HandleFacts {
+            origin: "kv.Bucket",
+            role: .Handle,
+            linear: false,
+            operations: [
+                bucket_put_op,
+                bucket_get_at_op,
+                bucket_open_reader_op,
+                bucket_open_writer_op,
+                bucket_open_pair_op,
+            ],
+            doc: "Managed KV bucket handle.",
+        },
+        bridge_core.HandleFacts {
+            origin: "kv.Reader",
+            name: "StreamReader",
+            role: .Reader,
+            linear: true,
+            close: .Some(reader_close_op),
+            operations: [reader_read_into_op, reader_size_op],
+            stream_read: "kv.Reader.read_into",
+            doc: "Streaming value reader.",
+        },
+        bridge_core.HandleFacts {
+            origin: "kv.Writer",
+            role: .Writer,
+            linear: true,
+            close: .Some(writer_close_op),
+            operations: [writer_write_op, writer_finish_op, writer_abort_op],
+            stream_write: "kv.Writer.write",
+            stream_finish: "kv.Writer.finish",
+            stream_abort: "kv.Writer.abort",
+            doc: "Streaming value writer.",
+        },
+    ]
+}
+
+priv fn py_handles_sample_description() -> bridge_core.Description {
+    let open_op = bridge_core.Operation {
+        origin: "kv.Store.open",
+        params: [bridge_core.Field { name: "path", ty: "str" }],
+        result: "kv.Store",
+        failures: ["kv.Error"],
+        dispatch: 1,
+    }
+    let bucket_op = bridge_core.Operation {
+        origin: "kv.Store.bucket",
+        params: [bridge_core.Field { name: "name", ty: "str" }],
+        result: "kv.Bucket",
+        failures: ["kv.Error"],
+        dispatch: 2,
+    }
+    let list_buckets_op = bridge_core.Operation {
+        origin: "kv.Store.list_buckets",
+        params: [],
+        result: "list<kv.Bucket>",
+        dispatch: 3,
+    }
+    bridge_core.Description {
+        versions: bridge_core.Versions {
+            blood: bridge_core.BLOOD_VERSION,
+            producer: bridge_core.VERSION,
+            schema: 1,
+            abi: 1,
+            features: ["clients", "failures", "handles", "sessions"],
+        },
+        package: "kv_sdk",
+        version: "0.2.0",
+        entries: [
+            bridge_core.Declaration {
+                origin: "kv.Store",
+                kind: .Client,
+                operations: [bucket_op, list_buckets_op],
+                doc: "Scope-hosted KV store session.",
+                client: .Some(bridge_core.Binding {
+                    open: "kv.Store.open",
+                    layer: "",
+                    close: "",
+                }),
+            },
+        ],
+        clients: [
+            bridge_core.ClientFacts {
+                origin: "kv.Store",
+                layer: "",
+                state: "kv.Store",
+                by_view: false,
+                shareable: true,
+                needs_cleanup: false,
+                open: open_op,
+                close: .None,
+                session_providers: ["kv.HostLayer"],
+                handle_type: "kv.Store",
+            },
+        ],
+        handles: py_handles_sample_handles(),
+        values: [
+            bridge_core.Value { origin: "std.bytes.Bytes", kind: .Bytes },
+            bridge_core.Value {
+                origin: "kv.Error",
+                kind: .Enum,
+                variants: [
+                    bridge_core.Variant {
+                        name: "NotFound",
+                        fields: [bridge_core.Field { name: "key", ty: "str" }],
+                        positional: false,
+                        doc: "",
+                    },
+                ],
+            },
+            bridge_core.Value { origin: "kv.Revision", kind: .Handle, doc: "Opaque revision token." },
+            bridge_core.Value { origin: "kv.Bucket", kind: .Handle },
+            bridge_core.Value { origin: "list<kv.Bucket>", kind: .List, args: ["kv.Bucket"] },
+            bridge_core.Value { origin: "kv.Reader", kind: .Handle, plain: true },
+            bridge_core.Value { origin: "kv.Writer", kind: .Handle, plain: true },
+            bridge_core.Value {
+                origin: "kv.ReadBundle",
+                kind: .Record,
+                fields: [
+                    bridge_core.Field { name: "rev", ty: "kv.Revision" },
+                    bridge_core.Field { name: "reader", ty: "kv.Reader" },
+                ],
+            },
+        ],
+    }
+}
+
+test "python renders sessions, opaque tokens, managed handles, Reader, and Writer" {
+    let d = py_handles_sample_description()
+    let cfg = bridge_build.TargetConfig {
+        target: .Python,
+        common: bridge_core.CommonSettings { package_name: "kv-sdk" },
+    }
+    let (_, settings) = py_prepare(d, cfg) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    let needs = bridge_core.derive_runtime_needs(d, false)
+    let rendered = py_render_with_settings(d, settings, needs, py_handles_test_abi()) catch { e => {
+        dbg("${e.diagnostics[0].message}")
+        assert false
+        return
+    } }
+
+    let init_py = py_handles_test_find_file(rendered, "kv_sdk/__init__.py")
+    let clients_py = py_handles_test_find_file(rendered, "kv_sdk/_clients.py")
+    let runtime_py = py_handles_test_find_file(rendered, "kv_sdk/_runtime.py")
+
+    assert !init_py.is_empty()
+    assert !clients_py.is_empty()
+    assert !runtime_py.is_empty()
+
+    // Opaque Revision class in __init__.py with immutability, eq, hash, repr.
+    assert init_py.contains("class Revision:")
+    assert init_py.contains("__slots__ = (\"_handle\",)")
+    assert init_py.contains("def __eq__(self, other: Any) -> bool:")
+    assert init_py.contains("def __hash__(self) -> int:")
+    assert init_py.contains("def __repr__(self) -> str:")
+
+    // Custom h.name override ("StreamReader" / "AsyncStreamReader") & exports in __all__.
+    assert init_py.contains("\"Revision\",")
+    assert init_py.contains("\"Bucket\",")
+    assert init_py.contains("\"AsyncBucket\",")
+    assert init_py.contains("\"StreamReader\",")
+    assert init_py.contains("\"AsyncStreamReader\",")
+    assert init_py.contains("\"Writer\",")
+    assert init_py.contains("\"AsyncWriter\",")
+    assert init_py.contains("\"Store\",")
+    assert init_py.contains("\"AsyncStore\",")
+
+    // Wire codecs for opaque & managed handles.
+    assert init_py.contains("if not _builtins.isinstance(val, Revision):")
+    assert init_py.contains("return Revision(r.read_u64(depth))")
+    assert init_py.contains("if not _builtins.isinstance(val, (Bucket, AsyncBucket)):")
+    assert init_py.contains("_owner = _runtime._loaded_owner")
+    assert init_py.contains("if r.is_async:\n        return AsyncBucket(_owner, _hid)\n    return Bucket(_owner, _hid)")
+
+    // Session client returns sync/async managed handles with mode-aware decoders.
+    assert clients_py.contains("def bucket(self, name: str) -> Bucket:")
+    assert clients_py.contains("async def bucket(self, name: str) -> AsyncBucket:")
+    assert clients_py.contains("def list_buckets(self) -> list[Bucket]:")
+    assert clients_py.contains("async def list_buckets(self) -> list[AsyncBucket]:")
+    assert clients_py.contains("def _decode_ok_2_async(data: bytes) -> Any:")
+    assert clients_py.contains("r = _WireReader(data, is_async=True)")
+
+    // Managed handle Bucket / AsyncBucket classes.
+    assert clients_py.contains("class Bucket:")
+    assert clients_py.contains("class AsyncBucket:")
+    assert clients_py.contains("def open_reader(self, key: str) -> StreamReader:")
+    assert clients_py.contains("async def open_reader(self, key: str) -> AsyncStreamReader:")
+
+    // Streaming Reader adapter (read_chunk, read, __iter__, __next__, async variants, no read_into dup).
+    assert clients_py.contains("class StreamReader:")
+    assert clients_py.contains("def read_chunk(self) -> bytes:")
+    assert clients_py.contains("def read(self, size: int = -1) -> bytes:")
+    assert clients_py.contains("def __iter__(self) -> StreamReader:")
+    assert clients_py.contains("def __next__(self) -> bytes:")
+    assert clients_py.contains("def size(self) -> int:")
+    assert !clients_py.contains("def read_into(")
+    assert clients_py.contains("class AsyncStreamReader:")
+    assert clients_py.contains("async def read_chunk(self) -> bytes:")
+    assert clients_py.contains("async def read(self, size: int = -1) -> bytes:")
+    assert clients_py.contains("def __aiter__(self) -> AsyncStreamReader:")
+    assert clients_py.contains("async def __anext__(self) -> bytes:")
+
+    // Streaming Writer adapter (tracks _finished, auto-aborts in __exit__ / __aexit__).
+    assert clients_py.contains("class Writer:")
+    assert clients_py.contains("self._finished: bool = False")
+    assert clients_py.contains("self._finished = True")
+    assert clients_py.contains("if not self._closed and not self._finished:\n            try:\n                self.abort()")
+    assert clients_py.contains("if not self._closed and not self._finished:\n            try:\n                await self.abort()")
+
+    // Runtime caches _loaded_owner and _WireReader supports is_async.
+    assert runtime_py.contains("def __init__(self, data: bytes, *, is_async: bool = False) -> None:")
+    assert runtime_py.contains("_loaded_owner = int(rep.owner)")
+}
+
+test "python pydantic models with handles rebuild after _clients import" {
+    let d = py_handles_sample_description()
+    let cfg = bridge_build.TargetConfig {
+        target: .Python,
+        common: bridge_core.CommonSettings {
+            package_name: "kv-sdk",
+            models: .Validated,
+        },
+    }
+    let (_, settings) = py_prepare(d, cfg) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    let needs = bridge_core.derive_runtime_needs(d, false)
+    let rendered = py_render_with_settings(d, settings, needs, py_handles_test_abi()) catch { e => {
+        dbg("${e.diagnostics[0].message}")
+        assert false
+        return
+    } }
+    let init_py = py_handles_test_find_file(rendered, "kv_sdk/__init__.py")
+    assert init_py.contains("reader: StreamReader | AsyncStreamReader")
+    let import_pos = init_py.find("from ._clients import (") catch { NotFound => 0 }
+    let rebuild_pos = init_py.find("ReadBundle.model_rebuild()") catch { NotFound => 0 }
+    assert import_pos > 0
+    assert rebuild_pos > import_pos
+}
+
+test "python handle-only runtime enables client runtime support automatically" {
+    let d = bridge_core.Description {
+        versions: bridge_core.Versions {
+            blood: bridge_core.BLOOD_VERSION,
+            producer: bridge_core.VERSION,
+            schema: 1,
+            abi: 1,
+            features: ["handles"],
+        },
+        package: "handle_only",
+        version: "0.1.0",
+        entries: [
+            bridge_core.Declaration {
+                origin: "handle_only.make_tok",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "handle_only.make_tok",
+                    params: [],
+                    result: "handle_only.Tok",
+                    dispatch: 1,
+                }],
+            },
+        ],
+        handles: [
+            bridge_core.HandleFacts {
+                origin: "handle_only.Tok",
+                role: .Handle,
+                operations: [bridge_core.Operation {
+                    origin: "handle_only.Tok.ping",
+                    params: [],
+                    result: "i64",
+                    dispatch: 2,
+                }],
+            },
+        ],
+        values: [
+            bridge_core.Value { origin: "handle_only.Tok", kind: .Handle },
+        ],
+    }
+    let cfg = bridge_build.TargetConfig { target: .Python }
+    let (_, settings) = py_prepare(d, cfg) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    // Even if RuntimeNeeds starts with has_clients = false, py_render_with_settings upgrades it.
+    let rendered = py_render_with_settings(d, settings, bridge_core.RuntimeNeeds {}, py_handles_test_abi()) catch { e => {
+        dbg("${e.diagnostics[0].message}")
+        assert false
+        return
+    } }
+    let runtime_py = py_handles_test_find_file(rendered, "handle_only/_runtime.py")
+    let clients_py = py_handles_test_find_file(rendered, "handle_only/_clients.py")
+    assert runtime_py.contains("def _close_sync(")
+    assert runtime_py.contains("def _check_fork_pid(")
+    assert clients_py.contains("class Tok:")
+    assert clients_py.contains("class AsyncTok:")
+}
+
+test "python rendered handles execute cleanly in Python 3 (codecs, Reader, Writer, async)" {
+    provide { std.sys.Host } {
+    let d = py_handles_sample_description()
+    let cfg = bridge_build.TargetConfig {
+        target: .Python,
+        common: bridge_core.CommonSettings { package_name: "kv-sdk" },
+    }
+    let (_, settings) = py_prepare(d, cfg) catch { _ => { assert false; return } }
+    let needs = bridge_core.derive_runtime_needs(d, false)
+    let rendered = py_render_with_settings(d, settings, needs, py_handles_test_abi()) catch { _ => {
+        assert false
+        return
+    } }
+
+    let tmp = std.r#test.TempDir.with_prefix("py-handles-") catch { _ => { assert false; return } }
+    let root = tmp.path()
+    for f in rendered.files {
+        let full = std.path.join(root, f.path)
+        if (try std.path.parent(full)) is .Ok(parent) {
+            let _ = try std.sys.Fs.make_dir_all(parent)
+        }
+        let _ = try std.sys.Fs.write(full, f.bytes)
+    }
+
+    let test_py = std.path.join(root, "run_handles_test.py")
+    let _ = try std.sys.Fs.write(test_py, std.bytes.of_str(PY_HANDLES_EXEC_SCRIPT))
+    let res = bridge_build.run_tool("python3", [test_py], root, ["PYTHONPATH=$root"]) catch { e => {
+        dbg("${e.diagnostics[0].message}")
+        let _ = try std.r#test.TempDir.close(move tmp)
+        assert false
+        return
+    } }
+    let stdout = std.text.from_utf8_lossy(res.stdout)
+    let stderr = std.text.from_utf8_lossy(res.stderr)
+    let _ = try std.r#test.TempDir.close(move tmp)
+    if !(res.status is .Code { code } && code == 0) {
+        dbg("python3 stderr: $stderr")
+        dbg("python3 stdout: $stdout")
+        assert false
+    }
+    assert stdout.contains("PY_HANDLES_OK")
+    }
+}
+
+priv const PY_HANDLES_EXEC_SCRIPT: str = r#"import asyncio
+import sys
+import kv_sdk
+from kv_sdk import (
+    Revision, Bucket, AsyncBucket, StreamReader, AsyncStreamReader,
+    Writer, AsyncWriter, ReadBundle, ArgumentError, ClosedError, ProtocolError,
+)
+from kv_sdk import _runtime, _clients
+
+# 1. Opaque Revision: immutability, eq, hash, repr, wire round-trip
+r1 = Revision(42)
+r2 = Revision(42)
+r3 = Revision(99)
+assert r1 == r2 and r1 != r3 and r1 != 42
+assert hash(r1) == hash(r2)
+assert repr(r1) == "Revision(42)"
+try:
+    r1._handle = 7
+    raise AssertionError("Revision should be immutable")
+except AttributeError:
+    pass
+
+# Find codec indices by probing Revision and Bucket codecs
+w = _runtime._WireWriter()
+rev_idx = None
+bucket_idx = None
+bundle_idx = None
+for i in range(20):
+    enc = getattr(kv_sdk, f"_enc_{i}", None)
+    if enc is None:
+        continue
+    tw = _runtime._WireWriter()
+    try:
+        enc(tw, r1, 1, True)
+        rev_idx = i
+        continue
+    except ArgumentError:
+        pass
+    try:
+        b_probe = Bucket(77, 1001)
+        enc(tw, b_probe, 1, True)
+        bucket_idx = i
+        b_probe._closed = True
+        continue
+    except ArgumentError:
+        pass
+    try:
+        sr_probe = StreamReader(77, 2002)
+        enc(tw, ReadBundle(rev=r1, reader=sr_probe), 1, True)
+        bundle_idx = i
+        sr_probe._closed = True
+    except ArgumentError:
+        pass
+
+assert rev_idx is not None and bucket_idx is not None and bundle_idx is not None
+
+# Round-trip opaque Revision
+enc_rev = getattr(kv_sdk, f"_enc_{rev_idx}")
+dec_rev = getattr(kv_sdk, f"_dec_{rev_idx}")
+w = _runtime._WireWriter()
+enc_rev(w, r1, 1, True)
+assert dec_rev(_runtime._WireReader(w.finish()), 1) == r1
+try:
+    enc_rev(_runtime._WireWriter(), 42, 1, True)
+    raise AssertionError("Expected ArgumentError for wrong type")
+except ArgumentError:
+    pass
+
+# Round-trip managed Bucket (sync & async via _WireReader.is_async)
+enc_b = getattr(kv_sdk, f"_enc_{bucket_idx}")
+dec_b = getattr(kv_sdk, f"_dec_{bucket_idx}")
+_runtime._loaded_owner = 555
+b_sync = Bucket(555, 1234)
+w = _runtime._WireWriter()
+enc_b(w, b_sync, 1, True)
+raw_b = w.finish()
+b_out = dec_b(_runtime._WireReader(raw_b), 1)
+assert isinstance(b_out, Bucket) and b_out._owner == 555 and b_out._handle == 1234
+ab_out = dec_b(_runtime._WireReader(raw_b, is_async=True), 1)
+assert isinstance(ab_out, AsyncBucket) and ab_out._owner == 555 and ab_out._handle == 1234
+b_sync._closed = b_out._closed = ab_out._closed = True
+
+# Reject closed handle on encode and zero handle on decode
+try:
+    enc_b(_runtime._WireWriter(), b_sync, 1, True)
+    raise AssertionError("Expected ClosedError")
+except ClosedError:
+    pass
+w_zero = _runtime._WireWriter()
+w_zero.write_u64(0, 1)
+try:
+    dec_b(_runtime._WireReader(w_zero.finish()), 1)
+    raise AssertionError("Expected ProtocolError for zero handle")
+except ProtocolError:
+    pass
+
+# Nested ReadBundle decodes StreamReader (sync) and AsyncStreamReader (async)
+enc_bun = getattr(kv_sdk, f"_enc_{bundle_idx}")
+dec_bun = getattr(kv_sdk, f"_dec_{bundle_idx}")
+sr_in = StreamReader(555, 888)
+w = _runtime._WireWriter()
+enc_bun(w, ReadBundle(rev=r1, reader=sr_in), 1, True)
+raw_bun = w.finish()
+sr_in._closed = True
+bun_sync = dec_bun(_runtime._WireReader(raw_bun), 1)
+assert bun_sync.rev == r1 and isinstance(bun_sync.reader, StreamReader) and bun_sync.reader._handle == 888
+bun_async = dec_bun(_runtime._WireReader(raw_bun, is_async=True), 1)
+assert bun_async.rev == r1 and isinstance(bun_async.reader, AsyncStreamReader) and bun_async.reader._handle == 888
+bun_sync.reader._closed = bun_async.reader._closed = True
+
+# 2. Streaming Reader (sync & async): read_chunk, read(0), read(n), read(), __iter__
+events = []
+chunks_queue = []
+
+def fake_call_sync(op_id, payload, decode_ok, decode_fail, **kw):
+    events.append(("sync_op", op_id, kw.get("client_owner"), kw.get("client_handle")))
+    if op_id == 9:  # read_into
+        return chunks_queue.pop(0) if chunks_queue else b""
+    if op_id == 13:  # writer finish
+        return Revision(777)
+    return None
+
+async def fake_call_async(op_id, payload, decode_ok, decode_fail, **kw):
+    events.append(("async_op", op_id, kw.get("client_owner"), kw.get("client_handle")))
+    if op_id == 9:
+        return chunks_queue.pop(0) if chunks_queue else b""
+    if op_id == 13:
+        return Revision(888)
+    return None
+
+def fake_close_sync(owner, handle, decode_fail):
+    events.append(("close_sync", owner, handle))
+
+async def fake_close_async(owner, handle, decode_fail):
+    events.append(("close_async", owner, handle))
+
+_clients._run_call_sync = fake_call_sync
+_clients._run_call_async = fake_call_async
+_clients._close_sync = fake_close_sync
+_clients._close_async = fake_close_async
+
+chunks_queue[:] = [b"hello ", b"world!", b""]
+with StreamReader(555, 301) as r:
+    assert r.read(0) == b""
+    assert r.read(4) == b"hell"
+    assert r.read(5) == b"o wor"
+    assert r.read() == b"ld!"
+    assert r.read() == b""
+assert ("close_sync", 555, 301) in events
+
+chunks_queue[:] = [b"a", b"bc", b""]
+with StreamReader(555, 302) as r:
+    assert list(r) == [b"a", b"bc"]
+
+# 3. Streaming Writer: auto-abort on __exit__ when unfinished, skip abort when finished
+events.clear()
+with Writer(555, 401) as wr:
+    wr.write(b"abc")
+assert ("sync_op", 14, 555, 401) in events  # auto-abort called
+assert ("close_sync", 555, 401) in events
+
+events.clear()
+with Writer(555, 402) as wr:
+    wr.write(b"abc")
+    rev = wr.finish()
+    assert rev == Revision(777)
+assert ("sync_op", 13, 555, 402) in events  # finish called
+assert ("sync_op", 14, 555, 402) not in events  # abort NOT called
+assert ("close_sync", 555, 402) in events
+
+# 4. AsyncReader & AsyncWriter
+async def test_async():
+    events.clear()
+    chunks_queue[:] = [b"foo", b"bar", b""]
+    async with AsyncStreamReader(555, 501) as ar:
+        assert await ar.read(2) == b"fo"
+        rest = [c async for c in ar]
+        assert rest == [b"o", b"bar"]
+    assert ("close_async", 555, 501) in events
+
+    events.clear()
+    async with AsyncWriter(555, 601) as aw:
+        await aw.write(b"x")
+    assert ("async_op", 14, 555, 601) in events  # auto-abort
+    assert ("close_async", 555, 601) in events
+
+    events.clear()
+    async with AsyncWriter(555, 602) as aw:
+        await aw.write(b"x")
+        rev = await aw.finish()
+        assert rev == Revision(888)
+    assert ("async_op", 14, 555, 602) not in events
+    assert ("close_async", 555, 602) in events
+
+asyncio.run(test_async())
+print("PY_HANDLES_OK")
+"#

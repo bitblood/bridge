@@ -225,16 +225,7 @@ priv fn py_collect_metadata(desc: bridge_core.Description, plan: PyNaming, setti
             })
             for op in entry.operations {
                 let m_name = py_host_name(plan, op.origin)
-                signatures.push(bridge_core.Signature {
-                    origin: op.origin.clone(), name: "$sync_cls.$m_name",
-                    signature: py_method_signature_text(desc, plan, settings, op, false),
-                    docs: doc_of(desc, op.origin, op.doc),
-                })
-                signatures.push(bridge_core.Signature {
-                    origin: "${op.origin}#async", name: "$async_cls.$m_name",
-                    signature: py_method_signature_text(desc, plan, settings, op, true),
-                    docs: doc_of(desc, op.origin, op.doc),
-                })
+                py_push_method_signatures(desc, plan, settings, sync_cls, async_cls, op, mut signatures)
                 if op.delivery is .Stream { .. } {
                     examples.push(bridge_core.Example {
                         origin: op.origin.clone(),
@@ -279,12 +270,12 @@ priv fn py_collect_metadata(desc: bridge_core.Description, plan: PyNaming, setti
             }
         }
     }
-    py_collect_value_metadata(desc, plan, needs, mut signatures, mut imports)
+    py_collect_value_metadata(desc, plan, settings, needs, mut signatures, mut imports)
 }
 
 priv fn py_collect_value_metadata(desc: bridge_core.Description, plan: PyNaming,
-        needs: bridge_core.RuntimeNeeds, mut signatures: Vec<bridge_core.Signature>,
-        mut imports: Vec<str>) {
+        settings: PySettings, needs: bridge_core.RuntimeNeeds,
+        mut signatures: Vec<bridge_core.Signature>, mut imports: Vec<str>) {
     if needs.has_arrow { imports.push("ArrowBatch") }
     for v in desc.values {
         if !(v.kind is .Record || v.kind is .Enum) { continue }
@@ -301,28 +292,30 @@ priv fn py_collect_value_metadata(desc: bridge_core.Description, plan: PyNaming,
             docs: doc_of(desc, v.origin, v.doc),
         })
     }
+    py_collect_handle_metadata(desc, plan, settings, mut signatures, mut imports)
 }
 
 pub fn py_render_with_settings(d: bridge_core.Description, settings: PySettings,
         needs: bridge_core.RuntimeNeeds, abi: bridge_core.Interface)
         -> bridge_core.Rendered fails { bridge_core.Problem } {
     let desc = prepare_render_description(d, abi)?
+    let eff_needs = py_effective_needs(desc, needs)
 
     let plan = py_plan_names(desc, settings)?
     let init_py = py_render_init(desc, plan, settings)
-    let runtime_py = py_render_runtime(settings, needs, abi)
+    let runtime_py = py_render_runtime(settings, eff_needs, abi)
     let pyproject = py_render_pyproject(settings)
 
     let signatures: Vec<bridge_core.Signature> = []
     let examples: Vec<bridge_core.Example> = []
     let omitted_reasons: Vec<str> = []
     let imports: Vec<str> = []
-    py_collect_metadata(desc, plan, settings, needs, mut signatures, mut examples, mut omitted_reasons, mut imports)
+    py_collect_metadata(desc, plan, settings, eff_needs, mut signatures, mut examples, mut omitted_reasons, mut imports)
 
     bridge_core.canonicalize_rendered_metadata(mut signatures, mut examples, mut omitted_reasons, mut imports)
     let model_style: bridge_core.ModelStyle = if settings.models == "pydantic" { .Validated } else { .Native }
     let val_plan = bridge_core.plan_validation(desc, .Python, model_style, plan.names)
-    let readme = py_render_readme(desc, plan, settings, needs, examples, omitted_reasons, val_plan)
+    let readme = py_render_readme(desc, plan, settings, eff_needs, examples, omitted_reasons, val_plan)
 
     let m = settings.module_name
     let preview = "Python SDK: ${settings.package_name}==${settings.version} (module=$m, models=${settings.models}, types=${settings.types})\nImport: from $m import ${std.text.join(imports, ", ")}"
@@ -334,7 +327,7 @@ pub fn py_render_with_settings(d: bridge_core.Description, settings: PySettings,
         text_file("$m/_runtime.py", runtime_py),
         bridge_core.File { path: "$m/py.typed", bytes: [] },
     ]
-    if needs.has_clients {
+    if eff_needs.has_clients {
         let clients_py = py_render_clients(desc, plan, settings)
         files.push(text_file("$m/_clients.py", clients_py))
         py_paths.push("$m/_clients.py")

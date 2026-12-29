@@ -6,8 +6,9 @@ namespace bridge_langs
 
 priv fn py_callback_sig(d: bridge_core.Description, plan: PyNaming, settings: PySettings,
         cb_op: bridge_core.Operation, is_async: bool) -> str {
-    let arg_tys: Vec<str> = [py_type_expr(d, plan, settings, p.ty) for p in cb_op.params]
-    let ret_ty = py_type_expr(d, plan, settings, cb_op.result)
+    let hmode: PyHandleMode = if is_async { .Async } else { .Sync }
+    let arg_tys: Vec<str> = [py_type_expr_with_handles(d, plan, settings, p.ty, hmode) for p in cb_op.params]
+    let ret_ty = py_type_expr_with_handles(d, plan, settings, cb_op.result, hmode)
     let ret_part = if is_async { "Awaitable[$ret_ty] | $ret_ty" } else { ret_ty }
     "Callable[[${std.text.join(arg_tys, ", ")}], $ret_part]"
 }
@@ -172,29 +173,16 @@ priv fn py_emit_page_builder(mut out: str, d: bridge_core.Description, plan: PyN
 pub fn py_method_signature_text(d: bridge_core.Description, plan: PyNaming, settings: PySettings,
         op: bridge_core.Operation, is_async: bool) -> str {
     let m_name = py_host_name(plan, op.origin)
+    let hmode: PyHandleMode = if is_async { .Async } else { .Sync }
     let vis = bridge_core.visible_params(op)
     let trailing = bridge_core.trailing_defaulted_record(d, op)
     let vis_count = if trailing.is_some() { vis.len() - 1 } else { vis.len() }
     let parts: Vec<str> = ["self"]
     let has_kwonly = false
-    for i in 0..vis_count {
-        let p = vis[i]
-        let p_name = py_host_name(plan, "${op.origin}.${p.name}")
-        let p_ty = py_field_input_type(d, plan, settings, p)
-        if !(p.fallback is .Required) {
-            parts.push("$p_name: $p_ty = UNSET")
-        } else {
-            parts.push("$p_name: $p_ty")
-        }
-    }
+    py_push_op_sig_params(d, plan, settings, op.origin, vis, vis_count, hmode, mut parts)
     if trailing is .Some(rec) {
-        parts.push("*")
         has_kwonly = true
-        for f in rec.fields {
-            let f_name = py_host_name(plan, "${rec.origin}.${f.name}")
-            let f_ty = py_field_input_type(d, plan, settings, f)
-            parts.push("$f_name: $f_ty = UNSET")
-        }
+        py_push_trailing_sig_params(d, plan, settings, rec, hmode, mut parts)
     }
     let cb_ops = bridge_core.collect_callback_ops(d, op.callbacks)
     if !cb_ops.is_empty() {
@@ -211,17 +199,17 @@ pub fn py_method_signature_text(d: bridge_core.Description, plan: PyNaming, sett
     }
     match op.delivery {
         .Single => {
-            let ret = py_type_expr(d, plan, settings, op.result)
+            let ret = py_type_expr_with_handles(d, plan, settings, op.result, hmode)
             let prefix = if is_async { "async def" } else { "def" }
             "$prefix $m_name(${std.text.join(parts, ", ")}) -> $ret"
         }
         .Page { item, .. } => {
-            let it_ty = py_type_expr(d, plan, settings, item)
+            let it_ty = py_type_expr_with_handles(d, plan, settings, item, hmode)
             let ret = if is_async { "_AsyncPageIterator[$it_ty]" } else { "_PageIterator[$it_ty]" }
             "def $m_name(${std.text.join(parts, ", ")}) -> $ret"
         }
         .Stream { item, .. } => {
-            let it_ty = py_type_expr(d, plan, settings, item)
+            let it_ty = py_type_expr_with_handles(d, plan, settings, item, hmode)
             let ret = if is_async { "_AsyncStreamReader[$it_ty]" } else { "_StreamReader[$it_ty]" }
             "def $m_name(${std.text.join(parts, ", ")}) -> $ret"
         }
@@ -329,12 +317,7 @@ priv fn py_emit_client_method(mut out: str, d: bridge_core.Description, plan: Py
     let disp = op.dispatch
     let ut = if op.uses_tasks { "True" } else { "False" }
     let sig = py_method_signature_text(d, plan, settings, op, is_async)
-    let mdoc = doc_of(d, op.origin, op.doc)
-    if !op.failures.is_empty() {
-        let fnames = [py_host_type(plan, f) for f in op.failures]
-        if !mdoc.is_empty() { mdoc.push("\n\n") }
-        mdoc.push("Raises: ${std.text.join(fnames, ", ")}")
-    }
+    let mdoc = py_method_doc_with_raises(d, plan, op)
     out.push("    $sig:\n")
     py_push_doc(mut out, "        ", mdoc)
     out.push("        _check_fork_pid(self._pid)\n")
@@ -348,9 +331,23 @@ priv fn py_emit_client_method(mut out: str, d: bridge_core.Description, plan: Py
     for cb_op in cb_ops_all {
         method_params.push("on_${py_host_name(plan, cb_op.origin)}")
     }
+    let dec_ok_ref = if is_async && py_type_has_managed_handle(d, op.result) {
+        "_decode_ok_${disp}_async"
+    } else {
+        "_decode_ok_$disp"
+    }
+    let dec_page_ref = if is_async && py_type_has_managed_handle(d, op.result) {
+        "_decode_page_${disp}_async"
+    } else {
+        "_decode_page_$disp"
+    }
+    let dec_item_ref = match op.delivery {
+        .Stream { item, .. } if is_async && py_type_has_managed_handle(d, item) => "_decode_item_${disp}_async"
+        _ => "_decode_item_$disp"
+    }
     let alloc = py_new_local_alloc(method_params, [
         "_encode_op_$disp", "_encode_page_$disp",
-        "_decode_ok_$disp", "_decode_page_$disp", "_decode_item_$disp",
+        dec_ok_ref.clone(), dec_page_ref.clone(), dec_item_ref.clone(),
         fref.clone(),
     ])
     let payload_var = py_claim_local(mut alloc, "_payload")
@@ -363,7 +360,7 @@ priv fn py_emit_client_method(mut out: str, d: bridge_core.Description, plan: Py
             out.push("        $payload_var = _encode_op_$disp(${std.text.join(ep, ", ")})\n")
             if cb_ops.is_empty() {
                 let call = if is_async { "await _run_call_async" } else { "_run_call_sync" }
-                out.push("        return $call(\n            $disp, $payload_var, _decode_ok_$disp, $fref,\n            client_owner=self._owner, client_handle=self._handle, uses_tasks=$ut,\n        )\n\n")
+                out.push("        return $call(\n            $disp, $payload_var, $dec_ok_ref, $fref,\n            client_owner=self._owner, client_handle=self._handle, uses_tasks=$ut,\n        )\n\n")
             } else {
                 out.push("        $cb_ops_var: ${py_builtin_type(plan, "dict")}[${py_builtin_type(plan, "int")}, _CbOpSpec] = {}\n")
                 for cb_op in cb_ops {
@@ -379,23 +376,23 @@ priv fn py_emit_client_method(mut out: str, d: bridge_core.Description, plan: Py
                 }
                 if is_async {
                     out.push("        $cb_handler_var = _CallbackHandler(\"async\", self._loop or _asyncio.get_running_loop(), $cb_ops_var, self._handle) if $cb_ops_var else None\n")
-                    out.push("        return await _run_call_async(\n            $disp, $payload_var, _decode_ok_$disp, $fref,\n            client_owner=self._owner, client_handle=self._handle, uses_tasks=$ut, call_cb_handler=$cb_handler_var,\n        )\n\n")
+                    out.push("        return await _run_call_async(\n            $disp, $payload_var, $dec_ok_ref, $fref,\n            client_owner=self._owner, client_handle=self._handle, uses_tasks=$ut, call_cb_handler=$cb_handler_var,\n        )\n\n")
                 } else {
                     out.push("        $cb_handler_var = _CallbackHandler(\"sync\", None, $cb_ops_var, self._handle) if $cb_ops_var else None\n")
-                    out.push("        return _run_call_sync(\n            $disp, $payload_var, _decode_ok_$disp, $fref,\n            client_owner=self._owner, client_handle=self._handle, uses_tasks=$ut, call_cb_handler=$cb_handler_var,\n        )\n\n")
+                    out.push("        return _run_call_sync(\n            $disp, $payload_var, $dec_ok_ref, $fref,\n            client_owner=self._owner, client_handle=self._handle, uses_tasks=$ut, call_cb_handler=$cb_handler_var,\n        )\n\n")
                 }
             }
         }
         .Page { size, .. } => {
             let page_cls = if is_async { "_AsyncPageIterator" } else { "_PageIterator" }
             out.push("        $build_var = _encode_page_$disp(${std.text.join(ep, ", ")})\n")
-            out.push("        return $page_cls(\n            self._pid, self._owner, self._handle, $disp, $size,\n            $ut, $build_var, _decode_page_$disp, $fref,\n        )\n\n")
+            out.push("        return $page_cls(\n            self._pid, self._owner, self._handle, $disp, $size,\n            $ut, $build_var, $dec_page_ref, $fref,\n        )\n\n")
         }
         .Stream { demand, .. } => {
             let stream_cls = if is_async { "_AsyncStreamReader" } else { "_StreamReader" }
             let batched_arg = if demand > 1 { ", batched=True" } else { "" }
             out.push("        $payload_var = _encode_op_$disp(${std.text.join(ep, ", ")})\n")
-            out.push("        return $stream_cls(\n            self._pid, self._owner, self._handle, $disp, $payload_var,\n            $ut, _decode_item_$disp, $fref$batched_arg,\n        )\n\n")
+            out.push("        return $stream_cls(\n            self._pid, self._owner, self._handle, $disp, $payload_var,\n            $ut, $dec_item_ref, $fref$batched_arg,\n        )\n\n")
         }
     }
 }
@@ -415,6 +412,9 @@ priv fn py_emit_client_op_codecs(mut out: str, d: bridge_core.Description, plan:
             .Single => {
                 method_enc_params.insert(disp, py_emit_op_encoder(mut out, d, plan, op, "_encode_op_$disp"))
                 out.push("def _decode_ok_$disp(data: $bytes_ty) -> Any:\n    r = _WireReader(data)\n    val = ${py_decode_expr(d, op.result, "1")}\n    r.finish()\n    return val\n\n")
+                if py_type_has_managed_handle(d, op.result) {
+                    out.push("def _decode_ok_${disp}_async(data: $bytes_ty) -> Any:\n    r = _WireReader(data, is_async=True)\n    val = ${py_decode_expr(d, op.result, "1")}\n    r.finish()\n    return val\n\n")
+                }
             }
             .Page { after, limit, .. } => {
                 method_enc_params.insert(disp, py_emit_page_builder(mut out, d, plan, op, after, limit, "_encode_page_$disp"))
@@ -427,13 +427,22 @@ priv fn py_emit_client_op_codecs(mut out: str, d: bridge_core.Description, plan:
                     }
                 }
                 out.push("def _decode_page_$disp(data: $bytes_ty) -> $tuple_ty[$list_ty[Any], $int_ty | None]:\n    r = _WireReader(data)\n    page = ${py_decode_expr(d, op.result, "1")}\n    r.finish()\n    return (page.$items_field, page.$next_field)\n\n")
+                if py_type_has_managed_handle(d, op.result) {
+                    out.push("def _decode_page_${disp}_async(data: $bytes_ty) -> $tuple_ty[$list_ty[Any], $int_ty | None]:\n    r = _WireReader(data, is_async=True)\n    page = ${py_decode_expr(d, op.result, "1")}\n    r.finish()\n    return (page.$items_field, page.$next_field)\n\n")
+                }
             }
             .Stream { item, demand, .. } => {
                 method_enc_params.insert(disp, py_emit_op_encoder(mut out, d, plan, op, "_encode_op_$disp"))
                 if demand > 1 {
                     out.push("def _decode_item_$disp(data: $bytes_ty) -> Any:\n    r = _WireReader(data)\n    count = r.read_len()\n    if count > MAX_NODES - r.nodes:\n        raise TooLargeError(\"Stream batch item count exceeds MAX_NODES.\")\n    vals = [${py_decode_expr(d, item, "1")} for _ in _builtins.range(count)]\n    r.finish()\n    return vals\n\n")
+                    if py_type_has_managed_handle(d, item) {
+                        out.push("def _decode_item_${disp}_async(data: $bytes_ty) -> Any:\n    r = _WireReader(data, is_async=True)\n    count = r.read_len()\n    if count > MAX_NODES - r.nodes:\n        raise TooLargeError(\"Stream batch item count exceeds MAX_NODES.\")\n    vals = [${py_decode_expr(d, item, "1")} for _ in _builtins.range(count)]\n    r.finish()\n    return vals\n\n")
+                    }
                 } else {
                     out.push("def _decode_item_$disp(data: $bytes_ty) -> Any:\n    r = _WireReader(data)\n    val = ${py_decode_expr(d, item, "1")}\n    r.finish()\n    return val\n\n")
+                    if py_type_has_managed_handle(d, item) {
+                        out.push("def _decode_item_${disp}_async(data: $bytes_ty) -> Any:\n    r = _WireReader(data, is_async=True)\n    val = ${py_decode_expr(d, item, "1")}\n    r.finish()\n    return val\n\n")
+                    }
                 }
             }
         }
@@ -544,7 +553,7 @@ pub fn py_render_clients(d: bridge_core.Description, plan: PyNaming, settings: P
         }
         init_imports.push("_enc_$idx")
         init_imports.push("_dec_$idx")
-        if v.kind is .Record || v.kind is .Enum {
+        if v.kind is .Record || v.kind is .Enum || py_is_opaque_handle(d, v.origin) {
             init_imports.push(py_host_type(plan, v.origin))
         }
     }
@@ -565,5 +574,6 @@ pub fn py_render_clients(d: bridge_core.Description, plan: PyNaming, settings: P
         let .Some(cf) = bridge_core.find_client_facts(d, entry.origin) else { continue }
         py_emit_one_client(mut out, d, plan, settings, entry, cf)
     }
+    py_emit_managed_handles(mut out, d, plan, settings)
     out
 }
