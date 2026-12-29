@@ -693,3 +693,71 @@ formatter = "none"
         assert has_diff_change(diff.breaking, "module_renamed", "api_calc")
     }
 }
+
+test "api_diff classifies Rust client constructor rename from open to new as breaking" {
+    let base_desc = bridge_core.Description {
+        versions: bridge_core.versions(),
+        package: "vault",
+        version: "0.1.0",
+        entries: [
+            bridge_core.Declaration {
+                origin: "vault.VaultSession",
+                kind: .Client,
+                client: .Some(bridge_core.Binding { open: "vault.VaultSession.open", layer: "", close: "" }),
+                operations: [
+                    bridge_core.Operation {
+                        origin: "vault.ping",
+                        params: [],
+                        result: "bool",
+                        dispatch: 1,
+                    },
+                ],
+            },
+        ],
+        clients: [
+            bridge_core.ClientFacts {
+                origin: "vault.VaultSession",
+                layer: "",
+                state: "",
+                by_view: false,
+                shareable: true,
+                needs_cleanup: false,
+                open: bridge_core.Operation {
+                    origin: "vault.VaultSession.open",
+                    params: [],
+                    result: "()",
+                    dispatch: 2,
+                },
+                session_providers: ["vault.VaultLayer"],
+            },
+        ],
+    }
+    let next_desc = base_desc.clone()
+    next_desc.entries[0].operations.push(bridge_core.Operation {
+        origin: "vault.open",
+        params: [],
+        result: "bool",
+        dispatch: 3,
+    })
+
+    let abi = bridge_build.describe_native(
+        bridge_core.LibraryIdentity {
+            target: "macos-arm64", api: "a", implementation: "i", build: "b",
+        },
+        false,
+    )
+    let rcfg = bridge_build.TargetConfig { target: .Rust }
+    let r1 = bridge_langs.render_target(.Rust, base_desc, rcfg, abi) catch {
+        _ => { assert false; return }
+    }
+    let r2 = bridge_langs.render_target(.Rust, next_desc, rcfg, abi) catch {
+        _ => { assert false; return }
+    }
+    let diff = diff_api_surfaces(
+        ApiSurfaceSnapshot { description: base_desc, signatures: r1.signatures },
+        ApiSurfaceSnapshot { description: next_desc, signatures: r2.signatures },
+        [],
+    )
+    assert diff.counts.breaking >= 1
+    assert has_diff_change(diff.breaking, "export_renamed", "vault.VaultSession.open")
+}
