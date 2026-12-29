@@ -124,12 +124,21 @@ pub layer MemStoreLayer: Store {
     }
 }
 
+pub fn open(name: str) -> Container needs { Store } fails { Error } {
+    Store.open_container(name)?
+}
+
 pub fn open_container(name: str) -> Container needs { Store } fails { Error } {
     Store.open_container(name)?
 }
 
 pub fn Container.create(c: Container, key: str, data: [u8]) -> WriteRes needs { Store } fails { Error } {
     Store.put(c.name, key, data, true)?
+}
+
+pub fn Container.copy_from(dst: Container, src: Container, key: str) -> WriteRes needs { Store } fails { Error } {
+    let raw = Store.get(src.name, key)?
+    Store.put(dst.name, key, raw.view_of(), false)?
 }
 
 pub fn Container.put_if(c: Container, key: str, data: [u8], rev: Revision) -> WriteRes needs { Store } fails { Error } {
@@ -183,7 +192,7 @@ pub fn Writer.close(move w: Writer) {
 priv const SESS_E2E_TOML: str = r#"
 [clients.VaultSession]
 providers = ["vault.MemStoreLayer"]
-methods = ["vault.open_container"]
+methods = ["vault.open", "vault.open_container"]
 
 [handles."vault.Container"]
 name = "Container"
@@ -224,13 +233,26 @@ package = "vaultsdk"
 priv const SESS_E2E_PY: str = r#"
 import vaultsdk
 
-# Two independent sessions in the same process + opaque Revision + typed errors
+# Two independent sessions + sibling containers in the same session + adapter open() + cross-container copy
 with vaultsdk.VaultSession() as s1, vaultsdk.VaultSession() as s2:
-    with s1.open_container("docs") as c1, s2.open_container("docs") as c2:
+    with s1.open("docs") as c1, s1.open("archive") as c1b, s2.open_container("docs") as c2:
         w1 = c1.create("k", "héllo-s1 🚀".encode("utf-8"))
+        w1b = c1b.create("k", b"from-archive")
         w2 = c2.create("k", b"from-s2")
         assert c1.read_text("k") == "héllo-s1 🚀"
+        assert c1b.read_text("k") == "from-archive"
         assert c2.read_text("k") == "from-s2"
+
+        # Cross-container copy inside same session + cross-session handle rejection
+        c1b.copy_from(c1, "k")
+        assert c1b.read_text("k") == "héllo-s1 🚀"
+        assert c1.read_text("k") == "héllo-s1 🚀"
+        try:
+            c1b.copy_from(c2, "k")
+            raise AssertionError("expected BridgeError for cross-session handle arg")
+        except vaultsdk.BridgeError:
+            pass
+        _ = w1b
 
         # Duplicate create raises typed AlreadyExistsError
         try:
@@ -293,14 +315,20 @@ const sdk = await import(process.env.BRIDGE_NODE_SDK);
 
 const s1 = await sdk.VaultSession.open();
 const s2 = await sdk.VaultSession.open();
-const c1 = await s1.openContainer("docs");
+const c1 = await s1.open("docs");
+const c1b = await s1.open("archive");
 const c2 = await s2.openContainer("docs");
 
 const enc = new TextEncoder();
 const w1 = await c1.create("k", enc.encode("héllo-node"));
+await c1b.create("k", enc.encode("from-archive"));
 const w2 = await c2.create("k", enc.encode("from-s2"));
 if ((await c1.readText("k")) !== "héllo-node") throw new Error("bad c1");
+if ((await c1b.readText("k")) !== "from-archive") throw new Error("bad c1b");
 if ((await c2.readText("k")) !== "from-s2") throw new Error("bad c2");
+await c1b.copyFrom(c1, "k");
+if ((await c1b.readText("k")) !== "héllo-node") throw new Error("bad copyFrom");
+await c1b.close();
 
 let dupCaught = false;
 try {
@@ -374,9 +402,13 @@ func TestSessionHandlesAndLargeStreams(t *testing.T) {
 	}
 	defer s2.Close()
 
-	c1, err := s1.OpenContainer(ctx, "docs")
+	c1, err := s1.Open(ctx, "docs")
 	if err != nil {
 		t.Fatalf("open c1: %v", err)
+	}
+	c1b, err := s1.Open(ctx, "archive")
+	if err != nil {
+		t.Fatalf("open c1b: %v", err)
 	}
 	c2, err := s2.OpenContainer(ctx, "docs")
 	if err != nil {
@@ -388,8 +420,26 @@ func TestSessionHandlesAndLargeStreams(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create c1: %v", err)
 	}
+	if _, err := c1b.Create(ctx, "k", []byte("from-archive")); err != nil {
+		t.Fatalf("create c1b: %v", err)
+	}
 	if _, err := c2.Create(ctx, "k", []byte("from-s2")); err != nil {
 		t.Fatalf("create c2: %v", err)
+	}
+	if got1, err := c1.ReadText(ctx, "k"); err != nil || got1 != "héllo-go" {
+		t.Fatalf("c1 isolation: got=%q err=%v", got1, err)
+	}
+	if got1b, err := c1b.ReadText(ctx, "k"); err != nil || got1b != "from-archive" {
+		t.Fatalf("c1b isolation: got=%q err=%v", got1b, err)
+	}
+	if _, err := c1b.CopyFrom(ctx, c1, "k"); err != nil {
+		t.Fatalf("copy_from: %v", err)
+	}
+	if got1b, err := c1b.ReadText(ctx, "k"); err != nil || got1b != "héllo-go" {
+		t.Fatalf("c1b after copy: got=%q err=%v", got1b, err)
+	}
+	if err := c1b.Close(ctx); err != nil {
+		t.Fatalf("close c1b: %v", err)
 	}
 	if _, err := c1.Create(ctx, "k", []byte("dup")); !errors.Is(err, vaultsdk.ErrAlreadyExists) {
 		t.Fatalf("expected ErrAlreadyExists, got %v", err)
@@ -457,15 +507,22 @@ use std::io::{Read, Write};
 use vaultsdk::{Error, VaultSession};
 
 fn main() {
-    let s1 = VaultSession::open().expect("open s1");
-    let s2 = VaultSession::open().expect("open s2");
-    let c1 = s1.open_container("docs".to_string()).expect("open c1");
+    // VaultSession exposes adapter `open()`, so Rust automatically names the constructor `new()`
+    let s1 = VaultSession::new().expect("new s1");
+    let s2 = VaultSession::new().expect("new s2");
+    let c1 = s1.open("docs".to_string()).expect("open c1");
+    let c1b = s1.open("archive".to_string()).expect("open c1b");
     let c2 = s2.open_container("docs".to_string()).expect("open c2");
 
     let w1 = c1.create("k".to_string(), b"hello-rust".to_vec()).expect("create c1");
+    let _w1b = c1b.create("k".to_string(), b"from-archive".to_vec()).expect("create c1b");
     let _w2 = c2.create("k".to_string(), b"from-s2".to_vec()).expect("create c2");
     assert_eq!(c1.read_text("k".to_string()).expect("read c1"), "hello-rust");
+    assert_eq!(c1b.read_text("k".to_string()).expect("read c1b"), "from-archive");
     assert_eq!(c2.read_text("k".to_string()).expect("read c2"), "from-s2");
+    let _ = c1b.copy_from(&c1, "k".to_string()).expect("copy_from");
+    assert_eq!(c1b.read_text("k".to_string()).expect("read c1b copied"), "hello-rust");
+    c1b.close().expect("close c1b");
 
     match c1.create("k".to_string(), b"dup".to_vec()) {
         Err(Error::Declared(e)) => assert!(e.is_already_exists()),
@@ -535,6 +592,18 @@ test "e2e sessions, child handles, opaque tokens, >16 MiB streaming Reader/Write
         assert_consumer_ok("session handles py run", py_res)
         assert (std.text.from_utf8(py_res.stdout) ?? "").contains("SESS_E2E_PY_OK")
 
+        // Python interpreter shutdown with unclosed session + child handle must not raise PythonFinalizationError
+        let py_fin = paging_stream_run_bounded(
+            python_bin,
+            ["-c", "import vaultsdk; s = vaultsdk.VaultSession(); b = s.open('leak'); b.create('k', b'v'); print('FIN_OK')"],
+            root,
+            py_env,
+        )?
+        assert_consumer_ok("session handles py finalization", py_fin)
+        assert (std.text.from_utf8(py_fin.stdout) ?? "").contains("FIN_OK")
+        let py_fin_err = std.text.from_utf8(py_fin.stderr) ?? ""
+        assert !py_fin_err.contains("PythonFinalizationError") && !py_fin_err.contains("can't create new thread")
+
         // Create real Python __pycache__ inside published out/python and verify check_output ignores it!
         let py_compile = paging_stream_run_bounded(
             python_bin, ["-m", "compileall", "-q", py_out.clone()], root, consumer_env_without_blood([]),
@@ -576,6 +645,12 @@ test "e2e sessions, child handles, opaque tokens, >16 MiB streaming Reader/Write
             let rust_app = std.path.join(root, "rust-consumer")
             let rust_stdout = run_rust_consumer_crate(cargo_bin, rust_app, "vaultsdk", rust_out, SESS_E2E_RUST_MAIN, .None, "session handles rust run")?
             assert rust_stdout.contains("SESS_E2E_RUST_OK")
+
+            // Cargo.lock + target/ inside published out/rust must be ignored by bridge check!
+            std.sys.write_text(std.path.join(rust_out, "Cargo.lock"), "version = 4\n")?
+            std.sys.Fs.make_dir_all(std.path.join(rust_out, "target/debug"))?
+            let chk_rust = fe_check_one_with_config(proj, host, proj.config(), .Rust, rust_out)?
+            assert !chk_rust.stale
         }
     }
 }
