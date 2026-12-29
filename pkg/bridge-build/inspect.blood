@@ -197,21 +197,83 @@ priv struct DocEntry { name: str, doc: str, member_docs: Vec<MemberDoc> }
 @derive(std.Json)
 priv struct DocGroup { items: Vec<DocEntry> }
 
+priv fn starts_with_upper(seg: str) -> bool {
+    let clean = if seg.starts_with("r#") && seg.len() > 2 { seg[2..] } else { seg }
+    if clean.is_empty() { return false }
+    let b = clean.byte(0)
+    b >= 65 && b <= 90
+}
+
 priv fn symbol_namespace(name: str) -> str {
     let parts = name.split(".")
     let _ = parts.pop() ?? ""
+    while parts.len() > 1 && starts_with_upper(parts[parts.len() - 1]) {
+        let _ = parts.pop() ?? ""
+    }
     std.text.join(parts, ".")
 }
 
-priv fn symbols(t: Tools, patterns: Vec<str>) -> Vec<Symbol>
+priv fn catalog_is_type_owner(catalog: Vec<Symbol>, candidate: str) -> bool {
+    for s in catalog {
+        if s.name == candidate && (s.kind == "struct" || s.kind == "enum"
+                || s.kind == "service" || s.kind == "trait") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn symbol_namespace_in_catalog(name: str, catalog: Vec<Symbol>) -> str {
+    let parts = name.split(".")
+    let _ = parts.pop() ?? ""
+    while parts.len() > 1 {
+        let candidate = std.text.join(parts, ".")
+        if starts_with_upper(parts[parts.len() - 1]) || catalog_is_type_owner(catalog, candidate) {
+            let _ = parts.pop() ?? ""
+        } else {
+            break
+        }
+    }
+    std.text.join(parts, ".")
+}
+
+@derive(std.Json)
+priv struct MapErrorOutput {
+    ok: bool = true
+    error: str = ""
+    message: str = ""
+}
+
+priv fn is_map_not_found(output: std.sys.BytesOutput) -> bool {
+    if !(output.status is .Code { code: 1 }) { return false }
+    let .Ok(text) = try std.text.from_utf8_slice(output.stdout.view_of()) else { return false }
+    let .Ok(parsed) = try std.json.decode<MapErrorOutput>(text) else { return false }
+    !parsed.ok && parsed.error == "not_found"
+}
+
+priv fn symbols_query(t: Tools, patterns: Vec<str>, allow_not_found: bool) -> Vec<Symbol>
         needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
     let args: Vec<str> = ["--json", "--frozen", "map", "--all", "--sig", "--limit", "100000"]
     for p in patterns { args.push(p.clone()) }
-    let text = command_text(t, args, CommandFailure {
-        location: "package.blood",
-        code: "symbol_map",
-        fix: "Run blood map --all --sig using Blood ${bridge_core.BLOOD_VERSION} and correct the package.",
-    })?
+    let result = invoke_blood(t, args)?
+    if !(result.status is .Code { code: 0 }) {
+        if allow_not_found && !patterns.is_empty() && is_map_not_found(result) {
+            return []
+        }
+        let detail = format_tool_failure_detail(result.stdout, result.stderr, t.root, t.verbose)
+        let message = if detail.is_empty() {
+            "Could not verify the project."
+        } else {
+            "Could not verify the project.\n$detail"
+        }
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "symbol_map",
+            location: "package.blood",
+            message,
+            fix: "Run blood map --all --sig using Blood ${bridge_core.BLOOD_VERSION} and correct the package.",
+        })
+    }
+    let text = as_text(result.stdout, "package.blood")?
     let map = decode_output<Listing>(text, "package.blood")?
     if map.skipped != 0 {
         fail bridge_core.Problem.one(bridge_core.Diagnostic {
@@ -222,6 +284,16 @@ priv fn symbols(t: Tools, patterns: Vec<str>) -> Vec<Symbol>
         })
     }
     move map.sigs
+}
+
+priv fn symbols(t: Tools, patterns: Vec<str>) -> Vec<Symbol>
+        needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    symbols_query(t, patterns, false)?
+}
+
+priv fn symbols_optional(t: Tools, patterns: Vec<str>) -> Vec<Symbol>
+        needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    symbols_query(t, patterns, true)?
 }
 
 priv fn catalog_for(t: Tools, inputs: Vec<Input>) -> Vec<Symbol>
@@ -329,6 +401,7 @@ priv fn normalize_container_base(name: str) -> Option<str> {
 
 priv fn normalize_builtin_named(name: str) -> Option<(str, bridge_core.ValueKind)> {
     match name {
+        "std.bytes.Bytes" => .Some(("std.bytes.Bytes", .Bytes))
         "std.time.Timestamp" => .Some(("std.time.Timestamp", .Timestamp))
         "std.time.Duration" => .Some(("std.time.Duration", .Duration))
         "bridge_core.ArrowBatch" => .Some(("bridge_core.ArrowBatch", .ArrowBatch))
@@ -359,6 +432,9 @@ priv fn DelimDepth.step(mut d: DelimDepth, b: u8) -> bool {
     if b == 125 && d.brace > 0 { d.brace -= 1; return true }
     false
 }
+
+priv fn delim_is_zero(d: DelimDepth) -> bool { d.is_zero() }
+priv fn delim_step(mut d: DelimDepth, b: u8) -> bool { d.step(b) }
 
 /// If `bs[i]` begins a comment (`//`, `/*`), raw string (`r#"..."#`), or
 /// quoted literal (`"..."`, `'...'`, `"""..."""`), return the index past it;
@@ -429,6 +505,14 @@ priv fn canonicalize_type(scope: str, raw: str, location: str,
         })
         return "std.Vec<u8>"
     }
+    if ty.starts_with("[") && ty.ends_with("]") && ty.len() > 2 {
+        let elem = canonicalize_type(scope, ty[1..ty.len() - 1], location, mut values, mut custom_types)?
+        let key = "std.Vec<$elem>"
+        push_unique_value(mut values, bridge_core.Value {
+            origin: key.clone(), kind: .List, args: [elem],
+        })
+        return key
+    }
     if is_primitive_type(ty) { return ty.clone() }
     if ty.starts_with("(") && ty.ends_with(")") {
         fail parse_type_err(location, "Tuple type '$ty' is not supported in exported signatures.")
@@ -497,7 +581,12 @@ priv fn canonicalize_generic(scope: str, raw_base: str, raw_args: Vec<str>, loca
 }
 
 priv fn qualify_in_scope(scope: str, name: str) -> str {
-    if name.contains(".") || scope.is_empty() || is_primitive_type(name) { return name.clone() }
+    if scope.is_empty() || is_primitive_type(name) { return name.clone() }
+    if name.contains(".") {
+        let parts = name.split(".")
+        if !parts.is_empty() && starts_with_upper(parts[0]) { return "$scope.$name" }
+        return name.clone()
+    }
     "$scope.$name"
 }
 
@@ -623,15 +712,55 @@ priv fn parse_fn_signature_in_scope(scope: str, origin: str, signature: str)
     }
     let fn_head = sig[3..open_p].trim()
     if fn_head.contains("<") {
-        fail parse_fn_err(origin, "Generic function '$origin' cannot be exported across Bridge.")
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_signature",
+            location: origin.clone(),
+            message: "Generic function '$origin' cannot be exported without concrete type arguments.",
+            fix: "Specify concrete instantiations such as \"$origin<i64>\" in bridge.toml.",
+        })
     }
     let .Some(close_p) = find_matching_paren(sig, open_p) else {
         fail parse_fn_err(origin, "Missing matching ')' in function signature.")
     }
     let values: Vec<bridge_core.Value> = []
     let custom_types: Vec<str> = []
-    let (params, closure_emit) = parse_fn_params(scope, origin, sig[open_p + 1..close_p], mut values, mut custom_types)?
-    let tail = strip_contract_clauses(sig[close_p + 1..].trim())
+    let param_list = sig[open_p + 1..close_p].clone()
+    let raw_tail = sig[close_p + 1..].trim()
+    parse_fn_body(
+        FnBodyInput {
+            scope: scope.clone(),
+            origin: origin.clone(),
+            param_list,
+            raw_tail,
+            raw_fails,
+            services,
+            forwards_e,
+        },
+        move values,
+        move custom_types,
+    )?
+}
+
+priv struct FnBodyInput {
+    scope: str
+    origin: str
+    param_list: str
+    raw_tail: str
+    raw_fails: Vec<str>
+    services: Vec<str>
+    forwards_e: bool
+}
+
+priv fn parse_fn_body(
+    move body: FnBodyInput,
+    move values: Vec<bridge_core.Value>,
+    move custom_types: Vec<str>,
+) -> ParsedFnSig fails { bridge_core.Problem } {
+    let scope = body.scope
+    let origin = body.origin
+    let forwards_e = body.forwards_e
+    let (params, closure_emit) = parse_fn_params(scope, origin, body.param_list, mut values, mut custom_types)?
+    let tail = strip_contract_clauses(body.raw_tail)
     let result = if tail.is_empty() {
         "()"
     } else if tail.starts_with("-> ") {
@@ -641,7 +770,7 @@ priv fn parse_fn_signature_in_scope(scope: str, origin: str, signature: str)
     }
     let failures: Vec<str> = []
     let host_error = false
-    for f in raw_fails {
+    for f in body.raw_fails {
         if f == "E" || f == "$scope.E" {
             forwards_e = true
         } else if f == "bridge_core.HostError" {
@@ -666,7 +795,7 @@ priv fn parse_fn_signature_in_scope(scope: str, origin: str, signature: str)
         params,
         result,
         failures,
-        services,
+        services: body.services,
         host_error,
         delivery,
     }
@@ -704,32 +833,52 @@ priv fn parse_fn_params(scope: str, origin: str, param_list: str,
     let raw_params = split_top_level(param_list, 44)
     for idx in 0..raw_params.len() {
         let raw_param = raw_params[idx]
-        let .Ok(colon) = try raw_param.find(":") else {
-            fail parse_fn_err(origin, "Invalid parameter '$raw_param'.")
-        }
-        let lhs = raw_param[..colon].trim()
-        let rhs = raw_param[colon + 1..].trim()
-        if lhs.starts_with("mut ") {
-            fail parse_fn_err("$origin.$lhs", "Replace mut parameter with an owned public value.")
-        }
-        let is_move = lhs.starts_with("move ")
-        let name = if is_move { lhs[5..].trim().replace("r#", "") } else { lhs.replace("r#", "") }
-        let (ty_raw, fallback) = split_default_expr(rhs)
-        if idx + 1 == raw_params.len() && fallback is .Required && !is_move {
-            if parse_stream_closure_ty(scope, ty_raw, "$origin.$name", mut values, mut custom_types)? is .Some(pair) {
-                closure_emit = .Some(pair)
-                continue
+        if idx + 1 == raw_params.len() {
+            if (try raw_param.find(":")) is .Ok(colon) {
+                let lhs = raw_param[..colon].trim()
+                let rhs = raw_param[colon + 1..].trim()
+                if !lhs.starts_with("mut ") && !lhs.starts_with("move ") {
+                    let name = lhs.replace("r#", "")
+                    let (ty_raw, fallback) = split_default_expr(rhs)
+                    if fallback is .Required {
+                        if parse_stream_closure_ty(scope, ty_raw, "$origin.$name", mut values, mut custom_types)? is .Some(pair) {
+                            closure_emit = .Some(pair)
+                            continue
+                        }
+                    }
+                }
             }
         }
-        let ty = canonicalize_type(scope, ty_raw, "$origin.$name", mut values, mut custom_types)?
-        out.push(bridge_core.Field {
-            name,
-            ty,
-            mode: if is_move { bridge_core.Mode.Move } else { bridge_core.Mode.Read },
-            fallback,
-        })
+        out.push(parse_single_param(scope, origin, raw_param, mut values, mut custom_types)?)
     }
     (out, closure_emit)
+}
+
+priv fn parse_single_param(
+    scope: str,
+    origin: str,
+    raw_param: str,
+    mut values: Vec<bridge_core.Value>,
+    mut custom_types: Vec<str>,
+) -> bridge_core.Field fails { bridge_core.Problem } {
+    let .Ok(colon) = try raw_param.find(":") else {
+        fail parse_fn_err(origin, "Invalid parameter '$raw_param'.")
+    }
+    let lhs = raw_param[..colon].trim()
+    let rhs = raw_param[colon + 1..].trim()
+    if lhs.starts_with("mut ") {
+        fail parse_fn_err("$origin.$lhs", "Replace mut parameter with an owned public value.")
+    }
+    let is_move = lhs.starts_with("move ")
+    let name = if is_move { lhs[5..].trim().replace("r#", "") } else { lhs.replace("r#", "") }
+    let (ty_raw, fallback) = split_default_expr(rhs)
+    let ty = canonicalize_type(scope, ty_raw, "$origin.$name", mut values, mut custom_types)?
+    bridge_core.Field {
+        name,
+        ty,
+        mode: if is_move { bridge_core.Mode.Move } else { bridge_core.Mode.Read },
+        fallback,
+    }
 }
 
 priv fn parse_fn_err(location: str, msg: str) -> bridge_core.Problem {
@@ -761,6 +910,9 @@ priv fn split_default_expr(rhs: str) -> (str, bridge_core.DefaultValue) {
 
 priv fn parse_default_literal(ty: str, expr: str) -> bridge_core.DefaultValue {
     let e = expr.trim()
+    if e == ".None" || e == "Option.None" || e == "std.Option.None" {
+        return .Literal { kind: "none", value: "" }
+    }
     if e == "true" || e == "false" {
         return .Literal { kind: "bool", value: e }
     }
@@ -879,7 +1031,9 @@ priv fn discover_project_api(t: Tools, m: Member, mut config: Config,
         discover_toml_exports(t, m, mut config, requested_targets, catalog, mut parts, mut info)?
     }
     resolve_project_providers(t, config, mut parts, catalog, mut info)?
-    info.public_origins = collect_public_origins(t, parts, info.values, catalog)?
+    let preverified_origins: Vec<str> = [c.origin.clone() for c in info.clients if !c.session_providers.is_empty()]
+    collect_preverified_generic_origins(parts, catalog, mut preverified_origins)
+    info.public_origins = collect_public_origins(t, parts, info.values, preverified_origins, catalog)?
     dependency_sources(t, catalog, mut info)?
     shape_facts(t, m.path, parts, catalog, mut info)?
     let all_sources = info.sources.clone()
@@ -896,6 +1050,8 @@ priv fn discover_project_api(t: Tools, m: Member, mut config: Config,
 priv struct MatchedExport {
     sym: Symbol
     from_glob: bool
+    export_origin: str = ""
+    type_args: Vec<str> = []
 }
 
 priv fn is_excluded_for_active_targets(config: Config, requested: Vec<bridge_core.TargetId>,
@@ -937,20 +1093,28 @@ priv fn discover_toml_exports(t: Tools, m: Member, mut config: Config,
     }
     let matched = resolve_export_symbols(export_list, catalog)?
     let doc_origins: Vec<str> = []
+    let generic_doc_map: Vec<(str, str)> = []
     let type_queue: Vec<str> = []
     for item in matched {
         let sym = item.sym
-        if existing.contains(sym.name) { continue }
-        if item.from_glob && is_excluded_for_active_targets(config, requested_targets, sym.name) {
-            strip_skipped_exclude(mut config, sym.name)
+        let origin = if item.export_origin.is_empty() { sym.name.clone() } else { item.export_origin.clone() }
+        if existing.contains(origin) { continue }
+        if item.from_glob && is_excluded_for_active_targets(config, requested_targets, origin) {
+            strip_skipped_exclude(mut config, origin)
             continue
         }
-        existing.push(sym.name.clone())
-        let parsed = parse_fn_signature(sym.name, sym.sig)?
+        existing.push(origin.clone())
+        let scope = symbol_namespace_in_catalog(sym.name, catalog)
+        let parsed = if item.type_args.is_empty() {
+            parse_fn_signature_in_scope(scope, origin, sym.sig)?
+        } else {
+            generic_doc_map.push((sym.name.clone(), origin.clone()))
+            parse_generic_fn_instantiation(scope, origin, sym.name, item.type_args, sym.sig)?
+        }
         for ct in parsed.custom_types { push_unique_str(mut type_queue, ct) }
-        doc_origins.push(sym.name.clone())
+        push_unique_str(mut doc_origins, sym.name)
         let decl = bridge_core.Declaration {
-            origin: sym.name.clone(),
+            origin: origin.clone(),
             kind: .Function,
             operations: [parsed.operation],
         }
@@ -960,6 +1124,9 @@ priv fn discover_toml_exports(t: Tools, m: Member, mut config: Config,
             values: parsed.values,
         })
     }
+    if !config.handles.is_empty() {
+        discover_toml_handles(t, config, catalog, mut info, mut type_queue)?
+    }
     if !config.clients.is_empty() {
         discover_toml_clients(t, m, config, catalog, mut existing, mut parts, mut info,
             mut doc_origins, mut type_queue)?
@@ -967,43 +1134,36 @@ priv fn discover_toml_exports(t: Tools, m: Member, mut config: Config,
     if !doc_origins.is_empty() {
         compiler_docs(t, doc_origins, mut info.sources)?
     }
-    walk_custom_types(t, config.plain_enums, catalog, mut type_queue, mut info)?
+    if !generic_doc_map.is_empty() {
+        copy_generic_docs(generic_doc_map, mut info.sources)
+    }
+    let allow_opaque = config.has_sessions() || !config.handles.is_empty()
+    walk_custom_types(t, config.plain_enums, allow_opaque, catalog, mut type_queue, mut info)?
 }
 
 priv fn resolve_export_symbols(exports: Vec<str>, catalog: Vec<Symbol>)
         -> Vec<MatchedExport> fails { bridge_core.Problem } {
     let out: Vec<MatchedExport> = []
     let seen: Vec<str> = []
-    for entry in exports {
+    for raw_entry in exports {
+        let entry = raw_entry.trim()
         if entry.ends_with(".*") {
-            let ns = entry[..entry.len() - 2]
-            let prefix = "$ns."
-            let count: u64 = 0
-            for s in catalog {
-                if s.kind == "fn" && s.visibility == "pub" && s.name.starts_with(prefix) {
-                    let rest = s.name[prefix.len()..]
-                    if !rest.contains(".") && !seen.contains(s.name) {
-                        seen.push(s.name.clone())
-                        out.push(MatchedExport { sym: s.clone(), from_glob: true })
-                        count += 1
-                    }
-                }
-            }
-            if count == 0 {
-                fail bridge_core.Problem.one(bridge_core.Diagnostic {
-                    code: "missing_export",
-                    location: "bridge.toml",
-                    message: "Export glob '$entry' matched no public functions.",
-                    fix: "Check the namespace in bridge.toml `exports` and ensure functions are `pub fn`.",
-                })
-            }
+            resolve_glob_export_entry(entry, catalog, mut seen, mut out)?
+            continue
+        }
+        if entry.contains("<") || entry.contains(">") {
+            resolve_generic_export_entry(entry, catalog, mut seen, mut out)?
             continue
         }
         let found = for s in catalog {
             if s.name == entry && s.kind == "fn" && s.visibility == "pub" {
                 if !seen.contains(s.name) {
                     seen.push(s.name.clone())
-                    out.push(MatchedExport { sym: s.clone(), from_glob: false })
+                    out.push(MatchedExport {
+                        sym: s.clone(),
+                        from_glob: false,
+                        export_origin: s.name.clone(),
+                    })
                 }
                 break true
             }
@@ -1017,11 +1177,57 @@ priv fn resolve_export_symbols(exports: Vec<str>, catalog: Vec<Symbol>)
             })
         }
     }
-    out.sort_by { a, b => std.text.cmp(a.sym.name, b.sym.name) }
+    out.sort_by { a, b => std.text.cmp(a.export_origin, b.export_origin) }
     out
 }
 
-priv fn walk_custom_types(t: Tools, plain_enums: Vec<str>, catalog: Vec<Symbol>,
+priv fn resolve_glob_export_entry(
+    entry: str,
+    catalog: Vec<Symbol>,
+    mut seen: Vec<str>,
+    mut out: Vec<MatchedExport>,
+) fails { bridge_core.Problem } {
+    let ns = entry[..entry.len() - 2]
+    let prefix = "$ns."
+    let count: u64 = 0
+    let first_generic = ""
+    for s in catalog {
+        if s.kind != "fn" || s.visibility != "pub" || !s.name.starts_with(prefix) { continue }
+        let rest = s.name[prefix.len()..]
+        if rest.contains(".") { continue }
+        if is_generic_fn_signature(s.sig) {
+            if first_generic.is_empty() { first_generic = s.name.clone() }
+            continue
+        }
+        if !seen.contains(s.name) {
+            seen.push(s.name.clone())
+            out.push(MatchedExport {
+                sym: s.clone(),
+                from_glob: true,
+                export_origin: s.name.clone(),
+            })
+            count += 1
+        }
+    }
+    if count == 0 {
+        if !first_generic.is_empty() {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "missing_export",
+                location: "bridge.toml",
+                message: "Export glob '$entry' matched only generic functions, which cannot be exported without concrete type arguments.",
+                fix: "Specify concrete instantiations such as \"$first_generic<i64>\" in bridge.toml.",
+            })
+        }
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "missing_export",
+            location: "bridge.toml",
+            message: "Export glob '$entry' matched no public functions.",
+            fix: "Check the namespace in bridge.toml `exports` and ensure functions are `pub fn`.",
+        })
+    }
+}
+
+priv fn walk_custom_types(t: Tools, plain_enums: Vec<str>, allow_opaque: bool, catalog: Vec<Symbol>,
         mut queue: Vec<str>, mut info: bridge_core.PackageInfo)
         needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
     let visited: Vec<str> = []
@@ -1031,8 +1237,35 @@ priv fn walk_custom_types(t: Tools, plain_enums: Vec<str>, catalog: Vec<Symbol>,
         i += 1
         if visited.contains(name) { continue }
         visited.push(name.clone())
+        let already_handle = for v in info.values {
+            if v.origin == name && (v.kind is .Handle) { break true }
+        } else { false }
+        if already_handle { continue }
         let shown = show_symbol_text(t, name, false, "missing_type")?
-        let parsed = parse_shown_type(name, shown, plain_enums)?
+        let parsed = match (try parse_shown_type(name, shown, plain_enums)) {
+            .Ok(p) => p
+            .Err(err) => {
+                if allow_opaque && !err.diagnostics.is_empty()
+                        && err.diagnostics[0].code == "private_field" && !is_struct_linear(shown) {
+                    let doc = extract_shown_doc(shown)
+                    push_unique_value(mut info.values, bridge_core.Value {
+                        origin: name.clone(),
+                        kind: .Handle,
+                        plain: false,
+                        doc: doc.clone(),
+                    })
+                    push_unique_str(mut info.public_origins, name)
+                    info.handles.push(bridge_core.HandleFacts {
+                        origin: name.clone(),
+                        role: .Opaque,
+                        linear: false,
+                        doc,
+                    })
+                    continue
+                }
+                fail err
+            }
+        }
         push_unique_value(mut info.values, move parsed.value)
         for ev in move parsed.extra_values { push_unique_value(mut info.values, move ev) }
         for src in move parsed.sources { merge_doc_source(mut info.sources, move src) }

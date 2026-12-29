@@ -1,0 +1,214 @@
+namespace bridge_build
+
+test "wrapper package propagates dependency capabilities into native binding" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bridge-dep-caps-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        let dep_dir = std.path.join(root, "pkg/dep-lib")
+        let wrap_dir = std.path.join(root, "pkg/wrap")
+        std.sys.Fs.make_dir_all(dep_dir)?
+        std.sys.Fs.make_dir_all(wrap_dir)?
+        std.sys.write_text(std.path.join(root, "workspace.blood"), """
+Workspace {
+    members: ["pkg/*"]
+}
+""")?
+        std.sys.write_text(std.path.join(dep_dir, "package.blood"), """
+Package {
+    name: "dep.lib"
+    version: "0.1.0"
+    caps: [.Fs, .Scheduler]
+}
+""")?
+        std.sys.write_text(std.path.join(dep_dir, "lib.blood"), """
+namespace dep.lib
+
+pub shareable service Store {
+    fn exists(path: str) -> bool
+}
+
+pub layer DiskStore: Store needs { std.sys.Fs } {
+    fn exists(path: str) -> bool {
+        std.sys.Fs.exists(path) catch { _ => false }
+    }
+}
+""")?
+        std.sys.write_text(std.path.join(wrap_dir, "package.blood"), """
+Package {
+    name: "wrap"
+    version: "0.1.0"
+    caps: [.Fs, .Scheduler]
+    deps: [
+        Dep { name: "dep.lib", caps: [.Fs, .Scheduler] }
+    ]
+}
+""")?
+        std.sys.write_text(std.path.join(wrap_dir, "lib.blood"), """
+namespace wrap
+
+pub fn check_path(path: str) -> bool needs { dep.lib.Store } {
+    dep.lib.Store.exists(path)
+}
+""")?
+        std.sys.write_text(std.path.join(root, "bridge.toml"), """
+package = "wrap"
+exports = ["wrap.check_path"]
+targets = ["python"]
+
+[defaults]
+providers = ["std.sys.SystemFs", "dep.lib.DiskStore"]
+""")?
+
+        let req = CliRequest {
+            action: .Generate,
+            project_dir: root,
+            targets: [.Python],
+        }
+        let proj = Project.open(req) catch {
+            e => {
+                dbg("open failed: ${e.diagnostics[0].message}")
+                assert false
+                return
+            }
+        }
+        defer proj.close()
+        let lib = build_library(proj, proj.description(), .Shared) catch {
+            e => {
+                dbg("build_library failed: ${e.diagnostics[0].message}")
+                assert false
+                return
+            }
+        }
+        assert !lib.bytes.is_empty()
+    }
+}
+
+test "dep capability resolver handles distinct deps, transitive grants, source preservation and refuses escalation" {
+    let wrap_manifest = parse_package_auth("wrap", """
+Package {
+    name: "wrap"
+    caps: [.Clock, .Fs, .Net, .Scheduler]
+    deps: [
+        Dep { name: "dep.fs", caps: [.Fs, .Scheduler] }
+        Dep { name: "dep.net", source: .Blood, caps: [.Clock, .Net] }
+        Dep { name: "dep.pure" }
+    ]
+    test_deps: [
+        Dep { name: "dep.secret", caps: [.Env] }
+    ]
+}
+""")
+    let fs_manifest = parse_package_auth("dep.fs", """
+Package {
+    name: "dep.fs"
+    caps: [.Fs, .Scheduler]
+    deps: [
+        Dep { name: "dep.inner", caps: [.Fs] }
+    ]
+}
+""")
+    let ws_grants = parse_workspace_grants("""
+Workspace {
+    members: ["pkg/*"]
+    grants: [
+        Grant { via: ["dep.net", "dep.tls"], caps: [.Fs, .Net] }
+    ]
+}
+""")
+    let packages: Vec<PackageFacts> = [
+        PackageFacts {
+            name: "wrap",
+            version: "0.1.0",
+            source: PackageSource { kind: "workspace", path: "pkg/wrap" },
+            deps: ["dep.fs", "dep.net", "dep.pure"],
+            caps: .Some(["Clock", "Fs", "Net", "Scheduler"]),
+            cached: false,
+        },
+        PackageFacts {
+            name: "dep.fs",
+            version: "0.1.0",
+            source: PackageSource { kind: "workspace", path: "pkg/dep-fs" },
+            deps: ["dep.inner"],
+            caps: .Some(["Fs", "Scheduler"]),
+            cached: false,
+        },
+        PackageFacts {
+            name: "dep.inner",
+            version: "0.1.0",
+            source: PackageSource { kind: "workspace", path: "pkg/dep-inner" },
+            deps: [],
+            caps: .Some(["Fs"]),
+            cached: false,
+        },
+        PackageFacts {
+            name: "dep.net",
+            version: "0.1.0",
+            source: PackageSource { kind: "git", hash: "h", commit: "c" },
+            deps: ["dep.tls"],
+            caps: .Some(["Clock", "Net"]),
+            cached: true,
+        },
+        PackageFacts {
+            name: "dep.tls",
+            version: "0.1.0",
+            source: PackageSource { kind: "git", hash: "h2", commit: "c2" },
+            deps: [],
+            caps: .Some(["Fs", "Net"]),
+            cached: true,
+        },
+        PackageFacts {
+            name: "dep.pure",
+            version: "0.1.0",
+            source: PackageSource { kind: "workspace", path: "pkg/dep-pure" },
+            deps: [],
+            caps: .Some([]),
+            cached: false,
+        },
+        PackageFacts {
+            name: "dep.secret",
+            version: "0.1.0",
+            source: PackageSource { kind: "workspace", path: "pkg/dep-secret" },
+            deps: [],
+            caps: .Some(["Env"]),
+            cached: false,
+        },
+        PackageFacts {
+            name: "dep.ffi",
+            version: "0.1.0",
+            source: PackageSource { kind: "workspace", path: "pkg/dep-ffi" },
+            deps: [],
+            caps: .Some([]),
+            allow_ffi: true,
+            cached: false,
+        },
+    ]
+    let manifests: Vec<PackageManifestAuth> = [wrap_manifest, fs_manifest]
+
+    // Authorized direct + transitive + workspace-grant deps
+    let resolved = resolve_dep_grants_many(
+        ["wrap"], packages, manifests, ws_grants,
+        ["dep.fs", "dep.inner", "dep.net", "dep.pure", "dep.tls"],
+    )?
+    assert resolved.len() == 5
+    assert format_dep_entry(resolved[0]) == "Dep { name: \"dep.fs\", caps: [.Fs, .Scheduler] }"
+    assert format_dep_entry(resolved[1]) == "Dep { name: \"dep.inner\", caps: [.Fs] }"
+    assert format_dep_entry(resolved[2]) == "Dep { name: \"dep.net\", source: .Blood, caps: [.Clock, .Net] }"
+    assert format_dep_entry(resolved[3]) == "Dep { name: \"dep.pure\" }"
+    assert format_dep_entry(resolved[4]) == "Dep { name: \"dep.tls\", caps: [.Fs, .Net] }"
+
+    // Unauthorized dep (listed only in test_deps) must fail without escalating
+    let denied = try resolve_dep_grants_many(["wrap"], packages, manifests, ws_grants, ["dep.secret"])
+    assert denied.is_err()
+    let .Err(err) = denied else { assert false; return }
+    assert err.diagnostics[0].code == "missing_dep_capability"
+    assert err.diagnostics[0].message.contains(".Env")
+    assert err.diagnostics[0].message.contains("dep.secret")
+
+    // Unauthorized allow_ffi must fail without escalating
+    let denied_ffi = try resolve_dep_grants_many(["wrap"], packages, manifests, ws_grants, ["dep.ffi"])
+    assert denied_ffi.is_err()
+    let .Err(err_ffi) = denied_ffi else { assert false; return }
+    assert err_ffi.diagnostics[0].code == "missing_dep_ffi"
+    assert err_ffi.diagnostics[0].message.contains("dep.ffi")
+}

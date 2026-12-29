@@ -1,0 +1,349 @@
+namespace bridge_build
+
+// ---------------------------------------------------------------------------
+// Parameterized session layer discovery, diagnostics, native compile, and
+// C11 runtime execution tests.
+// ---------------------------------------------------------------------------
+
+priv fn param_layers_blood_source() -> str {
+    """
+namespace pldemo
+
+pub struct StoreConfig {
+    pub prefix: str
+    pub max_len: u64 = 100
+}
+
+pub struct StoreErr {
+    pub detail: str
+}
+
+pub struct Bucket {
+    priv name: str
+}
+
+pub shareable service Store {
+    fn format(key: str) -> str fails { StoreErr }
+    fn open_bucket(name: str) -> Bucket
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw[i]
+        let up = if b >= 97 && b <= 122 { b - 32 } else { b }
+        out.push_byte(up)
+    }
+    out.to_str() catch { _ => s.clone() }
+}
+
+pub layer PrefixedStore(cfg: StoreConfig): Store {
+    fn format(key: str) -> str fails { StoreErr } {
+        if key.is_empty() { fail StoreErr { detail: "empty key" } }
+        let full = "$${cfg.prefix}$$key"
+        if full.len() > cfg.max_len { full[..cfg.max_len].clone() } else { full }
+    }
+
+    fn open_bucket(name: str) -> Bucket {
+        Bucket { name: name.clone() }
+    }
+}
+
+pub layer UpperLayer: Store needs { Store } {
+    fn format(key: str) -> str fails { StoreErr } {
+        let inner = Store.format(key)?
+        ascii_upper(inner)
+    }
+
+    fn open_bucket(name: str) -> Bucket {
+        Store.open_bucket(name)
+    }
+}
+
+pub fn format_key(key: str) -> str needs { Store } fails { StoreErr } {
+    Store.format(key)?
+}
+
+pub fn open_bucket(name: str) -> Bucket needs { Store } {
+    Store.open_bucket(name)
+}
+
+pub fn Bucket.format_item(b: Bucket, key: str) -> str needs { Store } fails { StoreErr } {
+    Store.format("$${b.name}/$$key")?
+}
+"""
+}
+
+priv fn param_layers_find_client(d: bridge_core.Description, origin: str) -> Option<bridge_core.ClientFacts> {
+    for c in d.clients {
+        if c.origin == origin { return .Some(c.clone()) }
+    }
+    .None
+}
+
+priv fn param_layers_c_driver(lib: BuiltLibrary, d: bridge_core.Description) -> str {
+    let custom_c = param_layers_find_client(d, "CustomStore")
+    let named_c = param_layers_find_client(d, "NamedStore")
+    let open_custom: u32 = if custom_c is .Some(c) { c.open.dispatch } else { 0 }
+    let open_named: u32 = if named_c is .Some(c) { c.open.dispatch } else { 0 }
+    let op_format_key = find_dispatch_id(d, "pldemo.format_key")
+    let op_format_item = find_dispatch_id(d, "pldemo.Bucket.format_item")
+    let id = lib.interface.identity
+    let sym = lib.symbol
+    """
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "bridge.h"
+
+static bridge_request_v1 make_req(uint32_t sel, uint32_t op) {
+    bridge_request_v1 q = {0};
+    q.version = 1;
+    q.selector = sel;
+    q.operation = op;
+    q.target = "${id.target}";
+    q.api = "${id.api}";
+    q.implementation = "${id.implementation}";
+    q.build = "${id.build}";
+    return q;
+}
+
+static size_t put_str(uint8_t *dst, const char *s) {
+    uint32_t n = (uint32_t)strlen(s);
+    memcpy(dst, &n, 4);
+    memcpy(dst + 4, s, n);
+    return 4 + n;
+}
+
+static size_t put_store_config(uint8_t *dst, const char *prefix, int has_max, uint64_t max_len) {
+    size_t n = put_str(dst, prefix);
+    if (has_max) {
+        dst[n++] = 1;
+        memcpy(dst + n, &max_len, 8);
+        n += 8;
+    } else {
+        dst[n++] = 0;
+    }
+    return n;
+}
+
+static uint32_t open_session(uint32_t op, const uint8_t *in, uint32_t in_len,
+                             uint64_t *out_owner, uint64_t *out_handle) {
+    bridge_request_v1 q = make_req(7, op);
+    q.input = in;
+    q.input_size = in_len;
+    bridge_reply_v1 r = {0};
+    uint32_t st = $sym(&q, &r);
+    if (out_owner) *out_owner = r.owner;
+    if (out_handle) *out_handle = r.handle;
+    return st;
+}
+
+static uint32_t call_session(uint64_t owner, uint64_t h, uint32_t op,
+                             const uint8_t *in, uint32_t in_len,
+                             uint8_t *out, uint32_t out_cap, uint32_t *out_len) {
+    bridge_request_v1 q = make_req(2, op);
+    q.kind = 1;
+    q.owner = owner;
+    q.handle = h;
+    q.input = in;
+    q.input_size = in_len;
+    q.destination = out;
+    q.capacity = out_cap;
+    bridge_reply_v1 r = {0};
+    uint32_t st = $sym(&q, &r);
+    if (out_len) *out_len = r.size;
+    return st;
+}
+
+static uint32_t close_session(uint64_t owner, uint64_t h) {
+    bridge_request_v1 q = make_req(11, 0);
+    q.kind = 1;
+    q.owner = owner;
+    q.handle = h;
+    bridge_reply_v1 r = {0};
+    return $sym(&q, &r);
+}
+
+#define CHECK(cond, msg) do { if (!(cond)) { printf("FAIL %s\\n", msg); fflush(stdout); return 1; } } while (0)
+
+int main(void) {
+    uint8_t in[256], out[256];
+    uint32_t out_len = 0;
+    uint32_t slen = 0;
+
+    // 1. Open CustomStore #1 with prefix="alpha:" and default max_len=100
+    size_t n = put_store_config(in, "alpha:", 0, 0);
+    uint64_t owner1 = 0, s1 = 0;
+    uint32_t st = open_session(${open_custom}u, in, (uint32_t)n, &owner1, &s1);
+    if (st != 1) { printf("open s1 st=%u\\n", st); return 1; }
+
+    // 2. Open CustomStore #2 with prefix="beta:" and explicit max_len=8
+    n = put_store_config(in, "beta:", 1, 8);
+    uint64_t owner2 = 0, s2 = 0;
+    st = open_session(${open_custom}u, in, (uint32_t)n, &owner2, &s2);
+    if (st != 1) { printf("open s2 st=%u\\n", st); return 1; }
+    CHECK(s1 != s2, "s1!=s2");
+
+    // 3. Call format_key on s1 -> "ALPHA:HELLO"
+    n = put_str(in, "hello");
+    st = call_session(owner1, s1, ${op_format_key}u, in, (uint32_t)n, out, sizeof out, &out_len);
+    if (st != 1) { printf("s1 format st=%u\\n", st); return 1; }
+    memcpy(&slen, out, 4);
+    CHECK(slen == 11 && memcmp(out + 4, "ALPHA:HELLO", 11) == 0, "s1==ALPHA:HELLO");
+
+    // 4. Call format_key on s2 -> truncated to 8 bytes then uppercased: "BETA:WOR"
+    n = put_str(in, "world");
+    st = call_session(owner2, s2, ${op_format_key}u, in, (uint32_t)n, out, sizeof out, &out_len);
+    if (st != 1) { printf("s2 format st=%u\\n", st); return 1; }
+    memcpy(&slen, out, 4);
+    CHECK(slen == 8 && memcmp(out + 4, "BETA:WOR", 8) == 0, "s2==BETA:WOR");
+
+    // 5. Open NamedStore with (store_cfg={prefix:"ns/", max_len:default}, name="docs")
+    n = put_store_config(in, "ns/", 0, 0);
+    n += put_str(in + n, "docs");
+    uint64_t owner3 = 0, s3 = 0;
+    st = open_session(${open_named}u, in, (uint32_t)n, &owner3, &s3);
+    if (st != 1) { printf("open s3 st=%u\\n", st); return 1; }
+
+    // 6. Call Bucket.format_item("readme") on s3 -> "ns/docs/readme" (no UpperLayer!)
+    n = put_str(in, "readme");
+    st = call_session(owner3, s3, ${op_format_item}u, in, (uint32_t)n, out, sizeof out, &out_len);
+    if (st != 1) { printf("s3 format_item st=%u\\n", st); return 1; }
+    memcpy(&slen, out, 4);
+    CHECK(slen == 14 && memcmp(out + 4, "ns/docs/readme", 14) == 0, "s3==ns/docs/readme");
+
+    CHECK(close_session(owner1, s1) == 1, "close_s1");
+    CHECK(close_session(owner2, s2) == 1, "close_s2");
+    CHECK(close_session(owner3, s3) == 1, "close_s3");
+    printf("param_layers_c_driver_ok\\n");
+    return 0;
+}
+"""
+}
+
+test "parameterized session layers discover, compile, and run isolated configs from C11" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-param-layers-") catch { _ => { assert false; return } }
+    defer { let _ = try tmp.close() }
+    let root = tmp.path()
+
+    assert (try std.sys.write_text(
+        std.path.join(root, "package.blood"),
+        "Package { name: \"pldemo\" }\n",
+    )) is .Ok(_)
+    assert (try std.sys.write_text(
+        std.path.join(root, "pldemo.blood"),
+        param_layers_blood_source(),
+    )) is .Ok(_)
+    assert (try std.sys.write_text(
+        std.path.join(root, "bridge.toml"),
+        """
+[clients.CustomStore]
+providers = ["pldemo.PrefixedStore", "pldemo.UpperLayer"]
+methods = ["pldemo.format_key"]
+
+[clients.NamedStore]
+providers = ["pldemo.PrefixedStore(store_cfg)"]
+open = "pldemo.open_bucket"
+""",
+    )) is .Ok(_)
+
+    let req = CliRequest { action: .Generate, project_dir: root.clone() }
+    let p = open_project(req) catch {
+        e => { dbg("open_project failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    defer p.close()
+    let desc = p.description()
+
+    let custom = param_layers_find_client(desc, "CustomStore")
+    assert custom is .Some(cf)
+        && cf.session_providers == ["pldemo.PrefixedStore", "pldemo.UpperLayer"]
+        && cf.session_layer_args.len() == 1
+        && cf.session_layer_args[0].layer == "pldemo.PrefixedStore"
+        && cf.open.params.len() == 1
+        && cf.open.params[0].name == "cfg"
+        && cf.open.params[0].ty == "pldemo.StoreConfig"
+
+    let named = param_layers_find_client(desc, "NamedStore")
+    assert named is .Some(nf)
+        && nf.session_providers == ["pldemo.PrefixedStore"]
+        && nf.session_layer_args.len() == 1
+        && nf.session_layer_args[0].layer == "pldemo.PrefixedStore"
+        && nf.open.params.len() == 2
+        && nf.open.params[0].name == "store_cfg"
+        && nf.open.params[0].ty == "pldemo.StoreConfig"
+        && nf.open.params[1].name == "name"
+        && nf.open.params[1].ty == "str"
+
+    assert bridge_core.find_value(desc, "pldemo.StoreConfig").is_some()
+
+    let shared = build_library(p, desc, .Shared) catch {
+        e => { dbg("build_library failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let out = run_c_caller_for_library(shared, param_layers_c_driver(shared, desc))
+    assert out.contains("param_layers_c_driver_ok")
+    }
+}
+
+priv fn assert_param_layers_error(toml_text: str, expected_code: str)
+        needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-param-err-") catch { _ => { assert false; return } }
+    defer { let _ = try tmp.close() }
+    let root = tmp.path()
+
+    assert (try std.sys.write_text(
+        std.path.join(root, "package.blood"),
+        "Package { name: \"pldemo\" }\n",
+    )) is .Ok(_)
+    assert (try std.sys.write_text(
+        std.path.join(root, "pldemo.blood"),
+        param_layers_blood_source(),
+    )) is .Ok(_)
+    assert (try std.sys.write_text(
+        std.path.join(root, "bridge.toml"),
+        toml_text,
+    )) is .Ok(_)
+
+    let req = CliRequest { action: .Preview, project_dir: root.clone() }
+    match (try open_project(req)) {
+        .Ok(p) => {
+            p.close()
+            assert false
+        }
+        .Err(err) => {
+            assert !err.diagnostics.is_empty() && err.diagnostics[0].code == expected_code
+        }
+    }
+}
+
+test "parameterized session layer rejects wrong override arity with layer_arg_arity" {
+    provide { std.sys.Host } {
+        assert_param_layers_error("""
+[clients.BadArity]
+providers = ["pldemo.PrefixedStore(a, b)"]
+methods = ["pldemo.format_key"]
+""", "layer_arg_arity")
+    }
+}
+
+test "parameterized session layer rejects parameter override on zero-arg layer with layer_arg_arity" {
+    provide { std.sys.Host } {
+        assert_param_layers_error("""
+[clients.BadZero]
+providers = ["pldemo.PrefixedStore", "pldemo.UpperLayer(extra)"]
+methods = ["pldemo.format_key"]
+""", "layer_arg_arity")
+    }
+}
+
+test "parameterized session layer rejects duplicate parameter name collision with open fn" {
+    provide { std.sys.Host } {
+        assert_param_layers_error("""
+[clients.DupName]
+providers = ["pldemo.PrefixedStore(name)"]
+open = "pldemo.open_bucket"
+""", "duplicate_parameter")
+    }
+}

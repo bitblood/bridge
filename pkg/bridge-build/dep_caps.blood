@@ -1,0 +1,468 @@
+namespace bridge_build
+
+// ---------------------------------------------------------------------------
+// Dependency capability & grant manifest parsing and authorization resolution
+// ---------------------------------------------------------------------------
+
+priv struct ManifestDep {
+    name: str
+    source: str = ""
+    caps: Vec<str> = []
+    allow_ffi: bool = false
+}
+
+priv struct ManifestGrant {
+    via: Vec<str> = []
+    caps: Vec<str> = []
+    allow_ffi: bool = false
+}
+
+priv struct PackageManifestAuth {
+    package: str
+    has_caps: bool = false
+    caps: Vec<str> = []
+    deps: Vec<ManifestDep> = []
+    grants: Vec<ManifestGrant> = []
+}
+
+priv struct ResolvedDepGrant {
+    name: str
+    source: str = ""
+    caps: Vec<str> = []
+    allow_ffi: bool = false
+}
+
+priv fn push_nonempty_unique(mut xs: Vec<str>, v: str) {
+    if !v.is_empty() { push_unique_str(mut xs, v) }
+}
+
+priv fn skip_balanced_words(words: Vec<Word>, start: u64) -> u64 {
+    let i = start
+    if i >= words.len() { return i }
+    let open = words[i].text
+    if open != "{" && open != "[" && open != "(" {
+        return i + 1
+    }
+    let depth: u64 = 0
+    while i < words.len() {
+        let t = words[i].text
+        if t == "{" || t == "[" || t == "(" { depth += 1 }
+        else if t == "}" || t == "]" || t == ")" {
+            if depth > 0 { depth -= 1 }
+            if depth == 0 { return i + 1 }
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn parse_cap_list(words: Vec<Word>, start: u64) -> (Vec<str>, u64) {
+    let caps: Vec<str> = []
+    if start >= words.len() || words[start].text != "[" {
+        return (caps, start)
+    }
+    let i = start + 1
+    while i < words.len() {
+        let t = words[i].text
+        if t == "]" { return (caps, i + 1) }
+        if t == "," { i += 1; continue }
+        if t == "." && i + 1 < words.len() {
+            push_nonempty_unique(mut caps, words[i + 1].text.clone())
+            i += 2
+            continue
+        }
+        if t.starts_with(".") && t.len() > 1 {
+            push_nonempty_unique(mut caps, t[1..].clone())
+        }
+        i += 1
+    }
+    (caps, i)
+}
+
+priv fn parse_str_list(words: Vec<Word>, start: u64) -> (Vec<str>, u64) {
+    let out: Vec<str> = []
+    if start >= words.len() || words[start].text != "[" {
+        return (out, start)
+    }
+    let i = start + 1
+    while i < words.len() {
+        let t = words[i].text
+        if t == "]" { return (out, i + 1) }
+        if t == "," { i += 1; continue }
+        if (try std.json.decode<str>(t)) is .Ok(v) {
+            out.push(v)
+        }
+        i += 1
+    }
+    (out, i)
+}
+
+priv fn parse_source_expr(raw: str, words: Vec<Word>, start: u64) -> (str, u64) {
+    if start >= words.len() { return ("", start) }
+    let i = start
+    let span_start = words[i].start
+    // Match `.Blood`, `.Git { ... }`, `.Path { ... }`
+    if words[i].text == "." && i + 1 < words.len() {
+        i += 2
+    } else {
+        i += 1
+    }
+    if i < words.len() && words[i].text == "{" {
+        i = skip_balanced_words(words, i)
+    }
+    let last = words[i - 1]
+    let span_end = last.start + last.text.len()
+    (raw[span_start..span_end].trim().clone(), i)
+}
+
+priv fn parse_dep_struct(raw: str, words: Vec<Word>, brace_idx: u64) -> (Option<ManifestDep>, u64) {
+    let end = skip_balanced_words(words, brace_idx)
+    let dep = ManifestDep { name: "" }
+    let i = brace_idx + 1
+    let limit = if end > 0 { end - 1 } else { end }
+    while i < limit {
+        let key = words[i].text
+        if key == "," { i += 1; continue }
+        if i + 2 >= limit || words[i + 1].text != ":" { i += 1; continue }
+        let val_idx = i + 2
+        if key == "name" {
+            if (try std.json.decode<str>(words[val_idx].text)) is .Ok(v) { dep.name = v }
+            i = val_idx + 1
+        } else if key == "caps" {
+            let (caps, next) = parse_cap_list(words, val_idx)
+            dep.caps = caps
+            i = next
+        } else if key == "allow_ffi" {
+            dep.allow_ffi = words[val_idx].text == "true"
+            i = val_idx + 1
+        } else if key == "source" {
+            let (src, next) = parse_source_expr(raw, words, val_idx)
+            dep.source = src
+            i = next
+        } else {
+            i = skip_balanced_words(words, val_idx)
+        }
+    }
+    if dep.name.is_empty() { (.None, end) } else { (.Some(dep), end) }
+}
+
+priv fn parse_grant_struct(words: Vec<Word>, brace_idx: u64) -> (Option<ManifestGrant>, u64) {
+    let end = skip_balanced_words(words, brace_idx)
+    let g = ManifestGrant {}
+    let i = brace_idx + 1
+    let limit = if end > 0 { end - 1 } else { end }
+    while i < limit {
+        let key = words[i].text
+        if key == "," { i += 1; continue }
+        if i + 2 >= limit || words[i + 1].text != ":" { i += 1; continue }
+        let val_idx = i + 2
+        if key == "via" {
+            let (via, next) = parse_str_list(words, val_idx)
+            g.via = via
+            i = next
+        } else if key == "caps" {
+            let (caps, next) = parse_cap_list(words, val_idx)
+            g.caps = caps
+            i = next
+        } else if key == "allow_ffi" {
+            g.allow_ffi = words[val_idx].text == "true"
+            i = val_idx + 1
+        } else {
+            i = skip_balanced_words(words, val_idx)
+        }
+    }
+    if g.via.len() < 2 { (.None, end) } else { (.Some(g), end) }
+}
+
+priv fn parse_deps_field(raw: str, words: Vec<Word>, start: u64) -> Vec<ManifestDep> {
+    let out: Vec<ManifestDep> = []
+    if start >= words.len() || words[start].text != "[" { return out }
+    let end = skip_balanced_words(words, start)
+    let limit = if end > 0 { end - 1 } else { end }
+    let i = start + 1
+    while i < limit {
+        if words[i].text == "Dep" && i + 1 < limit && words[i + 1].text == "{" {
+            let (parsed, next) = parse_dep_struct(raw, words, i + 1)
+            if parsed is .Some(d) { out.push(d) }
+            i = next
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn parse_grants_field(words: Vec<Word>, start: u64) -> Vec<ManifestGrant> {
+    let out: Vec<ManifestGrant> = []
+    if start >= words.len() || words[start].text != "[" { return out }
+    let end = skip_balanced_words(words, start)
+    let limit = if end > 0 { end - 1 } else { end }
+    let i = start + 1
+    while i < limit {
+        if words[i].text == "Grant" && i + 1 < limit && words[i + 1].text == "{" {
+            let (parsed, next) = parse_grant_struct(words, i + 1)
+            if parsed is .Some(g) { out.push(g) }
+            i = next
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn parse_package_auth(pkg_name: str, text: str) -> PackageManifestAuth {
+    let words = tokenize_blood(text)
+    let auth = PackageManifestAuth { package: pkg_name.clone() }
+    if manifest_field(words, "caps") is .Some(i) {
+        let (caps, _) = parse_cap_list(words, i)
+        auth.has_caps = true
+        auth.caps = caps
+    }
+    if manifest_field(words, "deps") is .Some(i) {
+        auth.deps = parse_deps_field(text, words, i)
+    }
+    if manifest_field(words, "grants") is .Some(i) {
+        auth.grants = parse_grants_field(words, i)
+    }
+    auth
+}
+
+priv fn parse_workspace_grants(text: str) -> Vec<ManifestGrant> {
+    let words = tokenize_blood(text)
+    if manifest_field(words, "grants") is .Some(i) {
+        return parse_grants_field(words, i)
+    }
+    []
+}
+
+priv fn load_workspace_auth(root: str, packages: Vec<PackageFacts>)
+        -> (Vec<PackageManifestAuth>, Vec<ManifestGrant>)
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let manifests: Vec<PackageManifestAuth> = []
+    for pkg in packages {
+        if pkg.source.kind == "workspace" {
+            let path = std.path.join(std.path.join(root, pkg.source.path), "package.blood")
+            if file_exists(path)? {
+                manifests.push(parse_package_auth(pkg.name.clone(), read_text(path)?))
+            }
+        }
+    }
+    let ws_path = std.path.join(root, "workspace.blood")
+    let ws_grants: Vec<ManifestGrant> = if file_exists(ws_path)? {
+        parse_workspace_grants(read_text(ws_path)?)
+    } else {
+        []
+    }
+    (manifests, ws_grants)
+}
+
+priv fn find_package_facts(packages: Vec<PackageFacts>, name: str) -> Option<PackageFacts> {
+    for p in packages {
+        if p.name == name { return .Some(p.clone()) }
+    }
+    .None
+}
+
+priv fn find_manifest_auth(manifests: Vec<PackageManifestAuth>, name: str) -> Option<PackageManifestAuth> {
+    for m in manifests {
+        if m.package == name { return .Some(m.clone()) }
+    }
+    .None
+}
+
+priv fn find_dep_source(manifests: Vec<PackageManifestAuth>, name: str) -> str {
+    for m in manifests {
+        for d in m.deps {
+            if d.name == name && !d.source.is_empty() {
+                return d.source.clone()
+            }
+        }
+    }
+    ""
+}
+
+priv fn filter_by_ceiling(caps: Vec<str>, ceiling: Option<Vec<str>>) -> Vec<str> {
+    let .Some(limit) = ceiling else { return caps.clone() }
+    let out: Vec<str> = []
+    for c in caps {
+        if limit.contains(c) { push_nonempty_unique(mut out, c) }
+    }
+    out
+}
+
+priv fn intersect_caps(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in a {
+        if b.contains(c) { push_nonempty_unique(mut out, c) }
+    }
+    out
+}
+
+priv fn merge_auth_grant(mut auths: Vec<ResolvedDepGrant>, name: str, caps: Vec<str>, allow_ffi: bool) -> bool {
+    let changed = false
+    for i in 0..auths.len() {
+        if auths[i].name == name {
+            for c in caps {
+                if !auths[i].caps.contains(c) {
+                    auths[i].caps.push(c.clone())
+                    changed = true
+                }
+            }
+            if allow_ffi && !auths[i].allow_ffi {
+                auths[i].allow_ffi = true
+                changed = true
+            }
+            return changed
+        }
+    }
+    let clean: Vec<str> = []
+    for c in caps { push_nonempty_unique(mut clean, c) }
+    auths.push(ResolvedDepGrant { name: name.clone(), caps: clean, allow_ffi })
+    true
+}
+
+priv fn find_auth_entry(auths: Vec<ResolvedDepGrant>, name: str) -> ResolvedDepGrant {
+    for a in auths {
+        if a.name == name { return a.clone() }
+    }
+    ResolvedDepGrant { name: name.clone() }
+}
+
+priv fn collect_authorized_grants_many(
+    roots: Vec<str>,
+    packages: Vec<PackageFacts>,
+    manifests: Vec<PackageManifestAuth>,
+    ws_grants: Vec<ManifestGrant>,
+    ceiling: Option<Vec<str>>,
+) -> Vec<ResolvedDepGrant> {
+    let auths: Vec<ResolvedDepGrant> = []
+    let all_grants: Vec<ManifestGrant> = ws_grants.clone()
+    for root in roots {
+        if find_manifest_auth(manifests, root) is .Some(am) {
+            for d in am.deps {
+                let allowed = filter_by_ceiling(d.caps, ceiling)
+                let _ = merge_auth_grant(mut auths, d.name, allowed, d.allow_ffi)
+            }
+            for g in am.grants { all_grants.push(g.clone()) }
+        }
+    }
+    // Propagate explicitly authorized permissions along transitive workspace Dep chains.
+    let progress = true
+    while progress {
+        progress = false
+        let snap = auths.clone()
+        for entry in snap {
+            let .Some(facts) = find_package_facts(packages, entry.name) else { continue }
+            if facts.source.kind != "workspace" { continue }
+            let .Some(m) = find_manifest_auth(manifests, entry.name) else { continue }
+            for d in m.deps {
+                let flow = filter_by_ceiling(intersect_caps(entry.caps, d.caps), ceiling)
+                let flow_ffi = entry.allow_ffi && d.allow_ffi
+                if merge_auth_grant(mut auths, d.name, flow, flow_ffi) {
+                    progress = true
+                }
+            }
+        }
+    }
+    // Apply explicit workspace / standalone transitive Grant entries.
+    for g in all_grants {
+        if g.via.len() < 2 { continue }
+        let root_dep = g.via[0]
+        let target = g.via[g.via.len() - 1]
+        if find_package_facts(packages, root_dep).is_none() { continue }
+        if find_package_facts(packages, target).is_none() { continue }
+        let allowed = filter_by_ceiling(g.caps, ceiling)
+        let _ = merge_auth_grant(mut auths, target, allowed, g.allow_ffi)
+    }
+    auths
+}
+
+priv fn combined_root_ceiling(roots: Vec<str>, packages: Vec<PackageFacts>) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    for r in roots {
+        let .Some(pf) = find_package_facts(packages, r) else { continue }
+        let .Some(cs) = pf.caps else { return .None }
+        for c in cs { push_nonempty_unique(mut out, c) }
+    }
+    .Some(out)
+}
+
+priv fn resolve_dep_grants_many(
+    roots: Vec<str>,
+    packages: Vec<PackageFacts>,
+    manifests: Vec<PackageManifestAuth>,
+    ws_grants: Vec<ManifestGrant>,
+    referenced: Vec<str>,
+) -> Vec<ResolvedDepGrant> fails { bridge_core.Problem } {
+    if packages.is_empty() {
+        return [ResolvedDepGrant { name: pkg.clone() } for pkg in referenced]
+    }
+    let author = roots.get_cloned(0) ?? ""
+    let ceiling = combined_root_ceiling(roots, packages)
+    let auths = collect_authorized_grants_many(roots, packages, manifests, ws_grants, ceiling)
+    let out: Vec<ResolvedDepGrant> = []
+    for pkg in referenced {
+        let .Some(facts) = find_package_facts(packages, pkg) else {
+            out.push(ResolvedDepGrant { name: pkg.clone() })
+            continue
+        }
+        let granted = find_auth_entry(auths, pkg)
+        let req_caps = facts.caps.clone() ?? []
+        let missing: Vec<str> = []
+        for c in req_caps {
+            if !granted.caps.contains(c) { push_nonempty_unique(mut missing, c) }
+        }
+        if !missing.is_empty() {
+            missing.sort()
+            let dot_missing = std.text.join([".$c" for c in missing], ", ")
+            let ceiling_missing: Vec<str> = match ceiling {
+                .Some(lim) => [c.clone() for c in missing if !lim.contains(c)],
+                .None => [],
+            }
+            let fix = if !ceiling_missing.is_empty() {
+                "Add $dot_missing to `caps` and grant it to '$pkg' in ${author}/package.blood (Dep.caps) or workspace.blood (Grant)."
+            } else {
+                "Grant $dot_missing to '$pkg' in ${author}/package.blood (`Dep { name: \"$pkg\", caps: [$dot_missing] }`) or workspace.blood (`Grant`)."
+            }
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "missing_dep_capability",
+                location: "${author}/package.blood",
+                message: "Referenced dependency '$pkg' requires capabilities $dot_missing, which are not authorized by '$author'.",
+                fix,
+            })
+        }
+        if facts.allow_ffi && !granted.allow_ffi {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "missing_dep_ffi",
+                location: "${author}/package.blood",
+                message: "Referenced dependency '$pkg' requires FFI (`allow_ffi: true`), which is not authorized by '$author'.",
+                fix: "Authorize `allow_ffi: true` for '$pkg' in ${author}/package.blood (`Dep`) or workspace.blood (`Grant`).",
+            })
+        }
+        let eff_caps = if facts.caps.is_some() { req_caps } else { granted.caps }
+        eff_caps.sort()
+        let src = if facts.source.kind == "workspace" { "" } else { find_dep_source(manifests, pkg) }
+        out.push(ResolvedDepGrant {
+            name: pkg.clone(),
+            source: src,
+            caps: eff_caps,
+            allow_ffi: facts.allow_ffi && granted.allow_ffi,
+        })
+    }
+    out
+}
+
+priv fn format_dep_entry(g: ResolvedDepGrant) -> str {
+    let parts: Vec<str> = ["name: ${std.json.encode(g.name)}"]
+    if !g.source.is_empty() {
+        parts.push("source: ${g.source}")
+    }
+    if !g.caps.is_empty() {
+        let caps = std.text.join([".$c" for c in g.caps], ", ")
+        parts.push("caps: [$caps]")
+    }
+    if g.allow_ffi {
+        parts.push("allow_ffi: true")
+    }
+    "Dep { ${std.text.join(parts, ", ")} }"
+}

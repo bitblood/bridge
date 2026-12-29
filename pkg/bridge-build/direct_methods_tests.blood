@@ -1,0 +1,96 @@
+namespace bridge_build
+
+test "parse_fn_signature resolves struct method receiver without duplicating type namespace" {
+    let parsed = parse_fn_signature(
+        "mtest.Bucket.read_text",
+        "pub fn Bucket.read_text(b: Bucket, key: str) -> str fails { Error }",
+    )?
+    assert parsed.operation.params.len() == 2
+    assert parsed.operation.params[0].ty == "mtest.Bucket"
+    assert parsed.operation.params[1].ty == "str"
+    assert parsed.operation.failures == ["mtest.Error"]
+    assert parsed.custom_types.contains("mtest.Bucket")
+    assert parsed.custom_types.contains("mtest.Error")
+    assert !parsed.custom_types.contains("mtest.Bucket.Bucket")
+}
+
+test "parse_shown_type splits single-line enum variants" {
+    let shown = """
+namespace mtest;
+
+pub enum ErrorKind { NotFound, AlreadyExists, Conflict }
+"""
+    let parsed = parse_shown_type("mtest.ErrorKind", shown, [])?
+    assert parsed.value.variants.len() == 3
+    assert parsed.value.variants[0].name == "NotFound"
+    assert parsed.value.variants[1].name == "AlreadyExists"
+    assert parsed.value.variants[2].name == "Conflict"
+}
+
+test "direct method exports and type wildcard exports compile to a native library" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bridge-direct-methods-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        std.sys.write_text(std.path.join(root, "package.blood"), """
+Package {
+    name: "mtest"
+    version: "0.1.0"
+    caps: []
+}
+""")?
+        std.sys.write_text(std.path.join(root, "lib.blood"), r#"
+namespace mtest
+
+@derive(Copy, Eq)
+pub enum Kind { NotFound, InvalidKey }
+
+pub struct BucketError {
+    pub kind: Kind,
+    pub message: str,
+}
+
+pub struct Bucket {
+    pub name: str,
+}
+
+pub fn Bucket.read_text(b: Bucket, key: str) -> str fails { BucketError } {
+    if key.is_empty() {
+        fail BucketError { kind: .InvalidKey, message: "empty key" }
+    }
+    "${b.name}:$key"
+}
+
+pub fn Bucket.into_label(move b: Bucket) -> str {
+    "bucket:${b.name}"
+}
+"#)?
+        std.sys.write_text(std.path.join(root, "bridge.toml"), """
+exports = ["mtest.Bucket.*"]
+targets = ["python"]
+""")?
+        let req = CliRequest {
+            action: .Generate,
+            project_dir: root,
+            targets: [.Python],
+        }
+        let proj = Project.open(req) catch {
+            e => {
+                dbg("open failed: ${e.diagnostics[0].message}")
+                assert false
+                return
+            }
+        }
+        defer proj.close()
+        let desc = proj.description()
+        assert desc.entries.len() == 2
+        let lib = build_library(proj, desc, .Shared) catch {
+            e => {
+                dbg("build_library failed: ${e.diagnostics[0].message}")
+                assert false
+                return
+            }
+        }
+        assert !lib.bytes.is_empty()
+    }
+}

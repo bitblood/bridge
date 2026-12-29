@@ -1,0 +1,418 @@
+namespace bridge_build
+
+test "split_generic_export parses concrete instantiations and rejects malformed syntax" {
+    let .Some((b1, a1)) = split_generic_export("pkg.identity<i64>") else { assert false; return }
+    assert b1 == "pkg.identity"
+    assert a1 == ["i64"]
+
+    let .Some((b2, a2)) = split_generic_export("pkg.parse<pkg.User>") else { assert false; return }
+    assert b2 == "pkg.parse"
+    assert a2 == ["pkg.User"]
+
+    let .Some((b3, a3)) = split_generic_export("pkg.pair_first<i64, str>") else { assert false; return }
+    assert b3 == "pkg.pair_first"
+    assert a3 == ["i64", "str"]
+
+    let .Some((b4, a4)) = split_generic_export("pkg.first<Vec<i64>>") else { assert false; return }
+    assert b4 == "pkg.first"
+    assert a4 == ["Vec<i64>"]
+
+    let .Some((b5, a5)) = split_generic_export("pkg.unwrap_opt<Option<pkg.User>>") else { assert false; return }
+    assert b5 == "pkg.unwrap_opt"
+    assert a5 == ["Option<pkg.User>"]
+
+    let .Some((b6, a6)) = split_generic_export("pkg.Box.unwrap<i64>") else { assert false; return }
+    assert b6 == "pkg.Box.unwrap"
+    assert a6 == ["i64"]
+
+    let .Some((b7, a7)) = split_generic_export("pkg.lookup<Map<str, Vec<pkg.User>>, i64>") else { assert false; return }
+    assert b7 == "pkg.lookup"
+    assert a7 == ["Map<str, Vec<pkg.User>>", "i64"]
+
+    assert split_generic_export("pkg.plain").is_none()
+    assert split_generic_export("pkg.*").is_none()
+    assert split_generic_export("pkg.empty<>").is_none()
+    assert split_generic_export("pkg.trailing<i64, >").is_none()
+    assert split_generic_export("pkg.leading<, i64>").is_none()
+    assert split_generic_export("pkg.unclosed<i64").is_none()
+    assert split_generic_export("pkg.extra<i64><str>").is_none()
+    assert split_generic_export("<i64>").is_none()
+}
+
+test "extract_generic_type_params strips trait bounds and defaults" {
+    assert extract_generic_type_params("identity<T>") == ["T"]
+    assert extract_generic_type_params("parse<T: std.Json, E: std.Show>") == ["T", "E"]
+    assert extract_generic_type_params("std.text.show<T: std.Show + ?Discard>") == ["T"]
+    assert extract_generic_type_params("Bucket.map<T: Foo<A, B>, U = Vec<i64>>") == ["T", "U"]
+    assert extract_generic_type_params("plain_fn").is_empty()
+}
+
+test "substitute_type_params respects identifier and path boundaries without double substitution" {
+    assert substitute_type_params("Vec<T>", ["T"], ["pkg.User"]) == "Vec<pkg.User>"
+    assert substitute_type_params("Option<T>", ["T"], ["i64"]) == "Option<i64>"
+    assert substitute_type_params("Result<T, E>", ["T", "E"], ["pkg.User", "pkg.Err"]) == "Result<pkg.User, pkg.Err>"
+
+    // Must not corrupt longer identifiers, qualified paths, raw identifiers, or string literals
+    assert substitute_type_params("Timestamp", ["T"], ["i64"]) == "Timestamp"
+    assert substitute_type_params("my_T", ["T"], ["i64"]) == "my_T"
+    assert substitute_type_params("pkg.T", ["T"], ["i64"]) == "pkg.T"
+    assert substitute_type_params("T.Item", ["T"], ["i64"]) == "T.Item"
+    assert substitute_type_params("r#T", ["T"], ["i64"]) == "r#T"
+    assert substitute_type_params("str = \"T\"", ["T"], ["i64"]) == "str = \"T\""
+
+    // Simultaneous swap without double-substitution
+    assert substitute_type_params("Result<T, U>", ["T", "U"], ["U", "i64"]) == "Result<U, i64>"
+}
+
+test "parse_generic_fn_instantiation monomorphizes signatures and checks errors" {
+    let parsed = parse_generic_fn_instantiation(
+        "gdemo",
+        "gdemo.first_or_none<gdemo.Item>",
+        "gdemo.first_or_none",
+        ["gdemo.Item"],
+        "pub fn first_or_none<T>(items: Vec<T>) -> Option<T>",
+    )?
+    assert parsed.operation.origin == "gdemo.first_or_none<gdemo.Item>"
+    assert parsed.operation.call_target == "gdemo.first_or_none"
+    assert parsed.operation.type_args == ["gdemo.Item"]
+    assert parsed.operation.params.len() == 1
+    assert parsed.operation.params[0].ty == "std.Vec<gdemo.Item>"
+    assert parsed.operation.result == "std.Option<gdemo.Item>"
+    assert parsed.custom_types.contains("gdemo.Item")
+
+    // Generic failure type parameter substituted in fails { E }
+    let fallible = parse_generic_fn_instantiation(
+        "gdemo",
+        "gdemo.decode<gdemo.Item, gdemo.Bad>",
+        "gdemo.decode",
+        ["gdemo.Item", "gdemo.Bad"],
+        "pub fn decode<T: std.Json, E>(raw: str) -> T fails { E }",
+    )?
+    assert fallible.operation.result == "gdemo.Item"
+    assert fallible.operation.failures == ["gdemo.Bad"]
+    assert fallible.operation.type_args == ["gdemo.Item", "gdemo.Bad"]
+
+    // Non-generic called with type args -> not_generic
+    match (try parse_generic_fn_instantiation(
+        "gdemo", "gdemo.plain<i64>", "gdemo.plain", ["i64"], "pub fn plain(x: i64) -> i64",
+    )) {
+        .Err(p) => assert p.diagnostics[0].code == "not_generic"
+        .Ok(_) => { dbg("expected not_generic"); assert false }
+    }
+
+    // Arity mismatch -> generic_arity_mismatch
+    match (try parse_generic_fn_instantiation(
+        "gdemo", "gdemo.pick_first<i64>", "gdemo.pick_first", ["i64"], "pub fn pick_first<A, B>(a: A, b: B) -> A",
+    )) {
+        .Err(p) => assert p.diagnostics[0].code == "generic_arity_mismatch"
+        .Ok(_) => { dbg("expected generic_arity_mismatch"); assert false }
+    }
+
+    // Wildcard type arg -> invalid_signature
+    match (try parse_generic_fn_instantiation(
+        "gdemo", "gdemo.identity<*>", "gdemo.identity", ["*"], "pub fn identity<T>(move x: T) -> T",
+    )) {
+        .Err(p) => {
+            assert p.diagnostics[0].code == "invalid_signature"
+            assert p.diagnostics[0].fix.contains("<i64>")
+        }
+        .Ok(_) => { dbg("expected wildcard rejection"); assert false }
+    }
+
+    // Bare generic -> invalid_signature with actionable fix mentioning concrete instantiation
+    match (try parse_fn_signature("gdemo.identity", "pub fn identity<T>(move x: T) -> T")) {
+        .Err(p) => {
+            assert p.diagnostics[0].code == "invalid_signature"
+            assert p.diagnostics[0].message.contains("concrete type arguments")
+            assert p.diagnostics[0].fix.contains("gdemo.identity<i64>")
+        }
+        .Ok(_) => { dbg("expected bare generic rejection"); assert false }
+    }
+}
+
+priv fn write_generic_demo_pkg(root: str, toml: str)
+        needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(root, "package.blood"), """
+Package {
+    name: "gdemo"
+    version: "0.1.0"
+    caps: []
+}
+""")?
+    std.sys.write_text(std.path.join(root, "lib.blood"), """
+namespace gdemo
+
+@derive(std.Json)
+pub struct Item {
+    pub id: i64
+    pub label: str
+}
+
+pub struct Box {
+    pub tag: str
+}
+
+/// Return the input unchanged.
+pub fn identity<T>(move x: T) -> T {
+    move x
+}
+
+/// Wrap an item into a tagged Box.
+pub fn wrap<T: std.Json>(val: T) -> Box {
+    Box { tag: std.json.encode(val) }
+}
+
+pub fn pick_first<A, B>(move a: A, _b: B) -> A {
+    move a
+}
+
+pub fn Box.make<T: std.Json>(val: T) -> Box {
+    Box { tag: std.json.encode(val) }
+}
+
+pub fn to_json_len<T: std.Json>(val: T) -> u64 {
+    std.json.encode(val).len()
+}
+
+pub fn first_or_none<T: std.Clone>(items: Vec<T>) -> Option<T> {
+    items.get_cloned(0)
+}
+
+pub fn unwrap_opt<T>(move val: T) -> T {
+    move val
+}
+
+pub fn concrete_ping() -> i64 {
+    42
+}
+""")?
+    std.sys.write_text(std.path.join(root, "bridge.toml"), toml)?
+}
+
+priv fn find_op_by_origin(desc: bridge_core.Description, origin: str) -> Option<bridge_core.Operation> {
+    for entry in desc.entries {
+        for op in entry.operations {
+            if op.origin == origin { return .Some(op.clone()) }
+        }
+    }
+    .None
+}
+
+test "real workspace exports concrete generic instantiations and populates IR" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bridge-generic-exports-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        write_generic_demo_pkg(root, """
+exports = [
+    "gdemo.identity<i64>",
+    "gdemo.identity<str>",
+    "gdemo.wrap<gdemo.Item>",
+    "gdemo.pick_first<i64, str>",
+    "gdemo.Box.make<i64>",
+    "gdemo.to_json_len<gdemo.Item>",
+    "gdemo.first_or_none<gdemo.Item>",
+    "gdemo.unwrap_opt<Option<gdemo.Item>>",
+    "gdemo.identity<Vec<i64>>",
+]
+targets = ["python"]
+""")?
+        let req = CliRequest {
+            action: .Generate,
+            project_dir: root,
+            targets: [.Python],
+        }
+        let proj = Project.open(req) catch {
+            e => {
+                dbg("open failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+                assert false
+                return
+            }
+        }
+        defer proj.close()
+        let desc = proj.description()
+        assert desc.entries.len() == 9
+
+        let .Some(id_i64) = find_op_by_origin(desc, "gdemo.identity<i64>") else { assert false; return }
+        assert id_i64.call_target == "gdemo.identity"
+        assert id_i64.type_args == ["i64"]
+        assert id_i64.params[0].ty == "i64"
+        assert id_i64.result == "i64"
+        assert operation_call_symbol(desc, id_i64)? == "r#gdemo.r#identity<i64>"
+
+        let .Some(id_str) = find_op_by_origin(desc, "gdemo.identity<str>") else { assert false; return }
+        assert id_str.call_target == "gdemo.identity"
+        assert id_str.type_args == ["str"]
+        assert id_str.result == "str"
+
+        let .Some(wrap_item) = find_op_by_origin(desc, "gdemo.wrap<gdemo.Item>") else { assert false; return }
+        assert wrap_item.call_target == "gdemo.wrap"
+        assert wrap_item.type_args == ["gdemo.Item"]
+        assert wrap_item.params[0].ty == "gdemo.Item"
+        assert wrap_item.result == "gdemo.Box"
+        assert operation_call_symbol(desc, wrap_item)? == "r#gdemo.r#wrap<r#gdemo.r#Item>"
+
+        let .Some(pick) = find_op_by_origin(desc, "gdemo.pick_first<i64, str>") else { assert false; return }
+        assert pick.call_target == "gdemo.pick_first"
+        assert pick.type_args == ["i64", "str"]
+        assert pick.params.len() == 2
+        assert pick.params[0].ty == "i64"
+        assert pick.params[1].ty == "str"
+        assert pick.result == "i64"
+
+        let .Some(box_make) = find_op_by_origin(desc, "gdemo.Box.make<i64>") else { assert false; return }
+        assert box_make.call_target == "gdemo.Box.make"
+        assert box_make.type_args == ["i64"]
+        assert box_make.result == "gdemo.Box"
+        assert operation_call_symbol(desc, box_make)? == "r#gdemo.r#Box.r#make<i64>"
+
+        let .Some(json_len) = find_op_by_origin(desc, "gdemo.to_json_len<gdemo.Item>") else { assert false; return }
+        assert json_len.call_target == "gdemo.to_json_len"
+        assert json_len.type_args == ["gdemo.Item"]
+        assert json_len.params[0].ty == "gdemo.Item"
+        assert json_len.result == "u64"
+
+        let .Some(first_item) = find_op_by_origin(desc, "gdemo.first_or_none<gdemo.Item>") else { assert false; return }
+        assert first_item.params[0].ty == "std.Vec<gdemo.Item>"
+        assert first_item.result == "std.Option<gdemo.Item>"
+
+        let .Some(nested_opt) = find_op_by_origin(desc, "gdemo.unwrap_opt<Option<gdemo.Item>>") else { assert false; return }
+        assert nested_opt.type_args == ["std.Option<gdemo.Item>"]
+        assert nested_opt.result == "std.Option<gdemo.Item>"
+        assert operation_call_symbol(desc, nested_opt)? == "r#gdemo.r#unwrap_opt<Option<r#gdemo.r#Item>>"
+
+        let .Some(id_vec) = find_op_by_origin(desc, "gdemo.identity<Vec<i64>>") else { assert false; return }
+        assert id_vec.type_args == ["std.Vec<i64>"]
+        assert operation_call_symbol(desc, id_vec)? == "r#gdemo.r#identity<Vec<i64>>"
+
+        // Custom types discovered from generic type args must be in desc.values
+        assert bridge_core.find_value(desc, "gdemo.Item").is_some()
+        assert bridge_core.find_value(desc, "gdemo.Box").is_some()
+        assert bridge_core.find_value(desc, "std.Vec<gdemo.Item>").is_some()
+        assert bridge_core.find_value(desc, "std.Option<gdemo.Item>").is_some()
+        assert bridge_core.find_value(desc, "std.Vec<i64>").is_some()
+
+        // Docs copied from underlying generic function onto each concrete instantiation
+        let has_id_doc = for src in desc.sources {
+            if src.origin == "gdemo.identity<i64>" && src.doc.contains("unchanged") { break true }
+        } else { false }
+        assert has_id_doc
+
+        // Native source emission & real shared library compilation succeed
+        let emitted = native_exports(desc, "gdemo_bridge", "gdemo_native")?
+        assert emitted.contains("r#gdemo.r#identity<i64>")
+        assert emitted.contains("r#gdemo.r#wrap<r#gdemo.r#Item>")
+        assert emitted.contains("r#gdemo.r#Box.r#make<i64>")
+        let lib = build_library(proj, desc, .Shared) catch {
+            e => {
+                dbg("build_library failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+                assert false
+                return
+            }
+        }
+        assert !lib.bytes.is_empty()
+    }
+}
+
+test "wildcard skips generics and binding-only generic instantiation exports cleanly" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bridge-generic-glob-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        write_generic_demo_pkg(root, """
+exports = ["gdemo.*"]
+targets = ["python"]
+
+[bindings."gdemo.identity<i64>"]
+""")?
+        let req = CliRequest {
+            action: .Generate,
+            project_dir: root,
+            targets: [.Python],
+        }
+        let proj = Project.open(req) catch {
+            e => {
+                dbg("open failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+                assert false
+                return
+            }
+        }
+        defer proj.close()
+        let desc = proj.description()
+        assert desc.entries.len() == 2
+        assert find_op_by_origin(desc, "gdemo.concrete_ping").is_some()
+        assert find_op_by_origin(desc, "gdemo.identity<i64>").is_some()
+    }
+}
+
+test "wildcard over package with only generic functions reports actionable fix" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bridge-generic-only-glob-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        std.sys.write_text(std.path.join(root, "package.blood"), """
+Package {
+    name: "gonly"
+    version: "0.1.0"
+    caps: []
+}
+""")?
+        std.sys.write_text(std.path.join(root, "lib.blood"), """
+namespace gonly
+
+pub fn identity<T>(move x: T) -> T {
+    move x
+}
+""")?
+        std.sys.write_text(std.path.join(root, "bridge.toml"), """
+exports = ["gonly.*"]
+targets = ["python"]
+""")?
+        let req = CliRequest {
+            action: .Generate,
+            project_dir: root,
+            targets: [.Python],
+        }
+        match (try Project.open(req)) {
+            .Err(p) => {
+                assert p.diagnostics[0].code == "missing_export"
+                assert p.diagnostics[0].message.contains("only generic functions")
+                assert p.diagnostics[0].fix.contains("gonly.identity<i64>")
+            }
+            .Ok(proj) => {
+                proj.close()
+                dbg("expected missing_export for generic-only glob")
+                assert false
+            }
+        }
+    }
+}
+
+test "real workspace rejects bare generic, arity mismatch, and non-generic with type args" {
+    provide { std.sys.Host } {
+        let cases: Vec<(str, str)> = [
+            ("exports = [\"gdemo.identity\"]\ntargets = [\"python\"]\n", "invalid_signature"),
+            ("exports = [\"gdemo.pick_first<i64>\"]\ntargets = [\"python\"]\n", "generic_arity_mismatch"),
+            ("exports = [\"gdemo.concrete_ping<i64>\"]\ntargets = [\"python\"]\n", "not_generic"),
+        ]
+        for c in cases {
+            let tmp = std.r#test.TempDir.with_prefix("bridge-generic-err-")?
+            defer { let _ = try tmp.close() }
+            let root = tmp.path()
+            write_generic_demo_pkg(root, c.0)?
+            let req = CliRequest {
+                action: .Generate,
+                project_dir: root,
+                targets: [.Python],
+            }
+            match (try Project.open(req)) {
+                .Err(p) => assert p.diagnostics[0].code == c.1
+                .Ok(proj) => {
+                    proj.close()
+                    dbg("expected error ${c.1} for ${c.0}")
+                    assert false
+                }
+            }
+        }
+    }
+}

@@ -1258,7 +1258,7 @@ test "validate_plain_enum_entries rejects missing and non-enum entries" {
     }
 }
 
-test "native_exports gives clear defaulted_parameter diagnostic for defaulted fn parameter" {
+test "native_exports emits presence-tag decoding and branching for defaulted fn parameters" {
     let d = bridge_core.Description {
         versions: bridge_core.versions(),
         package: "dur",
@@ -1278,12 +1278,44 @@ test "native_exports gives clear defaulted_parameter diagnostic for defaulted fn
             }],
         }],
     }
-    match (try native_exports(d, "bridge_test_", "bridge_test")) {
-        .Err(p) => {
-            assert p.diagnostics[0].code == "defaulted_parameter"
-            assert p.diagnostics[0].location == "dur.count.n"
+    let src = native_exports(d, "bridge_test_", "bridge_test") catch {
+        e => { dbg("unexpected error: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    assert src.contains("let pres_0 = try { w.read_tag()? }")
+    assert src.contains("let arg_0: Option<u64> = if pres_0 == 1")
+    assert src.contains("if arg_0 is .Some(s_0)")
+    assert src.contains("r#dur.r#count(s_0)")
+    assert src.contains("r#dur.r#count()")
+
+    let seven_params: Vec<bridge_core.Field> = [
+        bridge_core.Field {
+            name: "p$i",
+            ty: "u64",
+            fallback: .Literal { kind: "u64", value: "$i" },
         }
-        .Ok(_) => { dbg("expected defaulted_parameter error"); assert false }
+        for i in 0..7
+    ]
+    let d_too_many = bridge_core.Description {
+        versions: bridge_core.versions(),
+        package: "dur",
+        version: "0.1.0",
+        entries: [bridge_core.Declaration {
+            origin: "dur.many",
+            kind: .Function,
+            operations: [bridge_core.Operation {
+                origin: "dur.many",
+                params: seven_params,
+                result: "u64",
+                dispatch: 1,
+            }],
+        }],
+    }
+    match (try native_exports(d_too_many, "bridge_test_", "bridge_test")) {
+        .Err(p) => {
+            assert p.diagnostics[0].code == "too_many_defaulted_params"
+            assert p.diagnostics[0].location == "dur.many"
+        }
+        .Ok(_) => { dbg("expected too_many_defaulted_params error"); assert false }
     }
 }
 

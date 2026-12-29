@@ -1,0 +1,317 @@
+namespace bridge_build
+
+// ---------------------------------------------------------------------------
+// Explicit generic function instantiation parsing & type-parameter substitution
+// ---------------------------------------------------------------------------
+
+/// Split an explicit generic export such as `"pkg.parse<pkg.User>"` or
+/// `"pkg.pair_first<i64, str>"` into `(base_origin, raw_type_args)`.
+/// Returns `.None` when `raw` is not a well-formed generic instantiation.
+pub fn split_generic_export(raw: str) -> Option<(str, Vec<str>)> {
+    let s = raw.trim()
+    let .Ok(lt) = try s.find("<") else { return .None }
+    if !s.ends_with(">") { return .None }
+    let .Some(gt) = find_matching_delim(s, lt, 60, 62) else { return .None }
+    if gt != s.len() - 1 { return .None }
+    let base = s[..lt].trim()
+    if base.is_empty() { return .None }
+    let inner = s[lt + 1..gt].trim()
+    if inner.is_empty() { return .None }
+    let .Some(args) = split_nonempty_top_level(inner, 44) else { return .None }
+    .Some((base, args))
+}
+
+priv fn split_nonempty_top_level(text: str, sep: u8) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let bs: [u8] = text
+    let d = DelimDepth {}
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < bs.len() {
+        let next = skip_lexical_atom(bs, i)
+        if next > i { i = next; continue }
+        let b = bs[i]
+        if !delim_step(mut d, b) && b == sep && delim_is_zero(d) {
+            let part = text[start..i].trim()
+            if part.is_empty() { return .None }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if !delim_is_zero(d) { return .None }
+    let tail = text[start..bs.len()].trim()
+    if tail.is_empty() { return .None }
+    out.push(tail)
+    .Some(out)
+}
+
+priv fn is_generic_fn_signature(signature: str) -> bool {
+    let sig = strip_vis_prefix(signature)
+    if !sig.starts_with("fn ") { return false }
+    let .Ok(open_p) = try sig.find("(") else { return false }
+    sig[3..open_p].trim().contains("<")
+}
+
+/// Extract ordered generic type parameter names from a function head such as
+/// `parse<T: std.Json, E: std.Show>` or `Bucket.map<T, U = i64>`.
+pub fn extract_generic_type_params(fn_head: str) -> Vec<str> {
+    let head = fn_head.trim()
+    let .Ok(lt) = try head.find("<") else { return [] }
+    let .Some(gt) = find_matching_delim(head, lt, 60, 62) else { return [] }
+    let inner = head[lt + 1..gt].trim()
+    if inner.is_empty() { return [] }
+    let out: Vec<str> = []
+    for raw in split_top_level(inner, 44) {
+        let name = extract_type_param_name(raw)
+        if !name.is_empty() { out.push(name) }
+    }
+    out
+}
+
+priv fn extract_type_param_name(raw_param: str) -> str {
+    let bs: [u8] = raw_param
+    let end = bs.len()
+    for i in 0..bs.len() {
+        if bs[i] == 58 || bs[i] == 61 {
+            end = i
+            break
+        }
+    }
+    raw_param[..end].trim().replace("r#", "")
+}
+
+priv fn find_param_index(param_names: Vec<str>, token: str) -> Option<u64> {
+    for i in 0..param_names.len() {
+        if param_names[i] == token { return .Some(i) }
+    }
+    .None
+}
+
+/// Replace standalone generic type parameter identifiers with their concrete
+/// replacements without corrupting longer identifiers, qualified paths, raw
+/// identifiers, comments, or string literals.
+pub fn substitute_type_params(text: str, param_names: Vec<str>, replacements: Vec<str>) -> str {
+    if param_names.is_empty() || param_names.len() != replacements.len() {
+        return text.clone()
+    }
+    let bs: [u8] = text
+    let out = ""
+    let last: u64 = 0
+    let i: u64 = 0
+    while i < bs.len() {
+        let atom_end = skip_lexical_atom(bs, i)
+        if atom_end > i { i = atom_end; continue }
+        if bs[i] == 114 && i + 2 < bs.len() && bs[i + 1] == 35 && identifier_byte(bs[i + 2]) {
+            i += 2
+            while i < bs.len() && identifier_byte(bs[i]) { i += 1 }
+            continue
+        }
+        if identifier_byte(bs[i]) {
+            let start = i
+            while i < bs.len() && identifier_byte(bs[i]) { i += 1 }
+            let prev_dot = start > 0 && bs[start - 1] == 46
+            let next_dot = i < bs.len() && bs[i] == 46
+            if !prev_dot && !next_dot {
+                if find_param_index(param_names, text[start..i]) is .Some(idx) {
+                    out.push(text[last..start])
+                    out.push(replacements[idx])
+                    last = i
+                }
+            }
+            continue
+        }
+        i += 1
+    }
+    out.push(text[last..bs.len()])
+    out
+}
+
+priv fn substitute_param_list(param_list: str, param_names: Vec<str>, replacements: Vec<str>) -> str {
+    if param_list.trim().is_empty() { return "" }
+    let parts: Vec<str> = []
+    for raw in split_top_level(param_list, 44) {
+        if (try raw.find(":")) is .Ok(colon) {
+            let lhs = raw[..colon]
+            let rhs = substitute_type_params(raw[colon + 1..].clone(), param_names, replacements)
+            parts.push("$lhs:$rhs")
+        } else {
+            parts.push(raw.clone())
+        }
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn reject_wildcard_type_args(origin: str, base_origin: str, raw_type_args: Vec<str>)
+        fails { bridge_core.Problem } {
+    for arg in raw_type_args {
+        if arg == "*" || arg == "_" || arg.contains("*") {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "invalid_signature",
+                location: origin.clone(),
+                message: "Generic function '$base_origin' cannot be exported with wildcard type argument '$arg'.",
+                fix: "Specify concrete instantiations such as \"$base_origin<i64>\" in bridge.toml.",
+            })
+        }
+    }
+}
+
+/// Parse a generic Blood function signature instantiated with concrete type
+/// arguments from `bridge.toml` into a monomorphized `bridge_core.Operation`.
+pub fn parse_generic_fn_instantiation(
+    scope: str,
+    raw_export: str,
+    base_origin: str,
+    raw_type_args: Vec<str>,
+    signature: str,
+) -> ParsedFnSig fails { bridge_core.Problem } {
+    let origin = raw_export.trim()
+    let sig = strip_vis_prefix(signature)
+    if !sig.starts_with("fn ") {
+        fail parse_fn_err(origin, "Expected function signature starting with 'fn'.")
+    }
+    let .Ok(open_p) = try sig.find("(") else {
+        fail parse_fn_err(origin, "Missing '(' in function signature.")
+    }
+    let .Some(close_p) = find_matching_paren(sig, open_p) else {
+        fail parse_fn_err(origin, "Missing matching ')' in function signature.")
+    }
+    let declared = extract_generic_type_params(sig[3..open_p].trim())
+    if declared.is_empty() {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "not_generic",
+            location: origin.clone(),
+            message: "Function '$base_origin' is not generic and does not accept type arguments.",
+            fix: "Export '$base_origin' without '<...>' type arguments in bridge.toml.",
+        })
+    }
+    reject_wildcard_type_args(origin, base_origin, raw_type_args)?
+    if declared.len() != raw_type_args.len() {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "generic_arity_mismatch",
+            location: origin.clone(),
+            message: "Generic function '$base_origin' expects ${declared.len()} type argument(s), got ${raw_type_args.len()}.",
+            fix: "Provide ${declared.len()} concrete type argument(s) for '$base_origin' in bridge.toml.",
+        })
+    }
+    let values: Vec<bridge_core.Value> = []
+    let custom_types: Vec<str> = []
+    let canon_type_args: Vec<str> = []
+    for raw_arg in raw_type_args {
+        let canon = canonicalize_type(scope, raw_arg, origin, mut values, mut custom_types)?
+        canon_type_args.push(canon)
+    }
+    let sub_params = substitute_param_list(sig[open_p + 1..close_p], declared, canon_type_args)
+    let sub_after = substitute_type_params(sig[close_p + 1..].trim(), declared, canon_type_args)
+    let tail_anchored = ") $sub_after"
+    let forwards_e = take_bare_fails_e(mut tail_anchored)
+    let raw_fails = take_effect_row(scope, mut tail_anchored, "fails")
+    let services = take_effect_row(scope, mut tail_anchored, "needs")
+    let parsed = parse_fn_body(
+        FnBodyInput {
+            scope: scope.clone(),
+            origin: origin.clone(),
+            param_list: sub_params,
+            raw_tail: tail_anchored[1..].trim(),
+            raw_fails,
+            services,
+            forwards_e,
+        },
+        move values,
+        move custom_types,
+    )?
+    parsed.operation.call_target = base_origin.clone()
+    parsed.operation.type_args = canon_type_args
+    parsed
+}
+
+priv fn resolve_generic_export_entry(
+    entry: str,
+    catalog: Vec<Symbol>,
+    mut seen: Vec<str>,
+    mut out: Vec<MatchedExport>,
+) fails { bridge_core.Problem } {
+    let .Some((base, raw_args)) = split_generic_export(entry) else {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_signature",
+            location: entry.clone(),
+            message: "Malformed generic export '$entry'.",
+            fix: "Specify concrete instantiations such as \"pkg.fn<i64>\" in bridge.toml.",
+        })
+    }
+    if base.contains("*") {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_signature",
+            location: entry.clone(),
+            message: "Generic wildcard export '$entry' cannot be exported without a concrete function name.",
+            fix: "Specify concrete instantiations such as \"pkg.fn<i64>\" in bridge.toml.",
+        })
+    }
+    let found = for s in catalog {
+        if s.name == base && s.kind == "fn" && s.visibility == "pub" {
+            if !seen.contains(entry) {
+                seen.push(entry.clone())
+                out.push(MatchedExport {
+                    sym: s.clone(),
+                    from_glob: false,
+                    export_origin: entry.clone(),
+                    type_args: raw_args.clone(),
+                })
+            }
+            break true
+        }
+    } else { false }
+    if !found {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "missing_export",
+            location: "bridge.toml",
+            message: "Exported generic function '$base' (from '$entry') was not found as a public function.",
+            fix: "Declare `pub fn` matching '$base' or fix the name in bridge.toml `exports`.",
+        })
+    }
+}
+
+priv fn copy_generic_docs(pairs: Vec<(str, str)>, mut sources: Vec<bridge_core.Source>) {
+    let snapshot = sources.clone()
+    for pair in pairs {
+        let base = pair.0
+        let inst = pair.1
+        let prefix = "$base."
+        for src in snapshot {
+            if src.origin == base && !src.doc.is_empty() {
+                merge_doc_source(mut sources, bridge_core.Source {
+                    origin: inst.clone(),
+                    doc: src.doc.clone(),
+                })
+            } else if src.origin.starts_with(prefix) && !src.doc.is_empty() {
+                let member = src.origin[prefix.len()..]
+                merge_doc_source(mut sources, bridge_core.Source {
+                    origin: "$inst.$member",
+                    doc: src.doc.clone(),
+                })
+            }
+        }
+    }
+}
+
+priv fn is_pub_fn_in_catalog(catalog: Vec<Symbol>, name: str) -> bool {
+    for s in catalog {
+        if s.name == name && s.kind == "fn" && s.visibility == "pub" { return true }
+    }
+    false
+}
+
+priv fn collect_preverified_generic_origins(
+    parts: Vec<bridge_core.Fragment>,
+    catalog: Vec<Symbol>,
+    mut out: Vec<str>,
+) {
+    for part in parts {
+        if part.entry.operations.len() == 1 {
+            let target = part.entry.operations[0].call_target
+            if !target.is_empty() && is_pub_fn_in_catalog(catalog, target) {
+                push_unique_str(mut out, part.entry.origin)
+            }
+        }
+    }
+}

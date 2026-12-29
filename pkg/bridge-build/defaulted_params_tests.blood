@@ -1,0 +1,275 @@
+namespace bridge_build
+
+priv fn defaulted_params_c_helpers(built: BuiltLibrary) -> str {
+    let out = c_caller_header(built.interface.identity)
+    out.push("""
+static uint8_t *put_str(uint8_t *p, const char *s) {
+    uint32_t n = (uint32_t)strlen(s);
+    memcpy(p, &n, 4);
+    memcpy(p + 4, s, n);
+    return p + 4 + n;
+}
+
+static uint8_t *put_u32(uint8_t *p, uint32_t v) {
+    memcpy(p, &v, 4);
+    return p + 4;
+}
+
+static uint8_t *put_i64(uint8_t *p, int64_t v) {
+    memcpy(p, &v, 8);
+    return p + 8;
+}
+
+static int expect_str_call(const bridge_reply_v1 *id_rep, uint32_t op,
+        const uint8_t *in, size_t in_len, const char *expected) {
+    uint8_t out[512];
+    bridge_reply_v1 r;
+    bridge_request_v1 q = cached_req(2, id_rep);
+    q.operation = op;
+    q.input = in;
+    q.input_size = in_len;
+    q.destination = out;
+    q.capacity = sizeof out;
+    uint32_t st = ${built.symbol}(&q, &r);
+    if (st != 1) { fprintf(stderr, "op %u status %u\\n", op, st); return 0; }
+    size_t want_len = strlen(expected);
+    uint32_t got_len = 0;
+    if (r.size != 4 + want_len) {
+        fprintf(stderr, "op %u size %zu want %zu\\n", op, (size_t)r.size, 4 + want_len);
+        return 0;
+    }
+    memcpy(&got_len, out, 4);
+    if (got_len != want_len || memcmp(out + 4, expected, want_len) != 0) {
+        fprintf(stderr, "op %u got '%.*s' want '%s'\\n", op, (int)got_len, (const char *)(out + 4), expected);
+        return 0;
+    }
+    return 1;
+}
+
+static int expect_i64_call(const bridge_reply_v1 *id_rep, uint32_t op,
+        const uint8_t *in, size_t in_len, int64_t expected) {
+    uint8_t out[16];
+    bridge_reply_v1 r;
+    bridge_request_v1 q = cached_req(2, id_rep);
+    q.operation = op;
+    q.input = in;
+    q.input_size = in_len;
+    q.destination = out;
+    q.capacity = sizeof out;
+    uint32_t st = ${built.symbol}(&q, &r);
+    if (st != 1 || r.size != 8) { fprintf(stderr, "op %u status %u size %zu\\n", op, st, (size_t)r.size); return 0; }
+    int64_t got = 0;
+    memcpy(&got, out, 8);
+    if (got != expected) {
+        fprintf(stderr, "op %u got %lld want %lld\\n", op, (long long)got, (long long)expected);
+        return 0;
+    }
+    return 1;
+}
+""")
+    out
+}
+
+priv fn defaulted_params_c_main(built: BuiltLibrary, greet_op: u32, tag_op: u32, comp_op: u32) -> str {
+    """
+int main(void) {
+    bridge_reply_v1 id_rep;
+    bridge_request_v1 q = base_req(1);
+    if (${built.symbol}(&q, &id_rep) != 1) return 10;
+
+    uint8_t buf[256];
+    uint8_t *p;
+
+    /* 1. greet("World") -> all defaults omitted */
+    p = put_str(buf, "World");
+    *p++ = 0; /* prefix omitted */
+    *p++ = 0; /* times omitted */
+    if (!expect_str_call(&id_rep, $greet_op, buf, (size_t)(p - buf), "Hello World")) return 20;
+
+    /* 2. greet("World", "Hi") -> prefix supplied, times omitted */
+    p = put_str(buf, "World");
+    *p++ = 1; p = put_str(p, "Hi");
+    *p++ = 0; /* times omitted */
+    if (!expect_str_call(&id_rep, $greet_op, buf, (size_t)(p - buf), "Hi World")) return 21;
+
+    /* 3. greet("World", <omitted>, 3) -> prefix omitted, times supplied */
+    p = put_str(buf, "World");
+    *p++ = 0; /* prefix omitted -> literal "Hello" */
+    *p++ = 1; p = put_u32(p, 3);
+    if (!expect_str_call(&id_rep, $greet_op, buf, (size_t)(p - buf), "Hello World|Hello World|Hello World")) return 22;
+
+    /* 4. greet("World", "Yo", 2) -> all supplied */
+    p = put_str(buf, "World");
+    *p++ = 1; p = put_str(p, "Yo");
+    *p++ = 1; p = put_u32(p, 2);
+    if (!expect_str_call(&id_rep, $greet_op, buf, (size_t)(p - buf), "Yo World|Yo World")) return 23;
+
+    /* 5. tag_it("doc") -> move Option<str> omitted */
+    p = put_str(buf, "doc");
+    *p++ = 0;
+    if (!expect_str_call(&id_rep, $tag_op, buf, (size_t)(p - buf), "doc:none")) return 30;
+
+    /* 6. tag_it("doc", .None) -> move Option<str> explicitly supplied as None */
+    p = put_str(buf, "doc");
+    *p++ = 1; /* presence = supplied */
+    *p++ = 0; /* Option tag = None */
+    if (!expect_str_call(&id_rep, $tag_op, buf, (size_t)(p - buf), "doc:none")) return 31;
+
+    /* 7. tag_it("doc", .Some("v1")) -> move Option<str> explicitly supplied as Some */
+    p = put_str(buf, "doc");
+    *p++ = 1; /* presence = supplied */
+    *p++ = 1; /* Option tag = Some */
+    p = put_str(p, "v1");
+    if (!expect_str_call(&id_rep, $tag_op, buf, (size_t)(p - buf), "doc:v1")) return 32;
+
+    /* 8. with_computed(10) -> both omitted -> 10 + 100 + 5 = 115 */
+    p = put_i64(buf, 10);
+    *p++ = 0;
+    *p++ = 0;
+    if (!expect_i64_call(&id_rep, $comp_op, buf, (size_t)(p - buf), 115)) return 40;
+
+    /* 9. with_computed(10, 20) -> step supplied, extra omitted -> 35 */
+    p = put_i64(buf, 10);
+    *p++ = 1; p = put_i64(p, 20);
+    *p++ = 0;
+    if (!expect_i64_call(&id_rep, $comp_op, buf, (size_t)(p - buf), 35)) return 41;
+
+    /* 10. with_computed(10, 20, 3) -> all supplied -> 33 */
+    p = put_i64(buf, 10);
+    *p++ = 1; p = put_i64(p, 20);
+    *p++ = 1; p = put_i64(p, 3);
+    if (!expect_i64_call(&id_rep, $comp_op, buf, (size_t)(p - buf), 33)) return 42;
+
+    /* 11. with_computed(10, <omitted>, 3) -> skipping computed default returns ArgumentError (4) */
+    p = put_i64(buf, 10);
+    *p++ = 0;
+    *p++ = 1; p = put_i64(p, 3);
+    {
+        uint8_t out[16];
+        bridge_reply_v1 r;
+        bridge_request_v1 cq = cached_req(2, &id_rep);
+        cq.operation = $comp_op;
+        cq.input = buf;
+        cq.input_size = (size_t)(p - buf);
+        cq.destination = out;
+        cq.capacity = sizeof out;
+        if (${built.symbol}(&cq, &r) != 4) return 43;
+    }
+
+    printf("defaulted_params_e2e_ok\\n");
+    return 0;
+}
+"""
+}
+
+test "end-to-end native defaulted parameters compile and run from C11" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bridge-defaulted-params-") catch { _ => { assert false; return } }
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+
+        std.sys.write_text(std.path.join(root, "package.blood"), "Package { name: \"def_api\" }\n") catch { _ => { assert false; return } }
+        std.sys.write_text(std.path.join(root, "def_api.blood"), r#"
+namespace def_api
+
+priv fn compute_step() -> i64 { 100 }
+
+pub fn greet(name: str, prefix: str = "Hello", times: u32 = 1) -> str {
+    let parts: Vec<str> = []
+    for _ in 0..times {
+        parts.push("$prefix $name")
+    }
+    std.text.join(parts, "|")
+}
+
+pub fn tag_it(item: str, move label: Option<str> = .None) -> str {
+    if label is .Some(v) { "$item:$v" } else { "$item:none" }
+}
+
+pub fn with_computed(base: i64, step: i64 = compute_step(), extra: i64 = 5) -> i64 {
+    base + step + extra
+}
+"#) catch { _ => { assert false; return } }
+        std.sys.write_text(std.path.join(root, "bridge.toml"), """
+exports = ["def_api.greet", "def_api.tag_it", "def_api.with_computed"]
+""") catch { _ => { assert false; return } }
+
+        let req = CliRequest { action: .Generate, project_dir: root.clone() }
+        let project = open_project(req) catch {
+            e => {
+                dbg("open_project failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+                assert false
+                return
+            }
+        }
+        defer project.close()
+
+        let desc = project.description()
+        let greet_op = find_dispatch_id(desc, "def_api.greet")
+        let tag_op = find_dispatch_id(desc, "def_api.tag_it")
+        let comp_op = find_dispatch_id(desc, "def_api.with_computed")
+        assert greet_op > 0 && tag_op > 0 && comp_op > 0
+
+        let shared = build_library(project, desc, .Shared) catch {
+            e => {
+                dbg("build_library failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}")
+                assert false
+                return
+            }
+        }
+        let c_src = defaulted_params_c_helpers(shared)
+        c_src.push(defaulted_params_c_main(shared, greet_op, tag_op, comp_op))
+        let out = run_c_caller_for_library(shared, c_src)
+        assert out.contains("defaulted_params_e2e_ok")
+    }
+}
+
+test "native_exports wires operation_call_symbol for monomorphized generic fast and general ops" {
+    let d = bridge_core.Description {
+        versions: bridge_core.versions(),
+        package: "gen",
+        version: "0.1.0",
+        entries: [
+            bridge_core.Declaration {
+                origin: "gen.ident_i64",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "gen.ident<i64>",
+                    call_target: "gen.ident",
+                    type_args: ["i64"],
+                    params: [bridge_core.Field { name: "x", ty: "i64" }],
+                    result: "i64",
+                    dispatch: 1,
+                }],
+            },
+            bridge_core.Declaration {
+                origin: "gen.wrap_user",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "gen.wrap<gen.User>",
+                    call_target: "gen.wrap",
+                    type_args: ["gen.User"],
+                    params: [
+                        bridge_core.Field { name: "x", ty: "gen.User" },
+                        bridge_core.Field { name: "times", ty: "u32", fallback: .Literal { kind: "u32", value: "1" } },
+                    ],
+                    result: "gen.User",
+                    dispatch: 2,
+                }],
+            },
+        ],
+        values: [
+            bridge_core.Value {
+                origin: "gen.User",
+                kind: .Record,
+                fields: [bridge_core.Field { name: "name", ty: "str" }],
+            },
+        ],
+    }
+    let src = native_exports(d, "bridge_gen_", "bridge_gen") catch {
+        e => { dbg("unexpected error: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    assert src.contains("r#gen.r#ident<i64>(arg_0)")
+    assert src.contains("r#gen.r#wrap<r#gen.r#User>(arg_0, s_1)")
+    assert src.contains("r#gen.r#wrap<r#gen.r#User>(arg_0)")
+}

@@ -31,19 +31,38 @@ pub struct BindingConfig {
     pub location: str = "bridge.toml"
 }
 
-/// Per-client configuration parsed from `[clients."<Service>"]` in `bridge.toml`.
+/// Per-client configuration parsed from `[clients."<Service>"]` or
+/// scope-hosted session `[clients.<Name>]` in `bridge.toml`.
 @derive(std.Json, std.Eq)
 pub struct ClientConfig {
     pub origin: str
-    pub open: str
-    pub layer: str
+    pub open: str = ""
+    pub layer: str = ""
     pub close: str = ""
+    pub providers: Vec<str> = []
+    pub methods: Vec<str> = []
+    pub location: str = "bridge.toml"
+}
+
+/// Per-handle configuration parsed from `[handles."<Type>"]` in `bridge.toml`.
+@derive(std.Json, std.Eq)
+pub struct HandleConfig {
+    pub origin: str
+    pub name: str = ""
+    pub methods: Vec<str> = []
+    pub close: str = ""
+    pub stream_read: str = ""
+    pub stream_write: str = ""
+    pub stream_finish: str = ""
+    pub stream_abort: str = ""
     pub location: str = "bridge.toml"
 }
 
 /// Unified `bridge.toml` configuration model.
 pub struct Config {
+    pub name: Option<str> = .None
     pub package: Option<str> = .None
+    pub packages: Vec<str> = []
     pub exports: Vec<str> = []
     pub plain_enums: Vec<str> = []
     pub arrow: bool = false
@@ -51,7 +70,15 @@ pub struct Config {
     pub defaults: DefaultsConfig = DefaultsConfig {}
     pub bindings: Vec<BindingConfig> = []
     pub clients: Vec<ClientConfig> = []
+    pub handles: Vec<HandleConfig> = []
     pub targets: Vec<TargetConfig> = []
+}
+
+pub fn Config.has_sessions(c: Config) -> bool {
+    for cl in c.clients {
+        if !cl.providers.is_empty() { return true }
+    }
+    false
 }
 
 pub fn Config.empty() -> Config {
@@ -107,7 +134,9 @@ pub fn parse_config(text: str) -> Config fails { bridge_core.Problem } {
     for entry in doc.root.entries {
         let loc = entry.span.format("bridge.toml")
         match entry.key {
+            "name" => cfg.name = .Some(expect_non_empty_str(entry.value, loc, "name")?)
             "package" => cfg.package = .Some(expect_non_empty_str(entry.value, loc, "package")?)
+            "packages" => cfg.packages = expect_str_list(entry.value, loc, "packages")?
             "exports" => cfg.exports = expect_str_list(entry.value, loc, "exports")?
             "plain_enums" => cfg.plain_enums = expect_str_list(entry.value, loc, "plain_enums")?
             "arrow" => cfg.arrow = expect_bool(entry.value, loc, "arrow")?
@@ -141,6 +170,10 @@ pub fn parse_config(text: str) -> Config fails { bridge_core.Problem } {
             "clients" => {
                 let tbl = expect_table(entry.value, loc, "clients")?
                 cfg.clients = parse_clients_table(tbl)?
+            }
+            "handles" => {
+                let tbl = expect_table(entry.value, loc, "handles")?
+                cfg.handles = parse_handles_table(tbl)?
             }
             "targets" => match entry.value {
                 .Table { table } => {
@@ -185,6 +218,13 @@ pub fn parse_config(text: str) -> Config fails { bridge_core.Problem } {
                 register_target_table(tid, move sub, loc, mut seen_targets, mut deferred_tables)?
             }
         }
+    }
+    if cfg.package.is_some() && !cfg.packages.is_empty() {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "conflicting_setting", location: "bridge.toml",
+            message: "Cannot set both 'package' and 'packages' in bridge.toml.",
+            fix: "Use either `package = \"...\"` for a single package or `packages = [...]` for a multi-package SDK.",
+        })
     }
     for pair in deferred_tables {
         let parsed = parse_target_table(pair.0, pair.1, cfg.arrow)?
@@ -346,34 +386,99 @@ priv fn parse_client_entry(origin: str, tbl: TomlTable, loc: str)
     let open = ""
     let layer = ""
     let close = ""
+    let providers: Vec<str> = []
+    let methods: Vec<str> = []
     for entry in tbl.entries {
         let eloc = entry.span.format("bridge.toml")
         match entry.key {
             "open" => open = expect_non_empty_str(entry.value, eloc, "open")?
             "layer" => layer = expect_non_empty_str(entry.value, eloc, "layer")?
             "close" => close = expect_non_empty_str(entry.value, eloc, "close")?
+            "providers" => providers = parse_provider_list(entry.value, eloc)?
+            "methods" => methods = expect_str_list(entry.value, eloc, "methods")?
             _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
                 code: "unknown_setting", location: eloc,
                 message: "Unknown setting '${entry.key}' in [clients.\"$origin\"].",
-                fix: "Use open, layer, or close in [clients.\"$origin\"].",
+                fix: "Use open, layer, close, providers, or methods in [clients.\"$origin\"].",
             })
+        }
+    }
+    if !providers.is_empty() {
+        if !layer.is_empty() {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "conflicting_setting", location: loc.clone(),
+                message: "Client '$origin' cannot set both 'providers' (scope-hosted session) and 'layer'.",
+                fix: "Use `providers = [...]` for a scope-hosted session, or `open` + `layer` for a per-call service client.",
+            })
+        }
+        return ClientConfig {
+            origin: origin.clone(), open, layer: "", close, providers, methods, location: loc.clone(),
         }
     }
     if open.is_empty() {
         fail bridge_core.Problem.one(bridge_core.Diagnostic {
             code: "invalid_setting", location: loc.clone(),
             message: "Client '$origin' requires an 'open' function in [clients.\"$origin\"].",
-            fix: "Add open = \"pkg.open\" to [clients.\"$origin\"].",
+            fix: "Add open = \"pkg.open\" (or providers = [...] for a session) to [clients.\"$origin\"].",
         })
     }
     if layer.is_empty() {
         fail bridge_core.Problem.one(bridge_core.Diagnostic {
             code: "invalid_setting", location: loc.clone(),
             message: "Client '$origin' requires a 'layer' provider in [clients.\"$origin\"].",
-            fix: "Add layer = \"pkg.ServiceLayer\" to [clients.\"$origin\"].",
+            fix: "Add layer = \"pkg.ServiceLayer\" (or providers = [...] for a session) to [clients.\"$origin\"].",
         })
     }
     ClientConfig { origin: origin.clone(), open, layer, close, location: loc.clone() }
+}
+
+priv fn parse_handles_table(tbl: TomlTable) -> Vec<HandleConfig> fails { bridge_core.Problem } {
+    let out: Vec<HandleConfig> = []
+    for entry in tbl.entries {
+        let eloc = entry.span.format("bridge.toml")
+        let origin = entry.key.trim()
+        if origin.is_empty() || origin.contains("*") {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "invalid_setting", location: eloc,
+                message: "Handle key '${entry.key}' must be a specific qualified Blood type name.",
+                fix: "Quote the qualified type name, for example [handles.\"pkg.Bucket\"].",
+            })
+        }
+        let sub = expect_table(entry.value, eloc, entry.key)?
+        if is_nested_binding_table(sub) {
+            let hint = dotted_binding_hint(origin, sub)
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "invalid_setting", location: eloc,
+                message: "Handle key '$origin' parsed as a nested table instead of a handle configuration.",
+                fix: "Quote the dotted type name in bridge.toml, for example [handles.\"$hint\"].",
+            })
+        }
+        out.push(parse_handle_entry(origin, sub, eloc)?)
+    }
+    out
+}
+
+priv fn parse_handle_entry(origin: str, tbl: TomlTable, loc: str)
+        -> HandleConfig fails { bridge_core.Problem } {
+    let hc = HandleConfig { origin: origin.clone(), location: loc.clone() }
+    for entry in tbl.entries {
+        let eloc = entry.span.format("bridge.toml")
+        match entry.key {
+            "name" => hc.name = expect_non_empty_str(entry.value, eloc, "name")?
+            "methods" => hc.methods = expect_str_list(entry.value, eloc, "methods")?
+            "close" => hc.close = expect_non_empty_str(entry.value, eloc, "close")?
+            "stream_read" => hc.stream_read = expect_non_empty_str(entry.value, eloc, "stream_read")?
+            "stream_write" => hc.stream_write = expect_non_empty_str(entry.value, eloc, "stream_write")?
+            "stream_finish" => hc.stream_finish = expect_non_empty_str(entry.value, eloc, "stream_finish")?
+            "stream_abort" => hc.stream_abort = expect_non_empty_str(entry.value, eloc, "stream_abort")?
+            _ => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "unknown_setting", location: eloc,
+                message: "Unknown setting '${entry.key}' in [handles.\"$origin\"].",
+                fix: "Use name, methods, close, stream_read, stream_write, stream_finish, or stream_abort.",
+            })
+        }
+    }
+    hc
 }
 
 priv fn set_target_config(mut cfg: Config, move tc: TargetConfig) {

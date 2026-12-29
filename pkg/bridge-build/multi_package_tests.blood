@@ -1,0 +1,118 @@
+namespace bridge_build
+
+test "multi-package SDK generation combines selected workspace packages under independent SDK name" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bridge-multi-pkg-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        let core_dir = std.path.join(root, "pkg/core")
+        let local_dir = std.path.join(root, "pkg/local")
+        let mem_dir = std.path.join(root, "pkg/mem")
+        std.sys.Fs.make_dir_all(core_dir)?
+        std.sys.Fs.make_dir_all(local_dir)?
+        std.sys.Fs.make_dir_all(mem_dir)?
+        std.sys.write_text(std.path.join(root, "workspace.blood"), """
+Workspace {
+    members: ["pkg/*"]
+}
+""")?
+        std.sys.write_text(std.path.join(core_dir, "package.blood"), """
+Package {
+    name: "core"
+    version: "0.1.0"
+    caps: []
+}
+""")?
+        std.sys.write_text(std.path.join(core_dir, "lib.blood"), """
+namespace core
+
+@derive(Copy, Eq)
+pub enum ErrorKind { NotFound, Invalid }
+
+pub struct Error {
+    pub kind: ErrorKind,
+    pub message: str,
+}
+
+pub struct Entry {
+    pub key: str,
+    pub size: u64,
+}
+""")?
+        std.sys.write_text(std.path.join(local_dir, "package.blood"), """
+Package {
+    name: "local"
+    version: "0.1.0"
+    caps: [.Fs]
+    deps: [Dep { name: "core" }]
+}
+""")?
+        std.sys.write_text(std.path.join(local_dir, "lib.blood"), """
+namespace local
+
+pub fn stat_entry(path: str) -> core.Entry needs { std.sys.Fs } fails { core.Error } {
+    if !(std.sys.Fs.exists(path) catch { _ => false }) {
+        fail core.Error { kind: .NotFound, message: "missing" }
+    }
+    core.Entry { key: path.clone(), size: 1 }
+}
+""")?
+        std.sys.write_text(std.path.join(mem_dir, "package.blood"), """
+Package {
+    name: "mem"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "core" }]
+}
+""")?
+        std.sys.write_text(std.path.join(mem_dir, "lib.blood"), """
+namespace mem
+
+pub fn make_entry(key: str, size: u64) -> core.Entry {
+    core.Entry { key: key.clone(), size }
+}
+""")?
+        std.sys.write_text(std.path.join(root, "bridge.toml"), """
+name = "unified_sdk"
+packages = ["core", "local", "mem"]
+exports = ["local.stat_entry", "mem.make_entry"]
+targets = ["python", "node", "go", "rust"]
+
+[defaults]
+providers = ["std.sys.SystemFs"]
+""")?
+
+        let req = CliRequest {
+            action: .Generate,
+            project_dir: root,
+            targets: [.Python, .Node, .Go, .Rust],
+        }
+        let proj = Project.open(req) catch {
+            e => {
+                dbg("open failed: ${e.diagnostics[0].message}")
+                assert false
+                return
+            }
+        }
+        defer proj.close()
+        let desc = proj.description()
+        assert desc.package == "unified_sdk"
+        assert desc.entries.len() == 2
+        // Shared core.Entry and core.Error must appear exactly once each
+        let entry_count: u64 = 0
+        let err_count: u64 = 0
+        for v in desc.values {
+            if v.origin == "core.Entry" { entry_count += 1 }
+            if v.origin == "core.Error" { err_count += 1 }
+        }
+        assert entry_count == 1 && err_count == 1
+        let lib = build_library(proj, desc, .Shared) catch {
+            e => {
+                dbg("build_library failed: ${e.diagnostics[0].message}")
+                assert false
+                return
+            }
+        }
+        assert !lib.bytes.is_empty()
+    }
+}

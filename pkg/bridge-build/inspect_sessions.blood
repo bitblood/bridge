@@ -1,0 +1,607 @@
+namespace bridge_build
+
+// ---------------------------------------------------------------------------
+// Scope-hosted sessions (`[clients.<Name>]` with `providers = [...]`) and
+// managed / opaque handles (`[handles."<Type>"]`)
+// ---------------------------------------------------------------------------
+
+priv struct HandleMethodSpec {
+    scope: str
+    origin: str
+    signature: str
+    receiver_ty: str
+    is_stream_read: bool = false
+}
+
+priv fn parse_handle_method_sig(spec: HandleMethodSpec) -> ParsedFnSig fails { bridge_core.Problem } {
+    let scope = spec.scope
+    let origin = spec.origin
+    let receiver_ty = spec.receiver_ty
+    let is_stream_read = spec.is_stream_read
+    let sig = strip_vis_prefix(spec.signature)
+    let raw_fails = take_effect_row(scope, mut sig, "fails")
+    let services = take_effect_row(scope, mut sig, "needs")
+    if !sig.starts_with("fn ") {
+        fail parse_fn_err(origin, "Expected function signature starting with 'fn'.")
+    }
+    let .Ok(open_p) = try sig.find("(") else {
+        fail parse_fn_err(origin, "Missing '(' in method signature.")
+    }
+    if sig[3..open_p].trim().contains("<") {
+        fail parse_fn_err(origin, "Generic method '$origin' cannot be exported across Bridge.")
+    }
+    let .Some(close_p) = find_matching_paren(sig, open_p) else {
+        fail parse_fn_err(origin, "Missing matching ')' in method signature.")
+    }
+    let values: Vec<bridge_core.Value> = []
+    let custom_types: Vec<str> = []
+    let raw_params = split_top_level(sig[open_p + 1..close_p], 44)
+    if raw_params.is_empty() {
+        fail parse_fn_err(origin, "Handle method '$origin' must take a receiver of type $receiver_ty.")
+    }
+    let (recv_mode, recv_ty) = parse_receiver_param(scope, origin, raw_params[0], mut values, mut custom_types)?
+    if recv_ty != receiver_ty {
+        fail parse_fn_err(origin, "Handle method '$origin' takes receiver '$recv_ty', expected '$receiver_ty'.")
+    }
+    let params: Vec<bridge_core.Field> = []
+    let tail = strip_contract_clauses(sig[close_p + 1..].trim())
+    let result = if tail.is_empty() {
+        "()"
+    } else if tail.starts_with("-> ") {
+        canonicalize_type(scope, tail[3..], origin, mut values, mut custom_types)?
+    } else {
+        fail parse_fn_err(origin, "Unexpected return syntax in method signature.")
+    }
+    let failures: Vec<str> = []
+    for f in raw_fails {
+        if f != "bridge_core.HostError" && f != "bridge_core.StreamStopped" {
+            let fkey = canonicalize_type(scope, f, origin, mut values, mut custom_types)?
+            failures.push(fkey)
+        }
+    }
+    if is_stream_read && raw_params.len() == 2 && result == "u64" {
+        let (buf_mode, buf_ty) = parse_receiver_param(scope, origin, raw_params[1], mut values, mut custom_types)?
+        if (buf_mode is .Mut) && buf_ty == "std.bytes.Bytes" {
+            push_unique_value(mut values, bridge_core.Value {
+                origin: "std.bytes.Bytes", kind: .Bytes,
+            })
+            let op = bridge_core.Operation {
+                origin: origin.clone(),
+                params: [],
+                result: "std.bytes.Bytes",
+                failures,
+                services,
+                receiver_mode: recv_mode,
+            }
+            return ParsedFnSig { operation: op, values, custom_types }
+        }
+    }
+    for idx in 1..raw_params.len() {
+        let p = parse_single_param(scope, origin, raw_params[idx], mut values, mut custom_types)?
+        params.push(p)
+    }
+    let op = bridge_core.Operation {
+        origin: origin.clone(),
+        params,
+        result,
+        failures,
+        services,
+        receiver_mode: recv_mode,
+    }
+    ParsedFnSig { operation: op, values, custom_types }
+}
+
+priv fn parse_receiver_param(
+    scope: str,
+    origin: str,
+    raw_param: str,
+    mut values: Vec<bridge_core.Value>,
+    mut custom_types: Vec<str>,
+) -> (bridge_core.Mode, str) fails { bridge_core.Problem } {
+    let .Ok(colon) = try raw_param.find(":") else {
+        fail parse_fn_err(origin, "Invalid receiver parameter '$raw_param'.")
+    }
+    let lhs = raw_param[..colon].trim()
+    let rhs = raw_param[colon + 1..].trim()
+    let mode: bridge_core.Mode = if lhs.starts_with("mut ") {
+        .Mut
+    } else if lhs.starts_with("move ") {
+        .Move
+    } else {
+        .Read
+    }
+    let (ty_raw, _) = split_default_expr(rhs)
+    let ty = canonicalize_type(scope, ty_raw, origin, mut values, mut custom_types)?
+    (mode, ty)
+}
+
+priv struct ResolvedSessionProviders {
+    layers: Vec<str>
+    services: Vec<str>
+    layer_args: Vec<bridge_core.SessionProviderLayer>
+}
+
+priv fn resolve_one_session_provider(
+    t: Tools,
+    entry_raw: str,
+    loc: str,
+    catalog: Vec<Symbol>,
+    handle_type: str,
+    mut pc: ProviderCatalog,
+    mut configured: Vec<bridge_core.Provider>,
+    mut concrete_layers: Vec<str>,
+    mut raw_param_layers: Vec<bridge_core.SessionProviderLayer>,
+    mut values: Vec<bridge_core.Value>,
+    mut type_queue: Vec<str>,
+) needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let spec = parse_provider_entry_spec(entry_raw, loc)?
+    let sym_opt = lookup_provider_symbol(t, spec.name, catalog, mut pc)?
+    if sym_opt is .Some(sym) {
+        let layer_vals: Vec<bridge_core.Value> = []
+        let layer_cts: Vec<str> = []
+        if parse_parameterized_layer(
+            sym, spec.has_overrides, spec.overrides, loc, mut layer_vals, mut layer_cts,
+        )? is .Some((provs, fields)) {
+            for prev in raw_param_layers {
+                if prev.layer == sym.name {
+                    fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                        code: "duplicate_provider",
+                        location: loc.clone(),
+                        message: "Provider layer '${sym.name}' is listed more than once in 'providers'.",
+                        fix: "List '${sym.name}' at most once in providers.",
+                    })
+                }
+            }
+            for p in provs { push_configured_provider(mut configured, p, loc)? }
+            push_unique_str(mut concrete_layers, sym.name)
+            raw_param_layers.push(bridge_core.SessionProviderLayer {
+                layer: sym.name.clone(),
+                args: fields,
+            })
+            for v in layer_vals { push_unique_value(mut values, v.clone()) }
+            for ct in layer_cts {
+                if ct != handle_type { push_unique_str(mut type_queue, ct) }
+            }
+            return
+        }
+        if spec.has_overrides {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "layer_arg_arity",
+                location: loc.clone(),
+                message: "Provider '${spec.name}' expects 0 parameter(s), but ${spec.overrides.len()} override name(s) were provided.",
+                fix: "Remove '(...)' from '${spec.name}' in bridge.toml providers.",
+            })
+        }
+    }
+    let layers: Vec<str> = []
+    let visited_bundles: Vec<str> = []
+    expand_provider_name(t, spec.name, loc, catalog, mut pc, mut visited_bundles, mut layers)?
+    if layers.len() == 1 { push_unique_str(mut concrete_layers, layers[0]) }
+    for name in layers {
+        let matched = [p.clone() for p in pc.candidates if p.layer == name]
+        if matched.is_empty() {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "unknown_provider",
+                location: loc.clone(),
+                message: "Unknown or incompatible provider layer '$name'.",
+                fix: "Specify a public layer (zero-arg or parameterized) or public bundle in bridge.toml.",
+            })
+        }
+        for p in matched { push_configured_provider(mut configured, p, loc)? }
+    }
+}
+
+priv fn resolve_session_provider_layers(
+    t: Tools,
+    names: Vec<str>,
+    loc: str,
+    catalog: Vec<Symbol>,
+    op_services: Vec<str>,
+    handle_type: str,
+    mut values: Vec<bridge_core.Value>,
+    mut type_queue: Vec<str>,
+) -> ResolvedSessionProviders needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let pc = ProviderCatalog {}
+    for s in catalog { register_provider_symbol(s, mut pc) }
+    let configured: Vec<bridge_core.Provider> = []
+    let concrete_layers: Vec<str> = []
+    let raw_param_layers: Vec<bridge_core.SessionProviderLayer> = []
+    for entry_raw in names {
+        resolve_one_session_provider(
+            t, entry_raw, loc, catalog, handle_type, mut pc, mut configured,
+            mut concrete_layers, mut raw_param_layers, mut values, mut type_queue,
+        )?
+    }
+    let roots: Vec<str> = op_services.clone()
+    for p in configured {
+        if concrete_layers.contains(p.layer) {
+            push_unique_str(mut roots, p.service)
+        }
+    }
+    // Pull in transitive default providers for any unmet `needs` of the active roots.
+    let resolved: Vec<bridge_core.Provider> = []
+    let unused: Vec<str> = []
+    if !roots.is_empty() {
+        resolve_service_graph(t, roots, configured, [], catalog, mut pc, mut resolved, mut unused)?
+    }
+    let layers = provider_layers_from(resolved, roots, false)
+    let all_services: Vec<str> = []
+    for p in resolved { push_unique_str(mut all_services, p.service) }
+    let ordered_layer_args: Vec<bridge_core.SessionProviderLayer> = []
+    for l in layers {
+        for pl in raw_param_layers {
+            if pl.layer == l {
+                ordered_layer_args.push(pl.clone())
+                break
+            }
+        }
+    }
+    ResolvedSessionProviders { layers, services: all_services, layer_args: ordered_layer_args }
+}
+
+priv fn prepend_session_layer_params(
+    ordered_layers: Vec<bridge_core.SessionProviderLayer>,
+    mut open_op: bridge_core.Operation,
+    loc: str,
+) fails { bridge_core.Problem } {
+    if ordered_layers.is_empty() { return }
+    let combined: Vec<bridge_core.Field> = []
+    let seen: Vec<str> = []
+    for spec in ordered_layers {
+        for field in spec.args {
+            if seen.contains(field.name) {
+                fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                    code: "duplicate_parameter",
+                    location: loc.clone(),
+                    message: "Session open parameter '${field.name}' from layer '${spec.layer}' collides with another parameter.",
+                    fix: "Rename the parameter using '${spec.layer}(unique_name)' in bridge.toml providers.",
+                })
+            }
+            seen.push(field.name.clone())
+            combined.push(field.clone())
+        }
+    }
+    for field in open_op.params {
+        if seen.contains(field.name) {
+            fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "duplicate_parameter",
+                location: loc.clone(),
+                message: "Session open parameter '${field.name}' collides with a parameterized provider layer parameter.",
+                fix: "Rename the layer parameter using 'pkg.Layer(unique_name)' in bridge.toml providers.",
+            })
+        }
+        seen.push(field.name.clone())
+        combined.push(field.clone())
+    }
+    open_op.params = combined
+}
+
+priv fn is_struct_linear(shown_text: str) -> bool {
+    for raw in shown_text.lines() {
+        let trimmed = strip_leading_attributes(raw.trim())
+        if trimmed.starts_with("pub linear struct ") || trimmed.starts_with("linear struct ") {
+            return true
+        }
+        if trimmed.starts_with("pub struct ") || trimmed.starts_with("struct ") {
+            return false
+        }
+    }
+    false
+}
+
+priv fn extract_shown_doc(shown_text: str) -> str {
+    let lines: Vec<str> = []
+    for raw in shown_text.lines() {
+        let t = raw.trim()
+        if t.starts_with("///") {
+            let off: u64 = if t.starts_with("/// ") { 4 } else { 3 }
+            lines.push(t[off..].clone())
+        } else if !t.is_empty() && !t.starts_with("namespace ") && !t.starts_with("@") {
+            break
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn push_parsed_handle_op(
+    parsed: ParsedFnSig,
+    type_origin: str,
+    mut values: Vec<bridge_core.Value>,
+    mut type_queue: Vec<str>,
+    mut ops: Vec<bridge_core.Operation>,
+) {
+    for v in parsed.values { push_unique_value(mut values, v.clone()) }
+    for ct in parsed.custom_types {
+        if ct != type_origin { push_unique_str(mut type_queue, ct) }
+    }
+    ops.push(parsed.operation.clone())
+}
+
+priv fn collect_type_methods_from_catalog(
+    catalog: Vec<Symbol>,
+    type_origin: str,
+    explicit: Vec<str>,
+    skip_close: str,
+    stream_read: str,
+    mut values: Vec<bridge_core.Value>,
+    mut type_queue: Vec<str>,
+) -> Vec<bridge_core.Operation> fails { bridge_core.Problem } {
+    let ops: Vec<bridge_core.Operation> = []
+    let prefix = "$type_origin."
+    if !explicit.is_empty() {
+        for raw in explicit {
+            let full = if raw.contains(".") { raw.clone() } else { "$prefix$raw" }
+            let found: Option<Symbol> = for s in catalog {
+                if s.name == full && s.kind == "fn" && s.visibility == "pub" { break .Some(s.clone()) }
+            } else { .None }
+            let .Some(sym) = found else {
+                fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                    code: "missing_export",
+                    location: "bridge.toml",
+                    message: "Method '$full' was not found as a public function.",
+                    fix: "Check the method name in bridge.toml.",
+                })
+            }
+            let parsed = parse_handle_method_sig(HandleMethodSpec {
+                scope: symbol_namespace_in_catalog(sym.name, catalog),
+                origin: sym.name.clone(),
+                signature: sym.sig.clone(),
+                receiver_ty: type_origin.clone(),
+                is_stream_read: sym.name == stream_read,
+            })?
+            push_parsed_handle_op(parsed, type_origin, mut values, mut type_queue, mut ops)
+        }
+        return ops
+    }
+    for s in catalog {
+        if s.kind != "fn" || s.visibility != "pub" || !s.name.starts_with(prefix) { continue }
+        let rest = s.name[prefix.len()..]
+        if rest.contains(".") || s.name == skip_close || rest == "close" { continue }
+        let parsed_res = try parse_handle_method_sig(HandleMethodSpec {
+            scope: symbol_namespace_in_catalog(s.name, catalog),
+            origin: s.name.clone(),
+            signature: s.sig.clone(),
+            receiver_ty: type_origin.clone(),
+            is_stream_read: s.name == stream_read,
+        })
+        if parsed_res is .Ok(parsed) {
+            push_parsed_handle_op(parsed, type_origin, mut values, mut type_queue, mut ops)
+        }
+    }
+    ops.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
+    ops
+}
+
+priv fn collect_session_op_services(
+    open_op: bridge_core.Operation,
+    ops: Vec<bridge_core.Operation>,
+    close_op: Option<bridge_core.Operation>,
+) -> Vec<str> {
+    let svcs: Vec<str> = []
+    for s in open_op.services { push_unique_str(mut svcs, s) }
+    for op in ops {
+        for s in op.services { push_unique_str(mut svcs, s) }
+    }
+    if close_op is .Some(cl) {
+        for s in cl.services { push_unique_str(mut svcs, s) }
+    }
+    svcs
+}
+
+priv fn discover_session_client(
+    t: Tools,
+    cc: ClientConfig,
+    catalog: Vec<Symbol>,
+    mut existing: Vec<str>,
+    mut parts: Vec<bridge_core.Fragment>,
+    mut info: bridge_core.PackageInfo,
+    mut doc_origins: Vec<str>,
+    mut type_queue: Vec<str>,
+) needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let values: Vec<bridge_core.Value> = []
+    let handle_type = ""
+    let open_op = bridge_core.Operation {
+        origin: "${cc.origin}.open",
+        params: [],
+        result: "()",
+    }
+    if !cc.open.is_empty() {
+        let open_sig = find_pub_symbol_sig(catalog, cc.open, "fn", "missing_export")?
+        let open_scope = symbol_namespace_in_catalog(cc.open, catalog)
+        let parsed_open = parse_fn_signature_in_scope(open_scope, cc.open, open_sig)?
+        for v in parsed_open.values { push_unique_value(mut values, v.clone()) }
+        open_op = parsed_open.operation
+        if open_op.result != "()" {
+            handle_type = open_op.result.clone()
+            push_unique_value(mut info.values, bridge_core.Value {
+                origin: handle_type.clone(),
+                kind: .Handle,
+                plain: false,
+            })
+            push_unique_str(mut info.public_origins, handle_type)
+        }
+        for ct in parsed_open.custom_types {
+            if ct != handle_type { push_unique_str(mut type_queue, ct) }
+        }
+    }
+    let ops: Vec<bridge_core.Operation> = []
+    if !handle_type.is_empty() {
+        ops = collect_type_methods_from_catalog(
+            catalog, handle_type, cc.methods, cc.close, "", mut values, mut type_queue,
+        )?
+    } else {
+        for m in cc.methods {
+            let msig = find_pub_symbol_sig(catalog, m, "fn", "missing_export")?
+            let mscope = symbol_namespace_in_catalog(m, catalog)
+            let parsed = parse_fn_signature_in_scope(mscope, m, msig)?
+            for v in parsed.values { push_unique_value(mut values, v.clone()) }
+            for ct in parsed.custom_types { push_unique_str(mut type_queue, ct) }
+            ops.push(parsed.operation.clone())
+        }
+    }
+    if ops.is_empty() {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "empty_service",
+            location: cc.location.clone(),
+            message: "Session client '${cc.origin}' has no methods to export.",
+            fix: "Specify `open` returning a handle struct with public methods, or list functions in `methods = [...]`.",
+        })
+    }
+    let close_op: Option<bridge_core.Operation> = if !cc.close.is_empty() {
+        let csig = find_pub_symbol_sig(catalog, cc.close, "fn", "client_close")?
+        let cscope = symbol_namespace_in_catalog(cc.close, catalog)
+        let pc = parse_fn_signature_in_scope(cscope, cc.close, csig)?
+        for v in pc.values { push_unique_value(mut values, v.clone()) }
+        for ct in pc.custom_types {
+            if ct != handle_type { push_unique_str(mut type_queue, ct) }
+        }
+        .Some(pc.operation)
+    } else {
+        .None
+    }
+    let op_svcs = collect_session_op_services(open_op, ops, close_op)
+    let sp = resolve_session_provider_layers(
+        t, cc.providers, cc.location, catalog, op_svcs, handle_type, mut values, mut type_queue,
+    )?
+    prepend_session_layer_params(sp.layer_args, mut open_op, cc.location)?
+    let binding = bridge_core.Binding {
+        open: open_op.origin.clone(),
+        layer: "",
+        close: cc.close.clone(),
+    }
+    let decl = bridge_core.Declaration {
+        origin: cc.origin.clone(),
+        kind: .Client,
+        operations: ops,
+        client: .Some(binding),
+    }
+    let client = bridge_core.ClientFacts {
+        origin: cc.origin.clone(),
+        layer: "",
+        state: handle_type.clone(),
+        by_view: false,
+        shareable: true,
+        needs_cleanup: close_op.is_some(),
+        open: open_op,
+        close: close_op,
+        services: [],
+        session_providers: sp.layers,
+        session_layer_args: sp.layer_args,
+        handle_type,
+    }
+    push_unique_str(mut info.public_origins, cc.origin)
+    info.clients.push(client)
+    existing.push(cc.origin.clone())
+    if !cc.open.is_empty() { doc_origins.push(cc.open.clone()) }
+    parts.push(bridge_core.Fragment {
+        versions: bridge_core.versions(),
+        entry: decl,
+        values,
+    })
+}
+
+priv fn discover_handle_close(
+    hc: HandleConfig,
+    catalog: Vec<Symbol>,
+    mut info: bridge_core.PackageInfo,
+    mut type_queue: Vec<str>,
+) -> (str, Option<bridge_core.Operation>) fails { bridge_core.Problem } {
+    let close_origin = if !hc.close.is_empty() {
+        hc.close.clone()
+    } else {
+        let auto = "${hc.origin}.close"
+        let has_auto = for s in catalog {
+            if s.name == auto && s.kind == "fn" && s.visibility == "pub" { break true }
+        } else { false }
+        if has_auto { auto } else { "" }
+    }
+    if close_origin.is_empty() { return ("", .None) }
+    let csig = find_pub_symbol_sig(catalog, close_origin, "fn", "client_close")?
+    let cscope = symbol_namespace_in_catalog(close_origin, catalog)
+    let parsed_close = parse_handle_method_sig(HandleMethodSpec {
+        scope: cscope,
+        origin: close_origin.clone(),
+        signature: csig,
+        receiver_ty: hc.origin.clone(),
+    })?
+    for v in parsed_close.values { push_unique_value(mut info.values, v.clone()) }
+    for ct in parsed_close.custom_types {
+        if ct != hc.origin { push_unique_str(mut type_queue, ct) }
+    }
+    (close_origin, .Some(parsed_close.operation))
+}
+
+priv fn discover_one_handle(
+    t: Tools,
+    hc: HandleConfig,
+    catalog: Vec<Symbol>,
+    mut info: bridge_core.PackageInfo,
+    mut type_queue: Vec<str>,
+) needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let shown = show_symbol_text(t, hc.origin, false, "missing_type")?
+    let linear = is_struct_linear(shown)
+    let doc = extract_shown_doc(shown)
+    push_unique_value(mut info.values, bridge_core.Value {
+        origin: hc.origin.clone(),
+        kind: .Handle,
+        plain: linear,
+        doc: doc.clone(),
+    })
+    push_unique_str(mut info.public_origins, hc.origin)
+    let (close_origin, close_op) = discover_handle_close(hc, catalog, mut info, mut type_queue)?
+    let ops = collect_type_methods_from_catalog(
+        catalog, hc.origin, hc.methods, close_origin, hc.stream_read,
+        mut info.values, mut type_queue,
+    )?
+    for extra in [hc.stream_read.clone(), hc.stream_write.clone(), hc.stream_finish.clone(), hc.stream_abort.clone()] {
+        if extra.is_empty() { continue }
+        let already = for op in ops { if op.origin == extra { break true } } else { false }
+        if already { continue }
+        let esig = find_pub_symbol_sig(catalog, extra, "fn", "missing_export")?
+        let escope = symbol_namespace_in_catalog(extra, catalog)
+        let parsed = parse_handle_method_sig(HandleMethodSpec {
+            scope: escope,
+            origin: extra.clone(),
+            signature: esig,
+            receiver_ty: hc.origin.clone(),
+            is_stream_read: extra == hc.stream_read,
+        })?
+        for v in parsed.values { push_unique_value(mut info.values, v.clone()) }
+        for ct in parsed.custom_types {
+            if ct != hc.origin { push_unique_str(mut type_queue, ct) }
+        }
+        ops.push(parsed.operation.clone())
+    }
+    let role: bridge_core.HandleRole = if !hc.stream_read.is_empty() {
+        .Reader
+    } else if !hc.stream_write.is_empty() {
+        .Writer
+    } else {
+        .Handle
+    }
+    info.handles.push(bridge_core.HandleFacts {
+        origin: hc.origin.clone(),
+        name: hc.name.clone(),
+        role,
+        linear,
+        close: close_op,
+        operations: ops,
+        stream_read: hc.stream_read.clone(),
+        stream_write: hc.stream_write.clone(),
+        stream_finish: hc.stream_finish.clone(),
+        stream_abort: hc.stream_abort.clone(),
+        doc,
+    })
+}
+
+priv fn discover_toml_handles(
+    t: Tools,
+    config: Config,
+    catalog: Vec<Symbol>,
+    mut info: bridge_core.PackageInfo,
+    mut type_queue: Vec<str>,
+) needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    for hc in config.handles {
+        discover_one_handle(t, hc, catalog, mut info, mut type_queue)?
+    }
+}

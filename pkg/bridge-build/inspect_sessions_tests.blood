@@ -1,0 +1,159 @@
+namespace bridge_build
+
+test "inspect discovers scope-hosted sessions, child handles, linear streaming handles and auto-opaque tokens" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bridge-inspect-sessions-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        std.sys.write_text(std.path.join(root, "package.blood"), """
+Package {
+    name: "kv"
+    version: "0.1.0"
+    caps: []
+}
+""")?
+        std.sys.write_text(std.path.join(root, "lib.blood"), r#"
+namespace kv
+
+@derive(Copy, Eq)
+pub enum ErrorKind { NotFound, Closed }
+
+pub struct Error {
+    pub kind: ErrorKind,
+    pub message: str,
+}
+
+pub shareable service Store {
+    fn open_cat(path: str) -> Catalog
+    fn open_bucket(c: Catalog, name: str) -> Bucket
+    fn read_key(b: Bucket, key: str) -> std.bytes.Bytes fails { Error }
+    fn write_key(b: Bucket, key: str, data: [u8]) -> Revision fails { Error }
+}
+
+pub struct Catalog { priv id: u64 }
+pub struct Bucket { priv id: u64 }
+pub struct Revision { priv token: u64 }
+
+pub struct Meta {
+    pub key: str,
+    pub revision: Revision,
+}
+
+pub linear struct Reader {
+    priv bucket: Bucket,
+    priv done: bool,
+}
+
+pub linear struct Writer {
+    priv bucket: Bucket,
+    priv key: str,
+}
+
+pub fn open_store(path: str) -> Catalog needs { Store } {
+    Store.open_cat(path)
+}
+
+pub fn Catalog.bucket(c: Catalog, name: str) -> Bucket needs { Store } {
+    Store.open_bucket(c, name)
+}
+
+pub fn Bucket.read(b: Bucket, key: str) -> std.bytes.Bytes needs { Store } fails { Error } {
+    Store.read_key(b, key)?
+}
+
+pub fn Bucket.write(b: Bucket, key: str, data: [u8]) -> Meta needs { Store } fails { Error } {
+    let rev = Store.write_key(b, key, data)?
+    Meta { key: key.clone(), revision: move rev }
+}
+
+pub fn Bucket.replace(b: Bucket, key: str, rev: Revision, data: [u8]) -> Meta needs { Store } fails { Error } {
+    let _ = rev
+    let next = Store.write_key(b, key, data)?
+    Meta { key: key.clone(), revision: move next }
+}
+
+pub fn Bucket.reader(b: Bucket, _key: str) -> Reader {
+    Reader { bucket: b.clone(), done: false }
+}
+
+pub fn Reader.read_into(mut r: Reader, mut buf: std.bytes.Bytes) -> u64 needs { Store } fails { Error } {
+    if r.done { return 0 }
+    r.done = true
+    buf.push_str("hi")
+    2
+}
+
+pub fn Reader.close(move r: Reader) {
+    let Reader { .. } = move r
+}
+
+pub fn Bucket.writer(b: Bucket, key: str) -> Writer {
+    Writer { bucket: b.clone(), key: key.clone() }
+}
+
+pub fn Writer.write(mut _w: Writer, _data: [u8]) fails { Error } {}
+pub fn Writer.finish(mut w: Writer) -> Meta needs { Store } fails { Error } {
+    let rev = Store.write_key(w.bucket, w.key, [])?
+    Meta { key: w.key.clone(), revision: move rev }
+}
+pub fn Writer.abort(mut _w: Writer) fails { Error } {}
+pub fn Writer.close(move w: Writer) {
+    let Writer { .. } = move w
+}
+
+pub layer MemStore: Store {
+    fn open_cat(_path: str) -> Catalog { Catalog { id: 1 } }
+    fn open_bucket(_c: Catalog, _name: str) -> Bucket { Bucket { id: 2 } }
+    fn read_key(_b: Bucket, _key: str) -> std.bytes.Bytes fails { Error } { std.bytes.Bytes.new() }
+    fn write_key(_b: Bucket, _key: str, _data: [u8]) -> Revision fails { Error } { Revision { token: 9 } }
+}
+"#)?
+        std.sys.write_text(std.path.join(root, "bridge.toml"), """
+targets = ["python", "node", "go", "rust"]
+
+[clients.MemStore]
+providers = ["kv.MemStore"]
+open = "kv.open_store"
+
+[handles."kv.Bucket"]
+
+[handles."kv.Reader"]
+stream_read = "kv.Reader.read_into"
+
+[handles."kv.Writer"]
+stream_write = "kv.Writer.write"
+stream_finish = "kv.Writer.finish"
+stream_abort = "kv.Writer.abort"
+""")?
+        let req = CliRequest {
+            action: .Preview,
+            project_dir: root,
+            targets: [.Python],
+        }
+        let proj = Project.open(req) catch {
+            e => {
+                dbg("open failed: ${e.diagnostics[0].message}")
+                assert false
+                return
+            }
+        }
+        defer proj.close()
+        let desc = proj.description()
+        assert desc.clients.len() == 1
+        assert desc.clients[0].origin == "MemStore"
+        assert desc.clients[0].session_providers == ["kv.MemStore"]
+        assert desc.clients[0].handle_type == "kv.Catalog"
+
+        // Handles discovered: Bucket (.Handle), Reader (.Reader, linear), Writer (.Writer, linear), Revision (.Opaque)
+        let b = bridge_core.find_handle_facts(desc, "kv.Bucket")
+        assert b is .Some(bf) && (bf.role is .Handle) && !bf.linear && bf.operations.len() == 5
+        let r = bridge_core.find_handle_facts(desc, "kv.Reader")
+        assert r is .Some(rf) && (rf.role is .Reader) && rf.linear && rf.close.is_some()
+            && rf.operations.len() == 1 && rf.operations[0].result == "std.bytes.Bytes"
+        let w = bridge_core.find_handle_facts(desc, "kv.Writer")
+        assert w is .Some(wf) && (wf.role is .Writer) && wf.linear && wf.close.is_some()
+            && wf.operations.len() == 3
+        let rev = bridge_core.find_handle_facts(desc, "kv.Revision")
+        assert rev is .Some(revf) && (revf.role is .Opaque) && !revf.linear
+    }
+}

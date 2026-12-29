@@ -60,6 +60,10 @@ pub linear struct Project {
     pub compiler: Compiler
     pub inputs: Vec<Input>
     pub config: Config
+    priv selected_packages: Vec<str>
+    priv packages: Vec<PackageFacts>
+    priv manifest_auths: Vec<PackageManifestAuth>
+    priv workspace_grants: Vec<ManifestGrant>
     priv owner: str
 }
 
@@ -131,7 +135,13 @@ pub fn open_project(request: CliRequest) -> Project
     let compiler = compiler_info(t)?
     let toml_text = if !workspace.config_path.is_empty() { read_text(workspace.config_path)? } else { "" }
     let config = parse_config(toml_text)?
-    let graph = package_graph(t, m.name)?
+    let selected_packages: Vec<str> = if !config.packages.is_empty() && request.package.is_none() {
+        config.packages.clone()
+    } else {
+        [m.name.clone()]
+    }
+    let graph = package_graph_many(t, selected_packages)?
+    let (manifest_auths, workspace_grants) = load_workspace_auth(work, graph.packages)?
     let author = graph.packages[0]
     if author.source.kind != "workspace" || std.path.normalize(author.source.path) != m.path {
         fail bridge_core.Problem.one(bridge_core.Diagnostic {
@@ -141,19 +151,31 @@ pub fn open_project(request: CliRequest) -> Project
             fix: "Check the selected member's path in workspace.blood.",
         })
     }
-    check_author(t, m.name, graph.inputs)?
+    for sp in selected_packages {
+        check_author(t, sp, graph.inputs)?
+    }
     let catalog = catalog_for(t, graph.inputs)?
+    let sdk_name = config.name.clone() ?? m.name.clone()
+    let combined_caps: Vec<str> = []
+    for sp in selected_packages {
+        if find_package_facts(graph.packages, sp) is .Some(pf) {
+            if pf.caps is .Some(cs) {
+                for c in cs { push_nonempty_unique(mut combined_caps, c) }
+            }
+        }
+    }
+    combined_caps.sort()
     let info = bridge_core.PackageInfo {
-        name: m.name.clone(),
+        name: sdk_name.clone(),
         version: if m.versioned { author.version.clone() } else { "" },
-        capabilities: author.caps.clone() ?? [],
+        capabilities: combined_caps,
     }
     let description = discover_project_api(t, m, mut config, request.targets, graph.inputs, catalog, mut info)?
     verify_inputs(t, graph.inputs)?
     let folder = std.path.normalize(std.path.join(workspace.root, m.path))
     Project {
         request: request.clone(),
-        package: m.name.clone(),
+        package: sdk_name,
         folder,
         config_dir: workspace.config_dir.clone(),
         out: workspace.out.clone(),
@@ -162,6 +184,10 @@ pub fn open_project(request: CliRequest) -> Project
         compiler,
         inputs: graph.inputs.clone(),
         config,
+        selected_packages,
+        packages: graph.packages,
+        manifest_auths,
+        workspace_grants,
         work: work.clone(),
         owner: work,
     }
@@ -597,7 +623,10 @@ priv fn root_config_default_package(root: str, is_workspace: bool)
     if !is_workspace { return .None }
     let root_toml = std.path.join(root, "bridge.toml")
     if !file_exists(root_toml)? { return .None }
-    parse_config(read_text(root_toml)?)?.package
+    let cfg = parse_config(read_text(root_toml)?)?
+    if cfg.package.is_some() { return cfg.package }
+    if !cfg.packages.is_empty() { return .Some(cfg.packages[0].clone()) }
+    .None
 }
 
 priv fn pick_member(req: CliRequest, root: str, members: Vec<Member>, nearest: str,
@@ -786,6 +815,7 @@ priv struct PackageFacts {
     source: PackageSource
     deps: Vec<str>
     caps: Option<Vec<str>> = .None
+    allow_ffi: bool = false
     cached: bool
 }
 
@@ -810,10 +840,11 @@ priv fn gather_sources(root: str, package: str, rel: str, mut inputs: Vec<Input>
     }
 }
 
-priv fn package_graph(t: Tools, name: str) -> PackageGraph
+priv fn package_graph_many(t: Tools, roots: Vec<str>) -> PackageGraph
         needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
     let graph = PackageGraph {}
-    let frontier: Vec<str> = [name.clone()]
+    let frontier: Vec<str> = []
+    for r in roots { push_nonempty_unique(mut frontier, r) }
     let i: u64 = 0
     while i < frontier.len() {
         let next = frontier[i].clone()
@@ -847,6 +878,14 @@ priv fn package_graph(t: Tools, name: str) -> PackageGraph
         if a.package == b.package { std.text.cmp(a.path, b.path) }
         else { std.text.cmp(a.package, b.package) }
     }
+    // Deduplicate identical input paths when multiple roots share files.
+    let dedup: Vec<Input> = []
+    for inp in graph.inputs {
+        if dedup.is_empty() || dedup[dedup.len() - 1] != inp {
+            dedup.push(inp.clone())
+        }
+    }
+    graph.inputs = dedup
     graph
 }
 
