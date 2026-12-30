@@ -88,7 +88,6 @@ typedef struct bridge_session {
     int shutting_down;
     int trapped;
     int exited;
-    int detached_close;
     int can_fork;
     uint32_t queued_jobs;
     uint32_t starting_workers;
@@ -292,7 +291,6 @@ static void *session_thread_main(void *arg) {
         if (trap > 0) rt_detach_after_trap();
         rt_leave();
     }
-    int should_free = 0;
     uint64_t sid = s->session_id;
     session_job *failed_inflight = NULL;
     session_job *failed_queued = NULL;
@@ -324,7 +322,6 @@ static void *session_thread_main(void *arg) {
     s->jobs_tail = NULL;
     s->queued_jobs = 0;
     s->exited = 1;
-    should_free = s->detached_close;
     pthread_cond_broadcast(&s->cond);
     pthread_mutex_unlock(&s->lock);
 
@@ -366,20 +363,6 @@ static void *session_thread_main(void *arg) {
             stop_and_drain_client_locked(owner, NULL, NULL, CRASHED);
         }
         pthread_mutex_unlock(&sched_lock);
-    }
-
-    if (should_free) {
-        pthread_mutex_lock(&sched_lock);
-        bridge_client *owner = find_client_locked(sid);
-        if (owner) {
-            if (owner->session == s) owner->session = NULL;
-            owner->state = CLIENT_CLOSED;
-            owner->close_done = 1;
-            pthread_cond_broadcast(&owner->close_cond);
-            retire_closed_client_locked(owner);
-        }
-        pthread_mutex_unlock(&sched_lock);
-        destroy_bridge_session(s);
     }
     return NULL;
 }
@@ -584,29 +567,16 @@ static uint32_t session_close_client_locked(bridge_client *client, const bridge_
         pthread_mutex_unlock(&sched_lock);
 
         if (deferred) {
-            int already_exited = 0;
-            pthread_mutex_lock(&deferred->lock);
-            if (deferred->exited) {
-                already_exited = 1;
-            } else {
-                deferred->detached_close = 1;
-                deferred->shutting_down = 1;
-                pthread_cond_broadcast(&deferred->cond);
-                pthread_cond_broadcast(&deferred->spawn_cond);
+            session_shutdown_sync(deferred);
+            pthread_mutex_lock(&sched_lock);
+            bridge_client *p = find_client_locked(parent_id);
+            if (p) {
+                p->state = CLIENT_CLOSED;
+                p->close_done = 1;
+                pthread_cond_broadcast(&p->close_cond);
+                retire_closed_client_locked(p);
             }
-            pthread_mutex_unlock(&deferred->lock);
-            if (already_exited) {
-                destroy_bridge_session(deferred);
-                pthread_mutex_lock(&sched_lock);
-                bridge_client *p = find_client_locked(parent_id);
-                if (p) {
-                    p->state = CLIENT_CLOSED;
-                    p->close_done = 1;
-                    pthread_cond_broadcast(&p->close_cond);
-                    retire_closed_client_locked(p);
-                }
-                pthread_mutex_unlock(&sched_lock);
-            }
+            pthread_mutex_unlock(&sched_lock);
         }
         if (st == TRAP && trap > 0) {
             r->trap_code = (uint32_t)trap;

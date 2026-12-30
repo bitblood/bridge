@@ -1218,3 +1218,133 @@ int main(void) {
         assert out.contains("opaque_iso_ok")
     }
 }
+
+test "closing last child handle waits synchronously for deferred parent session cleanup" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bridge-deferred-close-") catch { _ => { assert false; return } }
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+
+        let src = """
+namespace defclose
+
+pub struct Err { pub msg: str }
+pub struct Child { priv id: u64 }
+
+pub shareable service Svc {
+    fn open_child() -> Child
+    fn ping(c: Child) -> u64
+}
+
+priv fn finish_marker(marker: str) needs { std.sys.Fs, std.tasks.Tasks } {
+    let _ = try std.tasks.sleep(std.time.millis(80))
+    let _ = try std.sys.write_text(marker, "cleaned")
+}
+
+pub layer LockLayer(marker: str): Svc needs { std.sys.Fs, std.tasks.Tasks } {
+    defer finish_marker(marker)
+
+    fn open_child() -> Child { Child { id: 7 } }
+    fn ping(c: Child) -> u64 { c.id }
+}
+
+pub fn open_child() -> Child needs { Svc } { Svc.open_child() }
+pub fn Child.ping(c: Child) -> u64 needs { Svc } { Svc.ping(c) }
+"""
+        assert (try std.sys.write_text(std.path.join(root, "package.blood"), "Package { name: \"defclose\", caps: [.Fs, .Scheduler] }\n")) is .Ok(_)
+        assert (try std.sys.write_text(std.path.join(root, "defclose.blood"), src)) is .Ok(_)
+        assert (try std.sys.write_text(std.path.join(root, "bridge.toml"), """
+[clients.LockSession]
+providers = ["std.sys.SystemFs", "defclose.LockLayer"]
+methods = ["defclose.open_child"]
+
+[handles."defclose.Child"]
+name = "Child"
+""")) is .Ok(_)
+
+        let req = CliRequest { action: .Generate, project_dir: root.clone() }
+        let p = open_project(req) catch {
+            e => { dbg("open_project failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}"); assert false; return }
+        }
+        defer p.close()
+        let desc = p.description()
+        let shared = build_library(p, desc, .Shared) catch {
+            e => { dbg("build_library failed: ${e.diagnostics[0].code}: ${e.diagnostics[0].message}"); assert false; return }
+        }
+        let open_op = desc.clients[0].open.dispatch
+        let open_child_op = find_dispatch_id(desc, "defclose.open_child")
+        let ping_op = session_find_handle_op(desc, "defclose.Child.ping")
+        let marker_path = std.path.join(root, "session-cleaned.marker")
+        let id = shared.interface.identity
+        let sym = shared.symbol
+        let driver = """
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "bridge.h"
+
+static bridge_request_v1 make_req(uint32_t sel, uint32_t op) {
+    bridge_request_v1 q = {0};
+    q.version = 1; q.selector = sel; q.operation = op;
+    q.target = "${id.target}"; q.api = "${id.api}";
+    q.implementation = "${id.implementation}"; q.build = "${id.build}";
+    return q;
+}
+
+static int file_exists(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    fclose(f);
+    return 1;
+}
+
+int main(void) {
+    const char *marker = "${marker_path}";
+    uint32_t mlen = (uint32_t)strlen(marker);
+    uint8_t open_in[512];
+    memcpy(open_in, &mlen, 4);
+    memcpy(open_in + 4, marker, mlen);
+
+    bridge_request_v1 qo = make_req(7, ${open_op}u);
+    qo.input = open_in; qo.input_size = 4 + mlen;
+    bridge_reply_v1 ro = {0};
+    if ($sym(&qo, &ro) != 1) return 1;
+    uint64_t owner = ro.owner, sid = ro.handle;
+
+    uint8_t out[16];
+    bridge_request_v1 qc = make_req(2, ${open_child_op}u);
+    qc.kind = 1; qc.owner = owner; qc.handle = sid; qc.destination = out; qc.capacity = sizeof out;
+    bridge_reply_v1 rc = {0};
+    if ($sym(&qc, &rc) != 1 || rc.size != 8) return 2;
+    uint64_t cid = 0; memcpy(&cid, out, 8);
+
+    // Close parent first while child is still open (deferred shutdown).
+    bridge_request_v1 qcp = make_req(11, 0);
+    qcp.kind = 1; qcp.owner = owner; qcp.handle = sid;
+    bridge_reply_v1 rcp = {0};
+    if ($sym(&qcp, &rcp) != 1) return 3;
+
+    // Session must still be pinned alive by child.
+    if (file_exists(marker)) { printf("cleaned_too_early\\n"); return 4; }
+    bridge_request_v1 qp = make_req(2, ${ping_op}u);
+    qp.kind = 1; qp.owner = owner; qp.handle = cid; qp.destination = out; qp.capacity = sizeof out;
+    bridge_reply_v1 rp = {0};
+    if ($sym(&qp, &rp) != 1 || rp.size != 8) return 5;
+    uint64_t pv = 0; memcpy(&pv, out, 8);
+    if (pv != 7) return 6;
+
+    // Close the last child: must wait synchronously for parent session defer cleanup.
+    bridge_request_v1 qcc = make_req(11, 0);
+    qcc.kind = 1; qcc.owner = owner; qcc.handle = cid;
+    bridge_reply_v1 rcc = {0};
+    if ($sym(&qcc, &rcc) != 1) return 7;
+
+    if (!file_exists(marker)) { printf("cleanup_not_finished_after_child_close\\n"); return 8; }
+    printf("deferred_sync_ok\\n");
+    return 0;
+}
+"""
+        let out = run_c_caller_for_library(shared, driver)
+        assert out.contains("deferred_sync_ok")
+    }
+}
