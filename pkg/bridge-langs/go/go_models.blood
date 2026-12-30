@@ -27,12 +27,6 @@ pub fn go_push_doc(mut out: str, indent: str, doc: str, extra_lines: Vec<str>) {
     }
 }
 
-pub fn go_is_ambig_option_inner(d: bridge_core.Description, ty: str) -> bool {
-    if ty == "()" { return true }
-    let .Some(v) = bridge_core.find_value(d, ty) else { return false }
-    v.kind is .Option || v.kind is .Patch
-}
-
 pub fn go_nested_option_patch(d: bridge_core.Description, f: bridge_core.Field) -> Option<str> {
     nested_option_patch(d, f)
 }
@@ -83,7 +77,7 @@ priv fn go_value_type(d: bridge_core.Description, plan: GoNaming, settings: GoSe
         .Option => {
             let inner = v.args[0]
             let inner_go = go_type(d, plan, settings, current_dir, inner)
-            if go_is_ambig_option_inner(d, inner) { "bridgeabi.Option[$inner_go]" } else { "*$inner_go" }
+            if is_ambig_option_inner(d, inner) { "bridgeabi.Option[$inner_go]" } else { "*$inner_go" }
         }
         .Patch => "bridgeabi.Change[${go_type(d, plan, settings, current_dir, v.args[0])}]"
         .Result => "bridgeabi.Result[${go_type(d, plan, settings, current_dir, v.args[0])}, ${go_type(d, plan, settings, current_dir, v.args[1])}]"
@@ -135,7 +129,7 @@ pub fn go_is_nil_omitted_default(d: bridge_core.Description, f: bridge_core.Fiel
     if bridge_core.find_value(d, f.ty) is .Some(v) {
         match v.kind {
             .List | .Map | .Bytes | .ArrowBatch | .Handle => return true
-            .Option => return !v.args.is_empty() && !go_is_ambig_option_inner(d, v.args[0])
+            .Option => return !v.args.is_empty() && !is_ambig_option_inner(d, v.args[0])
             _ => return false
         }
     }
@@ -529,7 +523,7 @@ priv fn go_emit_validate_method(mut out: str, d: bridge_core.Description, plan: 
             || (bridge_core.find_value(d, f.ty) is .Some(fv) && fv.kind is .Patch)
         let is_ptr = go_field_uses_ptr_presence(d, f)
             || (bridge_core.find_value(d, f.ty) is .Some(fv) && fv.kind is .Option
-                && !fv.args.is_empty() && !go_is_ambig_option_inner(d, fv.args[0]))
+                && !fv.args.is_empty() && !is_ambig_option_inner(d, fv.args[0]))
         if is_patch {
             go_emit_field_validate_body(mut body, d, plan, settings, current_dir, leaf_ty,
                 GoValSite { expr: "_val", field_path: fpath, indent: "\t\t" }, vals)
@@ -870,8 +864,8 @@ priv fn go_emit_encode_value_expr(mut out: str, d: bridge_core.Description, plan
         .Option => {
             let inner = v.args[0]
             out.push("${ind}if $ev := $w.Node($dep); $ev != nil { return $ev }\n")
-            let is_none = if go_is_ambig_option_inner(d, inner) { "!($ex).IsSome" } else { "$ex == nil" }
-            let inner_ex = if go_is_ambig_option_inner(d, inner) { "($ex).Value" } else { "*($ex)" }
+            let is_none = if is_ambig_option_inner(d, inner) { "!($ex).IsSome" } else { "$ex == nil" }
+            let inner_ex = if is_ambig_option_inner(d, inner) { "($ex).Value" } else { "*($ex)" }
             out.push("${ind}if $is_none {\n${ind}\tif $ev := $w.RawU8(0); $ev != nil { return $ev }\n${ind}} else {\n")
             out.push("${ind}\tif $ev := $w.RawU8(1); $ev != nil { return $ev }\n")
             go_emit_encode_expr(mut out, d, plan, settings, inner,
@@ -1007,7 +1001,7 @@ priv fn go_emit_decode_value_expr(mut out: str, d: bridge_core.Description, plan
         .Option => {
             let inner = v.args[0]
             let inner_go = go_type(d, plan, settings, t.current_dir, inner)
-            let ambig = go_is_ambig_option_inner(d, inner)
+            let ambig = is_ambig_option_inner(d, inner)
             let none_val = if ambig { "bridgeabi.NoneVal[$inner_go]()" } else { "nil" }
             let some_val = if ambig { "bridgeabi.SomeVal(${sp}iv)" } else { "&${sp}iv" }
             out.push("${ind}{\n${ind}\tif $ev := $r.Node($dep); $ev != nil { return ${zr}$ev }\n")

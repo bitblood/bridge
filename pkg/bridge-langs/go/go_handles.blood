@@ -11,14 +11,6 @@ pub fn go_is_session_root_handle_only(d: bridge_core.Description, origin: str) -
     bridge_core.is_session_root_handle_only(d, origin)
 }
 
-/// True when `d` declares any non-opaque managed child handle.
-pub fn go_has_managed_handles(d: bridge_core.Description) -> bool {
-    for h in d.handles {
-        if !(h.role is .Opaque) { return true }
-    }
-    false
-}
-
 /// Collect all handle definitions belonging to Go package `dir`.
 pub fn go_collect_pkg_handles(d: bridge_core.Description, plan: GoNaming, dir: str) -> Vec<bridge_core.HandleFacts> {
     let out: Vec<bridge_core.HandleFacts> = []
@@ -47,18 +39,10 @@ pub fn go_handles_have_managed(handles: Vec<bridge_core.HandleFacts>) -> bool {
     false
 }
 
-priv fn go_find_handle_op(h: bridge_core.HandleFacts, origin: str) -> Option<bridge_core.Operation> {
-    if origin.is_empty() { return .None }
-    for op in h.operations {
-        if op.origin == origin { return .Some(op.clone()) }
-    }
-    .None
-}
-
 /// True when any handle in `handles` emits an `io.Reader` `Read` method using `io.EOF`.
 pub fn go_handles_need_io(handles: Vec<bridge_core.HandleFacts>) -> bool {
     for h in handles {
-        if (h.role is .Reader) && go_find_handle_op(h, h.stream_read).is_some() {
+        if (h.role is .Reader) && find_handle_op(h, h.stream_read).is_some() {
             return true
         }
     }
@@ -106,7 +90,7 @@ priv fn go_scan_handle_ty_needs(d: bridge_core.Description, ty: str, mut seen: V
 pub fn go_extend_runtime_needs_for_handles(d: bridge_core.Description,
         needs: bridge_core.RuntimeNeeds) -> bridge_core.RuntimeNeeds {
     let out = needs
-    if go_has_managed_handles(d) {
+    if has_managed_handles(d) {
         out.has_clients = true
         out.has_async_or_tasks = true
     }
@@ -169,7 +153,7 @@ priv fn go_emit_handle_close(mut out: str, d: bridge_core.Description,
     let is_stream = (h.role is .Reader) || (h.role is .Writer)
     let close_fn = if is_stream { "CloseWithContext" } else { "Close" }
     let abort_op: Option<bridge_core.Operation> = if h.role is .Writer {
-        if go_find_handle_op(h, h.stream_abort) is .Some(ao) && ao.params.is_empty() {
+        if find_handle_op(h, h.stream_abort) is .Some(ao) && ao.params.is_empty() {
             .Some(ao)
         } else {
             .None
@@ -274,7 +258,7 @@ priv fn go_emit_handle_method(mut out: str, d: bridge_core.Description, plan: Go
 
 priv fn go_emit_reader_methods(mut out: str, d: bridge_core.Description, plan: GoNaming,
         pkg: GoPackage, h: bridge_core.HandleFacts, type_name: str) {
-    let .Some(read_op) = go_find_handle_op(h, h.stream_read) else { return }
+    let .Some(read_op) = find_handle_op(h, h.stream_read) else { return }
     let extra_doc: Vec<str> = if read_op.failures.is_empty() { [] } else {
         ["Possible failures: ${std.text.join([go_qualified_type(plan, pkg.dir, f) for f in read_op.failures], ", ")}."]
     }
@@ -316,7 +300,7 @@ priv fn go_emit_reader_methods(mut out: str, d: bridge_core.Description, plan: G
 
 priv fn go_emit_writer_methods(mut out: str, d: bridge_core.Description, plan: GoNaming,
         settings: GoSettings, pkg: GoPackage, h: bridge_core.HandleFacts, type_name: str) {
-    if go_find_handle_op(h, h.stream_write) is .Some(write_op) {
+    if find_handle_op(h, h.stream_write) is .Some(write_op) {
         let extra_doc: Vec<str> = if write_op.failures.is_empty() { [] } else {
             ["Possible failures: ${std.text.join([go_qualified_type(plan, pkg.dir, f) for f in write_op.failures], ", ")}."]
         }
@@ -359,11 +343,11 @@ priv fn go_emit_writer_methods(mut out: str, d: bridge_core.Description, plan: G
         out.push("func (h *$type_name) Write(p []byte) (int, error) {\n")
         out.push("\tif err := h.WriteChunk(context.Background(), p); err != nil {\n\t\treturn 0, err\n\t}\n\treturn len(p), nil\n}\n\n")
     }
-    if go_find_handle_op(h, h.stream_finish) is .Some(fin_op) {
+    if find_handle_op(h, h.stream_finish) is .Some(fin_op) {
         let fin_name = go_host_name(plan, fin_op.origin)
         go_emit_handle_method(mut out, d, plan, settings, pkg, type_name, fin_name, fin_op, true)
     }
-    if go_find_handle_op(h, h.stream_abort) is .Some(ab_op) {
+    if find_handle_op(h, h.stream_abort) is .Some(ab_op) {
         let ab_name = go_host_name(plan, ab_op.origin)
         go_emit_handle_method(mut out, d, plan, settings, pkg, type_name, ab_name, ab_op, true)
     }
