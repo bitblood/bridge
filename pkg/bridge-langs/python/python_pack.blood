@@ -464,85 +464,6 @@ pub fn py_wheel_filename(settings: PySettings, target: bridge_build.Target) -> s
     "${dist}-${ver}-py3-none-${tag}.whl"
 }
 
-priv struct PyZipEntry {
-    path: str
-    bytes: Vec<u8>
-    executable: bool
-}
-
-priv struct PyCentralRecord {
-    path: str
-    crc: u32
-    size: u32
-    offset: u32
-    external_attr: u32
-}
-
-/// Deterministic STORE ZIP writer (fixed DOS timestamp 1980-01-01 00:00:00).
-priv fn py_build_zip(entries: Vec<PyZipEntry>) -> Vec<u8> {
-    let out = std.bytes.Bytes.new()
-    let records: Vec<PyCentralRecord> = []
-    for e in entries {
-        let offset = out.len().to_u32()
-        let crc = std.hash.crc32(e.bytes.view_of())
-        let size = e.bytes.len().to_u32()
-        let name_bytes = std.bytes.of_str(e.path)
-        let name_len = name_bytes.len().to_u16()
-        let mode: u32 = if e.executable { 0o100755 } else { 0o100644 }
-        let ext_attr: u32 = mode << 16
-
-        out.push_u32_le(0x04034b50)
-        out.push_u16_le(20)
-        out.push_u16_le(0x0800)
-        out.push_u16_le(0)
-        out.push_u16_le(0x0000)
-        out.push_u16_le(0x0021)
-        out.push_u32_le(crc)
-        out.push_u32_le(size)
-        out.push_u32_le(size)
-        out.push_u16_le(name_len)
-        out.push_u16_le(0)
-        out.push_bytes(name_bytes.view_of())
-        out.push_bytes(e.bytes.view_of())
-
-        records.push(PyCentralRecord { path: e.path.clone(), crc, size, offset, external_attr: ext_attr })
-    }
-
-    let cd_offset = out.len().to_u32()
-    for r in records {
-        let name_bytes = std.bytes.of_str(r.path)
-        out.push_u32_le(0x02014b50)
-        out.push_u16_le(0x0314)
-        out.push_u16_le(20)
-        out.push_u16_le(0x0800)
-        out.push_u16_le(0)
-        out.push_u16_le(0x0000)
-        out.push_u16_le(0x0021)
-        out.push_u32_le(r.crc)
-        out.push_u32_le(r.size)
-        out.push_u32_le(r.size)
-        out.push_u16_le(name_bytes.len().to_u16())
-        out.push_u16_le(0)
-        out.push_u16_le(0)
-        out.push_u16_le(0)
-        out.push_u16_le(0)
-        out.push_u32_le(r.external_attr)
-        out.push_u32_le(r.offset)
-        out.push_bytes(name_bytes.view_of())
-    }
-    let cd_size = out.len().to_u32() - cd_offset
-    let count = records.len().to_u16()
-    out.push_u32_le(0x06054b50)
-    out.push_u16_le(0)
-    out.push_u16_le(0)
-    out.push_u16_le(count)
-    out.push_u16_le(count)
-    out.push_u32_le(cd_size)
-    out.push_u32_le(cd_offset)
-    out.push_u16_le(0)
-    std.bytes.Bytes.into_vec(move out)
-}
-
 priv fn py_record_hash_line(path: str, data: [u8]) -> str {
     let digest = std.crypto.sha256(data)
     let b64 = std.enc.base64_str(digest, .UrlNoPad)
@@ -568,21 +489,21 @@ pub fn py_build_wheel_with_accel(settings: PySettings, rendered_files: Vec<bridg
     let dist_info = "${dist}-${ver}.dist-info"
     let mod_prefix = "${settings.module_name}/"
 
-    let entries: Vec<PyZipEntry> = []
+    let entries: Vec<StoreZipEntry> = []
     for f in rendered_files {
         if f.path.starts_with(mod_prefix) {
-            entries.push(PyZipEntry { path: f.path.clone(), bytes: f.bytes.clone(), executable: false })
+            entries.push(StoreZipEntry { path: f.path.clone(), bytes: f.bytes.clone(), executable: false })
         }
     }
     let native_file = art.files[0]
     let native_base = last_path_segment(native_file.path)
-    entries.push(PyZipEntry {
+    entries.push(StoreZipEntry {
         path: "${settings.module_name}/_native/$native_base",
         bytes: native_file.bytes.clone(),
         executable: true,
     })
     if accel_so is .Some(so_bytes) && !so_bytes.is_empty() {
-        entries.push(PyZipEntry {
+        entries.push(StoreZipEntry {
             path: "${settings.module_name}/_bridge_accel.abi3.so",
             bytes: so_bytes.clone(),
             executable: true,
@@ -595,10 +516,10 @@ pub fn py_build_wheel_with_accel(settings: PySettings, rendered_files: Vec<bridg
     if settings.models == "pydantic" {
         meta.push("Requires-Dist: pydantic>=2.0,<3.0\n")
     }
-    entries.push(PyZipEntry { path: "$dist_info/METADATA", bytes: std.bytes.of_str(meta), executable: false })
+    entries.push(StoreZipEntry { path: "$dist_info/METADATA", bytes: std.bytes.of_str(meta), executable: false })
 
     let wheel_meta = "Wheel-Version: 1.0\nGenerator: bridge (${bridge_core.VERSION})\nRoot-Is-Purelib: false\nTag: py3-none-$tag\n"
-    entries.push(PyZipEntry { path: "$dist_info/WHEEL", bytes: std.bytes.of_str(wheel_meta), executable: false })
+    entries.push(StoreZipEntry { path: "$dist_info/WHEEL", bytes: std.bytes.of_str(wheel_meta), executable: false })
 
     entries.sort_by { a, b => std.text.cmp(a.path, b.path) }
 
@@ -608,9 +529,9 @@ pub fn py_build_wheel_with_accel(settings: PySettings, rendered_files: Vec<bridg
         record.push(py_record_hash_line(e.path, e.bytes.view_of()))
     }
     record.push("$record_path,,\n")
-    entries.push(PyZipEntry { path: record_path, bytes: std.bytes.of_str(record), executable: false })
+    entries.push(StoreZipEntry { path: record_path, bytes: std.bytes.of_str(record), executable: false })
 
-    bridge_core.File { path: py_wheel_filename(settings, art.target), bytes: py_build_zip(entries) }
+    bridge_core.File { path: py_wheel_filename(settings, art.target), bytes: build_store_zip(entries) }
 }
 
 priv fn py_package_artifact(

@@ -559,3 +559,104 @@ priv fn place_module_archive(mut art: bridge_build.Artifact, path: str) fails { 
     }
     art.files[0].path = path.clone()
 }
+
+/// True when `op_origin` is a dedicated Reader/Writer streaming adapter method.
+priv fn handle_op_is_stream_special(h: bridge_core.HandleFacts, op_origin: str) -> bool {
+    match h.role {
+        .Reader => !h.stream_read.is_empty() && op_origin == h.stream_read
+        .Writer => (!h.stream_write.is_empty() && op_origin == h.stream_write)
+            || (!h.stream_finish.is_empty() && op_origin == h.stream_finish)
+            || (!h.stream_abort.is_empty() && op_origin == h.stream_abort)
+        _ => false
+    }
+}
+
+/// Raw unformatted host name for a handle value (`[handles.<T>].name` or last segment).
+priv fn handle_raw_name(hf: Option<bridge_core.HandleFacts>, origin: str) -> str {
+    if hf is .Some(h) && !h.name.is_empty() {
+        h.name.clone()
+    } else {
+        bridge_core.last_segment(origin)
+    }
+}
+
+/// One entry inside a deterministic STORE ZIP archive (`.whl` or `.jar`).
+pub struct StoreZipEntry {
+    pub path: str
+    pub bytes: Vec<u8>
+    pub executable: bool = false
+}
+
+priv struct StoreZipCentralRecord {
+    path: str
+    crc: u32
+    size: u32
+    offset: u32
+    external_attr: u32
+}
+
+/// Deterministic STORE ZIP writer (fixed DOS timestamp 1980-01-01 00:00:00).
+/// Shared by PEP 427 Python wheels and self-contained Java JAR archives.
+pub fn build_store_zip(entries: Vec<StoreZipEntry>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let records: Vec<StoreZipCentralRecord> = []
+    for e in entries {
+        let offset = out.len().to_u32()
+        let crc = std.hash.crc32(e.bytes.view_of())
+        let size = e.bytes.len().to_u32()
+        let name_bytes = std.bytes.of_str(e.path)
+        let name_len = name_bytes.len().to_u16()
+        let mode: u32 = if e.executable { 0o100755 } else { 0o100644 }
+        let ext_attr: u32 = mode << 16
+
+        out.push_u32_le(0x04034b50)
+        out.push_u16_le(20)
+        out.push_u16_le(0x0800)
+        out.push_u16_le(0)
+        out.push_u16_le(0x0000)
+        out.push_u16_le(0x0021)
+        out.push_u32_le(crc)
+        out.push_u32_le(size)
+        out.push_u32_le(size)
+        out.push_u16_le(name_len)
+        out.push_u16_le(0)
+        out.push_bytes(name_bytes.view_of())
+        out.push_bytes(e.bytes.view_of())
+
+        records.push(StoreZipCentralRecord { path: e.path.clone(), crc, size, offset, external_attr: ext_attr })
+    }
+
+    let cd_offset = out.len().to_u32()
+    for r in records {
+        let name_bytes = std.bytes.of_str(r.path)
+        out.push_u32_le(0x02014b50)
+        out.push_u16_le(0x0314)
+        out.push_u16_le(20)
+        out.push_u16_le(0x0800)
+        out.push_u16_le(0)
+        out.push_u16_le(0x0000)
+        out.push_u16_le(0x0021)
+        out.push_u32_le(r.crc)
+        out.push_u32_le(r.size)
+        out.push_u32_le(r.size)
+        out.push_u16_le(name_bytes.len().to_u16())
+        out.push_u16_le(0)
+        out.push_u16_le(0)
+        out.push_u16_le(0)
+        out.push_u16_le(0)
+        out.push_u32_le(r.external_attr)
+        out.push_u32_le(r.offset)
+        out.push_bytes(name_bytes.view_of())
+    }
+    let cd_size = out.len().to_u32() - cd_offset
+    let count = records.len().to_u16()
+    out.push_u32_le(0x06054b50)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u16_le(count)
+    out.push_u16_le(count)
+    out.push_u32_le(cd_size)
+    out.push_u32_le(cd_offset)
+    out.push_u16_le(0)
+    std.bytes.Bytes.into_vec(move out)
+}
