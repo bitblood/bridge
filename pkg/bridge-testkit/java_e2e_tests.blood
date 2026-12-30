@@ -1,0 +1,387 @@
+namespace bridge_testkit
+
+// Offline Java 22+ (FFM) consumer verifying native calls, overflow frames,
+// UTF-8 + NUL strings, u64::MAX, and sealed unchecked exception hierarchy
+// with `blood` stripped from PATH.
+priv const JAVA_CALC_CONSUMER: str = r#"
+import calc.*;
+import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+
+public final class JavaCalcConsumer {
+    private static void check(boolean cond, String msg) {
+        if (!cond) throw new AssertionError(msg);
+    }
+
+    public static void main(String[] args) {
+        String pathEnv = System.getenv("PATH");
+        if (pathEnv != null) {
+            for (String dir : pathEnv.split(File.pathSeparator)) {
+                check(dir.isEmpty() || !Files.isRegularFile(Path.of(dir, "blood")),
+                    "blood must not be on consumer PATH");
+            }
+        }
+        Calc.verifyNative();
+        check(Calc.add(9_007_199_254_740_992L, 5L) == 9_007_199_254_740_997L, "add large");
+        check(Calc.safeDiv(10L, 2L) == 5L, "safeDiv ok");
+
+        boolean caughtZero = false;
+        try {
+            Calc.safeDiv(10L, 0L);
+        } catch (CalcDivideByZeroError e) {
+            caughtZero = true;
+            check(e instanceof CalcError, "sealed parent");
+            check(e instanceof BridgeException, "bridge base");
+        }
+        check(caughtZero, "expected CalcDivideByZeroError");
+
+        boolean caughtNeg = false;
+        try {
+            Calc.safeDiv(-9_007_199_254_740_993L, 2L);
+        } catch (CalcNegativeInputError e) {
+            caughtNeg = true;
+            check(e.value() == -9_007_199_254_740_993L, "negative input payload");
+        }
+        check(caughtNeg, "expected CalcNegativeInputError");
+
+        List<String> roles = List.of("dev", "日本語");
+        String name = "Ada\u0000\uD83E\uDD80".repeat(1500);
+        long maxU64 = -1L; // 0xFFFF_FFFF_FFFF_FFFFL == u64::MAX
+        User user = Calc.makeUser(maxU64, name, 36, roles);
+        check(user.id() == maxU64, "u64 max roundtrip");
+        check(user.name().equals(name), "overflow UTF-8 + NUL name roundtrip");
+        check(user.roles().equals(roles), "roles roundtrip");
+        check(user.age() == 36, "age roundtrip");
+        check(user.active() && user.email().isEmpty(), "active and empty email");
+
+        String rep = Calc.repeatText("雪", 8000);
+        check(rep.equals("雪".repeat(8000)), "8000-char UTF-8 overflow reply");
+        check(Calc.add(19L, 23L) == 42L, "post-overflow call");
+        System.out.println("JAVA_CALC_OK");
+    }
+}
+"#
+
+priv fn testkit_java22_tools() -> Option<(str, str)>
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(javac) = testkit_resolve_tool("javac") else { return .None }
+    let .Some(java) = testkit_resolve_tool("java") else { return .None }
+    let tmp = std.sys.temp_dir()
+    let .Ok(out) = try bridge_build.run_tool(javac, ["-version"], tmp, []) else { return .None }
+    if !(out.status is .Code { code: 0 }) { return .None }
+    let txt = "${std.text.from_utf8_lossy(out.stdout)} ${std.text.from_utf8_lossy(out.stderr)}"
+    for tok in txt.split(" ") {
+        let t = tok.trim()
+        if t.is_empty() || !bridge_core.is_ascii_digit(t.byte(0).to_u32()) { continue }
+        let major_s = t.split(".")[0]
+        let major_opt: Option<u64> = try std.num.parse_u64(major_s)
+        if major_opt is .Some(major) && major >= 22 {
+            return .Some((javac, java))
+        }
+    }
+    .None
+}
+
+test "java opt-in contract renders native and exact models deterministically" {
+    let d = greetings_description()
+    let cfg = default_target_config(.Java, d, .Native)
+    cfg.common.exclude = ["greetings.echo"]
+    let sel = bridge_langs.validate_target(.Java, d, cfg)?
+    let selected = bridge_core.select(d, sel)?
+    let abi = sample_interface(selected)
+    assert_target_renders(.Java, d, cfg, abi)
+    assert_target_deterministic(.Java, d, cfg, abi)
+    let rendered = bridge_langs.render_target(.Java, d, cfg, abi)?
+    assert_no_arrow_markers(.Java, rendered)
+    assert !has_signature_origin(rendered.signatures, "greetings.echo")
+
+    cfg.common.types = .Exact
+    let exact_rendered = bridge_langs.render_target(.Java, d, cfg, abi)?
+    let combined = combined_rendered_text(exact_rendered)
+    assert combined.contains("BigInteger")
+}
+
+test "java staged calc JAR runs offline after producer removal when JDK 22+ is installed" {
+    provide { std.sys.Host } {
+        let root = create_temp_workspace(
+            "bridge-java-producer", "calc", [WorkspaceFile { path: "calc.blood", content: E2E_CALC_SOURCE }],
+            "exports = [\"calc.*\"]\n[targets.java]\nformatter = \"none\"\n",
+        )?
+        defer remove_temp_workspace(root)
+        let req = bridge_build.CliRequest { action: .Preview, project_dir: root.clone(), targets: [.Java] }
+        let preview_proj = bridge_build.open_project(req)?
+        defer preview_proj.close()
+        let preview_cfg = preview_proj.config().target_config(.Java)
+        let preview_plan = bridge_langs.prepare_target_plan(.Java, preview_proj.description(), preview_cfg)?
+        let preview_abi = sample_interface(preview_plan.selected)
+        let preview_out = bridge_langs.render_target_plan(preview_plan, preview_abi)?
+        assert !preview_out.files.is_empty()
+
+        let .Some((javac, java)) = testkit_java22_tools() else {
+            dbg("JDK 22+ unavailable, checked Java preview only")
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("bridge-java-consumer-")?
+        defer { let _ = try tmp.close() }
+        let stage = std.path.join(tmp.path(), "staged")
+
+        let sdk = build_and_publish_target(root, .Java, ".bridge-out/java")?
+        let _ = bridge_build.stage_package(bridge_build.PackageStageRequest {
+            sdk_dir: sdk,
+            stage_dir: stage.clone(),
+            forbidden_paths: [root.clone()],
+        })?
+        let inv = bridge_build.verify_staged_package(stage)?
+        assert inv.target == "java"
+        assert inv.artifacts.len() == 1
+        assert inv.artifacts[0].relative_path.ends_with(".jar")
+        let jar_path = std.path.join(stage, inv.artifacts[0].relative_path)
+
+        let src_path = std.path.join(tmp.path(), "JavaCalcConsumer.java")
+        std.sys.write_text(src_path, JAVA_CALC_CONSUMER)?
+        let env = testkit_env_without_blood([])
+        let comp = run_consumer(javac, ["--release", "22", "-cp", jar_path.clone(), src_path], tmp.path(), env)?
+        assert_consumer_ok("javac consumer compile", comp)
+        let cp = "$jar_path:${tmp.path()}"
+        let run = run_consumer(java, ["--enable-native-access=ALL-UNNAMED", "-cp", cp, "JavaCalcConsumer"], tmp.path(), env)?
+        assert_consumer_ok("java calc consumer", run)
+        assert std.text.from_utf8_lossy(run.stdout).contains("JAVA_CALC_OK")
+        assert bridge_build.verify_staged_package(stage)? == inv
+    }
+}
+
+priv const JAVA_RICH_BLOOD_SOURCE: str = r#"
+namespace rich
+
+pub enum Color {
+    Red
+    Green
+    Blue
+}
+
+pub enum Shape {
+    Circle { radius: f64 }
+    Rect(u32, u32)
+    Empty
+}
+
+pub struct Profile {
+    pub raw: Vec<u8>
+    pub color: Color
+    pub shape: Shape
+    pub nickname: std.FieldPatch<str>
+    pub created: std.time.Timestamp
+    pub ttl: std.time.Duration
+    pub retries: u32 = 3
+}
+
+pub fn echo_profile(move p: Profile) -> Profile { p }
+
+pub fn greet_with_defaults(name: str, prefix: str = "Hello", times: u32 = 1) -> str {
+    let out = ""
+    for _ in 0..times.to_u64() {
+        if !out.is_empty() { out.push(" ") }
+        out.push("$prefix,$name")
+    }
+    out
+}
+
+pub fn check_result(ok: bool) -> Result<i64, str> {
+    if ok { .Ok(42) } else { .Err("nope") }
+}
+"#
+
+priv const JAVA_RICH_CONSUMER: str = r#"
+import com.example.rich.*;
+import java.time.Duration;
+import java.time.Instant;
+
+public final class JavaRichConsumer {
+    private static void check(boolean cond, String msg) {
+        if (!cond) throw new AssertionError(msg);
+    }
+
+    public static void main(String[] args) {
+        Instant ts = Instant.ofEpochSecond(1700000000L, 123456789);
+        Duration ttl = Duration.ofMillis(2500);
+        Profile p1 = new Profile(
+            new byte[]{1, 2, 3, (byte) 255},
+            Color.GREEN,
+            new Shape.Circle(3.5),
+            Patch.set("ada"),
+            ts,
+            ttl,
+            7L
+        );
+        Profile got1 = Rich.echoProfile(p1);
+        check(got1.equals(p1) && got1.retries() == 7L, "byte[] record equals, defaulted field, and full roundtrip");
+        check(got1.color() == Color.GREEN, "plain enum");
+        check(got1.shape() instanceof Shape.Circle(double r) && r == 3.5, "sealed record pattern");
+        check(got1.nickname() instanceof Patch.Set(String s) && s.equals("ada"), "Patch.Set");
+        check(got1.created().equals(ts) && got1.ttl().equals(ttl), "Instant & Duration");
+
+        Profile p2 = new Profile(
+            new byte[]{},
+            Color.BLUE,
+            new Shape.Rect(10L, 20L),
+            Patch.clear(),
+            Instant.EPOCH,
+            Duration.ZERO,
+            3L
+        );
+        Profile got2 = Rich.echoProfile(p2);
+        check(got2.shape() instanceof Shape.Rect(long w, long h) && w == 10L && h == 20L, "positional enum");
+        check(got2.nickname() instanceof Patch.Clear, "Patch.Clear");
+
+        Profile p3 = new Profile(new byte[]{9}, Color.RED, new Shape.Empty(), Patch.unchanged(), ts, ttl, 1L);
+        check(Rich.echoProfile(p3).nickname() instanceof Patch.Unchanged, "Patch.Unchanged");
+
+        check(Rich.greetWithDefaults("Ada").equals("Hello,Ada"), "default 0");
+        check(Rich.greetWithDefaults("Ada", "Hi").equals("Hi,Ada"), "default 1");
+        check(Rich.greetWithDefaults("Ada", "Yo", 2L).equals("Yo,Ada Yo,Ada"), "default 2");
+
+        check(Rich.checkResult(true) instanceof Result.Ok(Long v) && v == 42L, "Result.Ok");
+        check(Rich.checkResult(false) instanceof Result.Err(String e) && e.equals("nope"), "Result.Err");
+        System.out.println("JAVA_RICH_OK");
+    }
+}
+"#
+
+test "java dotted package handles rich types defaults Patch Result and check freshness" {
+    provide { std.sys.Host } {
+        let root = create_temp_workspace(
+            "bridge-java-rich", "rich", [WorkspaceFile { path: "rich.blood", content: JAVA_RICH_BLOOD_SOURCE }],
+            "exports = [\"rich.*\"]\n[targets.java]\npackage = \"com.example.rich\"\nformatter = \"none\"\n",
+        )?
+        defer remove_temp_workspace(root)
+        let req_p = bridge_build.CliRequest { action: .Preview, project_dir: root.clone(), targets: [.Java] }
+        let proj_p = bridge_build.open_project(req_p)?
+        defer proj_p.close()
+        let plan_p = bridge_langs.prepare_target_plan(.Java, proj_p.description(), proj_p.config().target_config(.Java))?
+        let rendered_p = bridge_langs.render_target_plan(plan_p, sample_interface(plan_p.selected))?
+        assert find_rendered_file(rendered_p, "src/main/java/com/example/rich/Patch.java").is_some()
+        assert find_rendered_file(rendered_p, "src/main/java/com/example/rich/Result.java").is_some()
+
+        let .Some((javac, java)) = testkit_java22_tools() else { return }
+        let sdk = build_and_publish_target(root, .Java, ".bridge-out/java")?
+        // Verify check freshness against published Java SDK
+        let req = bridge_build.CliRequest {
+            action: .Check, project_dir: root.clone(), targets: [.Java], out_dir: .Some(".bridge-out"),
+        }
+        let proj = bridge_build.open_project(req)?
+        defer proj.close()
+        let host = bridge_build.host_target(proj.work)?
+        let chk = fe_check_one_with_config(proj, host, proj.config(), .Java, sdk)?
+        assert chk.status == 0
+
+        let jar_path = ""
+        for item in std.sys.Fs.list(sdk)? {
+            if item.kind is .File && item.name.ends_with(".jar") {
+                jar_path = std.path.join(sdk, item.name)
+            }
+        }
+        assert !jar_path.is_empty()
+        let tmp = std.r#test.TempDir.with_prefix("bridge-java-rich-run-")?
+        defer { let _ = try tmp.close() }
+        let src_path = std.path.join(tmp.path(), "JavaRichConsumer.java")
+        std.sys.write_text(src_path, JAVA_RICH_CONSUMER)?
+        let env = testkit_env_without_blood([])
+        let comp = run_consumer(javac, ["--release", "22", "-cp", jar_path.clone(), src_path], tmp.path(), env)?
+        assert_consumer_ok("javac rich compile", comp)
+        let cp = "$jar_path:${tmp.path()}"
+        let run = run_consumer(java, ["--enable-native-access=ALL-UNNAMED", "-cp", cp, "JavaRichConsumer"], tmp.path(), env)?
+        assert_consumer_ok("java rich consumer", run)
+        assert std.text.from_utf8_lossy(run.stdout).contains("JAVA_RICH_OK")
+    }
+}
+
+priv const JAVA_VALIDATE_CONSUMER: str = r#"
+import signup.*;
+
+public final class JavaValidateConsumer {
+    private static void check(boolean cond, String msg) {
+        if (!cond) throw new AssertionError(msg);
+    }
+
+    public static void main(String[] args) {
+        Member ok = new Member("Ada", 30);
+        ok.validate();
+        Member got = Signup.register(ok);
+        check(got.equals(ok), "valid signup accepted: " + got);
+
+        Member bad = new Member("x", 10);
+        boolean caughtLocal = false;
+        try {
+            bad.validate();
+        } catch (ValidationException e) {
+            caughtLocal = true;
+            check(e.issues().size() == 2, "expected 2 local issues, got " + e.issues());
+        }
+        check(caughtLocal, "expected local validate() failure");
+
+        boolean caughtBoundary = false;
+        try {
+            Signup.register(bad);
+        } catch (ValidationException e) {
+            caughtBoundary = true;
+            check(e.issues().size() == 2, "expected 2 boundary issues");
+        }
+        check(caughtBoundary, "expected call-boundary ValidationException");
+
+        // Deferred Blood-only rule: passes host validate(), rejected in Blood!
+        Member deferred = new Member("banned_user", 30);
+        deferred.validate();
+        boolean caughtBlood = false;
+        try {
+            Signup.register(deferred);
+        } catch (SignupBannedNameError e) {
+            caughtBlood = true;
+            check(e.handle().equals("banned_user"), "typed deferred error payload");
+        }
+        check(caughtBlood, "expected Blood-enforced deferred rule rejection");
+        System.out.println("JAVA_VALIDATE_OK");
+    }
+}
+"#
+
+test "java validated models enforce host rules locally and surface deferred rules" {
+    provide { std.sys.Host } {
+        let d = shape_description()
+        let cfg = default_target_config(.Java, d, .Validated)
+        let sel = bridge_langs.validate_target(.Java, d, cfg)?
+        let selected = bridge_core.select(d, sel)?
+        let abi = sample_interface(selected)
+        let rendered = bridge_langs.render_target(.Java, d, cfg, abi)?
+        let combined = combined_rendered_text(rendered)
+        assert combined.contains("public void validate()")
+        assert combined.contains("BridgeValidate")
+        assert !rendered.deferred.is_empty()
+        let readme = find_rendered_file(rendered, "README.md") ?? ""
+        assert readme.contains("Deferred Validation Rules")
+
+        let .Some((javac, java)) = testkit_java22_tools() else { return }
+        let (ws_root, pkg_dir) = create_validated_signup_workspace("bridge-java-val", "validated")?
+        defer remove_temp_workspace(ws_root)
+        let java_toml = "exports = [\"signup.register\"]\n\n[targets.java]\npackage = \"signup\"\nmodels = \"validate\"\nformatter = \"none\"\n"
+        std.sys.write_text(std.path.join(pkg_dir, "bridge.toml"), java_toml)?
+        let sdk = build_and_publish_target(pkg_dir, .Java, ".bridge-out/java")?
+        let jar_path = ""
+        for item in std.sys.Fs.list(sdk)? {
+            if item.kind is .File && item.name.ends_with(".jar") { jar_path = std.path.join(sdk, item.name) }
+        }
+        assert !jar_path.is_empty()
+        let tmp = std.r#test.TempDir.with_prefix("bridge-java-val-run-")?
+        defer { let _ = try tmp.close() }
+        let src_path = std.path.join(tmp.path(), "JavaValidateConsumer.java")
+        std.sys.write_text(src_path, JAVA_VALIDATE_CONSUMER)?
+        let env = testkit_env_without_blood([])
+        let comp = run_consumer(javac, ["--release", "22", "-cp", jar_path.clone(), src_path], tmp.path(), env)?
+        assert_consumer_ok("javac validate compile", comp)
+        let cp = "$jar_path:${tmp.path()}"
+        let run = run_consumer(java, ["--enable-native-access=ALL-UNNAMED", "-cp", cp, "JavaValidateConsumer"], tmp.path(), env)?
+        assert_consumer_ok("java validate consumer", run)
+        assert std.text.from_utf8_lossy(run.stdout).contains("JAVA_VALIDATE_OK")
+    }
+}

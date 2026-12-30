@@ -1,0 +1,630 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Java 22+ FFM callbacks (upcallStub), cursor pagination (PageIterator),
+// live streams (StreamIterator), and zero-copy Apache Arrow (ArrowBatch)
+// ---------------------------------------------------------------------------
+
+priv fn java_render_callbacks_rt(settings: JavaSettings, abi: bridge_core.Interface) -> str {
+    let p = abi.protocol
+    let out = java_file_header(settings)
+    out.push("import java.lang.foreign.Arena;\n")
+    out.push("import java.lang.foreign.FunctionDescriptor;\n")
+    out.push("import java.lang.foreign.Linker;\n")
+    out.push("import java.lang.foreign.MemorySegment;\n")
+    out.push("import java.lang.foreign.ValueLayout;\n")
+    out.push("import java.lang.invoke.MethodHandle;\n")
+    out.push("import java.lang.invoke.MethodHandles;\n")
+    out.push("import java.lang.invoke.MethodType;\n")
+    out.push("import java.util.concurrent.ConcurrentHashMap;\n\n")
+    out.push("final class BridgeCallbacks {\n")
+    out.push("    static final int SEL_CALLBACK = ${java_find_sel(p, .Callback)};\n")
+    out.push("    static final int SEL_CALLBACK_COMPLETE = ${java_find_sel(p, .CallbackComplete)};\n")
+    out.push("    static final int SEL_CALLBACK_CANCEL = ${java_find_sel(p, .CallbackCancel)};\n")
+    out.push("    static final int HANDLE_CALLBACK = ${java_find_handle(p, .Callback)};\n\n")
+    out.push(JAVA_CALLBACKS_RT_BODY)
+    out
+}
+
+priv const JAVA_CALLBACKS_RT_BODY: str = r#"    record Outcome(int status, byte[] payload, String hostError) {
+        static Outcome ok(byte[] payload) { return new Outcome(BridgeNative.ST_SUCCESS, payload, null); }
+        static Outcome declared(byte[] payload) { return new Outcome(BridgeNative.ST_DECLARED_FAILURE, payload, null); }
+        static Outcome hostError(String msg) { return new Outcome(BridgeNative.ST_HOST_ERROR, new byte[0], msg); }
+    }
+
+    @FunctionalInterface
+    interface Handler {
+        Outcome handle(int opId, byte[] input);
+    }
+
+    private static final ConcurrentHashMap<Long, Handler> CLIENT_CBS = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Long, Handler> CALL_CBS = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Long, String> HOST_ERRORS = new ConcurrentHashMap<>();
+    static final MemorySegment TRAMPOLINE = createTrampoline();
+
+    private BridgeCallbacks() {}
+
+    static void registerClient(long handle, Handler h) {
+        if (handle != 0L && h != null) CLIENT_CBS.put(handle, h);
+    }
+
+    static void unregisterClient(long handle) {
+        if (handle != 0L) CLIENT_CBS.remove(handle);
+    }
+
+    static void registerCall(long handle, Handler h) {
+        if (handle != 0L && h != null) CALL_CBS.put(handle, h);
+    }
+
+    static void unregisterCall(long handle) {
+        if (handle != 0L) CALL_CBS.remove(handle);
+    }
+
+    static String takeHostError(long token) {
+        String msg = HOST_ERRORS.remove(token);
+        return msg != null ? msg : "Host callback failed";
+    }
+
+    private static MemorySegment createTrampoline() {
+        try {
+            MethodHandle target = MethodHandles.lookup().findStatic(
+                BridgeCallbacks.class,
+                "trampoline",
+                MethodType.methodType(int.class, MemorySegment.class, MemorySegment.class)
+            );
+            return Linker.nativeLinker().upcallStub(
+                target,
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS),
+                Arena.global()
+            );
+        } catch (ReflectiveOperationException e) {
+            throw new ProtocolException("Failed to create FFM callback upcall stub", e);
+        }
+    }
+
+    // Runs synchronously on the invoking OS thread while C's tls_cb_top is set
+    // and sched_lock is unlocked, preserving close-cycle detection, nested-pool
+    // isolation, callback depth enforcement, and race-free HOST_ERRORS delivery.
+    private static int trampoline(MemorySegment reqPtr, MemorySegment repPtr) {
+        try {
+            if (reqPtr == null || reqPtr.equals(MemorySegment.NULL)) {
+                return BridgeNative.ST_PROTOCOL_ERROR;
+            }
+            MemorySegment req = reqPtr.reinterpret(BridgeNative.REQ_SIZE);
+            int sel = req.get(ValueLayout.JAVA_INT, BridgeNative.REQ_SELECTOR);
+            if (sel == SEL_CALLBACK_CANCEL) {
+                return BridgeNative.ST_SUCCESS;
+            }
+            if (sel != SEL_CALLBACK) {
+                return BridgeNative.ST_PROTOCOL_ERROR;
+            }
+            boolean isPerCall = req.get(ValueLayout.JAVA_INT, BridgeNative.REQ_CAPACITY) != 0;
+            long ownerId = req.get(ValueLayout.ADDRESS, BridgeNative.REQ_DESTINATION).address();
+            long cbOwner = req.get(ValueLayout.JAVA_LONG, BridgeNative.REQ_OWNER);
+            long cbHandle = req.get(ValueLayout.JAVA_LONG, BridgeNative.REQ_HANDLE);
+            int opId = req.get(ValueLayout.JAVA_INT, BridgeNative.REQ_OPERATION);
+            int inSize = req.get(ValueLayout.JAVA_INT, BridgeNative.REQ_INPUT_SIZE);
+            byte[] input = new byte[Math.max(0, inSize)];
+            if (inSize > 0) {
+                MemorySegment inPtr = req.get(ValueLayout.ADDRESS, BridgeNative.REQ_INPUT).reinterpret(inSize);
+                MemorySegment.copy(inPtr, ValueLayout.JAVA_BYTE, 0L, input, 0, inSize);
+            }
+            Handler h = isPerCall ? CALL_CBS.get(ownerId) : CLIENT_CBS.get(ownerId);
+            if (h == null) {
+                return BridgeNative.ST_HOST_ERROR;
+            }
+            Outcome out;
+            try {
+                out = h.handle(opId, input);
+            } catch (Throwable t) {
+                String m = t.getMessage();
+                out = Outcome.hostError(m != null && !m.isEmpty() ? m : t.getClass().getSimpleName());
+            }
+            if (out.status() == BridgeNative.ST_HOST_ERROR) {
+                long tok = BridgeNative.completeCallback(cbOwner, cbHandle, out.status(), out.payload());
+                if (tok != 0L && out.hostError() != null) {
+                    HOST_ERRORS.put(tok, out.hostError());
+                }
+            } else {
+                BridgeNative.completeCallback(cbOwner, cbHandle, out.status(), out.payload());
+            }
+            return BridgeNative.ST_SUCCESS;
+        } catch (Throwable ignored) {
+            return BridgeNative.ST_HOST_ERROR;
+        }
+    }
+}
+"#
+
+priv fn java_render_page_iterator(settings: JavaSettings) -> str {
+    let out = java_file_header(settings)
+    out.push(JAVA_PAGE_ITERATOR_BODY)
+    out
+}
+
+priv const JAVA_PAGE_ITERATOR_BODY: str = r#"import java.util.Collections;
+import java.util.Iterator;
+import java.util.List;
+import java.util.NoSuchElementException;
+import java.util.Optional;
+import java.util.function.BiFunction;
+import java.util.function.Function;
+
+public final class PageIterator<T> implements Iterator<T>, Iterable<T> {
+    record Page<T>(List<T> items, Optional<Long> nextCursor) {}
+
+    private final BridgeClient client;
+    private final int operation;
+    private final long limit;
+    private final BiFunction<Optional<Long>, Long, byte[]> buildPayload;
+    private final Function<byte[], Page<T>> decodePage;
+    private final Function<BridgeWire.Reader, RuntimeException> errDec;
+
+    private Iterator<T> current = Collections.emptyIterator();
+    private Optional<Long> cursor = Optional.empty();
+    private boolean done = false;
+    private T nextItem = null;
+    private boolean hasNextItem = false;
+
+    PageIterator(
+        BridgeClient client,
+        int operation,
+        long limit,
+        BiFunction<Optional<Long>, Long, byte[]> buildPayload,
+        Function<byte[], Page<T>> decodePage,
+        Function<BridgeWire.Reader, RuntimeException> errDec
+    ) {
+        this.client = client;
+        this.operation = operation;
+        this.limit = limit;
+        this.buildPayload = buildPayload;
+        this.decodePage = decodePage;
+        this.errDec = errDec;
+    }
+
+    private void advance() {
+        while (!hasNextItem) {
+            if (current.hasNext()) {
+                nextItem = current.next();
+                hasNextItem = true;
+                return;
+            }
+            if (done) return;
+            Optional<Long> prev = cursor;
+            byte[] req = buildPayload.apply(prev, limit);
+            byte[] raw = client.invokeAdmitted(operation, req, java.lang.foreign.MemorySegment.NULL, errDec);
+            Page<T> page = decodePage.apply(raw);
+            if (page.items().size() > limit) {
+                done = true;
+                throw new ProtocolException("Page exceeded requested limit");
+            }
+            if (page.nextCursor().isPresent()) {
+                long nc = page.nextCursor().get();
+                if (page.items().isEmpty()) {
+                    done = true;
+                    throw new ProtocolException("Non-final page was empty");
+                }
+                if (prev.isPresent() && Long.compareUnsigned(nc, prev.get()) <= 0) {
+                    done = true;
+                    throw new ProtocolException("Page cursor did not advance");
+                }
+            } else {
+                done = true;
+            }
+            cursor = page.nextCursor();
+            current = page.items().iterator();
+        }
+    }
+
+    @Override
+    public boolean hasNext() {
+        advance();
+        return hasNextItem;
+    }
+
+    @Override
+    public T next() {
+        advance();
+        if (!hasNextItem) throw new NoSuchElementException();
+        T out = nextItem;
+        nextItem = null;
+        hasNextItem = false;
+        return out;
+    }
+
+    @Override
+    public Iterator<T> iterator() {
+        return this;
+    }
+}
+"#
+
+priv fn java_render_stream_iterator(settings: JavaSettings, abi: bridge_core.Interface) -> str {
+    let p = abi.protocol
+    let out = java_file_header(settings)
+    out.push("import java.lang.ref.Cleaner;\n")
+    out.push("import java.util.ArrayList;\n")
+    out.push("import java.util.Collections;\n")
+    out.push("import java.util.Iterator;\n")
+    out.push("import java.util.List;\n")
+    out.push("import java.util.NoSuchElementException;\n")
+    out.push("import java.util.concurrent.atomic.AtomicLong;\n")
+    out.push("import java.util.function.Function;\n\n")
+    out.push("public final class StreamIterator<T> implements AutoCloseable, Iterator<T>, Iterable<T> {\n")
+    out.push("    static final int SEL_STREAM_START = ${java_find_sel(p, .StreamStart)};\n")
+    out.push("    static final int SEL_STREAM_DEMAND = ${java_find_sel(p, .StreamDemand)};\n")
+    out.push("    static final int SEL_STREAM_COMMIT = ${java_find_sel(p, .StreamCommit)};\n")
+    out.push("    static final int SEL_STREAM_STOP = ${java_find_sel(p, .StreamStop)};\n")
+    out.push("    static final int SEL_STREAM_RELEASE = ${java_find_sel(p, .StreamRelease)};\n")
+    out.push("    static final int ST_STREAM_ITEM = ${java_find_st(p, .StreamItem)};\n")
+    out.push("    static final int ST_STREAM_END = ${java_find_st(p, .StreamEnd)};\n")
+    out.push("    static final int HANDLE_STREAM = ${java_find_handle(p, .Stream)};\n\n")
+    out.push(JAVA_STREAM_ITERATOR_BODY)
+    out
+}
+
+priv const JAVA_STREAM_ITERATOR_BODY: str = r#"    private static final Cleaner CLEANER = Cleaner.create();
+
+    private final long clientOwner;
+    private final long clientHandle;
+    private final int operation;
+    private final byte[] payload;
+    private final boolean batched;
+    private final Function<BridgeWire.Reader, T> itemDecoder;
+    private final Function<BridgeWire.Reader, RuntimeException> errDec;
+
+    private final AtomicLong streamOwner = new AtomicLong(0L);
+    private final AtomicLong streamHandle = new AtomicLong(0L);
+    private final Cleaner.Cleanable cleanable;
+    private boolean started = false;
+    private boolean done = false;
+    private Iterator<T> current = Collections.emptyIterator();
+    private T nextItem = null;
+    private boolean hasNextItem = false;
+
+    StreamIterator(
+        long clientOwner,
+        long clientHandle,
+        int operation,
+        byte[] payload,
+        boolean batched,
+        Function<BridgeWire.Reader, T> itemDecoder,
+        Function<BridgeWire.Reader, RuntimeException> errDec
+    ) {
+        this.clientOwner = clientOwner;
+        this.clientHandle = clientHandle;
+        this.operation = operation;
+        this.payload = payload;
+        this.batched = batched;
+        this.itemDecoder = itemDecoder;
+        this.errDec = errDec;
+        final AtomicLong so = this.streamOwner;
+        final AtomicLong sh = this.streamHandle;
+        this.cleanable = CLEANER.register(this, () -> {
+            long h = sh.getAndSet(0L);
+            if (h != 0L) {
+                BridgeNative.stopAndReleaseStream(so.get(), h, SEL_STREAM_STOP, SEL_STREAM_RELEASE, HANDLE_STREAM);
+            }
+        });
+    }
+
+    @Override
+    public void close() {
+        done = true;
+        current = Collections.emptyIterator();
+        long h = streamHandle.getAndSet(0L);
+        cleanable.clean();
+        if (h != 0L) {
+            BridgeNative.stopAndReleaseStream(streamOwner.get(), h, SEL_STREAM_STOP, SEL_STREAM_RELEASE, HANDLE_STREAM);
+        }
+    }
+
+    private List<T> decodeChunk(byte[] raw) {
+        BridgeWire.Reader r = new BridgeWire.Reader(raw);
+        if (!batched) {
+            T item = itemDecoder.apply(r);
+            r.ensureEof();
+            return Collections.singletonList(item);
+        }
+        int count = r.readCount();
+        List<T> out = new ArrayList<>(Math.min(count, 4096));
+        for (int i = 0; i < count; i++) {
+            out.add(itemDecoder.apply(r));
+        }
+        r.ensureEof();
+        return out;
+    }
+
+    private void advance() {
+        while (!hasNextItem) {
+            if (current.hasNext()) {
+                nextItem = current.next();
+                hasNextItem = true;
+                return;
+            }
+            if (done) return;
+            if (!started) {
+                started = true;
+                long[] pair = BridgeNative.startStream(
+                    clientOwner, clientHandle, operation, payload, SEL_STREAM_START, HANDLE_STREAM
+                );
+                streamOwner.set(pair[0]);
+                streamHandle.set(pair[1]);
+            }
+            long so = streamOwner.get();
+            long sh = streamHandle.get();
+            if (sh == 0L) {
+                done = true;
+                return;
+            }
+            byte[] raw = BridgeNative.demandStreamItem(
+                so, sh, SEL_STREAM_DEMAND, HANDLE_STREAM,
+                ST_STREAM_ITEM, ST_STREAM_END, errDec, this::close
+            );
+            if (raw == null) {
+                close();
+                return;
+            }
+            List<T> items;
+            try {
+                items = decodeChunk(raw);
+            } catch (RuntimeException ex) {
+                close();
+                throw ex;
+            }
+            BridgeNative.commitStreamItem(
+                so, sh, SEL_STREAM_COMMIT, HANDLE_STREAM, ST_STREAM_END, errDec, this::close
+            );
+            if (!items.isEmpty()) {
+                current = items.iterator();
+            }
+        }
+    }
+
+    @Override
+    public boolean hasNext() {
+        advance();
+        return hasNextItem;
+    }
+
+    @Override
+    public T next() {
+        advance();
+        if (!hasNextItem) throw new NoSuchElementException();
+        T out = nextItem;
+        nextItem = null;
+        hasNextItem = false;
+        return out;
+    }
+
+    @Override
+    public Iterator<T> iterator() {
+        return this;
+    }
+}
+"#
+
+priv fn java_render_arrow_files(settings: JavaSettings, abi: bridge_core.Interface,
+        mut files: Vec<bridge_core.File>, mut paths: Vec<str>) {
+    let dir = java_package_dir(settings.package_name)
+    let p = abi.protocol
+
+    let cdata = "${java_file_header(settings)}import java.lang.foreign.Arena;\n"
+    cdata.push("import java.lang.foreign.MemorySegment;\n\n")
+    cdata.push("/** Zero-copy Apache Arrow C Data Interface pointers (ArrowSchema & ArrowArray). Close when finished. */\n")
+    cdata.push("public final class ArrowCData implements AutoCloseable {\n")
+    cdata.push("    private final Arena arena;\n")
+    cdata.push("    private final MemorySegment schema;\n")
+    cdata.push("    private final MemorySegment array;\n\n")
+    cdata.push("    ArrowCData(Arena arena, MemorySegment schema, MemorySegment array) {\n")
+    cdata.push("        this.arena = arena;\n        this.schema = schema;\n        this.array = array;\n    }\n\n")
+    cdata.push("    public long schemaAddress() { return schema.address(); }\n")
+    cdata.push("    public long arrayAddress() { return array.address(); }\n")
+    cdata.push("    public MemorySegment schema() { return schema; }\n")
+    cdata.push("    public MemorySegment array() { return array; }\n")
+    cdata.push("    @Override public void close() { arena.close(); }\n")
+    cdata.push("}\n")
+    let p_cdata = "$dir/ArrowCData.java"
+    files.push(text_file(p_cdata, cdata))
+    paths.push(p_cdata)
+
+    let batch = "${java_file_header(settings)}import java.lang.foreign.Arena;\n"
+    batch.push("import java.lang.foreign.MemorySegment;\n")
+    batch.push("import java.lang.ref.Cleaner;\n")
+    batch.push("import java.util.concurrent.atomic.AtomicLong;\n\n")
+    batch.push("/** Zero-copy Apache Arrow C Data Interface batch transferred across Blood FFI. */\n")
+    batch.push("public final class ArrowBatch implements AutoCloseable {\n")
+    batch.push("    static final int SEL_ARROW_TAKE = ${java_find_sel(p, .ArrowTake)};\n")
+    batch.push("    static final int SEL_ARROW_RELEASE = ${java_find_sel(p, .ArrowRelease)};\n")
+    batch.push("    static final int HANDLE_ARROW_BATCH = ${java_find_handle(p, .ArrowBatch)};\n")
+    batch.push("    static final long ARROW_SCHEMA_BYTES = 72L;\n")
+    batch.push("    static final long ARROW_ARRAY_BYTES = 80L;\n\n")
+    batch.push(JAVA_ARROW_BATCH_BODY)
+    let p_batch = "$dir/ArrowBatch.java"
+    files.push(text_file(p_batch, batch))
+    paths.push(p_batch)
+}
+
+priv const JAVA_ARROW_BATCH_BODY: str = r#"    private static final Cleaner CLEANER = Cleaner.create();
+
+    private final long owner;
+    private final AtomicLong handle;
+    private final Cleaner.Cleanable cleanable;
+
+    private ArrowBatch(long owner, long handle) {
+        this.owner = owner;
+        this.handle = new AtomicLong(handle);
+        final long cOwner = owner;
+        final AtomicLong cHandle = this.handle;
+        this.cleanable = CLEANER.register(this, () -> {
+            long h = cHandle.getAndSet(0L);
+            if (h != 0L) {
+                BridgeNative.releaseArrow(cOwner, h, SEL_ARROW_RELEASE, HANDLE_ARROW_BATCH, true);
+            }
+        });
+    }
+
+    static ArrowBatch fromBridgeHandle(long handleId) {
+        if (handleId == 0L) throw new ProtocolException("Invalid zero ArrowBatch handle");
+        return new ArrowBatch(BridgeNative.lastOwner(), handleId);
+    }
+
+    long bridgeHandle() {
+        long h = handle.get();
+        if (h == 0L) throw new ClosedException("ArrowBatch already consumed or closed");
+        return h;
+    }
+
+    /**
+     * Transfer zero-copy ownership of the native ArrowSchema and ArrowArray C structs.
+     * Keep the returned AutoCloseable ArrowCData open while wrapped C pointers are in use.
+     */
+    public synchronized ArrowCData takeCData() {
+        long h = handle.get();
+        if (h == 0L) {
+            throw new ClosedException("ArrowBatch already consumed or closed");
+        }
+        Arena arena = Arena.ofShared();
+        boolean ok = false;
+        try {
+            MemorySegment schema = arena.allocate(ARROW_SCHEMA_BYTES, 8);
+            MemorySegment array = arena.allocate(ARROW_ARRAY_BYTES, 8);
+            BridgeNative.takeArrow(owner, h, schema, array, SEL_ARROW_TAKE, HANDLE_ARROW_BATCH);
+            handle.set(0L);
+            cleanable.clean();
+            ok = true;
+            return new ArrowCData(arena, schema, array);
+        } finally {
+            if (!ok) {
+                arena.close();
+            }
+        }
+    }
+
+    @Override
+    public synchronized void close() {
+        long h = handle.getAndSet(0L);
+        cleanable.clean();
+        if (h != 0L) {
+            BridgeNative.releaseArrow(owner, h, SEL_ARROW_RELEASE, HANDLE_ARROW_BATCH, false);
+        }
+    }
+}
+"#
+
+priv fn java_emit_callback_interfaces(d: bridge_core.Description, plan: JavaNaming,
+        settings: JavaSettings, mut files: Vec<bridge_core.File>, mut paths: Vec<str>,
+        mut sigs: Vec<bridge_core.Signature>) {
+    let dir = java_package_dir(settings.package_name)
+    for cb in d.callbacks {
+        let name = java_host_type(plan, cb.origin)
+        let doc = doc_of(d, cb.origin, cb.doc)
+        let out = java_file_header(settings)
+        out.push(java_doc_comment(doc, ""))
+        if cb.operations.len() == 1 {
+            out.push("@FunctionalInterface\n")
+        }
+        out.push("public interface $name {\n")
+        for op in cb.operations {
+            let mname = java_host_name(plan, op.origin)
+            let ret = java_type(d, plan, settings, op.result, false)
+            let params = java_sig_param_list(d, plan, settings, op.params, op.params.len())
+            out.push("    $ret $mname($params);\n")
+        }
+        out.push("}\n")
+        let p = "$dir/$name.java"
+        files.push(text_file(p, out))
+        paths.push(p)
+        sigs.push(bridge_core.Signature {
+            origin: cb.origin.clone(), name: name.clone(),
+            signature: "interface $name", docs: doc,
+        })
+    }
+}
+
+priv fn java_cb_param_ident(origin: str) -> str {
+    java_camel_ident(bridge_core.last_segment(origin))
+}
+
+priv fn java_emit_cb_op_arm(mut out: str, d: bridge_core.Description, plan: JavaNaming,
+        settings: JavaSettings, var_name: str, op: bridge_core.Operation, indent: str) {
+    let mname = java_host_name(plan, op.origin)
+    out.push("${indent}case ${op.dispatch} -> {\n")
+    out.push("${indent}    BridgeWire.Reader _cr = new BridgeWire.Reader(_cbIn);\n")
+    let args: Vec<str> = []
+    for i in 0..op.params.len() {
+        let pty = java_type(d, plan, settings, op.params[i].ty, false)
+        let dec = java_decode_expr(d, plan, settings, op.params[i].ty, "_cr", 1)
+        out.push("${indent}    $pty _ca$i = $dec;\n")
+        args.push("_ca$i")
+    }
+    out.push("${indent}    _cr.ensureEof();\n")
+    let has_f = !op.failures.is_empty()
+    let bi = if has_f {
+        out.push("${indent}    try {\n")
+        "$indent        "
+    } else { "$indent    " }
+    if op.result == "()" {
+        out.push("${bi}$var_name.$mname(${std.text.join(args, ", ")});\n")
+        out.push("${bi}yield BridgeCallbacks.Outcome.ok(new byte[0]);\n")
+    } else {
+        let rty = java_type(d, plan, settings, op.result, false)
+        out.push("${bi}$rty _cres = $var_name.$mname(${std.text.join(args, ", ")});\n")
+        out.push("${bi}BridgeWire.Writer _w = new BridgeWire.Writer();\n")
+        java_emit_encode_stmt(mut out, d, plan, settings, op.result, "_cres", 1, bi)
+        out.push("${bi}yield BridgeCallbacks.Outcome.ok(_w.toBytes());\n")
+    }
+    if has_f {
+        for fi in 0..op.failures.len() {
+            let f_orig = op.failures[fi]
+            let fcls = java_host_type(plan, f_orig)
+            let suf = java_codec_method_suffix(d, f_orig)
+            out.push("${indent}    } catch ($fcls _cf) {\n")
+            out.push("${indent}        BridgeWire.Writer _w = new BridgeWire.Writer();\n")
+            if op.failures.len() > 1 {
+                out.push("${indent}        _w.writeRawU32($fi);\n")
+            }
+            out.push("${indent}        BridgeCodec.encode_$suf(_w, _cf, 1);\n")
+            out.push("${indent}        yield BridgeCallbacks.Outcome.declared(_w.toBytes());\n")
+        }
+        out.push("${indent}    }\n")
+    }
+    out.push("${indent}}\n")
+}
+
+priv fn java_emit_cb_handler_var(mut out: str, d: bridge_core.Description, plan: JavaNaming,
+        settings: JavaSettings, cb_origins: Vec<str>, optional: bool, indent: str) {
+    if cb_origins.is_empty() {
+        out.push("${indent}BridgeCallbacks.Handler _cbHandler = null;\n")
+        return
+    }
+    let checks: Vec<str> = []
+    for orig in cb_origins {
+        let vn = java_cb_param_ident(orig)
+        if !optional {
+            out.push("${indent}if ($vn == null) throw new ArgumentException(\"$vn must not be null\");\n")
+        } else {
+            checks.push("$vn != null")
+        }
+    }
+    if optional {
+        out.push("${indent}BridgeCallbacks.Handler _cbHandler = (${std.text.join(checks, " || ")}) ? (_cbOp, _cbIn) -> switch (_cbOp) {\n")
+    } else {
+        out.push("${indent}BridgeCallbacks.Handler _cbHandler = (_cbOp, _cbIn) -> switch (_cbOp) {\n")
+    }
+    for orig in cb_origins {
+        let vn = java_cb_param_ident(orig)
+        for cb in d.callbacks {
+            if cb.origin != orig { continue }
+            for cop in cb.operations {
+                java_emit_cb_op_arm(mut out, d, plan, settings, vn, cop, "$indent    ")
+            }
+        }
+    }
+    out.push("${indent}    default -> BridgeCallbacks.Outcome.hostError(\"Unknown callback operation: \" + _cbOp);\n")
+    if optional {
+        out.push("${indent}} : null;\n")
+    } else {
+        out.push("${indent}};\n")
+    }
+}

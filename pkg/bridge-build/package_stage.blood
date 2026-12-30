@@ -836,6 +836,59 @@ priv fn collect_node_artifacts(reader: Reader, host: Target, stage_dir: str, for
     [make_staged_bytes(inv, host, "artifacts/$tgz_name", move tgz_bytes)?]
 }
 
+priv fn verify_java_jar(path: str, data: [u8], host: Target) fails { bridge_core.Problem } {
+    if !path.ends_with(".jar") {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_jar",
+            location: path.clone(),
+            message: "Expected a Java JAR (.jar) artifact, found '$path'.",
+            fix: "Regenerate the Java SDK and retry staging.",
+        })
+    }
+    let entries = read_zip_entries(data, path)?
+    let has_manifest = false
+    let has_class = false
+    let has_native = false
+    let ext = if host.os == "darwin" { "dylib" } else { "so" }
+    let expected_native = "META-INF/native/${host.os}-${host.arch}/libbridge.$ext"
+    for e in entries {
+        if e.path == "META-INF/MANIFEST.MF" && e.size > 0 { has_manifest = true }
+        if e.path.ends_with(".class") && e.size > 0 { has_class = true }
+        if e.path == expected_native && e.size > 0 { has_native = true }
+    }
+    if !has_manifest || !has_class {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "invalid_jar",
+            location: path.clone(),
+            message: "Java JAR '$path' is missing META-INF/MANIFEST.MF or compiled .class files.",
+            fix: "Regenerate the Java SDK with JDK 22+ and retry staging.",
+        })
+    }
+    if !has_native {
+        fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "missing_native_binary",
+            location: path.clone(),
+            message: "Java JAR '$path' does not bundle non-empty '$expected_native'.",
+            fix: "Regenerate the Java SDK on '${host.os}-${host.arch}' before staging.",
+        })
+    }
+}
+
+priv fn collect_java_artifacts(reader: Reader, host: Target, forbidden: Vec<str>) -> Vec<StagedBytes>
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let inv = reader.inventory
+    let platform = "${host.os}-${host.arch}"
+    let staged: Vec<StagedBytes> = []
+    for f in inv.files {
+        if f.target != platform || !f.path.ends_with(".jar") { continue }
+        let bytes = read_verified_sdk_file(reader, f, "missing_native_file")?
+        verify_java_jar(f.path, bytes.view_of(), host)?
+        check_no_producer_paths(f.path, bytes.view_of(), forbidden)?
+        staged.push(make_staged_bytes(inv, host, "artifacts/${f.path}", move bytes)?)
+    }
+    staged
+}
+
 priv fn collect_python_artifacts(reader: Reader, host: Target, forbidden: Vec<str>) -> Vec<StagedBytes>
         needs { std.sys.Fs } fails { bridge_core.Problem } {
     let inv = reader.inventory
@@ -876,6 +929,7 @@ priv fn collect_target_artifacts(reader: Reader, host: Target, stage_dir: str, f
             .Node => collect_node_artifacts(reader, host, stage_dir, forbidden)?
             .Go => collect_module_artifacts(reader, host, forbidden, .Go)?
             .Rust => collect_module_artifacts(reader, host, forbidden, .Cargo)?
+            .Java => collect_java_artifacts(reader, host, forbidden)?
         }
         .None => collect_generic_target_artifacts(reader, host, forbidden)?
     }

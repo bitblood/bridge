@@ -1,0 +1,517 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Java 22+ stateful clients, scope-hosted sessions, child handles, opaque
+// tokens, and InputStream / OutputStream streaming adapters
+// ---------------------------------------------------------------------------
+
+priv fn java_find_handle_op(h: bridge_core.HandleFacts, origin: str) -> Option<bridge_core.Operation> {
+    if origin.is_empty() { return .None }
+    for op in h.operations {
+        if op.origin == origin { return .Some(op.clone()) }
+    }
+    .None
+}
+
+priv fn java_client_factory_name(plan: JavaNaming, entry: bridge_core.Declaration) -> str {
+    for op in entry.operations {
+        if java_host_name(plan, op.origin) == "open" {
+            return "create"
+        }
+    }
+    "open"
+}
+
+priv fn java_render_bridge_client(settings: JavaSettings, has_callbacks: bool) -> str {
+    let out = java_file_header(settings)
+    out.push(JAVA_BRIDGE_CLIENT_HEAD)
+    if has_callbacks {
+        out.push("                try { BridgeNative.closeClientRaw(cOwner, h, null, true); } finally { BridgeCallbacks.unregisterClient(h); }\n")
+    } else {
+        out.push("                BridgeNative.closeClientRaw(cOwner, h, null, true);\n")
+    }
+    out.push(JAVA_BRIDGE_CLIENT_MID)
+    if has_callbacks {
+        out.push(JAVA_BRIDGE_CLIENT_CB_EXT)
+    }
+    out.push("    void close(Function<BridgeWire.Reader, RuntimeException> errDec) {\n")
+    out.push("        long h = handle.getAndSet(0L);\n")
+    out.push("        cleanable.clean();\n")
+    out.push("        if (h != 0L) {\n")
+    if has_callbacks {
+        out.push("            try {\n")
+        out.push("                BridgeNative.closeClientRaw(owner, h, errDec, false);\n")
+        out.push("            } finally {\n")
+        out.push("                BridgeCallbacks.unregisterClient(h);\n")
+        out.push("            }\n")
+    } else {
+        out.push("            BridgeNative.closeClientRaw(owner, h, errDec, false);\n")
+    }
+    out.push("        }\n    }\n}\n")
+    out
+}
+
+priv const JAVA_BRIDGE_CLIENT_HEAD: str = r#"import java.lang.foreign.MemorySegment;
+import java.lang.ref.Cleaner;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Function;
+
+final class BridgeClient {
+    private static final Cleaner CLEANER = Cleaner.create();
+    private static final AtomicLong LAST_OWNER = new AtomicLong(0L);
+
+    private final long owner;
+    private final AtomicLong handle;
+    private final Cleaner.Cleanable cleanable;
+
+    private BridgeClient(long owner, long handle) {
+        this.owner = owner;
+        this.handle = new AtomicLong(handle);
+        final long cOwner = owner;
+        final AtomicLong cHandle = this.handle;
+        this.cleanable = CLEANER.register(this, () -> {
+            long h = cHandle.getAndSet(0L);
+            if (h != 0L) {
+"#
+
+priv const JAVA_BRIDGE_CLIENT_MID: str = r#"            }
+        });
+    }
+
+    static BridgeClient open(int opId, byte[] input, MemorySegment callbackPtr,
+            Function<BridgeWire.Reader, RuntimeException> errDec) {
+        long[] pair = BridgeNative.openClient(opId, input, callbackPtr, errDec);
+        LAST_OWNER.set(pair[0]);
+        return new BridgeClient(pair[0], pair[1]);
+    }
+
+    static BridgeClient fromChildHandle(long handleId) {
+        if (handleId == 0L) {
+            throw new ProtocolException("Invalid zero child handle");
+        }
+        return new BridgeClient(LAST_OWNER.get(), handleId);
+    }
+
+    long ownerId() {
+        return owner;
+    }
+
+    long handleId() {
+        long h = handle.get();
+        if (h == 0L) {
+            throw new ClosedException("Client or handle is closed");
+        }
+        return h;
+    }
+
+    boolean isOpen() {
+        return handle.get() != 0L;
+    }
+
+    byte[] invokeSync(int opId, byte[] input,
+            Function<BridgeWire.Reader, RuntimeException> errDec) {
+        long h = handleId();
+        try {
+            return BridgeNative.invokeOnClientSync(owner, h, opId, input, errDec);
+        } finally {
+            java.lang.ref.Reference.reachabilityFence(this);
+        }
+    }
+
+    byte[] invokeAdmitted(int opId, byte[] input, MemorySegment callbackPtr,
+            Function<BridgeWire.Reader, RuntimeException> errDec) {
+        long h = handleId();
+        try {
+            return BridgeNative.invokeOnClientAdmitted(owner, h, opId, input, callbackPtr, errDec);
+        } finally {
+            java.lang.ref.Reference.reachabilityFence(this);
+        }
+    }
+
+"#
+
+priv const JAVA_BRIDGE_CLIENT_CB_EXT: str = r#"    static BridgeClient openWithCallbacks(int opId, byte[] input, BridgeCallbacks.Handler handler,
+            Function<BridgeWire.Reader, RuntimeException> errDec) {
+        long[] pair = BridgeNative.openClientWithCallbacks(opId, input, handler, errDec);
+        LAST_OWNER.set(pair[0]);
+        return new BridgeClient(pair[0], pair[1]);
+    }
+
+    byte[] invokeWithCallbacks(int opId, byte[] input, BridgeCallbacks.Handler handler,
+            Function<BridgeWire.Reader, RuntimeException> errDec) {
+        long h = handleId();
+        try {
+            return BridgeNative.invokeOnClientWithCallbacks(owner, h, opId, input, handler, errDec);
+        } finally {
+            java.lang.ref.Reference.reachabilityFence(this);
+        }
+    }
+
+"#
+
+priv fn java_cb_param_sig_suffix(plan: JavaNaming, cb_origins: Vec<str>, existing: str) -> str {
+    let parts: Vec<str> = []
+    if !existing.is_empty() { parts.push(existing.clone()) }
+    for orig in cb_origins {
+        parts.push("${java_host_type(plan, orig)} ${java_cb_param_ident(orig)}")
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn java_emit_method_overloads(mut out: str, d: bridge_core.Description, plan: JavaNaming,
+        settings: JavaSettings, op: bridge_core.Operation, mname: str,
+        invoke_mode: str, prefix_stmt: str) {
+    let vis = bridge_core.visible_params(op)
+    let req_count = java_required_param_count(vis)
+    let has_cb = !op.callbacks.is_empty()
+    for argc in req_count..=vis.len() {
+        java_emit_method_header(mut out, d, plan, settings, op, "public", mname, vis, argc)
+        if !prefix_stmt.is_empty() {
+            out.push("        $prefix_stmt\n")
+        }
+        java_emit_wire_params(mut out, d, plan, settings, vis, argc)
+        let err_dec = java_failure_decoder_lambda(d, plan, op.failures)
+        if has_cb {
+            java_emit_cb_handler_var(mut out, d, plan, settings, op.callbacks, op.optional, "        ")
+            out.push("        byte[] _reply = this._client.invokeWithCallbacks(${op.dispatch}, _w.toBytes(), _cbHandler, $err_dec);\n")
+        } else if invoke_mode == "admitted" {
+            out.push("        byte[] _reply = this._client.invokeAdmitted(${op.dispatch}, _w.toBytes(), java.lang.foreign.MemorySegment.NULL, $err_dec);\n")
+        } else {
+            out.push("        byte[] _reply = this._client.invokeSync(${op.dispatch}, _w.toBytes(), $err_dec);\n")
+        }
+        java_emit_reply_return(mut out, d, plan, settings, op.result)
+        out.push("    }\n\n")
+    }
+}
+
+priv fn java_emit_client_open_overloads(mut out: str, d: bridge_core.Description, plan: JavaNaming,
+        settings: JavaSettings, cls: str, factory: str, open_op: bridge_core.Operation,
+        client_cbs: Vec<str>) {
+    let vis = bridge_core.visible_params(open_op)
+    let req_count = java_required_param_count(vis)
+    let err_dec = java_failure_decoder_lambda(d, plan, open_op.failures)
+    let has_cb = !client_cbs.is_empty()
+    for argc in req_count..=vis.len() {
+        let base_params = java_sig_param_list(d, plan, settings, vis, argc)
+        let params_s = if has_cb { java_cb_param_sig_suffix(plan, client_cbs, base_params) } else { base_params }
+        out.push("    public static $cls $factory($params_s) {\n")
+        java_emit_wire_params(mut out, d, plan, settings, vis, argc)
+        if has_cb {
+            java_emit_cb_handler_var(mut out, d, plan, settings, client_cbs, false, "        ")
+            out.push("        BridgeClient _c = BridgeClient.openWithCallbacks(${open_op.dispatch}, _w.toBytes(), _cbHandler, $err_dec);\n")
+        } else {
+            out.push("        BridgeClient _c = BridgeClient.open(${open_op.dispatch}, _w.toBytes(), java.lang.foreign.MemorySegment.NULL, $err_dec);\n")
+        }
+        out.push("        return new $cls(_c);\n")
+        out.push("    }\n\n")
+    }
+}
+
+priv fn java_emit_page_method(mut out: str, d: bridge_core.Description, plan: JavaNaming,
+        settings: JavaSettings, op: bridge_core.Operation, mname: str,
+        after_param: str, limit_param: str, default_size: u32, item_ty: str) {
+    let boxed_item = java_type(d, plan, settings, item_ty, true)
+    let vis_non_page: Vec<bridge_core.Field> = []
+    for p in op.params {
+        if p.name != after_param && p.name != limit_param { vis_non_page.push(p.clone()) }
+    }
+    let params_s = java_sig_param_list(d, plan, settings, vis_non_page, vis_non_page.len())
+    let err_dec = java_failure_decoder_lambda(d, plan, op.failures)
+    let item_dec = java_decode_expr(d, plan, settings, item_ty, "_pr", 2)
+    out.push(java_doc_comment(doc_of(d, op.origin, op.doc), "    "))
+    out.push("    public PageIterator<$boxed_item> $mname($params_s) {\n")
+    out.push("        return new PageIterator<$boxed_item>(\n")
+    out.push("            this._client, ${op.dispatch}, ${default_size}L,\n")
+    out.push("            (_cursor, _limit) -> {\n")
+    out.push("                BridgeWire.Writer _w = new BridgeWire.Writer();\n")
+    for p in op.params {
+        if p.name == after_param {
+            out.push("                _w.node(1);\n")
+            out.push("                if (_cursor.isEmpty()) { _w.writeRawU8(0); } else { _w.writeRawU8(1); _w.writeU64(_cursor.get(), 2); }\n")
+        } else if p.name == limit_param {
+            let lim_expr = match p.ty {
+                "u64" => if settings.types == "exact" { "java.math.BigInteger.valueOf(_limit)" } else { "_limit" }
+                "u32" | "i64" => "_limit"
+                "i8" => "(byte) (long) _limit"
+                "i16" => "(short) (long) _limit"
+                _ => "(int) (long) _limit"
+            }
+            java_emit_encode_stmt(mut out, d, plan, settings, p.ty, lim_expr, 1, "                ")
+        } else {
+            let pname = java_camel_ident(p.name)
+            java_emit_param_validate(mut out, d, plan, settings, p.ty, pname, "                ")
+            if !(p.fallback is .Required) { out.push("                _w.writeRawU8(1);\n") }
+            java_emit_encode_stmt(mut out, d, plan, settings, p.ty, pname, 1, "                ")
+        }
+    }
+    out.push("                return _w.toBytes();\n")
+    out.push("            },\n")
+    out.push("            _raw -> {\n")
+    out.push("                BridgeWire.Reader _pr = new BridgeWire.Reader(_raw);\n")
+    out.push("                _pr.node(1);\n")
+    out.push("                int _n = _pr.readCount();\n")
+    out.push("                java.util.ArrayList<$boxed_item> _items = new java.util.ArrayList<>(Math.min(_n, 4096));\n")
+    out.push("                for (int _i = 0; _i < _n; _i++) { _items.add($item_dec); }\n")
+    out.push("                _pr.node(1);\n")
+    out.push("                int _hasNext = _pr.readRawU8();\n")
+    out.push("                if (_hasNext != 0 && _hasNext != 1) throw new ProtocolException(\"Invalid page cursor tag: \" + _hasNext);\n")
+    out.push("                java.util.Optional<Long> _next = _hasNext == 1 ? java.util.Optional.of(_pr.readU64(2)) : java.util.Optional.empty();\n")
+    out.push("                _pr.ensureEof();\n")
+    out.push("                return new PageIterator.Page<>(_items, _next);\n")
+    out.push("            },\n")
+    out.push("            $err_dec\n        );\n    }\n\n")
+}
+
+priv fn java_emit_stream_method(mut out: str, d: bridge_core.Description, plan: JavaNaming,
+        settings: JavaSettings, op: bridge_core.Operation, mname: str,
+        item_ty: str, demand: u32, is_static: bool) {
+    let boxed_item = java_type(d, plan, settings, item_ty, true)
+    let vis = bridge_core.visible_params(op)
+    let params_s = java_sig_param_list(d, plan, settings, vis, vis.len())
+    let err_dec = java_failure_decoder_lambda(d, plan, op.failures)
+    let item_dec = java_decode_expr(d, plan, settings, item_ty, "_sr", 1)
+    let batched = if demand > 1 { "true" } else { "false" }
+    let mods = if is_static { "public static" } else { "public" }
+    let owner_expr = if is_static { "0L, 0L" } else { "this._client.ownerId(), this._client.handleId()" }
+    out.push(java_doc_comment(doc_of(d, op.origin, op.doc), "    "))
+    out.push("    $mods StreamIterator<$boxed_item> $mname($params_s) {\n")
+    java_emit_wire_params(mut out, d, plan, settings, vis, vis.len())
+    out.push("        return new StreamIterator<$boxed_item>(\n")
+    out.push("            $owner_expr, ${op.dispatch}, _w.toBytes(), $batched,\n")
+    out.push("            _sr -> $item_dec,\n")
+    out.push("            $err_dec\n        );\n    }\n\n")
+}
+
+priv fn java_emit_client_file(d: bridge_core.Description, plan: JavaNaming, settings: JavaSettings,
+        entry: bridge_core.Declaration, mut files: Vec<bridge_core.File>, mut paths: Vec<str>,
+        mut sigs: Vec<bridge_core.Signature>) {
+    let .Some(cf) = bridge_core.find_client_facts(d, entry.origin) else { return }
+    let cls = java_host_type(plan, entry.origin)
+    let factory = java_client_factory_name(plan, entry)
+    let doc = doc_of(d, entry.origin, entry.doc)
+    let out = java_file_header(settings)
+    out.push(java_doc_comment(doc, ""))
+    out.push("public final class $cls implements AutoCloseable {\n")
+    out.push("    private final BridgeClient _client;\n\n")
+    out.push("    private $cls(BridgeClient client) {\n        this._client = client;\n    }\n\n")
+    let client_cbs: Vec<str> = if entry.client is .Some(b) { b.callbacks.clone() } else { [] }
+    java_emit_client_open_overloads(mut out, d, plan, settings, cls, factory, cf.open, client_cbs)
+
+    let close_fails: Vec<str> = if cf.close is .Some(cl) { cl.failures.clone() } else { [] }
+    let close_dec = java_failure_decoder_lambda(d, plan, close_fails)
+    out.push("    @Override\n    public void close() {\n")
+    out.push("        this._client.close($close_dec);\n    }\n\n")
+
+    sigs.push(bridge_core.Signature {
+        origin: entry.origin.clone(), name: cls.clone(),
+        signature: "class $cls implements AutoCloseable", docs: doc,
+    })
+
+    for op in entry.operations {
+        let mname = java_host_name(plan, op.origin)
+        match op.delivery {
+            .Single => {
+                let mode = if op.uses_tasks || !client_cbs.is_empty() { "admitted" } else { "sync" }
+                java_emit_method_overloads(mut out, d, plan, settings, op, mname, mode, "")
+            }
+            .Page { after, limit, size, item } =>
+                java_emit_page_method(mut out, d, plan, settings, op, mname, after, limit, size, item)
+            .Stream { item, demand, .. } =>
+                java_emit_stream_method(mut out, d, plan, settings, op, mname, item, demand, false)
+        }
+        sigs.push(bridge_core.Signature {
+            origin: op.origin.clone(),
+            name: "$cls.$mname",
+            signature: java_op_signature(d, plan, settings, op),
+            docs: doc_of(d, op.origin, op.doc),
+        })
+    }
+    out.push("}\n")
+    let p = "${java_package_dir(settings.package_name)}/$cls.java"
+    files.push(text_file(p, out))
+    paths.push(p)
+}
+
+priv fn java_emit_opaque_handle_file(settings: JavaSettings, name: str, doc: str,
+        mut files: Vec<bridge_core.File>, mut paths: Vec<str>) {
+    let out = java_file_header(settings)
+    out.push(java_doc_comment(doc, ""))
+    out.push("public final class $name {\n")
+    out.push("    private final long _handle;\n\n")
+    out.push("    private $name(long handle) { this._handle = handle; }\n")
+    out.push("    static $name fromBridgeHandle(long handle) { return new $name(handle); }\n")
+    out.push("    long bridgeHandle() { return this._handle; }\n\n")
+    out.push("    @Override public boolean equals(Object o) {\n")
+    out.push("        return this == o || (o instanceof $name other && this._handle == other._handle);\n    }\n")
+    out.push("    @Override public int hashCode() { return Long.hashCode(this._handle); }\n")
+    out.push("    @Override public String toString() { return \"$name(\" + Long.toUnsignedString(this._handle) + \")\"; }\n")
+    out.push("}\n")
+    let p = "${java_package_dir(settings.package_name)}/$name.java"
+    files.push(text_file(p, out))
+    paths.push(p)
+}
+
+priv fn java_emit_reader_extras(mut out: str, d: bridge_core.Description, plan: JavaNaming,
+        rop: bridge_core.Operation) {
+    let err_dec = java_failure_decoder_lambda(d, plan, rop.failures)
+    out.push("    public byte[] readChunk() {\n")
+    out.push("        byte[] _reply = this._client.invokeSync(${rop.dispatch}, new byte[0], $err_dec);\n")
+    out.push("        BridgeWire.Reader _r = new BridgeWire.Reader(_reply);\n")
+    out.push("        byte[] _chunk = _r.readBytes(1);\n")
+    out.push("        _r.ensureEof();\n")
+    out.push("        return _chunk;\n    }\n\n")
+    out.push("    public byte[] readAllBytes() {\n")
+    out.push("        java.io.ByteArrayOutputStream _buf = new java.io.ByteArrayOutputStream();\n")
+    out.push("        while (true) {\n")
+    out.push("            byte[] _chunk = readChunk();\n")
+    out.push("            if (_chunk.length == 0) return _buf.toByteArray();\n")
+    out.push("            _buf.write(_chunk, 0, _chunk.length);\n")
+    out.push("        }\n    }\n\n")
+    out.push("    public java.io.InputStream asInputStream() {\n")
+    out.push("        return new java.io.InputStream() {\n")
+    out.push("            private byte[] _cur = new byte[0];\n")
+    out.push("            private int _pos = 0;\n")
+    out.push("            private boolean _eof = false;\n")
+    out.push("            private boolean fill() {\n")
+    out.push("                if (_eof) return false;\n")
+    out.push("                if (_pos < _cur.length) return true;\n")
+    out.push("                _cur = readChunk();\n")
+    out.push("                _pos = 0;\n")
+    out.push("                if (_cur.length == 0) { _eof = true; return false; }\n")
+    out.push("                return true;\n")
+    out.push("            }\n")
+    out.push("            @Override public int read() {\n")
+    out.push("                return fill() ? (_cur[_pos++] & 0xFF) : -1;\n")
+    out.push("            }\n")
+    out.push("            @Override public int read(byte[] b, int off, int len) {\n")
+    out.push("                java.util.Objects.checkFromIndexSize(off, len, b.length);\n")
+    out.push("                if (len == 0) return 0;\n")
+    out.push("                if (!fill()) return -1;\n")
+    out.push("                int n = Math.min(len, _cur.length - _pos);\n")
+    out.push("                System.arraycopy(_cur, _pos, b, off, n);\n")
+    out.push("                _pos += n;\n")
+    out.push("                return n;\n")
+    out.push("            }\n")
+    out.push("            @Override public void close() { closeSelf(); }\n")
+    out.push("        };\n    }\n\n")
+    out.push("    private void closeSelf() { close(); }\n\n")
+}
+
+priv fn java_emit_writer_extras(mut out: str, d: bridge_core.Description, plan: JavaNaming,
+        settings: JavaSettings, h: bridge_core.HandleFacts) {
+    if java_find_handle_op(h, h.stream_write) is .Some(wop) {
+        let ret_ty = java_type(d, plan, settings, wop.result, false)
+        let err_dec = java_failure_decoder_lambda(d, plan, wop.failures)
+        out.push("    public $ret_ty writeChunk(byte[] data) {\n")
+        out.push("        BridgeWire.Writer _w = new BridgeWire.Writer();\n")
+        out.push("        _w.writeBytes(data, 1);\n")
+        out.push("        byte[] _reply = this._client.invokeSync(${wop.dispatch}, _w.toBytes(), $err_dec);\n")
+        out.push("        BridgeWire.Reader _r = new BridgeWire.Reader(_reply);\n")
+        if wop.result == "()" {
+            out.push("        _r.ensureEof();\n")
+        } else {
+            let dec = java_decode_expr(d, plan, settings, wop.result, "_r", 1)
+            out.push("        $ret_ty _out = $dec;\n        _r.ensureEof();\n        return _out;\n")
+        }
+        out.push("    }\n\n")
+        out.push("    public java.io.OutputStream asOutputStream() {\n")
+        out.push("        return new java.io.OutputStream() {\n")
+        out.push("            @Override public void write(int b) { writeChunk(new byte[]{(byte) b}); }\n")
+        out.push("            @Override public void write(byte[] b, int off, int len) {\n")
+        out.push("                java.util.Objects.checkFromIndexSize(off, len, b.length);\n")
+        out.push("                if (len == 0) return;\n")
+        out.push("                writeChunk(java.util.Arrays.copyOfRange(b, off, off + len));\n")
+        out.push("            }\n")
+        out.push("        };\n    }\n\n")
+    }
+    if java_find_handle_op(h, h.stream_finish) is .Some(fop) {
+        java_emit_method_overloads(mut out, d, plan, settings, fop, "finish", "sync", "this._finished = true;")
+    }
+    if java_find_handle_op(h, h.stream_abort) is .Some(aop) {
+        java_emit_method_overloads(mut out, d, plan, settings, aop, "abort", "sync", "this._finished = true;")
+    }
+}
+
+priv fn java_emit_managed_handle_file(d: bridge_core.Description, plan: JavaNaming,
+        settings: JavaSettings, h: bridge_core.HandleFacts, name: str,
+        mut files: Vec<bridge_core.File>, mut paths: Vec<str>,
+        mut sigs: Vec<bridge_core.Signature>) {
+    let doc = doc_of(d, h.origin, h.doc)
+    let out = java_file_header(settings)
+    out.push(java_doc_comment(doc, ""))
+    out.push("public final class $name implements AutoCloseable {\n")
+    out.push("    private final BridgeClient _client;\n")
+    let is_writer = h.role is .Writer
+    let aop_opt = java_find_handle_op(h, h.stream_abort)
+    let auto_abort = is_writer && aop_opt is .Some(aop) && aop.params.is_empty()
+    if is_writer {
+        out.push("    private volatile boolean _finished = false;\n")
+    }
+    out.push("\n    private $name(BridgeClient client) { this._client = client; }\n")
+    out.push("    static $name fromBridgeHandle(long handle) { return new $name(BridgeClient.fromChildHandle(handle)); }\n")
+    out.push("    long bridgeHandle() { return this._client.handleId(); }\n\n")
+
+    if h.role is .Reader {
+        if java_find_handle_op(h, h.stream_read) is .Some(rop) {
+            java_emit_reader_extras(mut out, d, plan, rop)
+        }
+    } else if is_writer {
+        java_emit_writer_extras(mut out, d, plan, settings, h)
+    }
+
+    let close_fails: Vec<str> = if h.close is .Some(cl) { cl.failures.clone() } else { [] }
+    let close_dec = java_failure_decoder_lambda(d, plan, close_fails)
+    out.push("    @Override\n    public void close() {\n")
+    if auto_abort {
+        out.push("        if (!this._finished && this._client.isOpen()) {\n")
+        out.push("            try { abort(); } catch (RuntimeException ignored) {}\n")
+        out.push("        }\n")
+    }
+    out.push("        this._client.close($close_dec);\n    }\n\n")
+
+    for op in h.operations {
+        if handle_op_is_stream_special(h, op.origin) { continue }
+        if !(op.delivery is .Single) || !op.callbacks.is_empty() { continue }
+        let mname = java_host_name(plan, op.origin)
+        java_emit_method_overloads(mut out, d, plan, settings, op, mname, "sync", "")
+        sigs.push(bridge_core.Signature {
+            origin: op.origin.clone(),
+            name: "$name.$mname",
+            signature: java_op_signature(d, plan, settings, op),
+            docs: doc_of(d, op.origin, op.doc),
+        })
+    }
+    out.push("}\n")
+    let p = "${java_package_dir(settings.package_name)}/$name.java"
+    files.push(text_file(p, out))
+    paths.push(p)
+    sigs.push(bridge_core.Signature {
+        origin: h.origin.clone(), name: name.clone(),
+        signature: "class $name implements AutoCloseable", docs: doc,
+    })
+}
+
+priv fn java_emit_clients_and_handles(d: bridge_core.Description, plan: JavaNaming,
+        settings: JavaSettings, mut files: Vec<bridge_core.File>, mut paths: Vec<str>,
+        mut sigs: Vec<bridge_core.Signature>) {
+    for entry in d.entries {
+        if entry.kind is .Client {
+            java_emit_client_file(d, plan, settings, entry, mut files, mut paths, mut sigs)
+        }
+    }
+    for v in d.values {
+        if !(v.kind is .Handle) { continue }
+        if bridge_core.is_session_root_handle_only(d, v.origin) { continue }
+        let name = java_host_type(plan, v.origin)
+        if bridge_core.find_handle_facts(d, v.origin) is .Some(h) && !(h.role is .Opaque) {
+            java_emit_managed_handle_file(d, plan, settings, h, name, mut files, mut paths, mut sigs)
+        } else {
+            let doc = doc_of(d, v.origin, v.doc)
+            java_emit_opaque_handle_file(settings, name, doc, mut files, mut paths)
+            sigs.push(bridge_core.Signature {
+                origin: v.origin.clone(), name: name.clone(),
+                signature: "class $name", docs: doc,
+            })
+        }
+    }
+}

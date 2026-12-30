@@ -156,6 +156,7 @@ priv fn verify_staged_consumer(
         .Python { settings } => verify_staged_python(settings, stage_dir, verified, clean_path)?
         .Node { settings } => verify_staged_node(settings, stage_dir, verified, clean_path, project_dir)?
         .Rust { settings } => verify_staged_rust(settings, stage_dir, verified, clean_path)?
+        .Java { settings } => verify_staged_java(plan.selected, settings, stage_dir, verified, clean_path)?
         .Go { settings } => verify_staged_go(plan.selected, settings, stage_dir, verified, clean_path)?
     }
 }
@@ -754,6 +755,57 @@ fn main() {
         command: "cargo run --offline",
         passed: true,
         summary: "relocated Rust crate linked and verified native identity",
+        inventory_sha256: bridge_build.package_inventory_digest(verified),
+    }
+}
+
+priv fn verify_staged_java(d: bridge_core.Description, settings: bridge_langs.JavaSettings,
+        stage_dir: str, verified: bridge_build.PackageInventory, clean_path: str)
+        -> bridge_build.ConsumerVerification
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let java_bin = require_verify_tool("java", clean_path, "java")?
+    let javac_bin = require_verify_tool("javac", clean_path, "java")?
+    let jar_path = find_staged_artifact_by_suffix(stage_dir, verified, ".jar")?
+    let root = make_verify_temp_dir("bridge-verify-java")?
+    defer cleanup_verify_dir(root)
+    let plan = bridge_langs.java_plan_names(d, settings)?
+    let facade = "${settings.package_name}.${plan.facade_class}"
+    let src = """
+import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.Path;
+
+public final class VerifyBridge {
+    public static void main(String[] args) {
+        String pathEnv = System.getenv("PATH");
+        if (pathEnv != null) {
+            for (String dir : pathEnv.split(File.pathSeparator)) {
+                if (!dir.isEmpty() && Files.isRegularFile(Path.of(dir, "blood"))) {
+                    throw new AssertionError("blood must not be on consumer PATH");
+                }
+            }
+        }
+        $facade.verifyNative();
+    }
+}
+"""
+    let java_file = std.path.join(root, "VerifyBridge.java")
+    verify_write_text(java_file, src)?
+    let env = consumer_env_for_runner(clean_path, [])
+    let comp = run_consumer_process(javac_bin, ["--release", "22", "-cp", jar_path.clone(), java_file], root, env)?
+    check_verify_output("java", "offline javac consumer compile", comp)?
+    let cp = "$jar_path:$root"
+    let run_out = run_consumer_process(java_bin, ["--enable-native-access=ALL-UNNAMED", "-cp", cp, "VerifyBridge"], root, env)?
+    check_verify_output("java", "offline Java FFM consumer", run_out)?
+    bridge_build.ConsumerVerification {
+        target: verified.target.clone(),
+        platform: verified.platform.clone(),
+        host_os: verified.os.clone(),
+        host_arch: verified.arch.clone(),
+        runtime: "java",
+        command: "java --enable-native-access=ALL-UNNAMED -cp <jar>:. VerifyBridge",
+        passed: true,
+        summary: "staged Java JAR loaded native library and verified ABI identity",
         inventory_sha256: bridge_build.package_inventory_digest(verified),
     }
 }

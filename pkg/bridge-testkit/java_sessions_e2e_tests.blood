@@ -1,0 +1,202 @@
+namespace bridge_testkit
+
+// ---------------------------------------------------------------------------
+// Java 22+ (FFM) E2E test for scope-hosted sessions, child handles, opaque
+// tokens, streaming Reader/Writer (InputStream / OutputStream + auto-abort),
+// cross-session handle isolation, and concurrent virtual-thread calls.
+// ---------------------------------------------------------------------------
+
+priv const SESS_E2E_JAVA: str = r#"
+import vaultsdk.*;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+
+public final class JavaSessionConsumer {
+    private static void check(boolean cond, String msg) {
+        if (!cond) throw new AssertionError(msg);
+    }
+
+    public static void main(String[] args) throws Exception {
+        try (VaultSession s1 = VaultSession.create();
+             VaultSession s2 = VaultSession.create()) {
+            try (Container c1 = s1.open("docs");
+                 Container c1b = s1.open("archive");
+                 Container c2 = s2.openContainer("docs")) {
+                byte[] hello = "héllo-s1 🚀".getBytes(StandardCharsets.UTF_8);
+                WriteRes w1 = c1.create("k", hello);
+                c1b.create("k", "from-archive".getBytes(StandardCharsets.UTF_8));
+                c2.create("k", "from-s2".getBytes(StandardCharsets.UTF_8));
+
+                check(c1.readText("k").equals("héllo-s1 🚀"), "c1 readText");
+                check(c1b.readText("k").equals("from-archive"), "c1b readText");
+                check(c2.readText("k").equals("from-s2"), "c2 readText");
+
+                // Cross-container copy inside same session + cross-session rejection
+                c1b.copyFrom(c1, "k");
+                check(c1b.readText("k").equals("héllo-s1 🚀"), "cross-container copy");
+                boolean rejectedCross = false;
+                try {
+                    c1b.copyFrom(c2, "k");
+                } catch (BridgeException e) {
+                    rejectedCross = true;
+                }
+                check(rejectedCross, "expected cross-session handle rejection");
+
+                // Typed record failure (VaultError)
+                boolean caughtExists = false;
+                try {
+                    c1.create("k", "dup".getBytes(StandardCharsets.UTF_8));
+                } catch (VaultError e) {
+                    caughtExists = e.kind() == ErrorKind.ALREADY_EXISTS;
+                }
+                check(caughtExists, "expected VaultError(ALREADY_EXISTS)");
+
+                // Opaque Revision token roundtrip + stale-token conflict + cross-session rejection
+                WriteRes w2 = c1.putIf("k", "v2".getBytes(StandardCharsets.UTF_8), w1.rev());
+                check(w2.bytesWritten() == 2L, "putIf bytesWritten");
+                check(!w2.rev().equals(w1.rev()), "new opaque revision");
+                boolean caughtConflict = false;
+                try {
+                    c1.putIf("k", "v3".getBytes(StandardCharsets.UTF_8), w1.rev());
+                } catch (VaultError e) {
+                    caughtConflict = e.kind() == ErrorKind.CONFLICT;
+                }
+                check(caughtConflict, "expected VaultError(CONFLICT) on stale revision");
+
+                // Streaming Writer (OutputStream) + Reader (InputStream)
+                byte[] big = new byte[200_000];
+                for (int i = 0; i < big.length; i++) big[i] = (byte) (i * 31 + 7);
+                try (Writer wr = c1.openWriter("streamed")) {
+                    OutputStream os = wr.asOutputStream();
+                    os.write(big, 0, 70_000);
+                    os.write(big, 70_000, 130_000);
+                    WriteRes fin = wr.finish();
+                    check(fin.bytesWritten() == (long) big.length, "writer finish bytes");
+                }
+                try (Reader rd = c1.openReader("streamed");
+                     InputStream is = rd.asInputStream()) {
+                    byte[] got = is.readAllBytes();
+                    check(Arrays.equals(got, big), "InputStream roundtrip 200KB");
+                }
+
+                // Auto-abort when Writer closes without finish()
+                try (Writer wr = c1.openWriter("aborted-key")) {
+                    wr.writeChunk("partial".getBytes(StandardCharsets.UTF_8));
+                }
+                boolean caughtNotFound = false;
+                try {
+                    c1.readText("aborted-key");
+                } catch (VaultError e) {
+                    caughtNotFound = e.kind() == ErrorKind.NOT_FOUND;
+                }
+                check(caughtNotFound, "auto-aborted writer key must not exist");
+
+                // Concurrent Java 22+ virtual threads hitting one session in parallel
+                try (ExecutorService exec = Executors.newVirtualThreadPerTaskExecutor()) {
+                    List<Future<String>> futs = new ArrayList<>();
+                    for (int i = 0; i < 16; i++) {
+                        final int idx = i;
+                        futs.add(exec.submit(() -> {
+                            String key = "vt-" + idx;
+                            String val = "payload-" + idx;
+                            c1.create(key, val.getBytes(StandardCharsets.UTF_8));
+                            return c1.readText(key);
+                        }));
+                    }
+                    for (int i = 0; i < 16; i++) {
+                        check(futs.get(i).get().equals("payload-" + i), "virtual thread " + i);
+                    }
+                }
+            }
+        }
+
+        // Closed session rejects subsequent calls with ClosedException
+        VaultSession closed = VaultSession.create();
+        closed.close();
+        closed.close(); // idempotent
+        boolean caughtClosed = false;
+        try {
+            closed.open("after-close");
+        } catch (ClosedException e) {
+            caughtClosed = true;
+        }
+        check(caughtClosed, "expected ClosedException after close()");
+        System.out.println("JAVA_SESSION_OK");
+    }
+}
+"#
+
+priv const SESS_E2E_JAVA_TOML: str = r#"
+[clients.VaultSession]
+providers = ["vault.MemStoreLayer"]
+methods = ["vault.open", "vault.open_container"]
+
+[handles."vault.Container"]
+name = "Container"
+
+[handles."vault.Reader"]
+name = "Reader"
+stream_read = "vault.Reader.read_into"
+close = "vault.Reader.close"
+
+[handles."vault.Writer"]
+name = "Writer"
+stream_write = "vault.Writer.write"
+stream_finish = "vault.Writer.finish"
+stream_abort = "vault.Writer.abort"
+close = "vault.Writer.close"
+
+[targets.java]
+package = "vaultsdk"
+models = "record"
+formatter = "none"
+"#
+
+test "java scope-hosted session handles opaque tokens streaming IO and virtual threads" {
+    provide { std.sys.Host } {
+        let root = create_temp_workspace(
+            "bridge-java-sess", "vault",
+            [WorkspaceFile { path: "vault.blood", content: SESS_E2E_SOURCE }],
+            SESS_E2E_JAVA_TOML,
+        )?
+        defer remove_temp_workspace(root)
+        let req_p = bridge_build.CliRequest { action: .Preview, project_dir: root.clone(), targets: [.Java] }
+        let proj_p = bridge_build.open_project(req_p)?
+        defer proj_p.close()
+        let plan_p = bridge_langs.prepare_target_plan(.Java, proj_p.description(), proj_p.config().target_config(.Java))?
+        let rendered_p = bridge_langs.render_target_plan(plan_p, sample_interface(plan_p.selected))?
+        assert find_rendered_file(rendered_p, "src/main/java/vaultsdk/VaultSession.java").is_some()
+        assert find_rendered_file(rendered_p, "src/main/java/vaultsdk/Container.java").is_some()
+        assert find_rendered_file(rendered_p, "src/main/java/vaultsdk/Reader.java").is_some()
+        assert find_rendered_file(rendered_p, "src/main/java/vaultsdk/Writer.java").is_some()
+        assert find_rendered_file(rendered_p, "src/main/java/vaultsdk/Revision.java").is_some()
+        assert find_rendered_file(rendered_p, "src/main/java/vaultsdk/VaultError.java").is_some()
+
+        let .Some((javac, java)) = testkit_java22_tools() else { return }
+        let sdk = build_and_publish_target(root, .Java, ".bridge-out/java")?
+        let jar_path = ""
+        for item in std.sys.Fs.list(sdk)? {
+            if item.kind is .File && item.name.ends_with(".jar") { jar_path = std.path.join(sdk, item.name) }
+        }
+        assert !jar_path.is_empty()
+
+        let tmp = std.r#test.TempDir.with_prefix("bridge-java-sess-run-")?
+        defer { let _ = try tmp.close() }
+        let src_path = std.path.join(tmp.path(), "JavaSessionConsumer.java")
+        std.sys.write_text(src_path, SESS_E2E_JAVA)?
+        let env = testkit_env_without_blood([])
+        let comp = run_consumer(javac, ["--release", "22", "-cp", jar_path.clone(), src_path], tmp.path(), env)?
+        assert_consumer_ok("javac session compile", comp)
+        let cp = "$jar_path:${tmp.path()}"
+        let run = run_consumer(java, ["--enable-native-access=ALL-UNNAMED", "-cp", cp, "JavaSessionConsumer"], tmp.path(), env)?
+        assert_consumer_ok("java session consumer", run)
+        assert std.text.from_utf8_lossy(run.stdout).contains("JAVA_SESSION_OK")
+    }
+}

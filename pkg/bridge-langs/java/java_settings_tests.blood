@@ -1,0 +1,101 @@
+namespace bridge_langs
+
+priv fn java_test_desc() -> bridge_core.Description {
+    let op = bridge_core.Operation {
+        origin: "greeter.greet",
+        params: [bridge_core.Field { name: "user", ty: "greeter.User" }],
+        result: "str",
+        failures: ["greeter.GreetError"],
+        dispatch: 1,
+    }
+    let user = bridge_core.Value {
+        origin: "greeter.User",
+        kind: .Record,
+        fields: [
+            bridge_core.Field { name: "id", ty: "u64" },
+            bridge_core.Field { name: "display_name", ty: "str" },
+        ],
+    }
+    let err = bridge_core.Value {
+        origin: "greeter.GreetError",
+        kind: .Enum,
+        variants: [
+            bridge_core.Variant { name: "EmptyName", fields: [], positional: false, doc: "" },
+            bridge_core.Variant {
+                name: "TooLong",
+                fields: [bridge_core.Field { name: "max_len", ty: "u32" }],
+                positional: false,
+                doc: "",
+            },
+        ],
+    }
+    bridge_core.Description {
+        versions: bridge_core.versions(),
+        package: "greeter",
+        version: "0.2.0",
+        entries: [bridge_core.Declaration { origin: "greeter", kind: .Function, operations: [op] }],
+        values: [user, err],
+    }
+}
+
+test "java target catalog and package validation accept dotted packages and reject keywords" {
+    assert bridge_core.TargetId.from_str("java") == .Some(.Java)
+    assert bridge_core.TargetId.spec(.Java).opt_in
+    let d = java_test_desc()
+    let cfg = bridge_build.TargetConfig {
+        target: .Java,
+        common: bridge_core.CommonSettings { package_name: "com.example.greeter_sdk" },
+    }
+    let plan = prepare_target_plan(.Java, d, cfg)?
+    match plan.settings {
+        .Java { settings } => {
+            assert settings.package_name == "com.example.greeter_sdk"
+            assert settings.group_id == "com.example"
+            assert settings.artifact_id == "greeter-sdk"
+            assert settings.facade_class == "GreeterSdk"
+        }
+        _ => assert false
+    }
+    let bad = bridge_build.TargetConfig {
+        target: .Java,
+        common: bridge_core.CommonSettings { package_name: "com.class.greeter" },
+    }
+    assert (try prepare_target_plan(.Java, d, bad)).is_err()
+}
+
+priv fn java_test_find(r: bridge_core.Rendered, path: str) -> str {
+    for f in r.files {
+        if f.path == path { return std.text.from_utf8_lossy(f.bytes) }
+    }
+    ""
+}
+
+test "java renderer emits records sealed errors pom and FFM runtime deterministically" {
+    let d = java_test_desc()
+    let cfg = bridge_build.TargetConfig {
+        target: .Java,
+        common: bridge_core.CommonSettings { package_name: "com.acme.greeter" },
+    }
+    let abi = bridge_build.describe_native(bridge_core.LibraryIdentity {
+        target: "darwin-arm64", api: "api1", implementation: "impl1", build: "bld1",
+    }, false)
+    let r1 = render_target(.Java, d, cfg, abi)?
+    let r2 = render_target(.Java, d, cfg, abi)?
+    assert r1 == r2
+    let pom = java_test_find(r1, "pom.xml")
+    assert pom.contains("<groupId>com.acme</groupId>")
+    assert pom.contains("<artifactId>greeter</artifactId>")
+    assert pom.contains("<maven.compiler.release>22</maven.compiler.release>")
+    let user_java = java_test_find(r1, "src/main/java/com/acme/greeter/User.java")
+    assert user_java.contains("public record User(long id, String displayName)")
+    let err_base = java_test_find(r1, "src/main/java/com/acme/greeter/GreetError.java")
+    assert err_base.contains("public abstract sealed class GreetError extends BridgeException")
+    assert err_base.contains("GreetEmptyNameError")
+    assert err_base.contains("GreetTooLongError")
+    let facade = java_test_find(r1, "src/main/java/com/acme/greeter/Greeter.java")
+    assert facade.contains("public static String greet(User user)")
+    assert facade.contains("public static void verifyNative()")
+    let native_java = java_test_find(r1, "src/main/java/com/acme/greeter/BridgeNative.java")
+    assert native_java.contains("SymbolLookup.libraryLookup")
+    assert native_java.contains("Arena.ofConfined()")
+}

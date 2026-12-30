@@ -1,0 +1,872 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Java 22+ binary wire codec (`BridgeWire.java`) & type codec (`BridgeCodec.java`)
+// ---------------------------------------------------------------------------
+
+priv fn java_render_wire(settings: JavaSettings, abi: bridge_core.Interface) -> str {
+    let lim = abi.protocol.limits
+    let out = java_file_header(settings)
+    out.push("import java.math.BigInteger;\n")
+    out.push("import java.nio.ByteBuffer;\n")
+    out.push("import java.nio.charset.CharacterCodingException;\n")
+    out.push("import java.nio.charset.CodingErrorAction;\n")
+    out.push("import java.nio.charset.StandardCharsets;\n")
+    out.push("import java.time.Duration;\n")
+    out.push("import java.time.Instant;\n")
+    out.push("import java.util.Arrays;\n\n")
+    out.push("final class BridgeWire {\n")
+    out.push("    static final int MAX_FRAME_BYTES = ${lim.frame_bytes};\n")
+    out.push("    static final int MAX_DEPTH = ${lim.value_depth};\n")
+    out.push("    static final int MAX_NODES = ${lim.nodes};\n")
+    out.push("    static final BigInteger MAX_U64 = new BigInteger(\"18446744073709551615\");\n\n")
+    out.push(JAVA_WIRE_BODY)
+    out
+}
+
+priv const JAVA_WIRE_BODY: str = r#"    private BridgeWire() {}
+
+    static final class Writer {
+        private byte[] buf = new byte[128];
+        private int pos = 0;
+        private int nodes = 0;
+        private int shapes = 0;
+
+        void beginShape() {
+            if (shapes == 0) {
+                writeRawU8(0);
+            }
+            shapes++;
+        }
+
+        void endShape() {
+            shapes--;
+        }
+
+        private void ensure(int extra) {
+            if (extra < 0 || pos > MAX_FRAME_BYTES - extra) {
+                throw new TooLargeException("Encoded frame exceeds limit");
+            }
+            int needed = pos + extra;
+            if (needed <= buf.length) return;
+            int cap = buf.length;
+            while (cap < needed) {
+                cap = cap < (MAX_FRAME_BYTES / 2) ? cap * 2 : MAX_FRAME_BYTES;
+            }
+            buf = Arrays.copyOf(buf, cap);
+        }
+
+        void node(int depth) {
+            if (depth > MAX_DEPTH) {
+                throw new TooLargeException("Value nesting depth exceeds limit");
+            }
+            if (++nodes > MAX_NODES) {
+                throw new TooLargeException("Value node count exceeds limit");
+            }
+        }
+
+        void writeRawU8(int v) {
+            ensure(1);
+            buf[pos++] = (byte) v;
+        }
+
+        void writeRawU32(int v) {
+            ensure(4);
+            buf[pos++] = (byte) (v & 0xFF);
+            buf[pos++] = (byte) ((v >>> 8) & 0xFF);
+            buf[pos++] = (byte) ((v >>> 16) & 0xFF);
+            buf[pos++] = (byte) ((v >>> 24) & 0xFF);
+        }
+
+        void writeBool(boolean v, int depth) {
+            node(depth);
+            writeRawU8(v ? 1 : 0);
+        }
+
+        void writeI8(byte v, int depth) {
+            node(depth);
+            writeRawU8(v & 0xFF);
+        }
+
+        void writeU8(int v, int depth) {
+            if (v < 0 || v > 255) throw new ArgumentException("u8 out of range: " + v);
+            node(depth);
+            writeRawU8(v);
+        }
+
+        void writeI16(short v, int depth) {
+            node(depth);
+            ensure(2);
+            buf[pos++] = (byte) (v & 0xFF);
+            buf[pos++] = (byte) ((v >>> 8) & 0xFF);
+        }
+
+        void writeU16(int v, int depth) {
+            if (v < 0 || v > 65535) throw new ArgumentException("u16 out of range: " + v);
+            node(depth);
+            ensure(2);
+            buf[pos++] = (byte) (v & 0xFF);
+            buf[pos++] = (byte) ((v >>> 8) & 0xFF);
+        }
+
+        void writeI32(int v, int depth) {
+            node(depth);
+            writeRawU32(v);
+        }
+
+        void writeU32(long v, int depth) {
+            if (v < 0L || v > 0xFFFF_FFFFL) throw new ArgumentException("u32 out of range: " + v);
+            node(depth);
+            writeRawU32((int) v);
+        }
+
+        void writeI64(long v, int depth) {
+            node(depth);
+            ensure(8);
+            for (int i = 0; i < 8; i++) {
+                buf[pos++] = (byte) ((v >>> (i * 8)) & 0xFFL);
+            }
+        }
+
+        void writeU64(long v, int depth) {
+            writeI64(v, depth);
+        }
+
+        void writeU64Exact(BigInteger v, int depth) {
+            if (v == null || v.signum() < 0 || v.compareTo(MAX_U64) > 0) {
+                throw new ArgumentException("u64 out of range: " + v);
+            }
+            writeI64(v.longValue(), depth);
+        }
+
+        void writeF32(float v, int depth) {
+            writeI32(Float.floatToRawIntBits(v), depth);
+        }
+
+        void writeF64(double v, int depth) {
+            writeI64(Double.doubleToRawLongBits(v), depth);
+        }
+
+        void writeStr(String s, int depth) {
+            if (s == null) throw new ArgumentException("String argument must not be null");
+            node(depth);
+            byte[] utf8 = s.getBytes(StandardCharsets.UTF_8);
+            writeRawU32(utf8.length);
+            ensure(utf8.length);
+            System.arraycopy(utf8, 0, buf, pos, utf8.length);
+            pos += utf8.length;
+        }
+
+        void writeBytes(byte[] b, int depth) {
+            if (b == null) throw new ArgumentException("byte[] argument must not be null");
+            node(depth);
+            writeRawU32(b.length);
+            ensure(b.length);
+            System.arraycopy(b, 0, buf, pos, b.length);
+            pos += b.length;
+        }
+
+        void writeTimestamp(Instant t, int depth) {
+            if (t == null) throw new ArgumentException("Instant argument must not be null");
+            long sec = t.getEpochSecond();
+            int nsec = t.getNano();
+            if (sec > 9223372036L || (sec == 9223372036L && nsec > 854775807)
+                    || sec < -9223372037L || (sec == -9223372037L && nsec < 145224192)) {
+                throw new ArgumentException("Instant overflows int64 nanoseconds: " + t);
+            }
+            writeI64(sec * 1_000_000_000L + nsec, depth);
+        }
+
+        void writeDuration(Duration d, int depth) {
+            if (d == null) throw new ArgumentException("Duration argument must not be null");
+            try {
+                writeI64(d.toNanos(), depth);
+            } catch (ArithmeticException e) {
+                throw new ArgumentException("Duration overflows int64 nanoseconds: " + d, e);
+            }
+        }
+
+        byte[] toBytes() {
+            return Arrays.copyOf(buf, pos);
+        }
+    }
+
+    static final class Reader {
+        private final byte[] buf;
+        private int pos = 0;
+        private int nodes = 0;
+
+        Reader(byte[] buf) {
+            this.buf = buf;
+        }
+
+        void node(int depth) {
+            if (depth > MAX_DEPTH) {
+                throw new ProtocolException("Decoded value depth exceeds limit");
+            }
+            if (++nodes > MAX_NODES) {
+                throw new ProtocolException("Decoded node count exceeds limit");
+            }
+        }
+
+        private void need(int n) {
+            if (n < 0 || pos > buf.length - n) {
+                throw new ProtocolException("Truncated wire frame");
+            }
+        }
+
+        int readRawU8() {
+            need(1);
+            return buf[pos++] & 0xFF;
+        }
+
+        int readRawU32() {
+            need(4);
+            int v = (buf[pos] & 0xFF)
+                | ((buf[pos + 1] & 0xFF) << 8)
+                | ((buf[pos + 2] & 0xFF) << 16)
+                | ((buf[pos + 3] & 0xFF) << 24);
+            pos += 4;
+            return v;
+        }
+
+        boolean readBool(int depth) {
+            node(depth);
+            int b = readRawU8();
+            if (b == 0) return false;
+            if (b == 1) return true;
+            throw new ProtocolException("Invalid boolean tag: " + b);
+        }
+
+        byte readI8(int depth) {
+            node(depth);
+            return (byte) readRawU8();
+        }
+
+        int readU8(int depth) {
+            node(depth);
+            return readRawU8();
+        }
+
+        short readI16(int depth) {
+            node(depth);
+            need(2);
+            short v = (short) ((buf[pos] & 0xFF) | ((buf[pos + 1] & 0xFF) << 8));
+            pos += 2;
+            return v;
+        }
+
+        int readU16(int depth) {
+            node(depth);
+            need(2);
+            int v = (buf[pos] & 0xFF) | ((buf[pos + 1] & 0xFF) << 8);
+            pos += 2;
+            return v;
+        }
+
+        int readI32(int depth) {
+            node(depth);
+            return readRawU32();
+        }
+
+        long readU32(int depth) {
+            node(depth);
+            return Integer.toUnsignedLong(readRawU32());
+        }
+
+        long readI64(int depth) {
+            node(depth);
+            need(8);
+            long v = 0L;
+            for (int i = 0; i < 8; i++) {
+                v |= ((long) (buf[pos++] & 0xFF)) << (i * 8);
+            }
+            return v;
+        }
+
+        long readU64(int depth) {
+            return readI64(depth);
+        }
+
+        BigInteger readU64Exact(int depth) {
+            long bits = readI64(depth);
+            if (bits >= 0L) return BigInteger.valueOf(bits);
+            byte[] mag = new byte[9];
+            for (int i = 0; i < 8; i++) {
+                mag[8 - i] = (byte) ((bits >>> (i * 8)) & 0xFFL);
+            }
+            return new BigInteger(mag);
+        }
+
+        float readF32(int depth) {
+            return Float.intBitsToFloat(readI32(depth));
+        }
+
+        double readF64(int depth) {
+            return Double.longBitsToDouble(readI64(depth));
+        }
+
+        String readStr(int depth) {
+            node(depth);
+            int len = readRawU32();
+            if (len < 0 || len > MAX_FRAME_BYTES) {
+                throw new ProtocolException("Invalid string byte length: " + len);
+            }
+            need(len);
+            try {
+                String s = StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(buf, pos, len))
+                    .toString();
+                pos += len;
+                return s;
+            } catch (CharacterCodingException e) {
+                throw new ProtocolException("Invalid UTF-8 in wire frame", e);
+            }
+        }
+
+        byte[] readBytes(int depth) {
+            node(depth);
+            int len = readRawU32();
+            if (len < 0 || len > MAX_FRAME_BYTES) {
+                throw new ProtocolException("Invalid byte slice length: " + len);
+            }
+            need(len);
+            byte[] out = Arrays.copyOfRange(buf, pos, pos + len);
+            pos += len;
+            return out;
+        }
+
+        Instant readTimestamp(int depth) {
+            long nanos = readI64(depth);
+            long sec = Math.floorDiv(nanos, 1_000_000_000L);
+            long rem = Math.floorMod(nanos, 1_000_000_000L);
+            return Instant.ofEpochSecond(sec, rem);
+        }
+
+        Duration readDuration(int depth) {
+            return Duration.ofNanos(readI64(depth));
+        }
+
+        int readCount() {
+            int n = readRawU32();
+            if (n < 0 || n > MAX_NODES) {
+                throw new ProtocolException("Invalid container count: " + n);
+            }
+            return n;
+        }
+
+        void ensureEof() {
+            if (pos != buf.length) {
+                throw new ProtocolException("Trailing bytes in wire frame: " + (buf.length - pos));
+            }
+        }
+    }
+
+    static int compareUtf8(String a, String b) {
+        return Arrays.compareUnsigned(
+            a.getBytes(StandardCharsets.UTF_8),
+            b.getBytes(StandardCharsets.UTF_8)
+        );
+    }
+}
+"#
+
+// ---------------------------------------------------------------------------
+// Type-specific encode/decode expressions & `BridgeCodec.java` emitter
+// ---------------------------------------------------------------------------
+
+priv fn java_codec_method_suffix(d: bridge_core.Description, origin: str) -> str {
+    for i in 0..d.values.len() {
+        if d.values[i].origin == origin { return "v$i" }
+    }
+    "v_unknown"
+}
+
+priv fn java_emit_encode_stmt(mut out: str, d: bridge_core.Description, plan: JavaNaming,
+        settings: JavaSettings, ty: str, expr: str, depth: u32, indent: str) {
+    match ty {
+        "()" => ()
+        "bool" => out.push("${indent}_w.writeBool($expr, $depth);\n")
+        "i8" => out.push("${indent}_w.writeI8($expr, $depth);\n")
+        "u8" => out.push("${indent}_w.writeU8($expr, $depth);\n")
+        "i16" => out.push("${indent}_w.writeI16($expr, $depth);\n")
+        "u16" => out.push("${indent}_w.writeU16($expr, $depth);\n")
+        "i32" => out.push("${indent}_w.writeI32($expr, $depth);\n")
+        "u32" => out.push("${indent}_w.writeU32($expr, $depth);\n")
+        "i64" => out.push("${indent}_w.writeI64($expr, $depth);\n")
+        "u64" => if settings.types == "exact" {
+            out.push("${indent}_w.writeU64Exact($expr, $depth);\n")
+        } else {
+            out.push("${indent}_w.writeU64($expr, $depth);\n")
+        }
+        "f32" => out.push("${indent}_w.writeF32($expr, $depth);\n")
+        "f64" => out.push("${indent}_w.writeF64($expr, $depth);\n")
+        "str" => out.push("${indent}_w.writeStr($expr, $depth);\n")
+        _ => {
+            let .Some(v) = bridge_core.find_value(d, ty) else { return }
+            match v.kind {
+                .Bytes => out.push("${indent}_w.writeBytes($expr, $depth);\n")
+                .Timestamp => if settings.types == "exact" {
+                    out.push("${indent}_w.writeI64($expr, $depth);\n")
+                } else {
+                    out.push("${indent}_w.writeTimestamp($expr, $depth);\n")
+                }
+                .Duration => if settings.types == "exact" {
+                    out.push("${indent}_w.writeI64($expr, $depth);\n")
+                } else {
+                    out.push("${indent}_w.writeDuration($expr, $depth);\n")
+                }
+                _ => {
+                    let suf = java_codec_method_suffix(d, ty)
+                    out.push("${indent}BridgeCodec.encode_$suf(_w, $expr, $depth);\n")
+                }
+            }
+        }
+    }
+    let _ = plan
+}
+
+priv fn java_decode_expr(d: bridge_core.Description, plan: JavaNaming, settings: JavaSettings,
+        ty: str, reader: str, depth: u32) -> str {
+    let _ = plan
+    match ty {
+        "()" => "null"
+        "bool" => "$reader.readBool($depth)"
+        "i8" => "$reader.readI8($depth)"
+        "u8" => "$reader.readU8($depth)"
+        "i16" => "$reader.readI16($depth)"
+        "u16" => "$reader.readU16($depth)"
+        "i32" => "$reader.readI32($depth)"
+        "u32" => "$reader.readU32($depth)"
+        "i64" => "$reader.readI64($depth)"
+        "u64" => if settings.types == "exact" {
+            "$reader.readU64Exact($depth)"
+        } else {
+            "$reader.readU64($depth)"
+        }
+        "f32" => "$reader.readF32($depth)"
+        "f64" => "$reader.readF64($depth)"
+        "str" => "$reader.readStr($depth)"
+        _ => {
+            let .Some(v) = bridge_core.find_value(d, ty) else { return "null" }
+            match v.kind {
+                .Bytes => "$reader.readBytes($depth)"
+                .Timestamp => if settings.types == "exact" {
+                    "$reader.readI64($depth)"
+                } else {
+                    "$reader.readTimestamp($depth)"
+                }
+                .Duration => if settings.types == "exact" {
+                    "$reader.readI64($depth)"
+                } else {
+                    "$reader.readDuration($depth)"
+                }
+                _ => "BridgeCodec.decode_${java_codec_method_suffix(d, ty)}($reader, $depth)"
+            }
+        }
+    }
+}
+
+priv fn java_failure_decoder_lambda(d: bridge_core.Description, plan: JavaNaming,
+        failures: Vec<str>) -> str {
+    let _ = plan
+    if failures.is_empty() { return "null" }
+    if failures.len() == 1 {
+        let suf = java_codec_method_suffix(d, failures[0])
+        return "_er -> BridgeCodec.decode_$suf(_er, 1)"
+    }
+    let arms: Vec<str> = []
+    for i in 0..failures.len() {
+        let suf = java_codec_method_suffix(d, failures[i])
+        arms.push("case $i -> BridgeCodec.decode_$suf(_er, 1);")
+    }
+    "_er -> switch (_er.readRawU32()) { ${std.text.join(arms, " ")} default -> new ProtocolException(\"Unknown failure index\"); }"
+}
+
+priv struct JavaEncTarget {
+    ty: str
+    expr: str
+    depth_expr: str
+    indent: str
+}
+
+priv fn java_emit_encode_stmt_dyn(mut out: str, d: bridge_core.Description, plan: JavaNaming,
+        settings: JavaSettings, target: JavaEncTarget) {
+    let _ = plan
+    let ty = target.ty
+    let expr = target.expr
+    let depth_expr = target.depth_expr
+    let indent = target.indent
+    match ty {
+        "()" => ()
+        "bool" => out.push("${indent}_w.writeBool($expr, $depth_expr);\n")
+        "i8" => out.push("${indent}_w.writeI8($expr, $depth_expr);\n")
+        "u8" => out.push("${indent}_w.writeU8($expr, $depth_expr);\n")
+        "i16" => out.push("${indent}_w.writeI16($expr, $depth_expr);\n")
+        "u16" => out.push("${indent}_w.writeU16($expr, $depth_expr);\n")
+        "i32" => out.push("${indent}_w.writeI32($expr, $depth_expr);\n")
+        "u32" => out.push("${indent}_w.writeU32($expr, $depth_expr);\n")
+        "i64" => out.push("${indent}_w.writeI64($expr, $depth_expr);\n")
+        "u64" => if settings.types == "exact" {
+            out.push("${indent}_w.writeU64Exact($expr, $depth_expr);\n")
+        } else {
+            out.push("${indent}_w.writeU64($expr, $depth_expr);\n")
+        }
+        "f32" => out.push("${indent}_w.writeF32($expr, $depth_expr);\n")
+        "f64" => out.push("${indent}_w.writeF64($expr, $depth_expr);\n")
+        "str" => out.push("${indent}_w.writeStr($expr, $depth_expr);\n")
+        _ => {
+            let .Some(v) = bridge_core.find_value(d, ty) else { return }
+            match v.kind {
+                .Bytes => out.push("${indent}_w.writeBytes($expr, $depth_expr);\n")
+                .Timestamp => if settings.types == "exact" {
+                    out.push("${indent}_w.writeI64($expr, $depth_expr);\n")
+                } else {
+                    out.push("${indent}_w.writeTimestamp($expr, $depth_expr);\n")
+                }
+                .Duration => if settings.types == "exact" {
+                    out.push("${indent}_w.writeI64($expr, $depth_expr);\n")
+                } else {
+                    out.push("${indent}_w.writeDuration($expr, $depth_expr);\n")
+                }
+                _ => {
+                    let suf = java_codec_method_suffix(d, ty)
+                    out.push("${indent}BridgeCodec.encode_$suf(_w, $expr, $depth_expr);\n")
+                }
+            }
+        }
+    }
+}
+
+priv fn java_decode_expr_dyn(d: bridge_core.Description, plan: JavaNaming, settings: JavaSettings,
+        ty: str, reader: str, depth_expr: str) -> str {
+    let _ = plan
+    match ty {
+        "()" => "null"
+        "bool" => "$reader.readBool($depth_expr)"
+        "i8" => "$reader.readI8($depth_expr)"
+        "u8" => "$reader.readU8($depth_expr)"
+        "i16" => "$reader.readI16($depth_expr)"
+        "u16" => "$reader.readU16($depth_expr)"
+        "i32" => "$reader.readI32($depth_expr)"
+        "u32" => "$reader.readU32($depth_expr)"
+        "i64" => "$reader.readI64($depth_expr)"
+        "u64" => if settings.types == "exact" {
+            "$reader.readU64Exact($depth_expr)"
+        } else {
+            "$reader.readU64($depth_expr)"
+        }
+        "f32" => "$reader.readF32($depth_expr)"
+        "f64" => "$reader.readF64($depth_expr)"
+        "str" => "$reader.readStr($depth_expr)"
+        _ => {
+            let .Some(v) = bridge_core.find_value(d, ty) else { return "null" }
+            match v.kind {
+                .Bytes => "$reader.readBytes($depth_expr)"
+                .Timestamp => if settings.types == "exact" {
+                    "$reader.readI64($depth_expr)"
+                } else {
+                    "$reader.readTimestamp($depth_expr)"
+                }
+                .Duration => if settings.types == "exact" {
+                    "$reader.readI64($depth_expr)"
+                } else {
+                    "$reader.readDuration($depth_expr)"
+                }
+                _ => "BridgeCodec.decode_${java_codec_method_suffix(d, ty)}($reader, $depth_expr)"
+            }
+        }
+    }
+}
+
+priv fn java_is_shape_model(d: bridge_core.Description, origin: str) -> bool {
+    for s in d.sources {
+        if s.origin == origin && s.shape { return true }
+    }
+    false
+}
+
+priv fn java_emit_codec_list_map(mut out: str, d: bridge_core.Description, plan: JavaNaming,
+        settings: JavaSettings, suf: str, v: bridge_core.Value) {
+    if v.kind is .List {
+        let elem_ty = v.args[0]
+        let jty = "java.util.List<${java_type(d, plan, settings, elem_ty, true)}>"
+        let ety = java_type(d, plan, settings, elem_ty, true)
+        out.push("    static void encode_$suf(BridgeWire.Writer _w, $jty val, int depth) {\n")
+        out.push("        if (val == null) throw new ArgumentException(\"List must not be null\");\n")
+        out.push("        _w.node(depth);\n")
+        out.push("        _w.writeRawU32(val.size());\n")
+        out.push("        for ($ety _item : val) {\n")
+        java_emit_encode_stmt_dyn(mut out, d, plan, settings, JavaEncTarget {
+            ty: elem_ty.clone(), expr: "_item", depth_expr: "depth + 1", indent: "            ",
+        })
+        out.push("        }\n    }\n\n")
+        out.push("    static $jty decode_$suf(BridgeWire.Reader _r, int depth) {\n")
+        out.push("        _r.node(depth);\n")
+        out.push("        int _n = _r.readCount();\n")
+        out.push("        java.util.ArrayList<$ety> _out = new java.util.ArrayList<>(Math.min(_n, 4096));\n")
+        out.push("        for (int _i = 0; _i < _n; _i++) {\n")
+        out.push("            _out.add(${java_decode_expr_dyn(d, plan, settings, elem_ty, "_r", "depth + 1")});\n")
+        out.push("        }\n        return java.util.Collections.unmodifiableList(_out);\n    }\n\n")
+        return
+    }
+    let val_ty = v.args[1]
+    let vty = java_type(d, plan, settings, val_ty, true)
+    let jty = "java.util.Map<String, $vty>"
+    out.push("    static void encode_$suf(BridgeWire.Writer _w, $jty val, int depth) {\n")
+    out.push("        if (val == null) throw new ArgumentException(\"Map must not be null\");\n")
+    out.push("        _w.node(depth);\n")
+    out.push("        java.util.ArrayList<String> _keys = new java.util.ArrayList<>(val.keySet());\n")
+    out.push("        _keys.sort(BridgeWire::compareUtf8);\n")
+    out.push("        _w.writeRawU32(_keys.size());\n")
+    out.push("        for (String _k : _keys) {\n")
+    out.push("            _w.writeStr(_k, depth + 1);\n")
+    java_emit_encode_stmt_dyn(mut out, d, plan, settings, JavaEncTarget {
+        ty: val_ty.clone(), expr: "val.get(_k)", depth_expr: "depth + 1", indent: "            ",
+    })
+    out.push("        }\n    }\n\n")
+    out.push("    static $jty decode_$suf(BridgeWire.Reader _r, int depth) {\n")
+    out.push("        _r.node(depth);\n")
+    out.push("        int _n = _r.readCount();\n")
+    out.push("        java.util.LinkedHashMap<String, $vty> _out = new java.util.LinkedHashMap<>(Math.min(_n, 4096));\n")
+    out.push("        String _prev = null;\n")
+    out.push("        for (int _i = 0; _i < _n; _i++) {\n")
+    out.push("            String _k = _r.readStr(depth + 1);\n")
+    out.push("            if (_prev != null && BridgeWire.compareUtf8(_k, _prev) <= 0) {\n")
+    out.push("                throw new ProtocolException(\"Map keys must be strictly UTF-8 sorted and unique\");\n")
+    out.push("            }\n")
+    out.push("            _prev = _k;\n")
+    out.push("            _out.put(_k, ${java_decode_expr_dyn(d, plan, settings, val_ty, "_r", "depth + 1")});\n")
+    out.push("        }\n        return java.util.Collections.unmodifiableMap(_out);\n    }\n\n")
+}
+
+priv fn java_emit_codec_record(mut out: str, d: bridge_core.Description, plan: JavaNaming,
+        settings: JavaSettings, suf: str, v: bridge_core.Value, is_fail: bool) {
+    let tname = java_host_type(plan, v.origin)
+    let is_shape = !is_fail && java_is_shape_model(d, v.origin)
+    out.push("    static void encode_$suf(BridgeWire.Writer _w, $tname val, int depth) {\n")
+    out.push("        if (val == null) throw new ArgumentException(\"$tname must not be null\");\n")
+    if is_shape { out.push("        _w.beginShape();\n") }
+    out.push("        _w.node(depth);\n")
+    for f in v.fields {
+        let fn_name = plan.names.lookup("${v.origin}.${f.name}") ?? java_camel_ident(f.name)
+        if !(f.fallback is .Required) {
+            out.push("        _w.writeRawU8(1);\n")
+        }
+        java_emit_encode_stmt_dyn(mut out, d, plan, settings, JavaEncTarget {
+            ty: f.ty.clone(), expr: "val.$fn_name()", depth_expr: "depth + 1", indent: "        ",
+        })
+    }
+    if is_shape { out.push("        _w.endShape();\n") }
+    out.push("    }\n\n")
+    out.push("    static $tname decode_$suf(BridgeWire.Reader _r, int depth) {\n")
+    out.push("        _r.node(depth);\n")
+    let args: Vec<str> = []
+    for i in 0..v.fields.len() {
+        let f = v.fields[i]
+        let fty = java_type(d, plan, settings, f.ty, false)
+        out.push("        $fty _f$i = ${java_decode_expr_dyn(d, plan, settings, f.ty, "_r", "depth + 1")};\n")
+        args.push("_f$i")
+    }
+    out.push("        return new $tname(${std.text.join(args, ", ")});\n    }\n\n")
+}
+
+priv fn java_emit_codec_value(mut out: str, d: bridge_core.Description, plan: JavaNaming,
+        settings: JavaSettings, idx: u64, v: bridge_core.Value) {
+    let suf = "v$idx"
+    let is_fail = plan.failure_types.contains(v.origin)
+    match v.kind {
+        .Bytes | .Timestamp | .Duration => ()
+        .ArrowBatch => {
+            out.push("    static void encode_$suf(BridgeWire.Writer _w, ArrowBatch val, int depth) {\n")
+            out.push("        if (val == null) throw new ArgumentException(\"ArrowBatch must not be null\");\n")
+            out.push("        _w.writeU64(val.bridgeHandle(), depth);\n    }\n\n")
+            out.push("    static ArrowBatch decode_$suf(BridgeWire.Reader _r, int depth) {\n")
+            out.push("        return ArrowBatch.fromBridgeHandle(_r.readU64(depth));\n    }\n\n")
+        }
+        .Handle => {
+            if bridge_core.is_session_root_handle_only(d, v.origin) { return }
+            let tname = java_host_type(plan, v.origin)
+            out.push("    static void encode_$suf(BridgeWire.Writer _w, $tname val, int depth) {\n")
+            out.push("        if (val == null) throw new ArgumentException(\"$tname must not be null\");\n")
+            out.push("        _w.writeU64(val.bridgeHandle(), depth);\n    }\n\n")
+            out.push("    static $tname decode_$suf(BridgeWire.Reader _r, int depth) {\n")
+            out.push("        return $tname.fromBridgeHandle(_r.readU64(depth));\n    }\n\n")
+        }
+        .List | .Map => java_emit_codec_list_map(mut out, d, plan, settings, suf, v)
+        .Option => {
+            let inner = v.args[0]
+            let jty = "java.util.Optional<${java_type(d, plan, settings, inner, true)}>"
+            out.push("    static void encode_$suf(BridgeWire.Writer _w, $jty val, int depth) {\n")
+            out.push("        if (val == null) throw new ArgumentException(\"Optional must not be null\");\n")
+            out.push("        _w.node(depth);\n")
+            out.push("        if (val.isEmpty()) { _w.writeRawU8(0); return; }\n")
+            out.push("        _w.writeRawU8(1);\n")
+            java_emit_encode_stmt_dyn(mut out, d, plan, settings, JavaEncTarget {
+                ty: inner.clone(), expr: "val.get()", depth_expr: "depth + 1", indent: "        ",
+            })
+            out.push("    }\n\n")
+            out.push("    static $jty decode_$suf(BridgeWire.Reader _r, int depth) {\n")
+            out.push("        _r.node(depth);\n")
+            out.push("        int _tag = _r.readRawU8();\n")
+            out.push("        if (_tag == 0) return java.util.Optional.empty();\n")
+            out.push("        if (_tag != 1) throw new ProtocolException(\"Invalid option tag: \" + _tag);\n")
+            out.push("        return java.util.Optional.of(${java_decode_expr_dyn(d, plan, settings, inner, "_r", "depth + 1")});\n")
+            out.push("    }\n\n")
+        }
+        .Patch => {
+            let inner = v.args[0]
+            let ity = java_type(d, plan, settings, inner, true)
+            let jty = "Patch<$ity>"
+            out.push("    static void encode_$suf(BridgeWire.Writer _w, $jty val, int depth) {\n")
+            out.push("        if (val == null) throw new ArgumentException(\"Patch must not be null\");\n")
+            out.push("        _w.node(depth);\n")
+            out.push("        switch (val) {\n")
+            out.push("            case Patch.Unchanged<$ity> _u -> _w.writeRawU8(0);\n")
+            out.push("            case Patch.Clear<$ity> _c -> { _w.writeRawU8(1); _w.writeRawU8(0); }\n")
+            out.push("            case Patch.Set<$ity> _s -> {\n")
+            out.push("                _w.writeRawU8(1);\n                _w.writeRawU8(1);\n")
+            java_emit_encode_stmt_dyn(mut out, d, plan, settings, JavaEncTarget {
+                ty: inner.clone(), expr: "_s.value()", depth_expr: "depth + 1", indent: "                ",
+            })
+            out.push("            }\n        }\n    }\n\n")
+            out.push("    static $jty decode_$suf(BridgeWire.Reader _r, int depth) {\n")
+            out.push("        _r.node(depth);\n")
+            out.push("        int _p = _r.readRawU8();\n")
+            out.push("        if (_p == 0) return Patch.unchanged();\n")
+            out.push("        if (_p != 1) throw new ProtocolException(\"Invalid patch presence tag: \" + _p);\n")
+            out.push("        int _s = _r.readRawU8();\n")
+            out.push("        if (_s == 0) return Patch.clear();\n")
+            out.push("        if (_s != 1) throw new ProtocolException(\"Invalid patch state tag: \" + _s);\n")
+            out.push("        return Patch.set(${java_decode_expr_dyn(d, plan, settings, inner, "_r", "depth + 1")});\n")
+            out.push("    }\n\n")
+        }
+        .Result => {
+            let ok_ty = v.args[0]
+            let err_ty = v.args[1]
+            let oty = java_type(d, plan, settings, ok_ty, true)
+            let ety = java_type(d, plan, settings, err_ty, true)
+            let jty = "Result<$oty, $ety>"
+            out.push("    static void encode_$suf(BridgeWire.Writer _w, $jty val, int depth) {\n")
+            out.push("        if (val == null) throw new ArgumentException(\"Result must not be null\");\n")
+            out.push("        _w.node(depth);\n")
+            out.push("        switch (val) {\n")
+            out.push("            case Result.Ok<$oty, $ety> _ok -> {\n                _w.writeRawU8(0);\n")
+            java_emit_encode_stmt_dyn(mut out, d, plan, settings, JavaEncTarget {
+                ty: ok_ty.clone(), expr: "_ok.value()", depth_expr: "depth + 1", indent: "                ",
+            })
+            out.push("            }\n            case Result.Err<$oty, $ety> _err -> {\n                _w.writeRawU8(1);\n")
+            java_emit_encode_stmt_dyn(mut out, d, plan, settings, JavaEncTarget {
+                ty: err_ty.clone(), expr: "_err.error()", depth_expr: "depth + 1", indent: "                ",
+            })
+            out.push("            }\n        }\n    }\n\n")
+            out.push("    static $jty decode_$suf(BridgeWire.Reader _r, int depth) {\n")
+            out.push("        _r.node(depth);\n")
+            out.push("        int _t = _r.readRawU8();\n")
+            out.push("        if (_t == 0) return Result.ok(${java_decode_expr_dyn(d, plan, settings, ok_ty, "_r", "depth + 1")});\n")
+            out.push("        if (_t == 1) return Result.err(${java_decode_expr_dyn(d, plan, settings, err_ty, "_r", "depth + 1")});\n")
+            out.push("        throw new ProtocolException(\"Invalid result tag: \" + _t);\n")
+            out.push("    }\n\n")
+        }
+        .Record => java_emit_codec_record(mut out, d, plan, settings, suf, v, is_fail)
+        .Enum => java_emit_codec_enum(mut out, d, plan, settings, suf, v, is_fail)
+    }
+}
+
+priv fn java_emit_codec_enum(mut out: str, d: bridge_core.Description, plan: JavaNaming,
+        settings: JavaSettings, suf: str, v: bridge_core.Value, is_fail: bool) {
+    let tname = java_host_type(plan, v.origin)
+    let is_plain = bridge_core.is_plain_enum(v) && !is_fail
+    let is_shape = !is_fail && java_is_shape_model(d, v.origin)
+    out.push("    static void encode_$suf(BridgeWire.Writer _w, $tname val, int depth) {\n")
+    out.push("        if (val == null) throw new ArgumentException(\"$tname must not be null\");\n")
+    if is_shape { out.push("        _w.beginShape();\n") }
+    out.push("        _w.node(depth);\n")
+    if is_plain {
+        out.push("        switch (val) {\n")
+        for i in 0..v.variants.len() {
+            let vorig = "${v.origin}.${v.variants[i].name}"
+            let cname = plan.names.lookup(vorig) ?? java_const_ident(v.variants[i].name)
+            out.push("            case $cname -> _w.writeRawU32($i);\n")
+        }
+        out.push("        }\n")
+        if is_shape { out.push("        _w.endShape();\n") }
+        out.push("    }\n\n")
+    } else {
+        out.push("        switch (val) {\n")
+        for i in 0..v.variants.len() {
+            let vr = v.variants[i]
+            let vorig = "${v.origin}.${vr.name}"
+            let vcls = if is_fail {
+                plan.error_variants.lookup(vorig) ?? default_error_variant_name(tname, java_pascal_ident(vr.name))
+            } else {
+                "$tname.${plan.data_variants.lookup(vorig) ?? java_pascal_ident(vr.name)}"
+            }
+            out.push("            case $vcls _v -> {\n                _w.writeRawU32($i);\n")
+            for fi in 0..vr.fields.len() {
+                let f = vr.fields[fi]
+                let fn_name = plan.names.lookup("$vorig.${f.name}") ?? java_camel_ident(
+                    if vr.positional && f.name.is_empty() { "value$fi" } else { f.name }
+                )
+                if !(f.fallback is .Required) {
+                    out.push("                _w.writeRawU8(1);\n")
+                }
+                java_emit_encode_stmt_dyn(mut out, d, plan, settings, JavaEncTarget {
+                    ty: f.ty.clone(), expr: "_v.$fn_name()", depth_expr: "depth + 1", indent: "                ",
+                })
+            }
+            out.push("            }\n")
+        }
+        out.push("        }\n")
+        if is_shape { out.push("        _w.endShape();\n") }
+        out.push("    }\n\n")
+    }
+
+    out.push("    static $tname decode_$suf(BridgeWire.Reader _r, int depth) {\n")
+    out.push("        _r.node(depth);\n")
+    out.push("        int _tag = _r.readRawU32();\n")
+    out.push("        return switch (_tag) {\n")
+    for i in 0..v.variants.len() {
+        let vr = v.variants[i]
+        let vorig = "${v.origin}.${vr.name}"
+        if is_plain {
+            let cname = plan.names.lookup(vorig) ?? java_const_ident(vr.name)
+            out.push("            case $i -> $tname.$cname;\n")
+        } else {
+            let vcls = if is_fail {
+                plan.error_variants.lookup(vorig) ?? default_error_variant_name(tname, java_pascal_ident(vr.name))
+            } else {
+                "$tname.${plan.data_variants.lookup(vorig) ?? java_pascal_ident(vr.name)}"
+            }
+            if vr.fields.is_empty() {
+                out.push("            case $i -> new $vcls();\n")
+            } else {
+                out.push("            case $i -> {\n")
+                let args: Vec<str> = []
+                for fi in 0..vr.fields.len() {
+                    let f = vr.fields[fi]
+                    let fty = java_type(d, plan, settings, f.ty, false)
+                    out.push("                $fty _f$fi = ${java_decode_expr_dyn(d, plan, settings, f.ty, "_r", "depth + 1")};\n")
+                    args.push("_f$fi")
+                }
+                out.push("                yield new $vcls(${std.text.join(args, ", ")});\n            }\n")
+            }
+        }
+    }
+    out.push("            default -> throw new ProtocolException(\"Invalid $tname variant tag: \" + _tag);\n")
+    out.push("        };\n    }\n\n")
+}
+
+priv fn java_render_codec(d: bridge_core.Description, plan: JavaNaming,
+        settings: JavaSettings) -> str {
+    let out = java_file_header(settings)
+    out.push("final class BridgeCodec {\n")
+    out.push("    private BridgeCodec() {}\n\n")
+    for i in 0..d.values.len() {
+        java_emit_codec_value(mut out, d, plan, settings, i, d.values[i])
+    }
+    out.push("}\n")
+    out
+}

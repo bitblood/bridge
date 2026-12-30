@@ -1,0 +1,414 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Java 22+ zero-dependency Shape host validation (`models = "validate"`)
+// ---------------------------------------------------------------------------
+
+priv fn java_is_int_ty(ty: str) -> bool {
+    match ty {
+        "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" => true
+        _ => false
+    }
+}
+
+priv fn java_render_validate_helpers(settings: JavaSettings) -> str {
+    let out = java_file_header(settings)
+    out.push(JAVA_VALIDATE_HELPER_BODY)
+    out
+}
+
+priv const JAVA_VALIDATE_HELPER_BODY: str = r#"import java.math.BigInteger;
+import java.net.URI;
+import java.nio.ByteBuffer;
+import java.time.LocalDate;
+import java.time.OffsetDateTime;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Pattern;
+
+final class BridgeValidate {
+    private static final BigInteger TWO_64 = BigInteger.ONE.shiftLeft(64);
+    private static final ConcurrentHashMap<String, Pattern> PATTERNS = new ConcurrentHashMap<>();
+    private static final Pattern UUID_PATTERN = Pattern.compile(
+        "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    );
+
+    private BridgeValidate() {}
+
+    static void addIssue(List<ValidationIssue> issues, String field, String code, String msg) {
+        issues.add(new ValidationIssue(field, code, msg, Optional.empty(), Optional.of(field)));
+    }
+
+    static void addNested(List<ValidationIssue> issues, String prefix, ValidationException ex) {
+        for (ValidationIssue iss : ex.issues()) {
+            String path = iss.path().isEmpty() ? prefix : prefix + "." + iss.path();
+            issues.add(new ValidationIssue(path, iss.code(), iss.message(), iss.at(), iss.field()));
+        }
+    }
+
+    static BigInteger asBigInt(long v, boolean unsigned64) {
+        if (!unsigned64 || v >= 0L) return BigInteger.valueOf(v);
+        return BigInteger.valueOf(v).add(TWO_64);
+    }
+
+    static boolean checkMultipleOf(BigInteger val, BigInteger step) {
+        return step.signum() != 0 && val.remainder(step).signum() == 0;
+    }
+
+    static boolean checkPattern(String s, String regex) {
+        return PATTERNS.computeIfAbsent(regex, Pattern::compile).matcher(s).find();
+    }
+
+    private static Object normalizeForUnique(Object item) {
+        if (item instanceof byte[] b) return ByteBuffer.wrap(b);
+        return item;
+    }
+
+    static boolean checkUnique(List<?> items) {
+        HashSet<Object> seen = new HashSet<>(Math.min(items.size(), 4096));
+        for (Object item : items) {
+            if (!seen.add(normalizeForUnique(item))) return false;
+        }
+        return true;
+    }
+
+    static boolean checkFormat(String s, String fmt) {
+        if (s == null || s.isEmpty()) return false;
+        return switch (fmt) {
+            case "email" -> {
+                int at = s.indexOf('@');
+                if (at <= 0 || at != s.lastIndexOf('@') || at >= s.length() - 1) yield false;
+                String domain = s.substring(at + 1);
+                int dot = domain.indexOf('.');
+                yield dot > 0 && dot < domain.length() - 1 && !s.contains(" ");
+            }
+            case "uuid" -> UUID_PATTERN.matcher(s).matches();
+            case "uri", "url" -> {
+                try {
+                    URI u = URI.create(s);
+                    if (u.getScheme() == null || u.getScheme().isEmpty()) yield false;
+                    if (fmt.equals("url") && (u.getHost() == null || u.getHost().isEmpty())) yield false;
+                    yield true;
+                } catch (IllegalArgumentException e) {
+                    yield false;
+                }
+            }
+            case "date" -> {
+                try {
+                    LocalDate.parse(s);
+                    yield true;
+                } catch (Exception e) {
+                    yield false;
+                }
+            }
+            case "datetime", "date-time" -> {
+                try {
+                    OffsetDateTime.parse(s);
+                    yield true;
+                } catch (Exception e) {
+                    yield false;
+                }
+            }
+            default -> true;
+        };
+    }
+}
+"#
+
+priv fn java_bigint_expr(val_expr: str, leaf_ty: str, settings: JavaSettings) -> str {
+    if leaf_ty == "u64" {
+        if settings.types == "exact" { return val_expr.clone() }
+        return "BridgeValidate.asBigInt($val_expr, true)"
+    }
+    "BridgeValidate.asBigInt($val_expr, false)"
+}
+
+priv struct JavaValField {
+    field: str
+    val: str
+    leaf_ty: str
+    indent: str
+}
+
+priv fn java_emit_int_rule(mut out: str, fv: JavaValField,
+        settings: JavaSettings, v: bridge_core.Validation) {
+    let bi = java_bigint_expr(fv.val, fv.leaf_ty, settings)
+    let fn_lit = java_string_literal(fv.field)
+    let indent = fv.indent
+    match v.rule {
+        "min" => if v.arguments.get_view(0) is .Some(a) && !a.is_empty() {
+            let a_lit = java_string_literal(a)
+            out.push("${indent}if ($bi.compareTo(new java.math.BigInteger($a_lit)) < 0) {\n")
+            out.push("${indent}    BridgeValidate.addIssue(_issues, $fn_lit, \"min\", \"must be >= $a\");\n")
+            out.push("${indent}}\n")
+        }
+        "max" => if v.arguments.get_view(0) is .Some(a) && !a.is_empty() {
+            let a_lit = java_string_literal(a)
+            out.push("${indent}if ($bi.compareTo(new java.math.BigInteger($a_lit)) > 0) {\n")
+            out.push("${indent}    BridgeValidate.addIssue(_issues, $fn_lit, \"max\", \"must be <= $a\");\n")
+            out.push("${indent}}\n")
+        }
+        "gt" => if v.arguments.get_view(0) is .Some(a) && !a.is_empty() {
+            let a_lit = java_string_literal(a)
+            out.push("${indent}if ($bi.compareTo(new java.math.BigInteger($a_lit)) <= 0) {\n")
+            out.push("${indent}    BridgeValidate.addIssue(_issues, $fn_lit, \"gt\", \"must be > $a\");\n")
+            out.push("${indent}}\n")
+        }
+        "lt" => if v.arguments.get_view(0) is .Some(a) && !a.is_empty() {
+            let a_lit = java_string_literal(a)
+            out.push("${indent}if ($bi.compareTo(new java.math.BigInteger($a_lit)) >= 0) {\n")
+            out.push("${indent}    BridgeValidate.addIssue(_issues, $fn_lit, \"lt\", \"must be < $a\");\n")
+            out.push("${indent}}\n")
+        }
+        "range" => if v.arguments.get_view(0) is .Some(lo) && v.arguments.get_view(1) is .Some(hi) {
+            let lo_lit = java_string_literal(lo)
+            let hi_lit = java_string_literal(hi)
+            out.push("${indent}if ($bi.compareTo(new java.math.BigInteger($lo_lit)) < 0 || $bi.compareTo(new java.math.BigInteger($hi_lit)) > 0) {\n")
+            out.push("${indent}    BridgeValidate.addIssue(_issues, $fn_lit, \"range\", \"must be in [$lo, $hi]\");\n")
+            out.push("${indent}}\n")
+        }
+        "multiple_of" => if v.arguments.get_view(0) is .Some(a) && !a.is_empty() {
+            let a_lit = java_string_literal(a)
+            out.push("${indent}if (!BridgeValidate.checkMultipleOf($bi, new java.math.BigInteger($a_lit))) {\n")
+            out.push("${indent}    BridgeValidate.addIssue(_issues, $fn_lit, \"multiple_of\", \"must be a multiple of $a\");\n")
+            out.push("${indent}}\n")
+        }
+        _ => ()
+    }
+}
+
+priv fn java_emit_float_rule(mut out: str, fv: JavaValField, v: bridge_core.Validation) {
+    let .Some(a) = v.arguments.get_view(0) else { return }
+    if a.is_empty() { return }
+    let fn_lit = java_string_literal(fv.field)
+    let val_expr = fv.val
+    let indent = fv.indent
+    match v.rule {
+        "min" => {
+            out.push("${indent}if (Double.isNaN($val_expr) || $val_expr < $a) {\n")
+            out.push("${indent}    BridgeValidate.addIssue(_issues, $fn_lit, \"min\", \"must be >= $a\");\n${indent}}\n")
+        }
+        "max" => {
+            out.push("${indent}if (Double.isNaN($val_expr) || $val_expr > $a) {\n")
+            out.push("${indent}    BridgeValidate.addIssue(_issues, $fn_lit, \"max\", \"must be <= $a\");\n${indent}}\n")
+        }
+        "gt" => {
+            out.push("${indent}if (Double.isNaN($val_expr) || $val_expr <= $a) {\n")
+            out.push("${indent}    BridgeValidate.addIssue(_issues, $fn_lit, \"gt\", \"must be > $a\");\n${indent}}\n")
+        }
+        "lt" => {
+            out.push("${indent}if (Double.isNaN($val_expr) || $val_expr >= $a) {\n")
+            out.push("${indent}    BridgeValidate.addIssue(_issues, $fn_lit, \"lt\", \"must be < $a\");\n${indent}}\n")
+        }
+        _ => ()
+    }
+}
+
+priv fn java_emit_str_rule(mut out: str, fv: JavaValField, v: bridge_core.Validation) {
+    let .Some(a) = v.arguments.get_view(0) else { return }
+    if a.is_empty() { return }
+    let fn_lit = java_string_literal(fv.field)
+    let val_expr = fv.val
+    let indent = fv.indent
+    let a_lit = java_string_literal(a)
+    match v.rule {
+        "min_len" => {
+            out.push("${indent}if ($val_expr.codePointCount(0, $val_expr.length()) < $a) {\n")
+            out.push("${indent}    BridgeValidate.addIssue(_issues, $fn_lit, \"min_len\", \"length must be >= $a\");\n${indent}}\n")
+        }
+        "max_len" => {
+            out.push("${indent}if ($val_expr.codePointCount(0, $val_expr.length()) > $a) {\n")
+            out.push("${indent}    BridgeValidate.addIssue(_issues, $fn_lit, \"max_len\", \"length must be <= $a\");\n${indent}}\n")
+        }
+        "starts_with" => {
+            out.push("${indent}if (!$val_expr.startsWith($a_lit)) {\n")
+            out.push("${indent}    BridgeValidate.addIssue(_issues, $fn_lit, \"starts_with\", \"must start with \" + $a_lit);\n${indent}}\n")
+        }
+        "ends_with" => {
+            out.push("${indent}if (!$val_expr.endsWith($a_lit)) {\n")
+            out.push("${indent}    BridgeValidate.addIssue(_issues, $fn_lit, \"ends_with\", \"must end with \" + $a_lit);\n${indent}}\n")
+        }
+        "pattern" => {
+            out.push("${indent}if (!BridgeValidate.checkPattern($val_expr, $a_lit)) {\n")
+            out.push("${indent}    BridgeValidate.addIssue(_issues, $fn_lit, \"pattern\", \"must match pattern\");\n${indent}}\n")
+        }
+        "format" => {
+            out.push("${indent}if (!BridgeValidate.checkFormat($val_expr, $a_lit)) {\n")
+            out.push("${indent}    BridgeValidate.addIssue(_issues, $fn_lit, \"format\", \"must match format \" + $a_lit);\n${indent}}\n")
+        }
+        _ => ()
+    }
+}
+
+priv fn java_emit_list_rule(mut out: str, fv: JavaValField, v: bridge_core.Validation) {
+    let fn_lit = java_string_literal(fv.field)
+    let val_expr = fv.val
+    let indent = fv.indent
+    match v.rule {
+        "min_items" => if v.arguments.get_view(0) is .Some(a) && !a.is_empty() {
+            out.push("${indent}if ($val_expr.size() < $a) {\n")
+            out.push("${indent}    BridgeValidate.addIssue(_issues, $fn_lit, \"min_items\", \"must contain at least $a items\");\n${indent}}\n")
+        }
+        "max_items" => if v.arguments.get_view(0) is .Some(a) && !a.is_empty() {
+            out.push("${indent}if ($val_expr.size() > $a) {\n")
+            out.push("${indent}    BridgeValidate.addIssue(_issues, $fn_lit, \"max_items\", \"must contain at most $a items\");\n${indent}}\n")
+        }
+        "unique_items" => {
+            out.push("${indent}if (!BridgeValidate.checkUnique($val_expr)) {\n")
+            out.push("${indent}    BridgeValidate.addIssue(_issues, $fn_lit, \"unique_items\", \"items must be unique\");\n${indent}}\n")
+        }
+        _ => ()
+    }
+}
+
+priv fn java_is_validated_record(d: bridge_core.Description, plan: JavaNaming, ty: str) -> bool {
+    if plan.failure_types.contains(ty) { return false }
+    bridge_core.find_value(d, ty) is .Some(v) && v.kind is .Record
+}
+
+priv struct JavaNestedVal {
+    ty: str
+    expr: str
+    prefix_expr: str
+    indent: str
+}
+
+priv fn java_emit_nested_validate(mut out: str, d: bridge_core.Description, plan: JavaNaming,
+        settings: JavaSettings, nv: JavaNestedVal) {
+    let ty = nv.ty
+    let expr = nv.expr
+    let prefix_expr = nv.prefix_expr
+    let indent = nv.indent
+    if java_is_validated_record(d, plan, ty) {
+        out.push("${indent}try { $expr.validate(); } catch (ValidationException _ve) { BridgeValidate.addNested(_issues, $prefix_expr, _ve); }\n")
+        return
+    }
+    let .Some(v) = bridge_core.find_value(d, ty) else { return }
+    match v.kind {
+        .Option => if !v.args.is_empty() && java_is_validated_record(d, plan, v.args[0]) {
+            out.push("${indent}if ($expr.isPresent()) {\n")
+            out.push("${indent}    try { $expr.get().validate(); } catch (ValidationException _ve) { BridgeValidate.addNested(_issues, $prefix_expr, _ve); }\n${indent}}\n")
+        }
+        .Patch => if !v.args.is_empty() && java_is_validated_record(d, plan, v.args[0]) {
+            let ity = java_type(d, plan, settings, v.args[0], true)
+            out.push("${indent}if ($expr instanceof Patch.Set<$ity> _ps) {\n")
+            out.push("${indent}    try { _ps.value().validate(); } catch (ValidationException _ve) { BridgeValidate.addNested(_issues, $prefix_expr, _ve); }\n${indent}}\n")
+        }
+        .List => if !v.args.is_empty() && java_is_validated_record(d, plan, v.args[0]) {
+            out.push("${indent}for (int _vi = 0; _vi < $expr.size(); _vi++) {\n")
+            out.push("${indent}    try { $expr.get(_vi).validate(); } catch (ValidationException _ve) { BridgeValidate.addNested(_issues, $prefix_expr + \"[\" + _vi + \"]\", _ve); }\n${indent}}\n")
+        }
+        .Map => if v.args.len() >= 2 && java_is_validated_record(d, plan, v.args[1]) {
+            out.push("${indent}for (var _me : $expr.entrySet()) {\n")
+            out.push("${indent}    try { _me.getValue().validate(); } catch (ValidationException _ve) { BridgeValidate.addNested(_issues, $prefix_expr + \".\" + _me.getKey(), _ve); }\n${indent}}\n")
+        }
+        _ => ()
+    }
+}
+
+priv fn java_emit_field_rules(mut out: str, d: bridge_core.Description, settings: JavaSettings,
+        fv: JavaValField, rules: Vec<bridge_core.Validation>) {
+    let is_list = bridge_core.find_value(d, fv.leaf_ty) is .Some(lv) && lv.kind is .List
+    for rule in rules {
+        if rule.deferred { continue }
+        if java_is_int_ty(fv.leaf_ty) {
+            java_emit_int_rule(mut out, fv, settings, rule)
+        } else if fv.leaf_ty == "f32" || fv.leaf_ty == "f64" {
+            java_emit_float_rule(mut out, fv, rule)
+        } else if fv.leaf_ty == "str" {
+            java_emit_str_rule(mut out, fv, rule)
+        } else if is_list {
+            java_emit_list_rule(mut out, fv, rule)
+        }
+    }
+}
+
+priv struct JavaUnwrapCtx {
+    fname: str
+    ty: str
+    expr: str
+    indent: str
+    field_idx: u64
+    depth: u64
+}
+
+priv fn java_emit_unwrapped_rules(mut out: str, d: bridge_core.Description, plan: JavaNaming,
+        settings: JavaSettings, ctx: JavaUnwrapCtx, rules: Vec<bridge_core.Validation>) {
+    if ctx.depth >= 16 { return }
+    let f_opt = bridge_core.find_value(d, ctx.ty)
+    let vname = "_v${ctx.field_idx}_${ctx.depth}"
+    if f_opt is .Some(fv) && !fv.args.is_empty() && (fv.kind is .Option || fv.kind is .Patch) {
+        if fv.kind is .Option {
+            out.push("${ctx.indent}if (${ctx.expr}.isPresent()) {\n")
+            out.push("${ctx.indent}    var $vname = ${ctx.expr}.get();\n")
+        } else {
+            let ity = java_type(d, plan, settings, fv.args[0], true)
+            let pname = "_p${ctx.field_idx}_${ctx.depth}"
+            out.push("${ctx.indent}if (${ctx.expr} instanceof Patch.Set<$ity> $pname) {\n")
+            out.push("${ctx.indent}    var $vname = $pname.value();\n")
+        }
+        java_emit_unwrapped_rules(mut out, d, plan, settings, JavaUnwrapCtx {
+            fname: ctx.fname.clone(), ty: fv.args[0].clone(), expr: vname,
+            indent: "${ctx.indent}    ", field_idx: ctx.field_idx, depth: ctx.depth + 1,
+        }, rules)
+        out.push("${ctx.indent}}\n")
+        return
+    }
+    java_emit_field_rules(mut out, d, settings, JavaValField {
+        field: ctx.fname.clone(), val: ctx.expr.clone(), leaf_ty: ctx.ty.clone(), indent: ctx.indent.clone(),
+    }, rules)
+}
+
+/// Emit `public void validate()` body for a non-failure Java `record` when `models == "validate"`.
+priv fn java_render_record_validate(d: bridge_core.Description, plan: JavaNaming,
+        settings: JavaSettings, v: bridge_core.Value) -> str {
+    let out = "    public void validate() {\n"
+    out.push("        java.util.ArrayList<ValidationIssue> _issues = new java.util.ArrayList<>();\n")
+    for i in 0..v.fields.len() {
+        let f = v.fields[i]
+        let fname = java_field_ident(plan, v.origin, f, i, false)
+        let rules = validations_for(d, v.origin, f.name)
+        if !rules.is_empty() {
+            java_emit_unwrapped_rules(mut out, d, plan, settings, JavaUnwrapCtx {
+                fname: fname.clone(), ty: f.ty.clone(), expr: "this.$fname",
+                indent: "        ", field_idx: i, depth: 0,
+            }, rules)
+        }
+        java_emit_nested_validate(mut out, d, plan, settings, JavaNestedVal {
+            ty: f.ty.clone(), expr: "this.$fname", prefix_expr: java_string_literal(fname), indent: "        ",
+        })
+    }
+    out.push("        if (!_issues.isEmpty()) throw new ValidationException(_issues, false);\n")
+    out.push("    }\n")
+    out
+}
+
+/// Emit call-boundary validation before encoding an operation parameter when `models == "validate"`.
+priv fn java_emit_param_validate(mut out: str, d: bridge_core.Description, plan: JavaNaming,
+        settings: JavaSettings, ty: str, expr: str, indent: str) {
+    if settings.models != "validate" { return }
+    if java_is_validated_record(d, plan, ty) {
+        out.push("${indent}if ($expr == null) throw new ArgumentException(\"$expr must not be null\");\n")
+        out.push("${indent}$expr.validate();\n")
+        return
+    }
+    let .Some(v) = bridge_core.find_value(d, ty) else { return }
+    match v.kind {
+        .Option => if !v.args.is_empty() && java_is_validated_record(d, plan, v.args[0]) {
+            out.push("${indent}if ($expr != null && $expr.isPresent()) $expr.get().validate();\n")
+        }
+        .Patch => if !v.args.is_empty() && java_is_validated_record(d, plan, v.args[0]) {
+            let ity = java_type(d, plan, settings, v.args[0], true)
+            out.push("${indent}if ($expr instanceof Patch.Set<$ity> _ps) _ps.value().validate();\n")
+        }
+        .List => if !v.args.is_empty() && java_is_validated_record(d, plan, v.args[0]) {
+            out.push("${indent}if ($expr != null) for (var _vi : $expr) _vi.validate();\n")
+        }
+        .Map => if v.args.len() >= 2 && java_is_validated_record(d, plan, v.args[1]) {
+            out.push("${indent}if ($expr != null) for (var _vv : $expr.values()) _vv.validate();\n")
+        }
+        _ => ()
+    }
+}

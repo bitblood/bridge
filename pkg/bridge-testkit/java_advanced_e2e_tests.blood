@@ -1,0 +1,328 @@
+namespace bridge_testkit
+
+// ---------------------------------------------------------------------------
+// Java 22+ (FFM) E2E tests for callbacks (upcallStub), cursor pagination
+// (PageIterator), live streams (StreamIterator + batched + early close),
+// and zero-copy Apache Arrow (ArrowBatch + ArrowCData).
+// ---------------------------------------------------------------------------
+
+priv const JAVA_CB_CONSUMER: str = r#"
+import rcb.*;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+
+public final class JavaCbConsumer {
+    private static void check(boolean cond, String msg) {
+        if (!cond) throw new AssertionError(msg);
+    }
+
+    public static void main(String[] args) {
+        List<String> logs = Collections.synchronizedList(new ArrayList<>());
+        List<Long> steps = Collections.synchronizedList(new ArrayList<>());
+        try (Worker w = Worker.open("job", logs::add)) {
+            String r1 = w.run(3L, steps::add);
+            check(r1.equals("job:3"), "callback ok result: " + r1);
+            check(logs.equals(List.of("start:job")), "client callback logs: " + logs);
+            check(steps.equals(List.of(0L, 1L, 2L)), "call callback steps: " + steps);
+
+            // Optional per-call callback omitted (null)
+            String r2 = w.run(0L, null);
+            check(r2.equals("job:0"), "optional null callback ok: " + r2);
+
+            // Host exception propagates back cleanly as HostCallbackException
+            boolean caughtHost = false;
+            try {
+                w.run(4L, step -> {
+                    if (step == 2L) throw new IllegalStateException("boom at 2");
+                });
+            } catch (HostCallbackException e) {
+                caughtHost = e.getMessage() != null && e.getMessage().contains("boom at 2");
+            }
+            check(caughtHost, "expected HostCallbackException containing 'boom at 2'");
+
+            // Closing the client from inside its own callback must throw ReentrantException, never deadlock!
+            boolean caughtReentrant = false;
+            try {
+                w.run(1L, step -> {
+                    w.close();
+                });
+            } catch (HostCallbackException e) {
+                caughtReentrant = e.getMessage() != null && e.getMessage().contains("reentrant");
+            }
+            check(caughtReentrant, "expected reentrant close rejection from callback");
+        }
+        System.out.println("JAVA_CB_OK");
+    }
+}
+"#
+
+priv const JAVA_FEED_CONSUMER: str = r#"
+import feed.*;
+import java.util.ArrayList;
+import java.util.List;
+
+public final class JavaFeedConsumer {
+    private static void check(boolean cond, String msg) {
+        if (!cond) throw new AssertionError(msg);
+    }
+
+    public static void main(String[] args) throws Exception {
+        try (Feed client = Feed.open(4L)) {
+            // 1. Lazy 2-page cursor pagination via PageIterator
+            List<String> paged = new ArrayList<>();
+            for (Entry e : client.listEntries("pg")) {
+                paged.add(e.seq() + ":" + e.label());
+            }
+            check(paged.equals(List.of("1:pg:one", "2:pg:two", "3:pg:three", "4:pg:four")), "paged: " + paged);
+            check(client.stats().pageCalls() == 2L, "pageCalls == 2");
+
+            // 2. Unbatched live stream + early close cancellation
+            String first = null;
+            try (StreamIterator<Entry> st = client.watch("early", 10L)) {
+                for (Entry e : st) {
+                    first = e.seq() + ":" + e.label();
+                    break;
+                }
+            }
+            check("1:early:1".equals(first), "early stream item: " + first);
+
+            // Wait briefly for native producer cancellation to record
+            long deadline = System.nanoTime() + 2_000_000_000L;
+            while (client.stats().cancelledStreams() < 1L && System.nanoTime() < deadline) {
+                Thread.sleep(5);
+            }
+            check(client.stats().cancelledStreams() >= 1L, "expected cancelled stream >= 1");
+
+            // 3. Batched live stream (batch: 4)
+            List<Long> seqs = new ArrayList<>();
+            try (StreamIterator<Entry> bst = client.watchBatched("bat", 7L)) {
+                for (Entry e : bst) {
+                    seqs.add(e.seq());
+                }
+            }
+            check(seqs.equals(List.of(1L, 2L, 3L, 4L, 5L, 6L, 7L)), "batched stream seqs: " + seqs);
+        }
+        System.out.println("JAVA_FEED_OK");
+    }
+}
+"#
+
+priv const JAVA_ARROW_CONSUMER: str = r#"
+import arrow_demo.*;
+import java.lang.foreign.Arena;
+import java.lang.foreign.FunctionDescriptor;
+import java.lang.foreign.Linker;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.atomic.AtomicInteger;
+
+public final class JavaArrowConsumer {
+    private static final AtomicInteger RELEASE_COUNT = new AtomicInteger(0);
+
+    private static void check(boolean cond, String msg) {
+        if (!cond) throw new AssertionError(msg);
+    }
+
+    private static void releaseCallback(MemorySegment ptr) {
+        RELEASE_COUNT.incrementAndGet();
+    }
+
+    public static void main(String[] args) throws Exception {
+        MethodHandle relMh = MethodHandles.lookup().findStatic(
+            JavaArrowConsumer.class, "releaseCallback",
+            MethodType.methodType(void.class, MemorySegment.class)
+        );
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment relStub = Linker.nativeLinker().upcallStub(
+                relMh, FunctionDescriptor.ofVoid(ValueLayout.ADDRESS), arena
+            );
+            // Populate valid ArrowSchema (72 bytes) and ArrowArray (80 bytes)
+            MemorySegment fmt = arena.allocateFrom("l", StandardCharsets.UTF_8);
+            MemorySegment schema1 = arena.allocate(72L, 8);
+            schema1.set(ValueLayout.ADDRESS, 0L, fmt);
+            schema1.set(ValueLayout.ADDRESS, 56L, relStub); // release fn ptr at offset 56
+
+            MemorySegment array1 = arena.allocate(80L, 8);
+            array1.set(ValueLayout.JAVA_LONG, 0L, 3L);  // length = 3
+            array1.set(ValueLayout.JAVA_LONG, 24L, 2L); // n_buffers = 2
+            array1.set(ValueLayout.ADDRESS, 64L, relStub); // release fn ptr at offset 64
+
+            // 1. Transfer zero-copy through Blood and takeCData()
+            try (ArrowBatch batch = ArrowDemo.wrapBatch(schema1.address(), array1.address());
+                 ArrowCData cdata = batch.takeCData()) {
+                check(cdata.schemaAddress() != 0L && cdata.arrayAddress() != 0L, "non-zero CData addresses");
+                MemorySegment fmtOut = cdata.schema().get(ValueLayout.ADDRESS, 0L).reinterpret(16L);
+                check(fmtOut.getString(0L, StandardCharsets.UTF_8).equals("l"), "ArrowSchema format == 'l'");
+                check(cdata.array().get(ValueLayout.JAVA_LONG, 0L) == 3L, "ArrowArray length == 3");
+
+                boolean doubleTakeClosed = false;
+                try {
+                    batch.takeCData();
+                } catch (ClosedException e) {
+                    doubleTakeClosed = true;
+                }
+                check(doubleTakeClosed, "second takeCData must throw ClosedException");
+            }
+
+            // 2. Closing an unconsumed ArrowBatch invokes native SEL_ARROW_RELEASE -> C release callbacks
+            MemorySegment schema2 = arena.allocate(72L, 8);
+            schema2.set(ValueLayout.ADDRESS, 0L, fmt);
+            schema2.set(ValueLayout.ADDRESS, 56L, relStub);
+            MemorySegment array2 = arena.allocate(80L, 8);
+            array2.set(ValueLayout.JAVA_LONG, 0L, 5L);
+            array2.set(ValueLayout.ADDRESS, 64L, relStub);
+
+            int before = RELEASE_COUNT.get();
+            try (ArrowBatch unused = ArrowDemo.wrapBatch(schema2.address(), array2.address())) {
+                // Intentionally close without takeCData()
+            }
+            check(RELEASE_COUNT.get() == before + 2, "expected schema+array release callbacks on close");
+        }
+        System.out.println("JAVA_ARROW_OK");
+    }
+}
+"#
+
+priv fn run_java_jar_consumer(sdk: str, class_name: str, source: str, marker: str,
+        javac: str, java: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock }
+        fails { bridge_core.Problem } {
+    let jar_path = ""
+    for item in std.sys.Fs.list(sdk) catch {
+        std.sys.IoError { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "test_io", location: sdk.clone(), message: "Could not list Java SDK dir.", fix: "Retry.",
+        })
+    } {
+        if item.kind is .File && item.name.ends_with(".jar") { jar_path = std.path.join(sdk, item.name) }
+    }
+    assert !jar_path.is_empty()
+    let tmp = std.r#test.TempDir.with_prefix("bridge-java-adv-") catch {
+        std.sys.IoError { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "test_io", location: "tmp", message: "Could not create temp dir.", fix: "Retry.",
+        })
+    }
+    defer { let _ = try tmp.close() }
+    let src_path = std.path.join(tmp.path(), "$class_name.java")
+    std.sys.write_text(src_path, source) catch {
+        std.sys.IoError { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+            code: "test_io", location: src_path.clone(), message: "Could not write consumer Java file.", fix: "Retry.",
+        })
+    }
+    let env = testkit_env_without_blood([])
+    let comp = run_consumer(javac, ["--release", "22", "-cp", jar_path.clone(), src_path], tmp.path(), env)?
+    assert_consumer_ok("javac $class_name", comp)
+    let cp = "$jar_path:${tmp.path()}"
+    let run = run_consumer(java, ["--enable-native-access=ALL-UNNAMED", "-cp", cp, class_name.clone()], tmp.path(), env)?
+    assert_consumer_ok("java $class_name", run)
+    assert std.text.from_utf8_lossy(run.stdout).contains(marker)
+}
+
+test "java FFM upcall callbacks propagate return values and HostCallbackException" {
+    provide { std.sys.Host } {
+        let root = create_temp_workspace(
+            "bridge-java-cb",
+            "rcb_ws_unused",
+            [
+                WorkspaceFile {
+                    path: "workspace.blood",
+                    content: "Workspace {\n    members: [\"pkg/*\"]\n}\n",
+                },
+                WorkspaceFile {
+                    path: "pkg/rcb/package.blood",
+                    content: "Package {\n    name: \"rcb\"\n    version: \"0.1.0\"\n    deps: [Dep { name: \"bridge_core\" }]\n}\n",
+                },
+                WorkspaceFile { path: "pkg/rcb/rcb.blood", content: RUST_CB_BLOOD },
+                WorkspaceFile {
+                    path: "pkg/rcb/bridge.toml",
+                    content: "[targets.java]\npackage = \"rcb\"\nmodels = \"record\"\nformatter = \"none\"\n",
+                },
+            ],
+            "",
+        )?
+        defer remove_temp_workspace(root)
+        let _ = try std.sys.Fs.remove(std.path.join(root, "package.blood"))
+        client_cb_copy_bridge_core(std.path.join(root, "pkg/bridge-core"))?
+        let pkg_dir = std.path.join(root, "pkg/rcb")
+
+        {
+            let req_p = bridge_build.CliRequest { action: .Preview, project_dir: pkg_dir.clone(), targets: [.Java] }
+            let proj_p = bridge_build.open_project(req_p)?
+            defer proj_p.close()
+            let plan_p = bridge_langs.prepare_target_plan(.Java, proj_p.description(), proj_p.config().target_config(.Java))?
+            let rendered_p = bridge_langs.render_target_plan(plan_p, sample_interface(plan_p.selected))?
+            assert find_rendered_file(rendered_p, "src/main/java/rcb/BridgeCallbacks.java").is_some()
+            assert find_rendered_file(rendered_p, "src/main/java/rcb/Logger.java").is_some()
+            assert find_rendered_file(rendered_p, "src/main/java/rcb/Progress.java").is_some()
+        }
+
+        let .Some((javac, java)) = testkit_java22_tools() else { return }
+        let sdk = build_and_publish_target(pkg_dir, .Java, ".bridge-out/java")?
+        run_java_jar_consumer(sdk, "JavaCbConsumer", JAVA_CB_CONSUMER, "JAVA_CB_OK", javac, java)?
+    }
+}
+
+test "java PageIterator and StreamIterator support pagination early close and batching" {
+    provide { std.sys.Host } {
+        let root = create_temp_workspace(
+            "bridge-java-feed",
+            "feed_ws_unused",
+            [
+                WorkspaceFile {
+                    path: "workspace.blood",
+                    content: "Workspace {\n    members: [\"pkg/bridge-core\", \"pkg/feed\"]\n}\n",
+                },
+                WorkspaceFile {
+                    path: "pkg/feed/package.blood",
+                    content: "Package {\n    name: \"feed\"\n    version: \"0.1.0\"\n    deps: [Dep { name: \"bridge_core\" }]\n}\n",
+                },
+                WorkspaceFile { path: "pkg/feed/feed.blood", content: rust_feed_source() },
+                WorkspaceFile {
+                    path: "pkg/feed/bridge.toml",
+                    content: "[targets.java]\npackage = \"feed\"\nmodels = \"record\"\nformatter = \"none\"\n",
+                },
+            ],
+            "",
+        )?
+        defer remove_temp_workspace(root)
+        let _ = try std.sys.Fs.remove(std.path.join(root, "package.blood"))
+        client_cb_copy_bridge_core(std.path.join(root, "pkg/bridge-core"))?
+        let pkg_dir = std.path.join(root, "pkg/feed")
+
+        {
+            let req_p = bridge_build.CliRequest { action: .Preview, project_dir: pkg_dir.clone(), targets: [.Java] }
+            let proj_p = bridge_build.open_project(req_p)?
+            defer proj_p.close()
+            let plan_p = bridge_langs.prepare_target_plan(.Java, proj_p.description(), proj_p.config().target_config(.Java))?
+            let rendered_p = bridge_langs.render_target_plan(plan_p, sample_interface(plan_p.selected))?
+            assert find_rendered_file(rendered_p, "src/main/java/feed/PageIterator.java").is_some()
+            assert find_rendered_file(rendered_p, "src/main/java/feed/StreamIterator.java").is_some()
+        }
+
+        let .Some((javac, java)) = testkit_java22_tools() else { return }
+        let sdk = build_and_publish_target(pkg_dir, .Java, ".bridge-out/java")?
+        run_java_jar_consumer(sdk, "JavaFeedConsumer", JAVA_FEED_CONSUMER, "JAVA_FEED_OK", javac, java)?
+    }
+}
+
+test "java ArrowBatch transfers C Data Interface zero-copy and releases on close" {
+    provide { std.sys.Host } {
+        let arrow_d = arrow_description()
+        let arrow_cfg = default_target_config(.Java, arrow_d, .Native)
+        let arrow_sel = bridge_langs.validate_target(.Java, arrow_d, arrow_cfg)?
+        let arrow_selected = bridge_core.select(arrow_d, arrow_sel)?
+        let arrow_rendered = bridge_langs.render_target(.Java, arrow_d, arrow_cfg, sample_interface(arrow_selected))?
+        assert_has_arrow_markers(.Java, arrow_rendered)
+
+        let .Some((javac, java)) = testkit_java22_tools() else { return }
+        let (ws_root, pkg_dir) = create_nonempty_arrow_workspace("bridge-java-arrow")?
+        defer remove_temp_workspace(ws_root)
+        let toml = "exports = [\"arrow_demo.*\"]\n\n[targets.java]\npackage = \"arrow_demo\"\nmodels = \"record\"\nformatter = \"none\"\n"
+        std.sys.write_text(std.path.join(pkg_dir, "bridge.toml"), toml)?
+        let sdk = build_and_publish_target(pkg_dir, .Java, ".bridge-out/java")?
+        run_java_jar_consumer(sdk, "JavaArrowConsumer", JAVA_ARROW_CONSUMER, "JAVA_ARROW_OK", javac, java)?
+    }
+}

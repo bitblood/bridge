@@ -1,0 +1,400 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Java 22+ SDK orchestrator, pom.xml/README generation & deterministic JAR
+// writer (compiled via `javac --release 22`, zero external dependencies)
+// ---------------------------------------------------------------------------
+
+priv enum JavaSample {
+    Value { code: str }
+    Omit { reason: str }
+}
+
+priv fn java_render_sample_value(d: bridge_core.Description, plan: JavaNaming, settings: JavaSettings,
+        val: bridge_core.SampleValue, ty: str) -> str {
+    match val {
+        .Unit => "null"
+        .Bool { value } => if value { "true" } else { "false" }
+        .Int { value, .. } => match ty {
+            "i8" => "(byte) $value"
+            "i16" => "(short) $value"
+            "i64" | "u32" => "${value}L"
+            "u64" => if settings.types == "exact" {
+                "java.math.BigInteger.valueOf(${value}L)"
+            } else { "${value}L" }
+            _ => "$value"
+        }
+        .Float { value, .. } => if ty == "f32" { "${value}f" } else { "$value" }
+        .Str { value } => java_string_literal(value)
+        .Bytes { values } => {
+            let parts: Vec<str> = ["(byte) $b" for b in values]
+            "new byte[]{${std.text.join(parts, ", ")}}"
+        }
+        .Timestamp { epoch_nanos } => if settings.types == "exact" {
+            "${epoch_nanos}L"
+        } else { "java.time.Instant.EPOCH" }
+        .Duration { nanos } => if settings.types == "exact" {
+            "${nanos}L"
+        } else { "java.time.Duration.ofNanos(${nanos}L)" }
+        .EmptyList { .. } => "java.util.List.of()"
+        .EmptyMap { .. } => "java.util.Map.of()"
+        .OptionNone { .. } => "java.util.Optional.empty()"
+        .PatchUnset { .. } => "Patch.unchanged()"
+        .ResultOk { ok_ty, value, .. } =>
+            "Result.ok(${java_render_sample_value(d, plan, settings, value, ok_ty)})"
+        .Record { origin, fields } => {
+            let cls = java_host_type(plan, origin)
+            let v_opt = bridge_core.find_value(d, origin)
+            let args: Vec<str> = []
+            for i in 0..fields.len() {
+                let f = fields[i]
+                let fty = if v_opt is .Some(rv) && i < rv.fields.len() { rv.fields[i].ty.clone() } else { "" }
+                args.push(java_render_sample_value(d, plan, settings, f.value, fty))
+            }
+            "new $cls(${std.text.join(args, ", ")})"
+        }
+        .PlainEnum { origin, variant } => {
+            let cls = java_host_type(plan, origin)
+            let cname = plan.names.lookup("$origin.$variant") ?? java_const_ident(variant)
+            "$cls.$cname"
+        }
+        .PlainValueEnum { value, .. } => java_render_sample_value(d, plan, settings, value, "")
+        .TaggedEnum { origin, variant, fields } => {
+            let cls = java_host_type(plan, origin)
+            let vorig = "$origin.$variant"
+            let vcls = if plan.failure_types.contains(origin) {
+                plan.error_variants.lookup(vorig) ?? default_error_variant_name(cls, java_pascal_ident(variant))
+            } else {
+                "$cls.${plan.data_variants.lookup(vorig) ?? java_pascal_ident(variant)}"
+            }
+            let args: Vec<str> = []
+            for f in fields {
+                args.push(java_render_sample_value(d, plan, settings, f.value, ""))
+            }
+            "new $vcls(${std.text.join(args, ", ")})"
+        }
+    }
+}
+
+priv fn java_example_for_op(d: bridge_core.Description, plan: JavaNaming,
+        settings: JavaSettings, op: bridge_core.Operation) -> JavaSample {
+    let call = match bridge_core.build_sample_call(d, op) {
+        .Call { call } => call
+        .Omit { reason } => return .Omit { reason }
+    }
+    let vis = bridge_core.visible_params(op)
+    let args: Vec<str> = []
+    for i in 0..call.args.len() {
+        let arg = call.args[i]
+        if !arg.required { continue }
+        if arg.value is .Some(v) {
+            let pty = if i < vis.len() { vis[i].ty.clone() } else { "" }
+            args.push(java_render_sample_value(d, plan, settings, v, pty))
+        }
+    }
+    let mname = java_host_name(plan, op.origin)
+    let stmt = if op.result == "()" {
+        "${plan.facade_class}.$mname(${std.text.join(args, ", ")});"
+    } else {
+        "var out = ${plan.facade_class}.$mname(${std.text.join(args, ", ")});"
+    }
+    .Value { code: "import ${settings.package_name}.*;\n\n$stmt" }
+}
+
+pub fn java_install_dir_display(out_dir: str) -> str {
+    format_install_dir_display(out_dir, bridge_core.TargetId.default_subdir(.Java))
+}
+
+priv fn java_install_command(dir: str) -> str {
+    "java --enable-native-access=ALL-UNNAMED -cp \"$dir/*.jar:.\" Main"
+}
+
+priv fn java_render_pom(settings: JavaSettings) -> str {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    out.push("<project xmlns=\"http://maven.apache.org/POM/4.0.0\"\n")
+    out.push("         xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"\n")
+    out.push("         xsi:schemaLocation=\"http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd\">\n")
+    out.push("  <modelVersion>4.0.0</modelVersion>\n")
+    out.push("  <groupId>${settings.group_id}</groupId>\n")
+    out.push("  <artifactId>${settings.artifact_id}</artifactId>\n")
+    out.push("  <version>${settings.version}</version>\n")
+    out.push("  <packaging>jar</packaging>\n")
+    out.push("  <properties>\n")
+    out.push("    <maven.compiler.release>22</maven.compiler.release>\n")
+    out.push("    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>\n")
+    out.push("  </properties>\n")
+    out.push("</project>\n")
+    out
+}
+
+priv fn java_render_readme(d: bridge_core.Description, plan: JavaNaming, settings: JavaSettings,
+        examples: Vec<bridge_core.Example>, omitted_reasons: Vec<str>,
+        val_plan: bridge_core.ValidationPlan) -> str {
+    let dir = java_install_dir_display(settings.out_dir)
+    let sections: Vec<ReadmeSection> = []
+    if examples.is_empty() && !omitted_reasons.is_empty() {
+        sections.push(ReadmeSection {
+            heading: "Usage",
+            body: "Usage example omitted: ${omitted_reasons[0]}.",
+        })
+    }
+    if !plan.failure_types.is_empty() {
+        sections.push(ReadmeSection {
+            heading: "Error Handling",
+            body: "Declared failures throw unchecked `RuntimeException` subclasses extending `BridgeException` with sealed group base classes for exhaustive `catch` or pattern matching.",
+        })
+    }
+    let val_md = bridge_core.format_validation_markdown(val_plan)
+    if !val_md.is_empty() {
+        sections.push(ReadmeSection { heading: "Validation", body: val_md })
+    }
+    sections.push(ReadmeSection {
+        heading: "Gradle / Maven Integration",
+        body: "Drop the generated JAR directly into Gradle with `implementation(files(\"$dir/${settings.artifact_id}-${settings.version}-<platform>.jar\"))`, or install it into your local Maven repository with `mvn install:install-file`. Pass `--enable-native-access=ALL-UNNAMED` on JDK 24+ to silence native-access warnings.",
+    })
+    build_readme_shell(ReadmeSpec {
+        title: settings.package_name.clone(),
+        subtitle: "Generated Java 22+ (FFM) SDK for Blood package `${d.package}` (version `${settings.version}`).",
+        install_note: "Run directly on Java 22+ (including Java 25 LTS) with the self-contained JAR — no Blood installation, JNI setup, or `java.library.path` required:",
+        install_cmd: java_install_command(dir),
+        usage_lang: "java",
+        usage_code: if examples.is_empty() { "" } else { examples[0].code.clone() },
+        sections,
+        capabilities: d.capabilities.clone(),
+        deferred: val_plan.deferred.clone(),
+    })
+}
+
+/// Pure, deterministic in-memory renderer for the Java 22+ (FFM) SDK.
+pub fn java_render_with_settings(d: bridge_core.Description, settings: JavaSettings,
+        needs: bridge_core.RuntimeNeeds, abi: bridge_core.Interface)
+        -> bridge_core.Rendered fails { bridge_core.Problem } {
+    let desc = prepare_render_description(d, abi)?
+    let plan = java_plan_names(desc, settings)?
+    let dir = java_package_dir(settings.package_name)
+
+    let files: Vec<bridge_core.File> = [text_file("pom.xml", java_render_pom(settings))]
+    let format_paths: Vec<str> = []
+    let signatures: Vec<bridge_core.Signature> = []
+    let examples: Vec<bridge_core.Example> = []
+    let omitted_reasons: Vec<str> = []
+    let imports: Vec<str> = ["${settings.package_name}.${plan.facade_class}"]
+
+    java_push_infra_exceptions(settings, mut files, mut format_paths)
+    java_push_support_containers(desc, settings, mut files, mut format_paths)
+    java_emit_value_files(desc, plan, settings, mut files, mut format_paths, mut signatures)
+    java_emit_facade_file(desc, plan, settings, mut files, mut format_paths, mut signatures)
+
+    let has_clients_or_handles = needs.has_clients || !desc.clients.is_empty() || !desc.handles.is_empty()
+    if has_clients_or_handles {
+        let client_rt_path = "$dir/BridgeClient.java"
+        files.push(text_file(client_rt_path, java_render_bridge_client(settings, needs.has_callbacks)))
+        format_paths.push(client_rt_path)
+    }
+    java_emit_clients_and_handles(desc, plan, settings, mut files, mut format_paths, mut signatures)
+
+    if needs.has_callbacks {
+        let cb_rt_path = "$dir/BridgeCallbacks.java"
+        files.push(text_file(cb_rt_path, java_render_callbacks_rt(settings, abi)))
+        format_paths.push(cb_rt_path)
+        java_emit_callback_interfaces(desc, plan, settings, mut files, mut format_paths, mut signatures)
+    }
+    if needs.has_pages {
+        let page_path = "$dir/PageIterator.java"
+        files.push(text_file(page_path, java_render_page_iterator(settings)))
+        format_paths.push(page_path)
+    }
+    if needs.has_streams {
+        let stream_path = "$dir/StreamIterator.java"
+        files.push(text_file(stream_path, java_render_stream_iterator(settings, abi)))
+        format_paths.push(stream_path)
+    }
+    if needs.has_arrow {
+        java_render_arrow_files(settings, abi, mut files, mut format_paths)
+    }
+
+    let native_path = "$dir/BridgeNative.java"
+    files.push(text_file(native_path, java_render_native(settings, abi, needs)))
+    format_paths.push(native_path)
+
+    let wire_path = "$dir/BridgeWire.java"
+    files.push(text_file(wire_path, java_render_wire(settings, abi)))
+    format_paths.push(wire_path)
+
+    let codec_path = "$dir/BridgeCodec.java"
+    files.push(text_file(codec_path, java_render_codec(desc, plan, settings)))
+    format_paths.push(codec_path)
+
+    if settings.models == "validate" {
+        let val_path = "$dir/BridgeValidate.java"
+        files.push(text_file(val_path, java_render_validate_helpers(settings)))
+        format_paths.push(val_path)
+    }
+
+    for entry in desc.entries {
+        if entry.kind is .Client || entry.kind is .Callback { continue }
+        for op in entry.operations {
+            if !(op.delivery is .Single) { continue }
+            match java_example_for_op(desc, plan, settings, op) {
+                .Value { code } => examples.push(bridge_core.Example { origin: op.origin.clone(), code })
+                .Omit { reason } => omitted_reasons.push("${op.origin}: $reason")
+            }
+        }
+    }
+
+    bridge_core.canonicalize_rendered_metadata(mut signatures, mut examples, mut omitted_reasons, mut imports)
+    let model_style: bridge_core.ModelStyle = if settings.models == "validate" { .Validated } else { .Native }
+    let val_plan = bridge_core.plan_validation(desc, .Java, model_style, plan.names)
+    files.push(text_file("README.md", java_render_readme(desc, plan, settings, examples, omitted_reasons, val_plan)))
+    format_paths.sort()
+
+    let preview = "Java 22+ SDK: ${settings.package_name}@${settings.version} (artifact=${settings.artifact_id}, models=${settings.models}, types=${settings.types}, formatter=${settings.formatter})\nFacade: ${settings.package_name}.${plan.facade_class}"
+    finalize_rendered(move files, move signatures, move examples, move val_plan, settings.formatter, move format_paths, move preview)
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic JAR packaging (`javac --release 22` + shared STORE ZIP)
+// ---------------------------------------------------------------------------
+
+/// Canonical JAR filename: `<artifact>-<version>-<os>-<arch>.jar`.
+pub fn java_jar_filename(settings: JavaSettings, target: bridge_build.Target) -> str {
+    "${settings.artifact_id}-${settings.version}-${target.os}-${target.arch}.jar"
+}
+
+priv fn java_collect_class_entries(base_dir: str, rel_dir: str, mut entries: Vec<StoreZipEntry>)
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let cur = if rel_dir.is_empty() { base_dir.clone() } else { std.path.join(base_dir, rel_dir) }
+    let items = std.sys.Fs.list(cur) catch {
+        std.sys.IoError { .. } => fail langs_error(LangIssue {
+            code: "java_pack_io", location: cur.clone(),
+            message: "Could not read compiled Java classes directory.",
+            fix: "Check disk permissions and rerun bridge generate --target java.",
+        })
+    }
+    items.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    for item in items {
+        let next_rel = if rel_dir.is_empty() { item.name.clone() } else { "$rel_dir/${item.name}" }
+        let full = std.path.join(cur, item.name)
+        if item.kind is .Dir {
+            java_collect_class_entries(base_dir, next_rel, mut entries)?
+        } else if item.kind is .File && item.name.ends_with(".class") {
+            let bytes = std.sys.Fs.read(full) catch {
+                std.sys.IoError { .. } => fail langs_error(LangIssue {
+                    code: "java_pack_io", location: full.clone(),
+                    message: "Could not read compiled class file '$next_rel'.",
+                    fix: "Check disk permissions and rerun bridge generate --target java.",
+                })
+            }
+            entries.push(StoreZipEntry { path: next_rel, bytes, executable: false })
+        }
+    }
+}
+
+priv fn java_compile_classes(rendered: bridge_core.Rendered, work_dir: str, verbose: bool)
+        -> Vec<StoreZipEntry>
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    let scratch = std.path.join(work_dir, "java-jar-build")
+    let src_root = std.path.join(scratch, "src")
+    let cls_root = std.path.join(scratch, "classes")
+    if (try std.sys.Fs.exists(scratch)) is .Ok(true) {
+        std.sys.Fs.remove_tree(scratch) catch {
+            std.sys.IoError { .. } => fail langs_error(LangIssue {
+                code: "java_pack_io", location: scratch.clone(),
+                message: "Could not clean temporary Java build directory.",
+                fix: "Check disk permissions and retry.",
+            })
+        }
+    }
+    std.sys.Fs.make_dir_all(cls_root) catch {
+        std.sys.IoError { .. } => fail langs_error(LangIssue {
+            code: "java_pack_io", location: cls_root.clone(),
+            message: "Could not create temporary Java build directory.",
+            fix: "Check disk permissions and retry.",
+        })
+    }
+    defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+
+    let java_files: Vec<str> = []
+    for f in rendered.files {
+        if !f.path.ends_with(".java") { continue }
+        let full = std.path.join(src_root, f.path)
+        if (try std.path.parent(full)) is .Ok(parent) {
+            std.sys.Fs.make_dir_all(parent) catch {
+                std.sys.IoError { .. } => fail langs_error(LangIssue {
+                    code: "java_pack_io", location: parent.clone(),
+                    message: "Could not create temporary Java source directory.",
+                    fix: "Check disk permissions and retry.",
+                })
+            }
+        }
+        std.sys.Fs.write(full, f.bytes) catch {
+            std.sys.IoError { .. } => fail langs_error(LangIssue {
+                code: "java_pack_io", location: full.clone(),
+                message: "Could not write temporary Java source file '${f.path}'.",
+                fix: "Check disk space and permissions.",
+            })
+        }
+        java_files.push(full)
+    }
+    java_files.sort()
+
+    let args: Vec<str> = ["--release", "22", "-encoding", "UTF-8", "-d", cls_root.clone()]
+    for jf in java_files { args.push(jf.clone()) }
+    let out = bridge_build.run_tool("javac", args, scratch, []) catch {
+        _ => fail langs_error(LangIssue {
+            code: "missing_javac", location: "javac",
+            message: "Could not run `javac` to compile the generated Java 22+ SDK.",
+            fix: "Install JDK 22+ (e.g. OpenJDK 25) on PATH and rerun bridge generate --target java.",
+        })
+    }
+    if !(out.status is .Code { code } && code == 0) {
+        let stderr = std.text.from_utf8_lossy(out.stderr).trim()
+        let detail = if verbose || !stderr.is_empty() { "\n$stderr" } else { "" }
+        fail langs_error(LangIssue {
+            code: "javac_failed", location: "javac",
+            message: "`javac --release 22` failed while compiling the generated Java SDK.$detail",
+            fix: "Ensure JDK 22+ is installed on PATH (`javac -version`) and rerun bridge generate --target java.",
+        })
+    }
+    let entries: Vec<StoreZipEntry> = []
+    java_collect_class_entries(cls_root, "", mut entries)?
+    entries
+}
+
+priv fn java_package_artifact(
+    p: bridge_build.Project,
+    settings: JavaSettings,
+    rendered: bridge_core.Rendered,
+    mut art: bridge_build.Artifact,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
+    if art.files.is_empty() {
+        fail langs_error(LangIssue {
+            code: "missing_artifact",
+            location: art.identity.target.clone(),
+            message: "Expected a compiled shared library for Java JAR packaging.",
+            fix: "Rerun bridge generate --target java.",
+        })
+    }
+    let rest = java_compile_classes(rendered, p.work, p.request.verbose)?
+    let lib_ext = if art.target.os == "darwin" { "dylib" } else { "so" }
+    let native_res = "META-INF/native/${art.target.os}-${art.target.arch}/libbridge.$lib_ext"
+    rest.push(StoreZipEntry {
+        path: native_res,
+        bytes: art.files[0].bytes.clone(),
+        executable: true,
+    })
+    rest.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    // Place META-INF/MANIFEST.MF first per JAR spec so JarInputStream.getManifest() always finds it.
+    let manifest = "Manifest-Version: 1.0\nCreated-By: bridge (${bridge_core.VERSION})\nAutomatic-Module-Name: ${settings.package_name}\n"
+    let entries: Vec<StoreZipEntry> = [StoreZipEntry {
+        path: "META-INF/MANIFEST.MF",
+        bytes: std.bytes.of_str(manifest),
+        executable: false,
+    }]
+    for e in rest { entries.push(e.clone()) }
+    let jar_file = bridge_core.File {
+        path: java_jar_filename(settings, art.target),
+        bytes: build_store_zip(entries),
+    }
+    art.files = [jar_file]
+}

@@ -1,0 +1,406 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Java 22+ (FFM) target settings, identifier/package validation, naming plan
+// ---------------------------------------------------------------------------
+
+/// Validated settings for the Java 22+ (Foreign Function & Memory API) SDK.
+@derive(std.Json, std.Eq)
+pub struct JavaSettings {
+    pub package_name: str
+    pub group_id: str
+    pub artifact_id: str
+    pub facade_class: str
+    pub version: str
+    pub models: str
+    pub types: str
+    pub formatter: str
+    pub out_dir: str
+    pub renames: Vec<bridge_core.Rename>
+    pub exclude: Vec<str>
+}
+
+/// Complete collision-checked Java host naming plan for a selected description.
+pub struct JavaNaming {
+    pub names: Map<str, str>
+    pub types: Map<str, str>
+    pub failure_types: Vec<str>
+    pub error_variants: Map<str, str>
+    pub data_variants: Map<str, str>
+    pub facade_class: str
+}
+
+priv fn java_keyword(word: str) -> bool {
+    let keywords: Vec<str> = [
+        "_", "abstract", "assert", "boolean", "break", "byte", "case", "catch",
+        "char", "class", "const", "continue", "default", "do", "double", "else",
+        "enum", "extends", "false", "final", "finally", "float", "for", "goto",
+        "if", "implements", "import", "instanceof", "int", "interface", "long",
+        "native", "new", "null", "package", "permits", "private", "protected",
+        "public", "record", "return", "sealed", "short", "static", "strictfp",
+        "super", "switch", "synchronized", "this", "throw", "throws", "transient",
+        "true", "try", "var", "void", "volatile", "when", "while", "yield",
+    ]
+    keywords.contains(word)
+}
+
+priv fn java_lang_reserved_class(name: str) -> bool {
+    let reserved: Vec<str> = [
+        "Object", "String", "StringBuilder", "Class", "System", "Thread", "Runnable", "Throwable",
+        "Exception", "RuntimeException", "IllegalArgumentException", "IllegalStateException",
+        "Error", "AutoCloseable", "Iterable", "FunctionalInterface",
+        "Record", "Enum", "Boolean", "Byte", "Short", "Integer", "Long", "Float",
+        "Double", "Character", "Void", "Number", "Math", "Comparable", "Override",
+        "BridgeNative", "BridgeWire", "BridgeCodec", "BridgeRuntime", "BridgeClient",
+        "BridgeCallbacks", "BridgeValidate", "BridgeException",
+        "ClosedException", "BusyException", "ValidationException", "ValidationIssue",
+        "CancelledException", "TooLargeException", "WrongLibraryException",
+        "CrashedException", "ReentrantException", "HostCallbackException",
+        "ProtocolException", "ArgumentException", "Patch", "Result",
+        "ArrowBatch", "ArrowCData", "PageIterator", "StreamIterator",
+    ]
+    reserved.contains(name)
+}
+
+priv fn java_is_valid_package(pkg: str) -> bool {
+    if pkg.is_empty() { return false }
+    for seg in pkg.split(".") {
+        if seg.is_empty() || !is_ascii_ident(seg) || java_keyword(seg) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn java_derive_coords(pkg: str) -> (str, str, str) {
+    let segs = pkg.split(".")
+    let last = segs.get_cloned(segs.len() - 1) ?? pkg.clone()
+    let artifact = last.replace("_", "-")
+    let group = if segs.len() > 1 {
+        std.text.join(segs.slice(0, segs.len() - 1), ".")
+    } else {
+        "dev.bitblood.bridge"
+    }
+    let facade = bridge_core.to_pascal_case(last)
+    if facade.is_empty() || java_lang_reserved_class(facade) {
+        (group, artifact, "${facade}Api")
+    } else {
+        (group, artifact, facade)
+    }
+}
+
+/// Convert Java dot-separated package name into a `src/main/java/...` directory prefix.
+pub fn java_package_dir(package_name: str) -> str {
+    "src/main/java/${package_name.replace(".", "/")}"
+}
+
+/// Escape `value` as a Java string literal (including surrounding quotes).
+pub fn java_string_literal(value: str) -> str {
+    let out = "\""
+    for ch in value.chars() {
+        let c: u32 = ch
+        if c == 34 {
+            out.push("\\\"")
+        } else if c == 92 {
+            out.push("\\\\")
+        } else if c == 10 {
+            out.push("\\n")
+        } else if c == 13 {
+            out.push("\\r")
+        } else if c == 9 {
+            out.push("\\t")
+        } else if c == 8 {
+            out.push("\\b")
+        } else if c == 12 {
+            out.push("\\f")
+        } else if c < 32 || c == 127 || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) {
+            out.push("\\u")
+            let hi = ((c >> 8) & 0xff).to_u8()
+            let lo = (c & 0xff).to_u8()
+            std.enc.push_hex(mut out, [hi, lo], 2)
+        } else {
+            std.text.push_char(mut out, ch)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn java_escape_ident(raw: str) -> str {
+    if raw.is_empty() { return "_value" }
+    let out = raw.clone()
+    if !is_ascii_ident(out) { out = "_$out" }
+    if java_keyword(out) { "${out}_" } else { out }
+}
+
+priv fn java_camel_ident(raw: str) -> str {
+    java_escape_ident(bridge_core.to_camel_case(raw))
+}
+
+priv fn java_pascal_ident(raw: str) -> str {
+    let p = bridge_core.to_pascal_case(raw)
+    if p.is_empty() { return "Value" }
+    java_escape_ident(p)
+}
+
+priv fn java_const_ident(raw: str) -> str {
+    let snake = bridge_core.to_snake_case(raw)
+    if snake.is_empty() { return "VALUE" }
+    let out = ""
+    for ch in snake.chars() {
+        std.text.push_char(mut out, std.text.Char(bridge_core.to_ascii_upper(ch)))
+    }
+    java_escape_ident(out)
+}
+
+priv fn java_validate_ident(spelling: str, origin: str, kind: str) fails { bridge_core.Problem } {
+    if !is_ascii_ident(spelling) || java_keyword(spelling) {
+        fail langs_error(LangIssue {
+            code: "invalid_rename",
+            location: origin.clone(),
+            message: "'$spelling' is not a valid Java $kind identifier.",
+            fix: "Choose a valid Java identifier that is not a reserved keyword in renames.",
+        })
+    }
+}
+
+priv fn java_record_type_name(mut plan: JavaNaming, mut checks: Vec<bridge_core.Name>,
+        s: JavaSettings, origin: str, fallback: str) -> str fails { bridge_core.Problem } {
+    let spelling = bridge_core.lookup_rename(s.renames, origin) ?? fallback.clone()
+    java_validate_ident(spelling, origin, "type")?
+    if java_lang_reserved_class(spelling) {
+        fail langs_error(LangIssue {
+            code: "reserved_name",
+            location: origin.clone(),
+            message: "Java type name '$spelling' collides with a reserved Java or Bridge runtime class.",
+            fix: "Rename '$origin' under [targets.java.renames] to a distinct class name.",
+        })
+    }
+    plan.types.insert(origin.clone(), spelling.clone())
+    plan.names.insert(origin.clone(), spelling.clone())
+    checks.push(bridge_core.Name { origin: origin.clone(), scope: "java:type", spelling: spelling.clone() })
+    spelling
+}
+
+priv fn java_record_member_name(mut plan: JavaNaming, mut checks: Vec<bridge_core.Name>,
+        s: JavaSettings, scope: str, origin: str, fallback: str) -> str fails { bridge_core.Problem } {
+    let spelling = bridge_core.lookup_rename(s.renames, origin) ?? fallback.clone()
+    java_validate_ident(spelling, origin, "member")?
+    plan.names.insert(origin.clone(), spelling.clone())
+    checks.push(bridge_core.Name { origin: origin.clone(), scope: scope.clone(), spelling: spelling.clone() })
+    spelling
+}
+
+priv fn java_default_value_type_name(origin: str, is_fail: bool) -> str {
+    if is_fail {
+        bridge_core.default_failure_type_name(origin)
+    } else {
+        java_pascal_ident(bridge_core.last_segment(origin))
+    }
+}
+
+priv fn java_record_field_reserved(name: str) -> bool {
+    let reserved: Vec<str> = [
+        "clone", "finalize", "getClass", "hashCode", "notify", "notifyAll",
+        "toString", "wait", "validate",
+    ]
+    reserved.contains(name)
+}
+
+priv fn java_record_field_ident(raw: str) -> str {
+    let c = java_camel_ident(raw)
+    if java_record_field_reserved(c) { "${c}_" } else { c }
+}
+
+priv fn java_plan_record_names(v: bridge_core.Value, s: JavaSettings,
+        mut plan: JavaNaming, mut checks: Vec<bridge_core.Name>) fails { bridge_core.Problem } {
+    let is_fail = plan.failure_types.contains(v.origin)
+    let _ = java_record_type_name(mut plan, mut checks, s, v.origin, java_default_value_type_name(v.origin, is_fail))?
+    let fscope = "java:fields:${v.origin}"
+    for f in v.fields {
+        let fb = if is_fail { java_camel_ident(f.name) } else { java_record_field_ident(f.name) }
+        let _ = java_record_member_name(mut plan, mut checks, s, fscope, "${v.origin}.${f.name}", fb)?
+    }
+}
+
+priv fn java_plan_enum_names(v: bridge_core.Value, s: JavaSettings,
+        mut plan: JavaNaming, mut checks: Vec<bridge_core.Name>) fails { bridge_core.Problem } {
+    let is_fail = plan.failure_types.contains(v.origin)
+    let tname = java_record_type_name(mut plan, mut checks, s, v.origin, java_default_value_type_name(v.origin, is_fail))?
+    let is_plain = bridge_core.is_plain_enum(v) && !is_fail
+    let vscope = "java:variants:${v.origin}"
+    for vr in v.variants {
+        let vorig = "${v.origin}.${vr.name}"
+        if is_fail {
+            let def_err = default_error_variant_name(tname, java_pascal_ident(vr.name))
+            let vname = java_record_type_name(mut plan, mut checks, s, vorig, def_err)?
+            plan.error_variants.insert(vorig.clone(), vname)
+        } else if is_plain {
+            let _ = java_record_member_name(mut plan, mut checks, s, vscope, vorig, java_const_ident(vr.name))?
+        } else {
+            let raw_v = java_pascal_ident(vr.name)
+            let def_v = if raw_v == tname { "${raw_v}Variant" } else { raw_v }
+            let vname = java_record_member_name(mut plan, mut checks, s, vscope, vorig, def_v)?
+            plan.data_variants.insert(vorig.clone(), vname)
+        }
+        let fscope = "java:vfields:$vorig"
+        for i in 0..vr.fields.len() {
+            let f = vr.fields[i]
+            let raw_f = if vr.positional && f.name.is_empty() { "value$i" } else { f.name.clone() }
+            let fb = if is_fail { java_camel_ident(raw_f) } else { java_record_field_ident(raw_f) }
+            let _ = java_record_member_name(mut plan, mut checks, s, fscope, "$vorig.${f.name}", fb)?
+        }
+    }
+}
+
+priv fn java_plan_handle_names(d: bridge_core.Description, v: bridge_core.Value, s: JavaSettings,
+        mut plan: JavaNaming, mut checks: Vec<bridge_core.Name>) fails { bridge_core.Problem } {
+    if bridge_core.is_session_root_handle_only(d, v.origin) { return }
+    let hf = bridge_core.find_handle_facts(d, v.origin)
+    let raw = handle_raw_name(hf, v.origin)
+    let _ = java_record_type_name(mut plan, mut checks, s, v.origin, java_pascal_ident(raw))?
+    let .Some(h) = hf else { return }
+    if h.role is .Opaque { return }
+    let hscope = "java:handle:${h.origin}"
+    for op in h.operations {
+        if handle_op_is_stream_special(h, op.origin) { continue }
+        let fb = java_camel_ident(bridge_core.last_segment(op.origin))
+        let _ = java_record_member_name(mut plan, mut checks, s, hscope, op.origin, fb)?
+    }
+}
+
+priv fn java_plan_value_names(d: bridge_core.Description, s: JavaSettings,
+        mut plan: JavaNaming, mut checks: Vec<bridge_core.Name>) fails { bridge_core.Problem } {
+    for v in d.values {
+        match v.kind {
+            .Record => java_plan_record_names(v, s, mut plan, mut checks)?
+            .Enum => java_plan_enum_names(v, s, mut plan, mut checks)?
+            .Handle => java_plan_handle_names(d, v, s, mut plan, mut checks)?
+            _ => ()
+        }
+    }
+}
+
+priv fn java_plan_entry_names(d: bridge_core.Description, s: JavaSettings,
+        mut plan: JavaNaming, mut checks: Vec<bridge_core.Name>) fails { bridge_core.Problem } {
+    for entry in d.entries {
+        if entry.kind is .Client {
+            let def_cls = java_pascal_ident(bridge_core.last_segment(entry.origin))
+            let _ = java_record_type_name(mut plan, mut checks, s, entry.origin, def_cls)?
+            let mscope = "java:methods:${entry.origin}"
+            for op in entry.operations {
+                let fb = java_camel_ident(bridge_core.last_segment(op.origin))
+                let _ = java_record_member_name(mut plan, mut checks, s, mscope, op.origin, fb)?
+            }
+            continue
+        }
+        if entry.kind is .Callback {
+            let def_cls = java_pascal_ident(bridge_core.last_segment(entry.origin))
+            let _ = java_record_type_name(mut plan, mut checks, s, entry.origin, def_cls)?
+            let mscope = "java:cb:${entry.origin}"
+            for op in entry.operations {
+                let fb = java_camel_ident(bridge_core.last_segment(op.origin))
+                let _ = java_record_member_name(mut plan, mut checks, s, mscope, op.origin, fb)?
+            }
+            continue
+        }
+        for op in entry.operations {
+            let fb = java_camel_ident(bridge_core.last_segment(op.origin))
+            let _ = java_record_member_name(mut plan, mut checks, s, "java:facade", op.origin, fb)?
+        }
+    }
+    for cb in d.callbacks {
+        let def_cls = java_pascal_ident(bridge_core.last_segment(cb.origin))
+        let _ = java_record_type_name(mut plan, mut checks, s, cb.origin, def_cls)?
+        let mscope = "java:cb:${cb.origin}"
+        for op in cb.operations {
+            let fb = java_camel_ident(bridge_core.last_segment(op.origin))
+            let _ = java_record_member_name(mut plan, mut checks, s, mscope, op.origin, fb)?
+        }
+    }
+}
+
+/// Build and validate the complete Java host naming table for `d`.
+pub fn java_plan_names(d: bridge_core.Description, s: JavaSettings)
+        -> JavaNaming fails { bridge_core.Problem } {
+    let plan = JavaNaming {
+        names: Map.new(),
+        types: Map.new(),
+        failure_types: bridge_core.collect_failure_types(d),
+        error_variants: Map.new(),
+        data_variants: Map.new(),
+        facade_class: s.facade_class.clone(),
+    }
+    let checks: Vec<bridge_core.Name> = []
+    java_plan_value_names(d, s, mut plan, mut checks)?
+    java_plan_entry_names(d, s, mut plan, mut checks)?
+    // Ensure facade class never collides with an emitted model/client/handle/error type.
+    let type_names: Vec<str> = []
+    for k in plan.types.keys_view() {
+        if plan.types.lookup(k) is .Some(n) { type_names.push(n) }
+    }
+    let facade = plan.facade_class.clone()
+    if type_names.contains(facade) {
+        facade = "${facade}Api"
+        while type_names.contains(facade) || java_lang_reserved_class(facade) {
+            facade.push("_")
+        }
+    }
+    plan.facade_class = facade
+    bridge_core.validate_names(checks)?
+    plan
+}
+
+pub fn java_host_type(plan: JavaNaming, origin: str) -> str {
+    plan.types.lookup(origin) ?? java_pascal_ident(bridge_core.last_segment(origin))
+}
+
+pub fn java_host_name(plan: JavaNaming, origin: str) -> str {
+    plan.names.lookup(origin) ?? java_camel_ident(bridge_core.last_segment(origin))
+}
+
+priv fn java_prepare(d: bridge_core.Description, config: bridge_build.TargetConfig)
+        -> (bridge_core.SelectionPlan, JavaSettings) fails { bridge_core.Problem } {
+    let loc = if config.location.is_empty() { "bridge.toml" } else { config.location.clone() }
+    let sel = bridge_core.prepare_selection(d, config.common.exclude, config.common.arrow, loc)?
+    let pkg = if config.common.package_name.is_empty() {
+        bridge_core.to_snake_case(d.package)
+    } else {
+        config.common.package_name.clone()
+    }
+    if !java_is_valid_package(pkg) {
+        fail langs_error(LangIssue {
+            code: "invalid_package_name",
+            location: loc.clone(),
+            message: "Invalid Java package name '$pkg'.",
+            fix: "Set package to a valid Java package (e.g. 'greeter' or 'com.example.greeter') in [targets.java].",
+        })
+    }
+    let (group_id, artifact_id, facade_class) = java_derive_coords(pkg)
+    let version = if d.version.is_empty() { "0.0.0" } else { d.version.clone() }
+    let (models, types, formatter) = resolve_styles(.Java, config.common, loc)?
+    let renames = config.common.renames.clone()
+    renames.sort_by { a, b => std.text.cmp(a.origin, b.origin) }
+    for r in renames { check_rename_origin(sel.selected, r, loc)? }
+    let settings = JavaSettings {
+        package_name: pkg,
+        group_id,
+        artifact_id,
+        facade_class,
+        version,
+        models,
+        types,
+        formatter,
+        out_dir: config.out_dir.clone(),
+        renames,
+        exclude: sel.selection.exclude.clone(),
+    }
+    let _ = java_plan_names(sel.selected, settings)?
+    (sel, settings)
+}
+
+priv fn java_settings_surface(settings: JavaSettings) -> str {
+    let clean = settings.clone()
+    for r in mut clean.renames { r.location = "" }
+    settings_surface_digest(clean)
+}
