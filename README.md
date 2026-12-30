@@ -397,7 +397,7 @@ Set `models = "pydantic"` (Python), `models = "zod"` (Node), or `models = "valid
 For large tables or numeric arrays, add `bridge_core` (zero capabilities) to your Blood package:
 
 ```sh
-blood pkg add github:bitblood/bridge@v0.2.0 --name bridge_core --path pkg/bridge-core
+blood pkg add github:bitblood/bridge@v0.2.1 --name bridge_core --path pkg/bridge-core
 ```
 
 Then return or stream `bridge_core.ArrowBatch` to transfer data zero-copy through the Arrow C Data Interface:
