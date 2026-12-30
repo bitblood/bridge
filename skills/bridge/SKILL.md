@@ -22,12 +22,12 @@ Generated SDKs land in `./.bridge-out/<target>` with ready-to-install native art
 
 ## Look it up, do not guess
 
-- **Full documentation:** check `bridge --version` and read the matching README (`https://raw.githubusercontent.com/bitblood/bridge/main/README.md`, or replace `main` with the installed tag such as `v0.2.1`).
+- **Full documentation:** check `bridge --version` and read the matching README (`https://raw.githubusercontent.com/bitblood/bridge/main/README.md`, or replace `main` with the installed tag such as `v0.2.2`).
 - **Inspect without compiling:** run `bridge preview`, `bridge preview --explain <pkg.fn>`, `bridge targets`, and `bridge doctor`.
 - **Blood symbols:** run `blood map --sig '<pkg>.*'` before writing `bridge.toml` so exported paths, receiver types, and provider layer names are exact.
 - **Permissions and `bridge_core`:** plain Blood libraries need **no** dependency on Bridge. Add `bridge_core` (zero capabilities) only when you need `bridge_core.ArrowBatch`, `@bridge_core.Api(...)` source attributes, host callbacks, or cursor pagination:
   ```sh
-  blood pkg add github:bitblood/bridge@v0.2.1 --name bridge_core --path pkg/bridge-core
+  blood pkg add github:bitblood/bridge@v0.2.2 --name bridge_core --path pkg/bridge-core
   ```
 
 ## Configure `bridge.toml`
@@ -113,7 +113,7 @@ close = "storage.Writer.close"
 
 ## Shape validation and Arrow
 
-- **Shape (`0.3.0+`):** structs using `@derive(shape.Schema)` are auto-discovered without importing `bridge_core`. Turn on host-side validators with `models = "pydantic"` (Python), `"zod"` (Node), or `"validate"` (Go/Rust). Rules the host cannot represent stay enforced in Blood and are listed as deferred in `bridge preview`.
+- **Shape (`0.4.0+`):** structs using `@derive(shape.Schema)` are auto-discovered without importing `bridge_core`. Turn on host-side validators with `models = "pydantic"` (Python), `"zod"` (Node), or `"validate"` (Go/Rust/Java). Rules the host cannot represent stay enforced in Blood and are listed as deferred in `bridge preview`.
 - **Apache Arrow:** return or stream `bridge_core.ArrowBatch` for zero-copy columnar transfer (`__arrow_c_array__` in Python, `takeCData()` in Node, `TakeCData` in Go, `take_c_data()` in Rust). When unused, no Arrow code or headers are emitted.
 
 ## Verify and ship
