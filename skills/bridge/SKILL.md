@@ -1,6 +1,6 @@
 ---
 name: bridge
-description: Generate native Python, Node.js/TypeScript, Go, and Rust SDKs from any Blood library using Bridge. Use when a project has a bridge.toml, exports Blood functions, methods, stateful sessions, handles, or streams to host languages, uses bridge_core annotations or ArrowBatch, or verifies and packages generated SDKs.
+description: Generate native Python, Node.js/TypeScript, Go, Rust, and Java 22+ SDKs from any Blood library using Bridge. Use when a project has a bridge.toml, exports Blood functions, methods, stateful sessions, handles, or streams to host languages, uses bridge_core annotations or ArrowBatch, or verifies and packages generated SDKs.
 ---
 
 # Use bridge
@@ -22,12 +22,12 @@ Generated SDKs land in `./.bridge-out/<target>` with ready-to-install native art
 
 ## Look it up, do not guess
 
-- **Full documentation:** check `bridge --version` and read the matching README (`https://raw.githubusercontent.com/bitblood/bridge/main/README.md`, or replace `main` with the installed tag such as `v0.1.0`).
+- **Full documentation:** check `bridge --version` and read the matching README (`https://raw.githubusercontent.com/bitblood/bridge/main/README.md`, or replace `main` with the installed tag such as `v0.2.0`).
 - **Inspect without compiling:** run `bridge preview`, `bridge preview --explain <pkg.fn>`, `bridge targets`, and `bridge doctor`.
 - **Blood symbols:** run `blood map --sig '<pkg>.*'` before writing `bridge.toml` so exported paths, receiver types, and provider layer names are exact.
 - **Permissions and `bridge_core`:** plain Blood libraries need **no** dependency on Bridge. Add `bridge_core` (zero capabilities) only when you need `bridge_core.ArrowBatch`, `@bridge_core.Api(...)` source attributes, host callbacks, or cursor pagination:
   ```sh
-  blood pkg add github:bitblood/bridge@v0.1.0 --name bridge_core --path pkg/bridge-core
+  blood pkg add github:bitblood/bridge@v0.2.0 --name bridge_core --path pkg/bridge-core
   ```
 
 ## Configure `bridge.toml`
@@ -57,6 +57,10 @@ Generated SDKs land in `./.bridge-out/<target>` with ready-to-install native art
   [targets.rust]
   package = "my-sdk"
   models = "validate"        # "struct" (default) or "validate"
+
+  [targets.java]
+  package = "com.example.my_sdk"
+  models = "validate"        # "record" (default) or "validate"
   ```
   Shared target keys: `package`, `module` (Go/Python), `models`, `types` (`"native"` or `"exact"` for exact 64-bit ints), `errors` (Node), `formatter` (`"auto"`, `"none"`, or tool name), `renames`, `exclude`, `initialisms` (Go), `arrow`, `out`.
 - **Service providers (`needs { ... }`):** configure layers or public Blood `bundle`s in `[defaults]` or per-operation `[bindings."<origin>"]` (any `[bindings."..."]` key is exported automatically):
@@ -122,6 +126,9 @@ bridge dist --stage-dir ./dist/packages --strict-platforms
 ```
 
 `bridge check` ignores runtime-generated caches (`__pycache__/`, `*.pyc`, `.pytest_cache/`, `node_modules/`, `target/`, `Cargo.lock`) while still flagging edited or unexpected source files.
+
+- **Supported platforms (all targets):** macOS 15+ Apple Silicon (`darwin-arm64`), glibc Linux `x86_64`, and glibc Linux `arm64`. Bridge compiles natively for the host OS/CPU (no cross-compilation) — build on each target platform in CI to ship multi-platform artifacts (Python emits `macosx_15_0_arm64` / `manylinux_*` wheels; Node bundles `native/<target>/addon.node`; Go `#cgo` selects `native/<target>/libbridge.a` and requires `CGO_ENABLED=1`; Rust emits a single-target crate; Java 22+ emits a self-contained `.jar` using FFM with `META-INF/native/<target>/libbridge.<ext>`).
+- **Not supported today:** Alpine / musl Linux, Windows, Intel macOS (`x86_64`), and macOS < 15.0. In Docker, use glibc images (`python:3.12-slim`, `node:24-slim`, `eclipse-temurin:25-jre-noble`, `debian:bookworm-slim`) rather than `alpine` or `scratch`, and build Linux releases on an older glibc base for broader distro compatibility.
 
 ## Mistakes that are easy to get wrong
 

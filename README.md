@@ -2,7 +2,7 @@
 
 # Bridge
 
-Turn any Blood library into native, typed Python, Node.js/TypeScript, Go, or Rust packages. Declare what to export in one `bridge.toml` file and run `bridge generate` — no FFI boilerplate and no edits to your Blood code.
+Turn any Blood library into native, typed Python, Node.js/TypeScript, Go, Rust, or Java 22+ packages. Declare what to export in one `bridge.toml` file and run `bridge generate` — no FFI boilerplate and no edits to your Blood code.
 
 > **Pre-alpha notice:** Blood (`0.0.26`) is pre-alpha software. Do not use Blood's crypto or TLS packages in production.
 
@@ -26,7 +26,7 @@ Install the prebuilt binary (Linux x86_64/arm64 and macOS 15+ Apple Silicon):
 curl -fsSL https://github.com/bitblood/bridge/releases/latest/download/install.sh | sh
 ```
 
-You need **Blood (`0.0.26`)** and **Clang 16+** on the machine that builds SDKs, plus whichever target runtime you want to test (Python 3, Node.js, Go, or Rust 1.77+). People who install your generated SDKs do **not** need Blood.
+You need **Blood (`0.0.26`)** and **Clang 16+** on the machine that builds SDKs, plus whichever target runtime you want to test (Python 3, Node.js, Go, Rust 1.77+, or JDK 22+). People who install your generated SDKs do **not** need Blood.
 
 Check that your tools are ready:
 
@@ -263,6 +263,59 @@ Runtime-generated caches inside published SDK folders (`__pycache__/`, `*.pyc`, 
 | **Node.js / TypeScript** (`node`) | `types` (TS interfaces) | `zod` (Zod schemas) | Tarball (`.tgz`) with prebuilt N-API `.node` addon + ESM | `prettier` |
 | **Go** (`go`) | `struct` | `validate` (zero-dep `Validate() error`) | Relocatable Go module with cgo + `libbridge.a` | `gofmt` |
 | **Rust** (`rust`, opt-in) | `struct` and enums | `validate` (zero-dep `validate(&self)`) | Self-contained Cargo crate + static archive | `rustfmt` |
+| **Java** (`java`, opt-in) | `record` and sealed enums | `validate` (zero-dep `validate()`) | Self-contained `.jar` with Java 22+ FFM + bundled shared library | `google-java-format` |
+
+### Supported platforms and distribution
+
+Bridge compiles your Blood code into native machine code for the **host OS and CPU where you run `bridge generate`** (no cross-compilation). A wheel, addon, or JAR built on macOS will not run on Linux, and an `arm64` build will not run on `x86_64`.
+
+All five targets share the same native platform matrix:
+
+- **Supported:** **macOS 15+ Apple Silicon (`darwin-arm64`)**, **glibc Linux `x86_64`**, and **glibc Linux `arm64` (`aarch64`)**. Native builds pin `BLOOD_CPU=generic` (`apple-m1` / `x86-64` / `armv8-a`) so binaries stay portable across CPUs of the same architecture.
+- **Not supported today:** **Alpine / musl Linux**, **Windows**, **Intel macOS (`x86_64`)**, and macOS older than 15.0.
+
+How each target packages and ships across platforms:
+
+- **Python (`python`):** Emits one platform wheel per host (`py3-none-macosx_15_0_arm64.whl`, `py3-none-manylinux_<glibc>_x86_64.whl`, `py3-none-manylinux_<glibc>_aarch64.whl`) covering Python 3.11–3.15 (`abi3` C extension with `ctypes` fallback, including free-threaded builds; no compiler required on install). Build on each target host and upload all three wheels so `pip` / `uv` selects the matching wheel automatically.
+- **Node.js / TypeScript (`node`):** Bundles a prebuilt N-API binary at `native/<target>/addon.node` inside the `.tgz` for Node.js 24+ (no `node-gyp` or compiler required on install). Build on each target host for per-platform packages, or combine the `native/<target>/` folders across builds.
+- **Go (`go`):** Bundles `internal/bridgeabi/native/<target>/libbridge.a` with `#cgo` rules for `darwin,arm64`, `linux,arm64`, and `linux,amd64`. Merging all three `libbridge.a` archives into one module lets a single Go module build on all three platforms. Consumers need Go 1.26+, `CGO_ENABLED=1`, and a C compiler (`CGO_ENABLED=0` static binaries are not supported).
+- **Rust (`rust`):** Emits a single-target crate per host (`libbridge.a` plus `build.rs` verifying the matching OS and CPU architecture; requires Rust 1.77+ and Cargo).
+- **Java (`java`):** Emits a self-contained deterministic `.jar` (plus `src/main/java/...` and `pom.xml`) targeting Java 22+ (including Java 25 LTS) using the standard Foreign Function & Memory API (`java.lang.foreign`) — no JNI C shim, no `java.library.path`, and no Maven/Gradle required. The native shared library is bundled at `META-INF/native/<os>-<arch>/libbridge.<dylib|so>` and extracted automatically at runtime (merging all three `META-INF/native/<target>/` entries produces a multi-platform JAR). Pass `--enable-native-access=ALL-UNNAMED` on JDK 24+ to silence native-access warnings.
+
+**Docker and Linux compatibility:** Use **glibc-based** base images (such as `python:3.12-slim`, `node:24-slim`, `eclipse-temurin:25-jre-noble`, or `debian:bookworm-slim`) rather than `alpine` (musl) or `scratch`. Because Linux artifacts record the build host's glibc floor, build Linux releases in a container with the oldest glibc version you want to support (for example a `manylinux_2_28` or Debian 11/12 container rather than a newer Ubuntu release).
+
+### Using the Java 22+ target
+
+Java is opt-in: select it with `--target java` or add `"java"` to `targets` in `bridge.toml` (`--target all` selects Python, Node, and Go). You need JDK 22+ (`javac` and `java`, e.g. OpenJDK 25) on the build host.
+
+From [examples/greeter](examples/greeter):
+
+```sh
+bridge doctor --target java
+bridge generate --target java
+bridge test --target java --cases bridge.cases.json
+```
+
+Drop the generated `.jar` directly onto your classpath (or in Gradle via `implementation(files("path/to/greeter-*.jar"))`):
+
+```java
+import greeter.*;
+import java.util.List;
+
+public final class Main {
+    public static void main(String[] args) {
+        String out = Greeter.greet(new User(1L, "Ada", List.of()));
+        System.out.println(out); // Hello, Ada (#1)!
+    }
+}
+```
+
+```sh
+javac --release 22 -cp ./.bridge-out/java/greeter-*.jar Main.java
+java --enable-native-access=ALL-UNNAMED -cp "./.bridge-out/java/greeter-*.jar:." Main
+```
+
+Declared Blood errors throw unchecked `RuntimeException` subclasses extending `BridgeException` (with sealed group base classes such as `GreetError` → `GreetEmptyNameError`). Java supports functions, records, plain and sealed enums, `Patch` / `Result`, defaulted-parameter overloads, `models = "validate"`, scope-hosted sessions & child handles (`AutoCloseable`), streaming `Reader`/`Writer` (`InputStream`/`OutputStream`), FFM `upcallStub` callbacks, `PageIterator`, `StreamIterator`, and zero-copy `ArrowBatch` (`takeCData()`).
 
 ### Using the Rust target
 
@@ -344,7 +397,7 @@ Set `models = "pydantic"` (Python), `models = "zod"` (Node), or `models = "valid
 For large tables or numeric arrays, add `bridge_core` (zero capabilities) to your Blood package:
 
 ```sh
-blood pkg add github:bitblood/bridge@v0.1.0 --name bridge_core --path pkg/bridge-core
+blood pkg add github:bitblood/bridge@v0.2.0 --name bridge_core --path pkg/bridge-core
 ```
 
 Then return or stream `bridge_core.ArrowBatch` to transfer data zero-copy through the Arrow C Data Interface:
@@ -353,6 +406,7 @@ Then return or stream `bridge_core.ArrowBatch` to transfer data zero-copy throug
 - **Node.js:** `batch.takeCData()` (`{ schemaPtr, arrayPtr }`, `close()`, `[Symbol.dispose]()`).
 - **Go:** `batch.TakeCData(schemaPtr, arrayPtr)` and `batch.Close()`.
 - **Rust:** `batch.take_c_data()` (`(ArrowSchema, ArrowArray)`, `close()`, `Drop`).
+- **Java:** `batch.takeCData()` (`ArrowCData(schemaAddress, arrayAddress, schema, array)` via FFM `MemorySegment`, plus `close()`).
 
 If none of your exports use `ArrowBatch`, no Arrow code or headers are generated.
 
@@ -397,7 +451,7 @@ bridge dist --stage-dir ./dist/packages --strict-platforms
 | `bridge targets` | List supported targets, model modes, and formatters |
 | `bridge --help` / `--version` | Show CLI usage or Bridge and Blood versions |
 
-Common flags: `-t, --target <python|node|go|rust|all>`, `-p, --package <name>`, `-o, --out <path>`, `--json`, and `-v, --verbose`.
+Common flags: `-t, --target <python|node|go|rust|java|all>`, `-p, --package <name>`, `-o, --out <path>`, `--json`, and `-v, --verbose`.
 
 ## Limits and defaults
 
