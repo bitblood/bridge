@@ -113,7 +113,7 @@ close = "storage.Writer.close"
 
 ## Shape validation and Arrow
 
-- **Shape (`0.3.0+`):** structs using `@derive(shape.Schema)` are auto-discovered without importing `bridge_core`. Turn on host-side validators with `models = "pydantic"` (Python), `"zod"` (Node), or `"validate"` (Go/Rust). Rules the host cannot represent stay enforced in Blood and are listed as deferred in `bridge preview`.
+- **Shape (`0.4.0+`):** structs using `@derive(shape.Schema)` are auto-discovered without importing `bridge_core`. Turn on host-side validators with `models = "pydantic"` (Python), `"zod"` (Node), or `"validate"` (Go/Rust/Java). Rules the host cannot represent stay enforced in Blood and are listed as deferred in `bridge preview`.
 - **Apache Arrow:** return or stream `bridge_core.ArrowBatch` for zero-copy columnar transfer (`__arrow_c_array__` in Python, `takeCData()` in Node, `TakeCData` in Go, `take_c_data()` in Rust). When unused, no Arrow code or headers are emitted.
 
 ## Verify and ship

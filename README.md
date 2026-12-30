@@ -386,11 +386,11 @@ bridge test --cases bridge.cases.json
 bridge docs --out ./docs/api
 ```
 
-### Add input validation with Shape (`0.3.0+`)
+### Add input validation with Shape (`0.4.0+`)
 
-If your Blood structs use `@derive(shape.Schema)` (Shape `0.3.0` or newer), Bridge automatically discovers those constraints — still without requiring `bridge_core` in your package.
+If your Blood structs use `@derive(shape.Schema)` (Shape `0.4.0` or newer), Bridge automatically discovers those constraints — still without requiring `bridge_core` in your package.
 
-Set `models = "pydantic"` (Python), `models = "zod"` (Node), or `models = "validate"` (Go/Rust) to generate host-side validators. Any rule that cannot be expressed natively in the host language is still enforced in Blood and listed under deferred rules in `bridge preview` and the generated `README.md`.
+Set `models = "pydantic"` (Python), `models = "zod"` (Node), or `models = "validate"` (Go/Rust/Java) to generate host-side validators. Any rule that cannot be expressed natively in the host language is still enforced in Blood and listed under deferred rules in `bridge preview` and the generated `README.md`.
 
 ### Pass columnar data with Apache Arrow
 
@@ -458,7 +458,7 @@ Common flags: `-t, --target <python|node|go|rust|java|all>`, `-p, --package <nam
 - **Default output folder:** `./.bridge-out` (dot-prefixed so `blood check` skips generated files). Output folders for different targets must not overlap or nest inside each other.
 - **Concurrency and queue limits (`[limits]`):** defaults to `32` concurrent calls (`max_concurrent_calls`), `10,000` queued calls (`max_waiting_calls`), `256 MiB` queued bytes (`max_waiting_bytes`), and `8` live streams (`max_live_streams`). Override any of them under `[limits]` in `bridge.toml` (or set `max_concurrent_calls = "auto"` to scale at runtime on the host machine to `clamp(cpus * 4, 32, 256)`). Sessions auto-scale workers on demand up to `max_concurrent_calls` when the package declares `caps: [.Scheduler]` and uses only shareable services; without `.Scheduler` (or with non-shareable services such as `Env`, `Process`, or `Stdio`), a session runs one call at a time.
 - **Stream batching:** `stream_batch` defaults to `1` and accepts `1..=65536`.
-- **Shape support:** Requires Shape `0.3.0` or newer.
+- **Shape support:** Requires Shape `0.4.0` or newer.
 - **Rust target preview:** Accepts one declared failure type per operation and does not yet support `FieldPatch`, empty enums, recursive inline types, or refined parameters (use `exclude` under `[targets.rust]` to skip unsupported exports).
 - **C FFI inputs:** When your Blood package calls local C code, Bridge tracks and stages `ffi` `c_sources`, `include_dirs`, and local quoted `#include "..."` files.
 - **Permissions:** The `bridge` CLI requires `Fs`, `Process`, `Env`, `Clock`, and `Stdio` capabilities. `bridge_core` requests zero capabilities.
