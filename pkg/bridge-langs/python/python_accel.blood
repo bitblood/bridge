@@ -308,7 +308,7 @@ pub fn py_render_accel_c(d: bridge_core.Description, abi: bridge_core.Interface)
 
     out.push("static PyMethodDef g_accel_methods[] = {\n")
     out.push("    {\"init\", py_accel_init, METH_VARARGS, \"Initialize native library and verify identity.\"},\n")
-    out.push("    {\"on_fork\", py_accel_on_fork, METH_NOARGS, \"Disable accelerator in forked child process.\"},\n")
+    out.push("    {\"on_fork\", py_accel_on_fork, METH_NOARGS, \"Reset cached native owner in forked child process.\"},\n")
     out.push("    {\"owner\", py_accel_owner, METH_NOARGS, \"Return observed native owner token.\"},\n")
     out.push("    {\"call_inline\", (PyCFunction)(void (*)(void))py_accel_call_inline, METH_FASTCALL, \"Execute inline wire call.\"},\n")
     out.push("    {\"call_client_inline\", (PyCFunction)(void (*)(void))py_accel_call_client_inline, METH_FASTCALL, \"Execute direct sync client wire call.\"},\n")
@@ -365,8 +365,17 @@ static pthread_mutex_t g_init_lock = PTHREAD_MUTEX_INITIALIZER;
 static PyObject *g_err_factory = NULL;
 static PyObject *g_arg_err_cls = NULL;
 
+static void accel_atfork_prepare(void) {
+    pthread_mutex_lock(&g_init_lock);
+}
+
+static void accel_atfork_parent(void) {
+    pthread_mutex_unlock(&g_init_lock);
+}
+
 static void accel_atfork_child(void) {
-    atomic_store_explicit(&g_forked, 1, memory_order_release);
+    pthread_mutex_unlock(&g_init_lock);
+    atomic_store_explicit(&g_owner, 0, memory_order_release);
 }
 
 static inline int accel_ready(void) {
@@ -891,7 +900,7 @@ static PyObject *py_accel_init(PyObject *self, PyObject *args) {
 
     if (!g_atfork_registered) {
         g_atfork_registered = 1;
-        pthread_atfork(NULL, NULL, accel_atfork_child);
+        pthread_atfork(accel_atfork_prepare, accel_atfork_parent, accel_atfork_child);
     }
     atomic_store_explicit(&g_forked, 0, memory_order_release);
     atomic_store_explicit(&g_initialized, 1, memory_order_release);
@@ -904,7 +913,7 @@ static PyObject *py_accel_init(PyObject *self, PyObject *args) {
 
 static PyObject *py_accel_on_fork(PyObject *self, PyObject *Py_UNUSED(ignored)) {
     (void)self;
-    atomic_store_explicit(&g_forked, 1, memory_order_release);
+    atomic_store_explicit(&g_owner, 0, memory_order_release);
     Py_RETURN_NONE;
 }
 

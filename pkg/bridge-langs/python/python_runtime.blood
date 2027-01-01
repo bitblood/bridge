@@ -421,12 +421,21 @@ def _try_init_accel() -> Any:
     return _accel
 
 
-def _get_inline_buf() -> Any:
-    buf = getattr(_tls_inline_buf, "buf", None)
-    if buf is None:
-        buf = ctypes.create_string_buffer(_INLINE_CAP)
-        _tls_inline_buf.buf = buf
-    return buf
+def _acquire_inline_buf() -> Any:
+    pool = getattr(_tls_inline_buf, "pool", None)
+    if pool is None:
+        pool = []
+        _tls_inline_buf.pool = pool
+    try:
+        return pool.pop()
+    except IndexError:
+        return ctypes.create_string_buffer(_INLINE_CAP)
+
+
+def _release_inline_buf(buf: Any) -> None:
+    pool = getattr(_tls_inline_buf, "pool", None)
+    if pool is not None and len(pool) < 8:
+        pool.append(buf)
 
 
 def _extract_inline_or_take(invoke_fn: Any, rep: _BridgeReplyV1, out_buf: Any) -> bytes:
@@ -641,26 +650,29 @@ def _invoke_raw(
     invoke_fn = _ensure_loaded()
     in_buf = ctypes.create_string_buffer(payload, len(payload)) if payload else None
     in_ptr = ctypes.addressof(in_buf) if in_buf is not None else 0
-    out_buf = _get_inline_buf()
-    req = _make_request(
-        selector,
-        operation=op_id,
-        input_ptr=in_ptr,
-        input_size=len(payload),
-        capacity=_INLINE_CAP,
-        dest_ptr=ctypes.addressof(out_buf),
-    )
-    rep = _BridgeReplyV1()
-    status = int(invoke_fn(ctypes.byref(req), ctypes.byref(rep)))
+    out_buf = _acquire_inline_buf()
+    try:
+        req = _make_request(
+            selector,
+            operation=op_id,
+            input_ptr=in_ptr,
+            input_size=len(payload),
+            capacity=_INLINE_CAP,
+            dest_ptr=ctypes.addressof(out_buf),
+        )
+        rep = _BridgeReplyV1()
+        status = int(invoke_fn(ctypes.byref(req), ctypes.byref(rep)))
+        frame = _extract_inline_or_take(invoke_fn, rep, out_buf) if status in (_ST_SUCCESS, _ST_DECLARED_FAILURE, _ST_VALIDATION_FAILURE) else b""
+    finally:
+        _release_inline_buf(out_buf)
     if status == _ST_SUCCESS:
-        return decode_ok(_extract_inline_or_take(invoke_fn, rep, out_buf))
+        return decode_ok(frame)
     if status == _ST_DECLARED_FAILURE:
-        frame = _extract_inline_or_take(invoke_fn, rep, out_buf)
         if decode_fail is None:
             raise ProtocolError("Unexpected declared failure for operation without failures.")
         raise decode_fail(frame)
     if status == _ST_VALIDATION_FAILURE:
-        raise _decode_validation_error(_extract_inline_or_take(invoke_fn, rep, out_buf))
+        raise _decode_validation_error(frame)
     raise _status_to_error(invoke_fn, status, rep, decode_fail, False)
 
 
