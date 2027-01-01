@@ -296,36 +296,46 @@ priv fn tools_to_probe(is_macos: bool, targets: Vec<bridge_core.TargetId>) -> Ve
     names
 }
 
+priv struct ProbeEnvironment {
+    is_macos: bool
+    path_env: str
+    node_inc_env: Option<str> = .None
+    py_inc_env: Option<str> = .None
+    check_system_dirs: bool = false
+}
+
 priv fn probe_host_environment(project_dir: str, targets: Vec<bridge_core.TargetId>) -> DoctorProbe
         needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     let path_env = std.sys.Env.var_non_empty("PATH") ?? ""
     let node_inc_env = std.sys.Env.var_non_empty("NODE_INCLUDE_DIR")
     let py_inc_env = std.sys.Env.var_non_empty("PYTHON_INCLUDE_DIR")
-    probe_environment_in(project_dir, targets, std.os.macos(), path_env, node_inc_env, py_inc_env, true)
+    probe_environment_in(project_dir, targets, ProbeEnvironment {
+        is_macos: std.os.macos(),
+        path_env,
+        node_inc_env,
+        py_inc_env,
+        check_system_dirs: true,
+    })
 }
 
 priv fn probe_environment_in(
     project_dir: str,
     targets: Vec<bridge_core.TargetId>,
-    is_macos: bool,
-    path_env: str,
-    node_inc_env: Option<str>,
-    py_inc_env: Option<str>,
-    check_system_dirs: bool,
+    env: ProbeEnvironment,
 ) -> DoctorProbe needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     let tools: Map<str, str> = Map.new()
-    for name in tools_to_probe(is_macos, targets) {
-        if find_tool_on_path_in(name, path_env) is .Some(found) {
+    for name in tools_to_probe(env.is_macos, targets) {
+        if find_tool_on_path_in(name, env.path_env) is .Some(found) {
             tools.insert(name.clone(), found)
         }
     }
     let py_inc: Option<str> = if targets.contains(.Python) {
-        doctor_probe_python_include(project_dir, tools, py_inc_env)
+        doctor_probe_python_include(project_dir, tools, env.py_inc_env)
     } else {
         .None
     }
     let node_inc: Option<str> = if targets.contains(.Node) {
-        doctor_probe_node_include(project_dir, tools, node_inc_env, check_system_dirs)
+        doctor_probe_node_include(project_dir, tools, env.node_inc_env, env.check_system_dirs)
     } else {
         .None
     }
@@ -335,7 +345,7 @@ priv fn probe_environment_in(
         .None
     }
     DoctorProbe {
-        is_macos,
+        is_macos: env.is_macos,
         tools,
         blood_version,
         python_include: py_inc,

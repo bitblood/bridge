@@ -244,16 +244,23 @@ priv fn emit_cancel_runtime(mut out: str, prefix: str) {
 // Parameter decoding & invoke-to-pair helpers
 // ---------------------------------------------------------------------------
 
+@derive(Copy)
+priv enum ParamShapeMode {
+    Plain
+    SingleParam
+    MultiParam
+}
+
 priv fn emit_decode_one_param(mut out: str, d: bridge_core.Description,
-        op: bridge_core.Operation, i: u64, has_shape: bool, multi_param: bool,
+        op: bridge_core.Operation, i: u64, shape_mode: ParamShapeMode,
         models: Vec<str>, mut shape_arg_ids: Vec<u64>) -> str fails { bridge_core.Problem } {
     let field = op.params[i]
     if !field.refinement.is_empty() {
         fail native_unsupported(op.origin)
     }
     let seen: Vec<str> = []
-    let p_shape = has_shape && type_contains_shape(d, field.ty, models, mut seen)
-    let prefix = if p_shape && multi_param {
+    let p_shape = !(shape_mode is .Plain) && type_contains_shape(d, field.ty, models, mut seen)
+    let prefix = if p_shape && (shape_mode is .MultiParam) {
         out.push("    let pref_$i = val_push_key(\"\", ${std.json.encode(field.name)})\n")
         "pref_$i"
     } else { "\"\"" }
@@ -309,13 +316,15 @@ priv fn emit_decode_params(mut out: str, d: bridge_core.Description,
         })
     }
     let has_shape = op_uses_shape(d, op, models)
-    let multi_param = op.params.len() > 1
+    let shape_mode: ParamShapeMode = if !has_shape { .Plain }
+        else if op.params.len() > 1 { .MultiParam }
+        else { .SingleParam }
     out.push("    let w = WireIn.new(input)\n")
     if has_shape { out.push("    let acc = ValAcc {}\n") }
     let args: Vec<str> = []
     let shape_arg_ids: Vec<u64> = []
     for i in 0..op.params.len() {
-        args.push(emit_decode_one_param(mut out, d, op, i, has_shape, multi_param, models, mut shape_arg_ids)?)
+        args.push(emit_decode_one_param(mut out, d, op, i, shape_mode, models, mut shape_arg_ids)?)
     }
     out.push("    let fin = try w.finish()\n")
     out.push("    if fin is .Err(e) { return e.code }\n")
@@ -373,7 +382,7 @@ priv fn emit_invoke_to_pair(mut out: str, d: bridge_core.Description,
     out.push("${indent}        let $result = $q_call\n")
     out.push("${indent}        ${encode_stmt(d, op.result, "result", "1")?}\n")
     out.push("${indent}    } catch {\n")
-    emit_failure_catch_arms(mut out, d, op.failures, "${indent}        ", true, false)?
+    emit_failure_catch_arms(mut out, d, op.failures, "${indent}        ", FailureCatchMode { multi_fail: true, wrap_try: false })?
     out.push("${indent}        WireErr { code } => fail WireErr { code }\n")
     out.push("${indent}    }\n")
     out.push("${indent}}\n")
@@ -568,15 +577,21 @@ priv fn emit_sink_layer(mut out: str, d: bridge_core.Description, idx: u64,
     out.push("}\n\n")
 }
 
-priv fn emit_catch_result_tail(mut out: str, indent: str, has_he: bool, with_stopped: bool) {
-    if has_he {
+@derive(Copy)
+priv struct CatchResultTail {
+    host_error: bool
+    with_stopped: bool
+}
+
+priv fn emit_catch_result_tail(mut out: str, indent: str, tail: CatchResultTail) {
+    if tail.host_error {
         out.push("${indent}}\n")
         out.push("${indent}if outer is .Err(he) { (13, r#bridge_core.r#HostError.token_id(he), std.bytes.Bytes.new()) }\n")
         out.push("${indent}else if enc_err != 0 { (enc_err, 0, std.bytes.Bytes.new()) }\n")
     } else {
         out.push("${indent}if enc_err != 0 { (enc_err, 0, std.bytes.Bytes.new()) }\n")
     }
-    if with_stopped {
+    if tail.with_stopped {
         out.push("${indent}else if stopped { (23, 0, std.bytes.Bytes.new()) }\n")
     }
     out.push("${indent}else { (if failed { 2 } else { 1 }, 0, move w.buf) }\n")
@@ -636,10 +651,10 @@ priv fn emit_stream_invoke(mut out: str, d: bridge_core.Description, op: bridge_
     if has_stopped {
         out.push("${ci}    $stopped_ty { .. } => { stopped = true }\n")
     }
-    emit_failure_catch_arms(mut out, d, op.failures, "${ci}    ", multi_fail, true)?
+    emit_failure_catch_arms(mut out, d, op.failures, "${ci}    ", FailureCatchMode { multi_fail, wrap_try: true })?
     if has_he { out.push("${ci}    _ => ?\n") }
     out.push("${ci}}\n")
-    emit_catch_result_tail(mut out, indent, has_he, has_stopped)
+    emit_catch_result_tail(mut out, indent, CatchResultTail { host_error: has_he, with_stopped: has_stopped })
 }
 
 // ---------------------------------------------------------------------------
@@ -704,7 +719,7 @@ priv fn emit_open_call_expr(mut out: str, d: bridge_core.Description,
     out.push("${indent}            }\n")
     out.push("${indent}        }\n")
     out.push("${indent}    } catch {\n")
-    emit_failure_catch_arms(mut out, d, open_op.failures, "${indent}        ", true, false)?
+    emit_failure_catch_arms(mut out, d, open_op.failures, "${indent}        ", FailureCatchMode { multi_fail: true, wrap_try: false })?
     out.push("${indent}    }\n")
     out.push("${indent}}\n")
     out.push("${indent}if enc is .Err(e) { (e.code, 0, std.bytes.Bytes.new()) }\n")
@@ -909,10 +924,10 @@ priv fn emit_method_invoke(mut out: str, d: bridge_core.Description, op: bridge_
     out.push("${ci}    }\n")
     out.push("${ci}    if senc is .Err(we) { enc_err = we.code }\n")
     out.push("${ci}} catch {\n")
-    emit_failure_catch_arms(mut out, d, op.failures, "${ci}    ", multi_fail, true)?
+    emit_failure_catch_arms(mut out, d, op.failures, "${ci}    ", FailureCatchMode { multi_fail, wrap_try: true })?
     if has_he { out.push("${ci}    _ => ?\n") }
     out.push("${ci}}\n")
-    emit_catch_result_tail(mut out, indent, has_he, false)
+    emit_catch_result_tail(mut out, indent, CatchResultTail { host_error: has_he, with_stopped: false })
 }
 
 priv struct MethodServices {

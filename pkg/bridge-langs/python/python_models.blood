@@ -95,7 +95,7 @@ pub fn py_new_local_alloc(params: Vec<str>, extra_imports: Vec<str>) -> bridge_c
 }
 
 pub fn py_claim_local(mut alloc: bridge_core.LocalNameAlloc, base: str) -> str {
-    bridge_core.LocalNameAlloc.claim_styled(mut alloc, base, py_local_suffix_style())
+    bridge_core.LocalNameAlloc.claim(mut alloc, base, py_local_suffix_style())
 }
 
 /// Named code-generation target for Python wire encoding expressions.
@@ -206,7 +206,10 @@ pub fn py_emit_field_encode(mut out: str, d: bridge_core.Description, f: bridge_
 }
 
 priv fn py_emit_enum_encoder(mut out: str, d: bridge_core.Description, plan: PyNaming,
-        v: bridge_core.Value, is_fail: bool, is_shape: bool) {
+        entry: CodecEntry) {
+    let v = entry.value
+    let is_fail = entry.is_fail
+    let is_shape = entry.is_shape
     let cls_name = py_host_type(plan, v.origin)
     let child_run = if is_shape { "False" } else { "run_val" }
     if is_shape {
@@ -275,7 +278,9 @@ priv fn py_emit_enum_encoder(mut out: str, d: bridge_core.Description, plan: PyN
 }
 
 priv fn py_emit_encoder_body(mut out: str, d: bridge_core.Description, plan: PyNaming,
-        v: bridge_core.Value, is_fail: bool, is_shape: bool) {
+        entry: CodecEntry) {
+    let v = entry.value
+    let is_shape = entry.is_shape
     match v.kind {
         .List => {
             out.push("    w.node(depth)\n")
@@ -377,7 +382,7 @@ priv fn py_emit_encoder_body(mut out: str, d: bridge_core.Description, plan: PyN
             out.push("    finally:\n")
             out.push("        w.leave_obj(oid)\n\n")
         }
-        .Enum => py_emit_enum_encoder(mut out, d, plan, v, is_fail, is_shape)
+        .Enum => py_emit_enum_encoder(mut out, d, plan, entry)
         .Handle => py_emit_handle_encoder(mut out, d, plan, v)
         .Bytes | .Timestamp | .Duration | .ArrowBatch => ()
     }
@@ -529,7 +534,7 @@ priv fn py_emit_codecs(mut out: str, d: bridge_core.Description, plan: PyNaming)
     let bool_ty = py_builtin_type(plan, "bool")
     for entry in collect_codec_entries(d, plan.shape_models, plan.failure_types) {
         out.push("def _enc_${entry.idx}(w: _WireWriter, val: Any, depth: $int_ty, run_val: $bool_ty) -> None:\n")
-        py_emit_encoder_body(mut out, d, plan, entry.value, entry.is_fail, entry.is_shape)
+        py_emit_encoder_body(mut out, d, plan, entry)
         out.push("def _dec_${entry.idx}(r: _WireReader, depth: $int_ty) -> Any:\n")
         py_emit_decoder_body(mut out, d, plan, entry.value, entry.is_fail)
     }
@@ -607,15 +612,22 @@ priv fn py_unwrap_constraint_leaf(d: bridge_core.Description, ty: str) -> str {
     ty.clone()
 }
 
-priv fn py_pydantic_rule_arg(v: bridge_core.Validation, is_int: bool, is_float: bool) -> Option<str> {
+@derive(Copy)
+priv enum PyNumericKind {
+    Other
+    Int
+    Float
+}
+
+priv fn py_pydantic_rule_arg(v: bridge_core.Validation, num_kind: PyNumericKind) -> Option<str> {
     if v.deferred { return .None }
     let .Some(arg) = v.arguments.get_view(0) else { return .None }
     match v.rule {
-        "min" => if is_float { .Some("ge=$arg") } else { .None }
-        "max" => if is_float { .Some("le=$arg") } else { .None }
-        "gt" => if is_float { .Some("gt=$arg") } else { .None }
-        "lt" => if is_float { .Some("lt=$arg") } else { .None }
-        "multiple_of" => if is_int || is_float { .Some("multiple_of=$arg") } else { .None }
+        "min" => if num_kind is .Float { .Some("ge=$arg") } else { .None }
+        "max" => if num_kind is .Float { .Some("le=$arg") } else { .None }
+        "gt" => if num_kind is .Float { .Some("gt=$arg") } else { .None }
+        "lt" => if num_kind is .Float { .Some("lt=$arg") } else { .None }
+        "multiple_of" => if num_kind is .Int || num_kind is .Float { .Some("multiple_of=$arg") } else { .None }
         "min_len" | "min_items" => .Some("min_length=$arg")
         "max_len" | "max_items" => .Some("max_length=$arg")
         "pattern" => .Some("pattern=${std.json.encode(arg)}")
@@ -627,15 +639,20 @@ priv fn py_pydantic_field_args(d: bridge_core.Description, ty: str,
         validations: Vec<bridge_core.Validation>) -> Vec<str> {
     let leaf = py_unwrap_constraint_leaf(d, ty)
     let args: Vec<str> = []
-    let is_int = bridge_core.primitive_int_bounds(leaf).is_some()
-    let is_float = leaf == "f32" || leaf == "f64"
+    let num_kind = if bridge_core.primitive_int_bounds(leaf).is_some() {
+        PyNumericKind.Int
+    } else if leaf == "f32" || leaf == "f64" {
+        PyNumericKind.Float
+    } else {
+        PyNumericKind.Other
+    }
 
     if bridge_core.effective_int_bounds_all(leaf, validations) is .Some(bounds) {
         args.push("ge=${bounds.min}")
         args.push("le=${bounds.max}")
     }
     for v in validations {
-        if py_pydantic_rule_arg(v, is_int, is_float) is .Some(part) {
+        if py_pydantic_rule_arg(v, num_kind) is .Some(part) {
             args.push(part)
         }
     }

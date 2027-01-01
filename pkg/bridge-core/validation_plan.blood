@@ -153,19 +153,26 @@ priv fn is_list_rule_host_enforced(d: Description, target: TargetId, elem_ty: st
     }
 }
 
+/// Host-side validation scope for a field based on its owning type kind.
+@derive(Copy, std.Eq)
+priv enum FieldHostScope {
+    Record
+    Variant
+    BloodOnly
+}
+
 /// True iff `target` in `models` mode emits a local host check for `v` on a
 /// field with unwrapped leaf type `leaf_ty`.
 priv fn is_rule_host_enforced(
     d: Description,
     target: TargetId,
     models: ModelStyle,
-    is_record: bool,
-    is_failure: bool,
+    scope: FieldHostScope,
     leaf_ty: str,
     v: Validation,
 ) -> bool {
-    if !(models is .Validated) || is_failure || v.deferred { return false }
-    if (target is .Go || target is .Rust || target is .Java) && !is_record { return false }
+    if !(models is .Validated) || scope is .BloodOnly || v.deferred { return false }
+    if (target is .Go || target is .Rust || target is .Java) && !(scope is .Record) { return false }
     if primitive_int_bounds(leaf_ty).is_some() {
         return is_int_rule_host_enforced(v)
     }
@@ -271,14 +278,13 @@ priv fn check_field_int_bounds(d: Description, owner_origin: str, f: Field,
 
 priv fn compute_narrowed_bounds(
     models: ModelStyle,
-    is_record: bool,
-    is_failure: bool,
+    scope: FieldHostScope,
     target: TargetId,
     leaf_ty: str,
     vals: Vec<Validation>,
 ) -> Option<IntBounds> {
-    if !(models is .Validated) || is_failure { return .None }
-    if (target is .Go) && !is_record { return .None }
+    if !(models is .Validated) || scope is .BloodOnly { return .None }
+    if (target is .Go) && !(scope is .Record) { return .None }
     let .Some(base) = primitive_int_bounds(leaf_ty) else { return .None }
     let active: Vec<Validation> = []
     for v in vals {
@@ -303,8 +309,7 @@ priv fn plan_field_entry(
     models: ModelStyle,
     host_names: Map<str, str>,
     owner_origin: str,
-    is_record: bool,
-    is_failure: bool,
+    scope: FieldHostScope,
     f: Field,
     vals: Vec<Validation>,
     mut fields_out: Vec<FieldValidationPlan>,
@@ -319,7 +324,7 @@ priv fn plan_field_entry(
     let blood_rules: Vec<PlannedRule> = []
     for v in vals {
         let label = format_validation_rule(v.rule, v.arguments)
-        let local = is_rule_host_enforced(d, target, models, is_record, is_failure, leaf_ty, v)
+        let local = is_rule_host_enforced(d, target, models, scope, leaf_ty, v)
         let site: ValidationSite = if local { .Host } else { .Blood }
         let pr = PlannedRule {
             origin: field_origin.clone(),
@@ -335,7 +340,7 @@ priv fn plan_field_entry(
             push_deferred_unique(mut deferred_out, field_origin, label)
         }
     }
-    let narrowed = compute_narrowed_bounds(models, is_record, is_failure, target, leaf_ty, vals)
+    let narrowed = compute_narrowed_bounds(models, scope, target, leaf_ty, vals)
     fields_out.push(FieldValidationPlan {
         owner_origin: owner_origin.clone(),
         host_type,
@@ -461,20 +466,21 @@ pub fn plan_validation(
         plan_model_level_entry(target, host_names, v.origin, model_vals, mut fields_out, mut deferred_out)
 
         if v.kind is .Record {
+            let scope: FieldHostScope = if is_fail { .BloodOnly } else { .Record }
             for f in v.fields {
                 let vals = collect_matching_validations(d, v.origin, f.name, mut consumed)
-                plan_field_entry(d, target, models, host_names, v.origin, true, is_fail,
+                plan_field_entry(d, target, models, host_names, v.origin, scope,
                     f, vals, mut fields_out, mut deferred_out)
             }
         } else {
-            let skip_host = is_fail || is_plain_value_enum(v)
+            let scope: FieldHostScope = if is_fail || is_plain_value_enum(v) { .BloodOnly } else { .Variant }
             for vr in v.variants {
                 let vr_origin = "${v.origin}.${vr.name}"
                 let vr_model_vals = collect_matching_validations(d, vr_origin, "", mut consumed)
                 plan_model_level_entry(target, host_names, vr_origin, vr_model_vals, mut fields_out, mut deferred_out)
                 for f in vr.fields {
                     let vals = collect_matching_validations(d, vr_origin, f.name, mut consumed)
-                    plan_field_entry(d, target, models, host_names, vr_origin, false, skip_host,
+                    plan_field_entry(d, target, models, host_names, vr_origin, scope,
                         f, vals, mut fields_out, mut deferred_out)
                 }
             }

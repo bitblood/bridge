@@ -26,22 +26,58 @@ priv fn skip_balanced_parens(s: str, open_at: u64) -> u64 {
     i
 }
 
+/// Consume one leading `@name` / `@ns.Attr(...)` from `rest`, returning
+/// `(attr_name, remaining_trimmed)`. Caller must ensure `rest.starts_with("@")`.
+priv fn next_leading_attribute(rest: str) -> (str, str) {
+    let b: [u8] = rest
+    let i: u64 = 1
+    while i < b.len() {
+        let c = b[i]
+        if identifier_byte(c) || c == 46 || c == 35 { i += 1 } else { break }
+    }
+    let name = rest[1..i].clone()
+    if i < b.len() && b[i] == 40 {
+        i = skip_balanced_parens(rest, i)
+    }
+    (name, rest[i..].trim())
+}
+
+/// Check whether a declaration line carries a leading `@<attr_name>` attribute
+/// before attributes are stripped (e.g. `@sealed` on a struct or service).
+priv fn has_leading_attribute(raw: str, attr_name: str) -> bool {
+    let rest = raw.trim()
+    while rest.starts_with("@") {
+        let (name, after) = next_leading_attribute(rest)
+        if name == attr_name { return true }
+        rest = after
+    }
+    false
+}
+
+/// Return true when `blood --frozen show` source text declares `@sealed` on
+/// the top-level struct, enum, or service header.
+priv fn shown_is_sealed(shown_text: str) -> bool {
+    for raw in shown_text.lines() {
+        let raw_trimmed = raw.trim()
+        if raw_trimmed.starts_with("namespace ") || raw_trimmed.is_empty()
+                || raw_trimmed.starts_with("///") || raw_trimmed.starts_with("//") {
+            continue
+        }
+        if has_leading_attribute(raw_trimmed, "sealed") { return true }
+        let trimmed = strip_leading_attributes(raw_trimmed)
+        if !trimmed.is_empty() { return false }
+    }
+    false
+}
+
 /// Strip zero or more leading `@attr` / `@ns.Attr(...)` annotations from a
 /// declaration line (handles both standalone attribute lines and Blood's
 /// canonical `--frozen show` single-line `@shape.Str(min_len: 2) name: str`).
 priv fn strip_leading_attributes(raw: str) -> str {
     let rest = raw.trim()
     while rest.starts_with("@") {
-        let b: [u8] = rest
-        let i: u64 = 1
-        while i < b.len() {
-            let c = b[i]
-            if identifier_byte(c) || c == 46 || c == 35 { i += 1 } else { break }
-        }
-        if i < b.len() && b[i] == 40 {
-            i = skip_balanced_parens(rest, i)
-        }
-        rest = rest[i..].trim()
+        let (_, after) = next_leading_attribute(rest)
+        rest = after
     }
     rest
 }
@@ -64,6 +100,7 @@ pub fn parse_shown_type(origin: str, shown_text: str, plain_enums: Vec<str>)
     let scope = shown_namespace(lines, origin)
     let doc_lines: Vec<str> = []
     let plain_attr = plain_enums.contains(origin)
+    let is_sealed = false
     let header_idx: u64 = 0
     let is_enum = false
     let found_header = for i in 0..lines.len() {
@@ -76,6 +113,9 @@ pub fn parse_shown_type(origin: str, shown_text: str, plain_enums: Vec<str>)
         }
         if raw_trimmed.starts_with("@") && raw_trimmed.contains("plain: true") {
             plain_attr = true
+        }
+        if has_leading_attribute(raw_trimmed, "sealed") {
+            is_sealed = true
         }
         let trimmed = strip_leading_attributes(raw_trimmed)
         if trimmed.is_empty() { continue }
@@ -112,7 +152,7 @@ pub fn parse_shown_type(origin: str, shown_text: str, plain_enums: Vec<str>)
             fields,
             doc,
         }
-        return ParsedTypeDef { value: val, extra_values, custom_types, sources }
+        return ParsedTypeDef { value: val, extra_values, custom_types, sources, sealed: is_sealed }
     }
     let variants = parse_enum_body(scope, origin, body, mut extra_values, mut custom_types, mut sources)?
     if plain_attr {

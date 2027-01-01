@@ -65,7 +65,7 @@ providers = ["std.sys.SystemFs", "dep.lib.DiskStore"]
             project_dir: root,
             targets: [.Python],
         }
-        let proj = Project.open(req) catch {
+        let proj = open_project(req) catch {
             e => {
                 dbg("open failed: ${e.diagnostics[0].message}")
                 assert false
@@ -211,4 +211,110 @@ Workspace {
     let .Err(err_ffi) = denied_ffi else { assert false; return }
     assert err_ffi.diagnostics[0].code == "missing_dep_ffi"
     assert err_ffi.diagnostics[0].message.contains("dep.ffi")
+}
+
+test "PackageFacts decodes Blood 0.0.29 ffi_deps and enforces Grant.via chains and source" {
+    // Blood 0.0.29 pkg info with ffi_deps present vs omitted
+    let with_ffi = decode_output<PackageFacts>(
+        r#"{"ok":true,"command":"info","name":"app","version":"0.1.0","source":{"kind":"workspace","path":"pkg/app"},"test_only":false,"deps":["mid"],"ffi_deps":["mid"],"caps":[],"allow_ffi":false,"cached":false}"#,
+        "app",
+    )?
+    assert with_ffi.ffi_deps == ["mid"]
+    let without_ffi = decode_output<PackageFacts>(
+        r#"{"ok":true,"command":"info","name":"mid","version":"0.1.0","source":{"kind":"workspace","path":"pkg/mid"},"test_only":false,"deps":["low"],"caps":[],"allow_ffi":true,"cached":false}"#,
+        "mid",
+    )?
+    assert without_ffi.ffi_deps.is_empty()
+    assert without_ffi.allow_ffi
+
+    // Grant with source (.Blood and .Git { ... }) parses cleanly without confusing braces
+    let grants = parse_workspace_grants("""
+Workspace {
+    members: ["pkg/*"]
+    grants: [
+        Grant { via: ["ext.mid", "ext.ffi"], source: .Git { url: "https://example.invalid/ext.git", tag: "v1" }, caps: [.Fs], allow_ffi: true }
+        Grant { via: ["dep.pure", "dep.unrelated"], source: .Blood, caps: [.Fs], allow_ffi: true }
+    ]
+}
+""")
+    assert grants.len() == 2
+    assert grants[0].source.contains(".Git") && grants[0].allow_ffi && grants[0].caps == ["Fs"]
+    assert grants[1].source == ".Blood"
+
+    let packages: Vec<PackageFacts> = [
+        PackageFacts {
+            name: "app",
+            version: "0.1.0",
+            source: PackageSource { kind: "workspace", path: "pkg/app" },
+            deps: ["mid", "ext.mid", "dep.pure"],
+            ffi_deps: ["mid"],
+            caps: .Some(["Fs"]),
+            cached: false,
+        },
+        PackageFacts {
+            name: "mid",
+            version: "0.1.0",
+            source: PackageSource { kind: "workspace", path: "pkg/mid" },
+            deps: ["low"],
+            ffi_deps: ["low"],
+            caps: .Some([]),
+            cached: false,
+        },
+        PackageFacts {
+            name: "low",
+            version: "0.1.0",
+            source: PackageSource { kind: "workspace", path: "pkg/low" },
+            deps: [],
+            caps: .Some([]),
+            allow_ffi: true,
+            cached: false,
+        },
+        PackageFacts {
+            name: "ext.mid",
+            version: "0.1.0",
+            source: PackageSource { kind: "git", hash: "h1", commit: "c1" },
+            deps: ["ext.ffi"],
+            caps: .Some([]),
+            cached: true,
+        },
+        PackageFacts {
+            name: "ext.ffi",
+            version: "0.1.0",
+            source: PackageSource { kind: "git", hash: "h2", commit: "c2" },
+            deps: [],
+            caps: .Some(["Fs"]),
+            allow_ffi: true,
+            cached: true,
+        },
+        PackageFacts {
+            name: "dep.pure",
+            version: "0.1.0",
+            source: PackageSource { kind: "workspace", path: "pkg/dep-pure" },
+            deps: [],
+            caps: .Some([]),
+            cached: false,
+        },
+        PackageFacts {
+            name: "dep.unrelated",
+            version: "0.1.0",
+            source: PackageSource { kind: "workspace", path: "pkg/dep-unrelated" },
+            deps: [],
+            caps: .Some(["Fs"]),
+            allow_ffi: true,
+            cached: false,
+        },
+    ]
+
+    // Authorized via PackageFacts.ffi_deps (app -> mid -> low) and valid Grant.via (ext.mid -> ext.ffi)
+    let resolved = resolve_dep_grants_many(["app"], packages, [], grants, ["low", "ext.ffi"])?
+    assert resolved.len() == 2
+    assert resolved[0].name == "low" && resolved[0].allow_ffi
+    assert resolved[1].name == "ext.ffi" && resolved[1].allow_ffi
+    assert resolved[1].source.contains(".Git")
+
+    // Bogus Grant.via (dep.pure does NOT depend on dep.unrelated) must NOT authorize dep.unrelated
+    let rejected = try resolve_dep_grants_many(["app"], packages, [], grants, ["dep.unrelated"])
+    assert rejected.is_err()
+    let .Err(err) = rejected else { assert false; return }
+    assert err.diagnostics[0].code == "missing_dep_capability"
 }

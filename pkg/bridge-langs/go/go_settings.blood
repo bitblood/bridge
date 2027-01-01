@@ -485,21 +485,26 @@ priv fn go_discover_packages(d: bridge_core.Description, settings: GoSettings) -
     packages
 }
 
+@derive(Copy)
+priv enum GoFieldReserved {
+    Plain
+    Failure
+    Validated
+}
+
 priv fn go_plan_fields(
     settings: GoSettings,
     owner_origin: str,
     fields: Vec<bridge_core.Field>,
-    is_failure: bool,
-    reserve_validate: bool,
+    reserved: GoFieldReserved,
     mut names: Map<str, str>,
     mut checks: Vec<bridge_core.Name>,
 ) {
     let f_scope = "fields:$owner_origin"
-    if is_failure {
-        push_reserved_names(mut checks, f_scope, "go", ["Error", "Unwrap"])
-    }
-    if reserve_validate {
-        push_reserved_names(mut checks, f_scope, "go", ["Validate"])
+    match reserved {
+        .Failure => push_reserved_names(mut checks, f_scope, "go", ["Error", "Unwrap"])
+        .Validated => push_reserved_names(mut checks, f_scope, "go", ["Validate"])
+        .Plain => ()
     }
     for f in fields {
         let f_origin = "$owner_origin.${f.name}"
@@ -656,7 +661,8 @@ priv fn go_plan_enum_value(
             plain_constructors.insert(vr_origin.clone(), ctor.clone())
             checks.push(bridge_core.Name { origin: "$vr_origin#ctor", scope: pkg_scope.clone(), spelling: ctor })
         }
-        go_plan_fields(settings, vr_origin, vr.fields, is_failure, false, mut names, mut checks)
+        let reserved: GoFieldReserved = if is_failure { .Failure } else { .Plain }
+        go_plan_fields(settings, vr_origin, vr.fields, reserved, mut names, mut checks)
     }
 }
 
@@ -948,8 +954,14 @@ pub fn go_plan_names(d: bridge_core.Description, settings: GoSettings) -> GoNami
         names.insert(v.origin.clone(), type_name.clone())
         checks.push(bridge_core.Name { origin: v.origin.clone(), scope: pkg_scope.clone(), spelling: type_name.clone() })
         if v.kind is .Record {
-            let reserve_val = settings.models == "validate" && !is_failure
-            go_plan_fields(settings, v.origin, v.fields, is_failure, reserve_val, mut names, mut checks)
+            let reserved: GoFieldReserved = if is_failure {
+                .Failure
+            } else if settings.models == "validate" {
+                .Validated
+            } else {
+                .Plain
+            }
+            go_plan_fields(settings, v.origin, v.fields, reserved, mut names, mut checks)
         } else {
             go_plan_enum_value(settings, v, dir, pkg_scope, type_name, is_failure,
                 mut origin_pkg, mut names, mut error_variants, mut plain_constructors, mut checks)

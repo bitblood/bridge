@@ -334,22 +334,22 @@ priv fn java_render_record_body(d: bridge_core.Description, plan: JavaNaming, se
     "(${std.text.join(params, ", ")})$implements_clause$out"
 }
 
-priv fn java_emit_error_class(d: bridge_core.Description, plan: JavaNaming, settings: JavaSettings,
-        class_name: str, extends_cls: str, owner: str, fields: Vec<bridge_core.Field>,
-        positional: bool, doc: str, is_sealed_base: bool, permits: Vec<str>) -> str {
+priv fn java_emit_sealed_error_base(settings: JavaSettings, class_name: str,
+        extends_cls: str, doc: str, permits: Vec<str>) -> str {
     let out = java_file_header(settings)
     out.push(java_doc_comment(doc, ""))
-    let mods = if is_sealed_base {
-        "public abstract sealed class $class_name extends $extends_cls permits ${std.text.join(permits, ", ")}"
-    } else {
-        "public final class $class_name extends $extends_cls"
-    }
-    out.push("$mods {\n")
-    if is_sealed_base {
-        out.push("    protected $class_name(String message) { super(message); }\n")
-        out.push("}\n")
-        return out
-    }
+    out.push("public abstract sealed class $class_name extends $extends_cls permits ${std.text.join(permits, ", ")} {\n")
+    out.push("    protected $class_name(String message) { super(message); }\n")
+    out.push("}\n")
+    out
+}
+
+priv fn java_emit_error_class(d: bridge_core.Description, plan: JavaNaming, settings: JavaSettings,
+        class_name: str, extends_cls: str, owner: str, fields: Vec<bridge_core.Field>,
+        positional: bool, doc: str) -> str {
+    let out = java_file_header(settings)
+    out.push(java_doc_comment(doc, ""))
+    out.push("public final class $class_name extends $extends_cls {\n")
     let ctor_params: Vec<str> = []
     let assigns: Vec<str> = []
     let getters: Vec<str> = []
@@ -402,7 +402,7 @@ priv fn java_emit_value_files(d: bridge_core.Description, plan: JavaNaming, sett
                 let name = java_host_type(plan, v.origin)
                 if is_fail {
                     let src = java_emit_error_class(d, plan, settings, name, "BridgeException",
-                        v.origin, v.fields, false, doc, false, [])
+                        v.origin, v.fields, false, doc)
                     let p = "$dir/$name.java"
                     files.push(text_file(p, src))
                     paths.push(p)
@@ -434,13 +434,17 @@ priv fn java_emit_value_files(d: bridge_core.Description, plan: JavaNaming, sett
                         let vn = plan.error_variants.lookup(vorig) ?? default_error_variant_name(name, java_pascal_ident(vr.name))
                         vnames.push(vn.clone())
                         let vsrc = java_emit_error_class(d, plan, settings, vn, name, vorig,
-                            vr.fields, vr.positional, doc_of(d, vorig, vr.doc), false, [])
+                            vr.fields, vr.positional, doc_of(d, vorig, vr.doc))
                         let vp = "$dir/$vn.java"
                         files.push(text_file(vp, vsrc))
                         paths.push(vp)
                     }
-                    let bsrc = java_emit_error_class(d, plan, settings, name, "BridgeException",
-                        v.origin, [], false, doc, !vnames.is_empty(), vnames)
+                    let bsrc = if !vnames.is_empty() {
+                        java_emit_sealed_error_base(settings, name, "BridgeException", doc, vnames)
+                    } else {
+                        java_emit_error_class(d, plan, settings, name, "BridgeException",
+                            v.origin, [], false, doc)
+                    }
                     let bp = "$dir/$name.java"
                     files.push(text_file(bp, bsrc))
                     paths.push(bp)

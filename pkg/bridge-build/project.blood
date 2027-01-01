@@ -67,11 +67,6 @@ pub linear struct Project {
     priv owner: str
 }
 
-pub fn Project.open(request: CliRequest) -> Project
-        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
-    open_project(request)?
-}
-
 pub fn Project.close(move p: Project) needs { std.sys.Fs } {
     let Project { owner, .. } = move p
     remove_tree_best_effort(owner)
@@ -143,9 +138,14 @@ pub fn open_project(request: CliRequest) -> Project
             fix: "Check the selected member's path in workspace.blood.",
         })
     }
+    let check_dirs: Vec<str> = []
     for sp in selected_packages {
-        check_author(t, sp, graph.inputs)?
+        if find_package_facts(graph.packages, sp) is .Some(pf) && pf.source.kind == "workspace" {
+            let dir = std.path.normalize(pf.source.path)
+            if !dir.is_empty() { push_nonempty_unique(mut check_dirs, dir) }
+        }
     }
+    check_author(t, m.name, check_dirs, graph.inputs)?
     let catalog = catalog_for(t, graph.inputs)?
     let sdk_name = config.name.clone() ?? m.name.clone()
     let combined_caps: Vec<str> = []
@@ -806,14 +806,82 @@ priv struct PackageFacts {
     version: str
     source: PackageSource
     deps: Vec<str>
+    ffi_deps: Vec<str> = []
     caps: Option<Vec<str>> = .None
     allow_ffi: bool = false
     cached: bool
 }
 
+@derive(std.Json)
+priv struct WorkspaceGraphDep {
+    name: str
+    kind: str = ""
+    target: str = ""
+}
+
+@derive(std.Json)
+priv struct WorkspaceGraphMember {
+    name: str
+    dir: str
+    version: str = ""
+    deps: Vec<WorkspaceGraphDep> = []
+}
+
+@derive(std.Json)
+priv struct WorkspaceGraph {
+    schema_version: u32 = 1
+    workspace: bool = false
+    members: Vec<WorkspaceGraphMember> = []
+}
+
 priv struct PackageGraph {
     packages: Vec<PackageFacts> = []
     inputs: Vec<Input> = []
+}
+
+priv fn load_workspace_graph(t: Tools, location: str) -> WorkspaceGraph
+        needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
+    let text = command_text(t, ["--json", "--frozen", "pkg", "graph"], CommandFailure {
+        location: location.clone(),
+        code: "locked_input",
+        fix: "Check the workspace and package.lock, then run blood pkg fetch and retry offline.",
+    })?
+    decode_output<WorkspaceGraph>(text, location)?
+}
+
+priv fn find_graph_member(members: Vec<WorkspaceGraphMember>, name: str) -> Option<WorkspaceGraphMember> {
+    for member in members {
+        if member.name == name { return .Some(member.clone()) }
+    }
+    .None
+}
+
+priv fn workspace_member_facts(root: str, member: WorkspaceGraphMember) -> PackageFacts
+        needs { std.sys.Fs } fails { bridge_core.Problem } {
+    let manifest_path = std.path.join(std.path.join(root, member.dir), "package.blood")
+    let auth = if file_exists(manifest_path)? {
+        parse_package_auth(member.name, read_text(manifest_path)?)
+    } else {
+        PackageManifestAuth { package: member.name.clone() }
+    }
+    let caps = auth.caps.clone()
+    caps.sort()
+    let ffi_deps: Vec<str> = []
+    for d in auth.deps {
+        if d.allow_ffi { push_nonempty_unique(mut ffi_deps, d.name) }
+    }
+    ffi_deps.sort()
+    let deps: Vec<str> = [d.name.clone() for d in member.deps]
+    PackageFacts {
+        name: member.name.clone(),
+        version: member.version.clone(),
+        source: PackageSource { kind: "workspace", path: member.dir.clone() },
+        deps,
+        ffi_deps,
+        caps: .Some(caps),
+        allow_ffi: auth.has_ffi,
+        cached: false,
+    }
 }
 
 priv fn gather_sources(root: str, package: str, rel: str, mut inputs: Vec<Input>)
@@ -837,16 +905,23 @@ priv fn package_graph_many(t: Tools, roots: Vec<str>) -> PackageGraph
     let graph = PackageGraph {}
     let frontier: Vec<str> = []
     for r in roots { push_nonempty_unique(mut frontier, r) }
+    let first_root = frontier.get_cloned(0) ?? "workspace.blood"
+    let ws_graph = load_workspace_graph(t, first_root)?
     let i: u64 = 0
     while i < frontier.len() {
         let next = frontier[i].clone()
         i += 1
-        let text = command_text(t, ["--json", "pkg", "info", next.clone()], CommandFailure {
-            location: next.clone(),
-            code: "locked_input",
-            fix: "Check the workspace and package.lock, then run blood pkg fetch and retry offline.",
-        })?
-        let pkg = decode_output<PackageFacts>(text, next)?
+        let pkg = match find_graph_member(ws_graph.members, next) {
+            .Some(member) => workspace_member_facts(t.root, member)?
+            .None => {
+                let text = command_text(t, ["--json", "--frozen", "pkg", "info", next.clone()], CommandFailure {
+                    location: next.clone(),
+                    code: "locked_input",
+                    fix: "Check the workspace and package.lock, then run blood pkg fetch and retry offline.",
+                })?
+                decode_output<PackageFacts>(text, next)?
+            }
+        }
         if pkg.name != next {
             fail bridge_core.Problem.one(bridge_core.Diagnostic {
                 code: "package_identity",
@@ -948,9 +1023,13 @@ priv fn refusal_site(line: str, inputs: Vec<Input>, fallback: str) -> str {
     fallback.clone()
 }
 
-priv fn check_author(t: Tools, name: str, inputs: Vec<Input>)
+priv fn check_author(t: Tools, name: str, member_dirs: Vec<str>, inputs: Vec<Input>)
         needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
-    let output = invoke_blood(t, ["--json", "check", "--all-errors"])?
+    let args: Vec<str> = ["--json", "check", "--all-errors"]
+    for dir in member_dirs {
+        args.push(dir.clone())
+    }
+    let output = invoke_blood(t, args)?
     if output.status is .Code { code } && code == 0 { return }
     let text = decode_lossy_utf8(output.stdout)
     let report = std.json.decode<CheckOutput>(text) ?? CheckOutput {}
