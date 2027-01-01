@@ -34,9 +34,18 @@ priv struct RustMembers {
     decode: str
 }
 
+@derive(Copy)
+priv enum RustMemberStyle {
+    Record
+    NamedVariant
+    PositionalVariant
+}
+
 priv fn rust_members(d: bridge_core.Description, names: Map<str, str>, owner: str,
-        fields: Vec<bridge_core.Field>, record: bool, positional: bool)
+        fields: Vec<bridge_core.Field>, style: RustMemberStyle)
         -> RustMembers fails { bridge_core.Problem } {
+    let record = style is .Record
+    let positional = style is .PositionalVariant
     let declarations: Vec<str> = []
     let bindings: Vec<str> = []
     let reads: Vec<str> = []
@@ -82,7 +91,7 @@ priv fn rust_emit_model(mut src: str, d: bridge_core.Description, names: Map<str
     let derives = if is_non_cloneable { "#[derive(Debug)]" } else { "#[derive(Debug, Clone, PartialEq)]" }
     src.push("\n$derives\n$header")
     if v.kind is .Record {
-        let m = rust_members(d, names, v.origin, v.fields, true, false)?
+        let m = rust_members(d, names, v.origin, v.fields, .Record)?
         src.push("${m.declaration}\n")
         encode.push(m.encode)
         decode.push("        Ok(Self${m.decode})\n")
@@ -94,7 +103,8 @@ priv fn rust_emit_model(mut src: str, d: bridge_core.Description, names: Map<str
             let vr = v.variants[i]
             let key = "${v.origin}.${vr.name}"
             let label = rust_host(names, key)
-            let m = rust_members(d, names, key, vr.fields, false, vr.positional)?
+            let style: RustMemberStyle = if vr.positional { .PositionalVariant } else { .NamedVariant }
+            let m = rust_members(d, names, key, vr.fields, style)?
             src.push("    $label${m.declaration},\n")
             encode.push("            Self::$label${m.binding} => {\n                out.tag($i)?;\n${m.encode}            }\n")
             decode.push("            $i => Ok(Self::$label${m.decode}),\n")
@@ -286,10 +296,21 @@ priv fn rust_emit_op(mut src: str, d: bridge_core.Description, names: Map<str, s
     src.push("    runtime::invoke(${op.dispatch}, $quick, $writer)\n}\n")
 }
 
+priv struct RustPageSpec {
+    after: str
+    limit: str
+    size: u32
+    item: str
+}
+
 priv fn rust_emit_client_page(mut src: str, d: bridge_core.Description, names: Map<str, str>,
         cname: str, op: bridge_core.Operation, mname: str, mparams: Vec<str>,
-        after: str, limit: str, size: u32, item: str, mut signatures: Vec<bridge_core.Signature>)
+        page: RustPageSpec, mut signatures: Vec<bridge_core.Signature>)
         fails { bridge_core.Problem } {
+    let after = page.after
+    let limit = page.limit
+    let size = page.size
+    let item = page.item
     let ity = rust_type(d, names, item)?
     let ety = if op.failures.is_empty() { "" } else { ", ${rust_type(d, names, op.failures[0])?}" }
     let sig = "pub fn $mname(${std.text.join(mparams, ", ")}) -> PageIter<'_, $ity$ety>"
@@ -344,8 +365,14 @@ priv fn rust_emit_client_page(mut src: str, d: bridge_core.Description, names: M
     src.push("            Ok((_p.$items_f, _p.$next_f))\n        })\n    }\n")
 }
 
+@derive(Copy)
+priv struct RustMethodFlags {
+    has_callbacks: bool
+    client_has_cbs: bool
+}
+
 priv fn rust_emit_client_method(mut src: str, d: bridge_core.Description, names: Map<str, str>,
-        validated: Vec<str>, has_callbacks: bool, client_has_cbs: bool, cname: str,
+        validated: Vec<str>, flags: RustMethodFlags, cname: str,
         op: bridge_core.Operation, mut signatures: Vec<bridge_core.Signature>)
         fails { bridge_core.Problem } {
     let mname = rust_host(names, op.origin)
@@ -372,10 +399,10 @@ priv fn rust_emit_client_method(mut src: str, d: bridge_core.Description, names:
             rust_emit_op_header(d, op, mut signatures, sig, "$cname.$mname", "    ", mut src)
             rust_emit_validate_params(mut src, names, validated, op.origin, vis, "        ")
             let w = rust_emit_encode_params(mut src, names, op.origin, vis, "        ", false)
-            let direct_sync = !op.uses_tasks && op.callbacks.is_empty() && !op.host_error && !client_has_cbs
+            let direct_sync = !op.uses_tasks && op.callbacks.is_empty() && !op.host_error && !flags.client_has_cbs
             if direct_sync {
                 src.push("        self.inner.invoke_sync(${op.dispatch}, $w)\n    }\n")
-            } else if has_callbacks {
+            } else if flags.has_callbacks {
                 rust_emit_cb_handler_expr(mut src, d, names, op.callbacks, op.optional, "        ")?
                 src.push("        self.inner.invoke(${op.dispatch}, $w, _cb)\n    }\n")
             } else {
@@ -383,7 +410,8 @@ priv fn rust_emit_client_method(mut src: str, d: bridge_core.Description, names:
             }
         }
         .Page { after, limit, size, item } => {
-            rust_emit_client_page(mut src, d, names, cname, op, mname, mparams, after, limit, size, item, mut signatures)?
+            rust_emit_client_page(mut src, d, names, cname, op, mname, mparams,
+                RustPageSpec { after: after.clone(), limit: limit.clone(), size, item: item.clone() }, mut signatures)?
         }
         .Stream { item, demand, .. } => {
             let ity = rust_type(d, names, item)?
@@ -442,8 +470,9 @@ priv fn rust_emit_client(mut src: str, d: bridge_core.Description, names: Map<st
     let close_err = rust_err_type(d, names, close_failures)?
     src.push("\n    pub fn close(mut self) -> Result<(), $close_err> {\n        self.inner.close_now()\n    }\n")
 
+    let method_flags = RustMethodFlags { has_callbacks, client_has_cbs: !client_cbs.is_empty() }
     for op in decl.operations {
-        rust_emit_client_method(mut src, d, names, validated, has_callbacks, !client_cbs.is_empty(), cname, op, mut signatures)?
+        rust_emit_client_method(mut src, d, names, validated, method_flags, cname, op, mut signatures)?
     }
     src.push("}\n")
 }

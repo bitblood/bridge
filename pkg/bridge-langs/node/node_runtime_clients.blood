@@ -851,7 +851,7 @@ priv fn node_emit_js_decode_failure(mut out: str, d: bridge_core.Description,
         settings: NodeSettings, failures: Vec<str>, bytes_expr: str, vars: NodeOpVars, indent: str) {
     out.push("${indent}const ${vars.br} = new _WireIn($bytes_expr);\n")
     if failures.len() == 1 {
-        out.push("${indent}const ${vars.err} = ${node_js_decode_call_with(d, settings, failures[0], "1", vars.br)};\n")
+        out.push("${indent}const ${vars.err} = ${node_js_decode_call(d, settings, failures[0], "1", vars.br)};\n")
         out.push("${indent}${vars.br}.checkEnd();\n")
         return
     }
@@ -859,7 +859,7 @@ priv fn node_emit_js_decode_failure(mut out: str, d: bridge_core.Description,
     out.push("${indent}let ${vars.err};\n")
     out.push("${indent}switch (${vars.fi}) {\n")
     for fi in 0..failures.len() {
-        out.push("${indent}  case $fi: ${vars.err} = ${node_js_decode_call_with(d, settings, failures[fi], "1", vars.br)}; break;\n")
+        out.push("${indent}  case $fi: ${vars.err} = ${node_js_decode_call(d, settings, failures[fi], "1", vars.br)}; break;\n")
     }
     out.push("${indent}  default: throw new ProtocolError(\"Invalid declared failure index\");\n")
     out.push("${indent}}\n${indent}${vars.br}.checkEnd();\n")
@@ -914,9 +914,15 @@ priv fn node_js_required_param_names(d: bridge_core.Description, plan: NodeNamin
     out
 }
 
-priv fn node_emit_js_options_prelude(mut out: str, opt_required: bool,
-        check_aborted: bool, vars: NodeOpVars, indent: str) {
-    if opt_required {
+@derive(Copy)
+priv struct NodeOptionsPrelude {
+    required: bool = false
+    check_aborted: bool = false
+}
+
+priv fn node_emit_js_options_prelude(mut out: str, prelude: NodeOptionsPrelude,
+        vars: NodeOpVars, indent: str) {
+    if prelude.required {
         out.push("${indent}if (typeof options !== \"object\" || options === null) {\n")
         out.push("${indent}  throw new ArgumentError(\"Expected options object with required callbacks\");\n")
         out.push("${indent}}\n${indent}const ${vars.opts} = options;\n")
@@ -926,7 +932,7 @@ priv fn node_emit_js_options_prelude(mut out: str, opt_required: bool,
         out.push("${indent}}\n${indent}const ${vars.opts} = options ?? {};\n")
     }
     out.push("${indent}const ${vars.signal} = ${vars.opts}.signal;\n")
-    if check_aborted {
+    if prelude.check_aborted {
         out.push("${indent}if (${vars.signal} != null && ${vars.signal}.aborted) throw _makeAbortError();\n")
     }
 }
@@ -985,7 +991,7 @@ priv fn node_emit_js_encode_one_param(mut out: str, d: bridge_core.Description, 
         return
     }
     let k = std.json.encode(p_name)
-    if node_nested_option_patch(d, p) is .Some(inner) {
+    if nested_option_patch(d, p) is .Some(inner) {
         out.push("${indent}if (!Object.prototype.hasOwnProperty.call(${vars.opts}, $k) || ${vars.opts}[$k] === undefined) {\n")
         out.push("${indent}  ${vars.bw}.rawU8(0);\n")
         out.push("${indent}} else if (${vars.opts}[$k] === null) {\n")
@@ -1045,9 +1051,17 @@ priv fn node_emit_js_encode_params(mut out: str, d: bridge_core.Description, pla
     node_emit_js_encode_params_body(mut out, d, plan, settings, op, vars, indent)
 }
 
+@derive(Copy)
+priv struct NodeReplyDispatch {
+    result_wrapper: bool
+    include_host_err: bool = false
+}
+
 priv fn node_emit_js_reply_dispatch(mut out: str, d: bridge_core.Description,
-        settings: NodeSettings, op: bridge_core.Operation, has_result_wrapper: bool,
-        include_host_err: bool, vars: NodeOpVars, indent: str) {
+        settings: NodeSettings, op: bridge_core.Operation, dispatch: NodeReplyDispatch,
+        vars: NodeOpVars, indent: str) {
+    let has_result_wrapper = dispatch.result_wrapper
+    let include_host_err = dispatch.include_host_err
     out.push("${indent}if (${vars.reply}.status === 1) {\n")
     out.push("${indent}  const ${vars.br} = new _WireIn(${vars.reply}.bytes);\n")
     if op.result == "()" {
@@ -1055,7 +1069,7 @@ priv fn node_emit_js_reply_dispatch(mut out: str, d: bridge_core.Description,
         if has_result_wrapper { out.push("${indent}  return { ok: true, value: undefined };\n") }
         else { out.push("${indent}  return;\n") }
     } else {
-        out.push("${indent}  const ${vars.val} = ${node_js_decode_call_with(d, settings, op.result, "1", vars.br)};\n")
+        out.push("${indent}  const ${vars.val} = ${node_js_decode_call(d, settings, op.result, "1", vars.br)};\n")
         out.push("${indent}  ${vars.br}.checkEnd();\n")
         if has_result_wrapper { out.push("${indent}  return { ok: true, value: ${vars.val} };\n") }
         else { out.push("${indent}  return ${vars.val};\n") }
@@ -1092,7 +1106,7 @@ priv fn node_emit_js_client_open(mut out: str, d: bridge_core.Description, plan:
     let open_has_result = settings.errors == "result" && node_op_error_union(d, plan, settings, open_op) != "never"
 
     out.push("  static async open(${std.text.join(open_params, ", ")}) {\n")
-    node_emit_js_options_prelude(mut out, !client_cb_ops.is_empty(), true, vars, "    ")
+    node_emit_js_options_prelude(mut out, NodeOptionsPrelude { required: !client_cb_ops.is_empty(), check_aborted: true }, vars, "    ")
     for cb_op in client_cb_ops {
         let k = std.json.encode(node_host_name(plan, cb_op.origin))
         out.push("    if (typeof ${vars.opts}[$k] !== \"function\") {\n")
@@ -1160,7 +1174,7 @@ priv fn node_emit_js_client_page(mut out: str, d: bridge_core.Description, plan:
     out.push("    const ${vars.build_payload} = (cursor, lim) => _concatBytes(\n")
     out.push("      ${vars.snaps}.map((s) => s === \"__AFTER__\" ? _encodeCursorU64(cursor) : (s === \"__LIMIT__\" ? _encodeLimitU32(lim) : s))\n    );\n")
     out.push("    const ${vars.decode_page} = (bytes) => {\n      const ${vars.br} = new _WireIn(bytes);\n")
-    out.push("      const ${vars.page} = ${node_js_decode_call_with(d, settings, op.result, "1", vars.br)};\n      ${vars.br}.checkEnd();\n      return ${vars.page};\n    };\n")
+    out.push("      const ${vars.page} = ${node_js_decode_call(d, settings, op.result, "1", vars.br)};\n      ${vars.br}.checkEnd();\n      return ${vars.page};\n    };\n")
     node_emit_js_decode_fail_fn(mut out, d, settings, op.failures, vars)
     let res_flag = if settings.errors == "result" { "true" } else { "false" }
     out.push("    return _createPageIterable(this, this.#handle, ${op.dispatch}, ${vars.build_payload}, $size, ${vars.decode_page}, ${vars.decode_fail}, ${vars.cb}, ${vars.signal}, $res_flag, () => this.#closed);\n")
@@ -1230,25 +1244,25 @@ priv fn node_emit_js_client_method(mut out: str, d: bridge_core.Description, pla
     match op.delivery {
         .Single => {
             out.push("  async $m_name(${std.text.join(js_params, ", ")}) {\n")
-            node_emit_js_options_prelude(mut out, opt_required, true, vars, "    ")
+            node_emit_js_options_prelude(mut out, NodeOptionsPrelude { required: opt_required, check_aborted: true }, vars, "    ")
             node_emit_js_call_cb_setup(mut out, d, plan, settings, op, call_cb_ops, vars)
             let wrap_val = has_result_wrapper && settings.models == "zod" && node_op_uses_shape(d, plan, op)
             node_emit_js_encode_params_checked(mut out, d, plan, settings, op, vars, wrap_val, "    ")
             out.push("    if (this.#closed) throw new ClosedError();\n")
             out.push("    const ${vars.reply} = await _invokeAdmitted(${op.dispatch}, ${vars.payload}, this.#handle, false, ${vars.cb}, ${vars.signal});\n")
-            node_emit_js_reply_dispatch(mut out, d, settings, op, has_result_wrapper, needs.has_callbacks, vars, "    ")
+            node_emit_js_reply_dispatch(mut out, d, settings, op, NodeReplyDispatch { result_wrapper: has_result_wrapper, include_host_err: needs.has_callbacks }, vars, "    ")
             out.push("  }\n\n")
         }
         .Page { after, limit, size, .. } => {
             out.push("  $m_name(${std.text.join(js_params, ", ")}) {\n")
-            node_emit_js_options_prelude(mut out, opt_required, false, vars, "    ")
+            node_emit_js_options_prelude(mut out, NodeOptionsPrelude { required: opt_required }, vars, "    ")
             node_emit_js_call_cb_setup(mut out, d, plan, settings, op, call_cb_ops, vars)
             node_emit_js_client_page(mut out, d, plan, settings, op, after, limit, size, vars)
             out.push("  }\n\n")
         }
         .Stream { item, demand, .. } => {
             out.push("  $m_name(${std.text.join(js_params, ", ")}) {\n")
-            node_emit_js_options_prelude(mut out, opt_required, false, vars, "    ")
+            node_emit_js_options_prelude(mut out, NodeOptionsPrelude { required: opt_required }, vars, "    ")
             if call_cb_ops.is_empty() {
                 out.push("    const ${vars.cb} = null;\n")
             } else {
@@ -1259,11 +1273,11 @@ priv fn node_emit_js_client_method(mut out: str, d: bridge_core.Description, pla
             if demand > 1 {
                 out.push("    const ${vars.decode_item} = (bytes) => {\n      const ${vars.br} = new _WireIn(bytes);\n")
                 out.push("      const _bn = ${vars.br}.rawU32();\n      const ${vars.item} = [];\n")
-                out.push("      for (let _bi = 0; _bi < _bn; _bi++) { ${vars.item}.push(${node_js_decode_call_with(d, settings, item, "1", vars.br)}); }\n")
+                out.push("      for (let _bi = 0; _bi < _bn; _bi++) { ${vars.item}.push(${node_js_decode_call(d, settings, item, "1", vars.br)}); }\n")
                 out.push("      ${vars.br}.checkEnd();\n      return ${vars.item};\n    };\n")
             } else {
                 out.push("    const ${vars.decode_item} = (bytes) => {\n      const ${vars.br} = new _WireIn(bytes);\n")
-                out.push("      const ${vars.item} = ${node_js_decode_call_with(d, settings, item, "1", vars.br)};\n      ${vars.br}.checkEnd();\n      return ${vars.item};\n    };\n")
+                out.push("      const ${vars.item} = ${node_js_decode_call(d, settings, item, "1", vars.br)};\n      ${vars.br}.checkEnd();\n      return ${vars.item};\n    };\n")
             }
             node_emit_js_decode_fail_fn(mut out, d, settings, op.failures, vars)
             let res_flag = if is_result_mode { "true" } else { "false" }
@@ -1366,7 +1380,7 @@ priv fn node_emit_js_sync_companion(mut out: str, d: bridge_core.Description,
         out.push("  } catch (${vars.verr}) {\n    if (${vars.verr} instanceof ValidationError) return { ok: false, error: ${vars.verr} };\n    throw ${vars.verr};\n")
     }
     out.push("  } finally {\n    ${vars.bw}.release();\n  }\n")
-    node_emit_js_reply_dispatch(mut out, d, settings, op, has_result_wrapper, false, vars, "  ")
+    node_emit_js_reply_dispatch(mut out, d, settings, op, NodeReplyDispatch { result_wrapper: has_result_wrapper }, vars, "  ")
     out.push("}\n\n")
 }
 
@@ -1376,7 +1390,7 @@ priv fn node_emit_js_standalone_stream(mut out: str, d: bridge_core.Description,
         item: str, demand: u32) {
     out.push("export function $fn_name(${std.text.join(js_params, ", ")}) {\n")
     if has_opt {
-        node_emit_js_options_prelude(mut out, false, false, vars, "  ")
+        node_emit_js_options_prelude(mut out, NodeOptionsPrelude {}, vars, "  ")
     } else {
         out.push("  const ${vars.signal} = undefined;\n")
     }
@@ -1384,11 +1398,11 @@ priv fn node_emit_js_standalone_stream(mut out: str, d: bridge_core.Description,
     if demand > 1 {
         out.push("  const ${vars.decode_item} = (bytes) => {\n    const ${vars.br} = new _WireIn(bytes);\n")
         out.push("    const _bn = ${vars.br}.rawU32();\n    const ${vars.item} = [];\n")
-        out.push("    for (let _bi = 0; _bi < _bn; _bi++) { ${vars.item}.push(${node_js_decode_call_with(d, settings, item, "1", vars.br)}); }\n")
+        out.push("    for (let _bi = 0; _bi < _bn; _bi++) { ${vars.item}.push(${node_js_decode_call(d, settings, item, "1", vars.br)}); }\n")
         out.push("    ${vars.br}.checkEnd();\n    return ${vars.item};\n  };\n")
     } else {
         out.push("  const ${vars.decode_item} = (bytes) => {\n    const ${vars.br} = new _WireIn(bytes);\n")
-        out.push("    const ${vars.item} = ${node_js_decode_call_with(d, settings, item, "1", vars.br)};\n    ${vars.br}.checkEnd();\n    return ${vars.item};\n  };\n")
+        out.push("    const ${vars.item} = ${node_js_decode_call(d, settings, item, "1", vars.br)};\n    ${vars.br}.checkEnd();\n    return ${vars.item};\n  };\n")
     }
     node_emit_js_decode_fail_fn(mut out, d, settings, op.failures, vars)
     let res_flag = if settings.errors == "result" { "true" } else { "false" }
@@ -1459,7 +1473,7 @@ priv fn node_emit_js_operations_with_needs(mut out: str, d: bridge_core.Descript
                     out.push("  const ${vars.reply} = await _invokeAsync(${op.dispatch}, ${vars.payload}, ${vars.signal});\n")
                 }
             }
-            node_emit_js_reply_dispatch(mut out, d, settings, op, has_result_wrapper, false, vars, "  ")
+            node_emit_js_reply_dispatch(mut out, d, settings, op, NodeReplyDispatch { result_wrapper: has_result_wrapper }, vars, "  ")
             out.push("}\n\n")
             if !is_quick && node_is_pure_sync_op(entry.kind, op) {
                 node_emit_js_sync_companion(mut out, d, plan, settings, op, has_result_wrapper)

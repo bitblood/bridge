@@ -90,7 +90,7 @@ pub fn js_hard_keywords() -> Vec<str> {
     ]
 }
 
-priv fn js_reserved_module_words(arrow: bool, is_zod: bool) -> Vec<str> {
+priv fn js_reserved_module_words(settings: NodeSettings) -> Vec<str> {
     let out = js_hard_keywords()
     for w in [
         "async", "type", "namespace", "declare", "abstract", "unknown", "never", "any",
@@ -107,11 +107,11 @@ priv fn js_reserved_module_words(arrow: bool, is_zod: bool) -> Vec<str> {
     ] {
         out.push(w.clone())
     }
-    if arrow {
+    if settings.arrow {
         out.push("ArrowBatch")
         out.push("ArrowCDataPointers")
     }
-    if is_zod {
+    if settings.models == "zod" {
         out.push("z")
     }
     out
@@ -237,21 +237,31 @@ pub fn node_call_cb_prop(settings: NodeSettings, cb_op_origin: str) -> str {
     }
 }
 
+@derive(Copy)
+priv enum NodeOpOptionsMode {
+    NoOptions
+    WithoutSignal
+    WithSignal
+}
+
 priv fn node_plan_op_params(
     d: bridge_core.Description,
     settings: NodeSettings,
     op: bridge_core.Operation,
-    has_opt: bool,
-    reserve_signal: bool,
+    opt_mode: NodeOpOptionsMode,
     mut names: Map<str, str>,
     mut checks: Vec<bridge_core.Name>,
 ) {
     let param_scope = "params:${op.origin}"
     let opt_scope = "options:${op.origin}"
     push_reserved_names(mut checks, param_scope, "typescript", js_hard_keywords())
-    if has_opt {
-        push_reserved_names(mut checks, param_scope, "typescript", ["options"])
-        if reserve_signal {
+    match opt_mode {
+        .NoOptions => ()
+        .WithoutSignal => {
+            push_reserved_names(mut checks, param_scope, "typescript", ["options"])
+        }
+        .WithSignal => {
+            push_reserved_names(mut checks, param_scope, "typescript", ["options"])
             push_reserved_names(mut checks, opt_scope, "typescript", ["signal"])
         }
     }
@@ -297,7 +307,7 @@ priv fn node_plan_client_entry(
         let open_opt = "${cls_name}OpenOptions"
         options_types.insert(cf.open.origin.clone(), open_opt.clone())
         checks.push(bridge_core.Name { origin: "${entry.origin}#open_options", scope: "module", spelling: open_opt })
-        node_plan_op_params(d, settings, cf.open, true, true, mut names, mut checks)
+        node_plan_op_params(d, settings, cf.open, .WithSignal, mut names, mut checks)
         if entry.client is .Some(binding) {
             let open_opt_scope = "options:${cf.open.origin}"
             for cb_op in bridge_core.collect_callback_ops(d, binding.callbacks) {
@@ -320,7 +330,7 @@ priv fn node_plan_client_entry(
         }
         options_types.insert(op.origin.clone(), opt_name.clone())
         checks.push(bridge_core.Name { origin: "${op.origin}#options", scope: "module", spelling: opt_name })
-        node_plan_op_params(d, settings, op, true, true, mut names, mut checks)
+        node_plan_op_params(d, settings, op, .WithSignal, mut names, mut checks)
         let opt_scope = "options:${op.origin}"
         for cb_op in bridge_core.collect_callback_ops(d, op.callbacks) {
             let prop = node_call_cb_prop(settings, cb_op.origin)
@@ -334,23 +344,28 @@ priv fn node_plan_client_entry(
     }
 }
 
+@derive(Copy)
+priv enum NodeFieldOwner {
+    Record
+    RecordError
+    EnumVariant
+    ErrorVariant
+}
+
 priv fn node_plan_fields(
     settings: NodeSettings,
     owner_origin: str,
     fields: Vec<bridge_core.Field>,
-    is_fail: bool,
-    allow_message: bool,
-    reserve_type_tag: bool,
+    owner: NodeFieldOwner,
     mut names: Map<str, str>,
     mut checks: Vec<bridge_core.Name>,
 ) {
     let field_scope = "fields:$owner_origin"
-    if is_fail {
-        let reserved = if allow_message { js_record_error_reserved_members() } else { js_error_reserved_members() }
-        push_reserved_names(mut checks, field_scope, "Error", reserved)
-    }
-    if reserve_type_tag {
-        push_reserved_names(mut checks, field_scope, "typescript", ["type"])
+    match owner {
+        .Record => ()
+        .RecordError => push_reserved_names(mut checks, field_scope, "Error", js_record_error_reserved_members())
+        .ErrorVariant => push_reserved_names(mut checks, field_scope, "Error", js_error_reserved_members())
+        .EnumVariant => push_reserved_names(mut checks, field_scope, "typescript", ["type"])
     }
     for f in fields {
         let f_origin = "$owner_origin.${f.name}"
@@ -380,13 +395,13 @@ priv fn node_plan_enum_value(
             error_variants.insert(vr_origin.clone(), cls.clone())
             names.insert(vr_origin.clone(), cls.clone())
             checks.push(bridge_core.Name { origin: vr_origin.clone(), scope: "module", spelling: cls })
-            node_plan_fields(settings, vr_origin, vr.fields, true, false, false, mut names, mut checks)
+            node_plan_fields(settings, vr_origin, vr.fields, .ErrorVariant, mut names, mut checks)
         } else if !v.plain {
             let tag = bridge_core.lookup_rename(settings.renames, vr_origin) ?? vr.name.clone()
             names.insert(vr_origin.clone(), tag.clone())
             checks.push(bridge_core.Name { origin: vr_origin.clone(), scope: vr_scope.clone(), spelling: tag })
             if !plain {
-                node_plan_fields(settings, vr_origin, vr.fields, false, false, true, mut names, mut checks)
+                node_plan_fields(settings, vr_origin, vr.fields, .EnumVariant, mut names, mut checks)
             }
         }
     }
@@ -425,7 +440,7 @@ pub fn node_plan_names(d: bridge_core.Description, settings: NodeSettings) -> No
     let checks: Vec<bridge_core.Name> = []
     let seen_cb_ops: Vec<str> = []
 
-    push_reserved_names(mut checks, "module", "typescript", js_reserved_module_words(settings.arrow, settings.models == "zod"))
+    push_reserved_names(mut checks, "module", "typescript", js_reserved_module_words(settings))
     for path in ["package.json", "README.md", "dist/index.js", "dist/index.d.ts"] {
         checks.push(bridge_core.Name {
             origin: "sdk.$path",
@@ -462,7 +477,14 @@ pub fn node_plan_names(d: bridge_core.Description, settings: NodeSettings) -> No
                 options_types.insert(op.origin.clone(), opt_name.clone())
                 checks.push(bridge_core.Name { origin: "${op.origin}#options", scope: "module", spelling: opt_name })
             }
-            node_plan_op_params(d, settings, op, has_opt, !is_quick, mut names, mut checks)
+            let opt_mode = if !has_opt {
+                NodeOpOptionsMode.NoOptions
+            } else if is_quick {
+                NodeOpOptionsMode.WithoutSignal
+            } else {
+                NodeOpOptionsMode.WithSignal
+            }
+            node_plan_op_params(d, settings, op, opt_mode, mut names, mut checks)
         }
     }
 
@@ -486,7 +508,8 @@ pub fn node_plan_names(d: bridge_core.Description, settings: NodeSettings) -> No
             })
         }
         if v.kind is .Record {
-            node_plan_fields(settings, v.origin, v.fields, is_fail, true, false, mut names, mut checks)
+            let owner = if is_fail { NodeFieldOwner.RecordError } else { NodeFieldOwner.Record }
+            node_plan_fields(settings, v.origin, v.fields, owner, mut names, mut checks)
         } else {
             node_plan_enum_value(settings, v, type_name, is_fail, mut names, mut error_variants, mut checks)
         }

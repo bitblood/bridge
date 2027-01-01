@@ -27,17 +27,13 @@ pub fn go_push_doc(mut out: str, indent: str, doc: str, extra_lines: Vec<str>) {
     }
 }
 
-pub fn go_nested_option_patch(d: bridge_core.Description, f: bridge_core.Field) -> Option<str> {
-    nested_option_patch(d, f)
-}
-
 /// Return inner type `T` when `f` is a defaulted `Option<T>` whose default is
 /// non-None (e.g. `.Some("d")` or computed), so `Unchanged`, `Clear` (`None`),
 /// and `Set(v)` (`Some(v)`) must remain distinct via `bridgeabi.Change[T]`.
 pub fn go_defaulted_non_none_option(d: bridge_core.Description, f: bridge_core.Field) -> Option<str> {
     if f.fallback is .Required { return .None }
     if f.fallback is .Literal { kind, .. } && kind == "none" { return .None }
-    if go_nested_option_patch(d, f).is_some() { return .None }
+    if nested_option_patch(d, f).is_some() { return .None }
     let .Some(v) = bridge_core.find_value(d, f.ty) else { return .None }
     if !(v.kind is .Option) || v.args.is_empty() { return .None }
     .Some(v.args[0].clone())
@@ -90,7 +86,7 @@ priv fn go_value_type(d: bridge_core.Description, plan: GoNaming, settings: GoSe
 /// and pointer presence for defaulted scalars/records.
 pub fn go_field_type(d: bridge_core.Description, plan: GoNaming, settings: GoSettings,
         current_dir: str, f: bridge_core.Field) -> str {
-    if go_nested_option_patch(d, f) is .Some(inner_ty) {
+    if nested_option_patch(d, f) is .Some(inner_ty) {
         return "bridgeabi.Change[${go_type(d, plan, settings, current_dir, inner_ty)}]"
     }
     if go_defaulted_non_none_option(d, f) is .Some(inner_ty) {
@@ -111,7 +107,7 @@ pub fn go_field_type(d: bridge_core.Description, plan: GoNaming, settings: GoSet
 
 pub fn go_field_uses_ptr_presence(d: bridge_core.Description, f: bridge_core.Field) -> bool {
     if f.fallback is .Required { return false }
-    if go_nested_option_patch(d, f).is_some() { return false }
+    if nested_option_patch(d, f).is_some() { return false }
     if go_defaulted_non_none_option(d, f).is_some() { return false }
     if bridge_core.find_value(d, f.ty) is .Some(v) {
         match v.kind {
@@ -124,7 +120,7 @@ pub fn go_field_uses_ptr_presence(d: bridge_core.Description, f: bridge_core.Fie
 
 pub fn go_is_nil_omitted_default(d: bridge_core.Description, f: bridge_core.Field) -> bool {
     if f.fallback is .Required { return false }
-    if go_nested_option_patch(d, f).is_some() { return false }
+    if nested_option_patch(d, f).is_some() { return false }
     if go_defaulted_non_none_option(d, f).is_some() { return false }
     if bridge_core.find_value(d, f.ty) is .Some(v) {
         match v.kind {
@@ -154,7 +150,7 @@ pub fn go_codec_ident(origin: str) -> str {
 // ---------------------------------------------------------------------------
 
 priv fn go_unwrap_constraint_leaf(d: bridge_core.Description, f: bridge_core.Field) -> str {
-    if go_nested_option_patch(d, f) is .Some(inner) { return inner }
+    if nested_option_patch(d, f) is .Some(inner) { return inner }
     let .Some(v) = bridge_core.find_value(d, f.ty) else { return f.ty.clone() }
     if (v.kind is .Option || v.kind is .Patch) && !v.args.is_empty() {
         return v.args[0].clone()
@@ -246,7 +242,7 @@ priv fn go_validate_tag_body(d: bridge_core.Description, owner_origin: str, f: b
 
 priv fn go_struct_tag(d: bridge_core.Description, settings: GoSettings,
         owner_origin: str, f: bridge_core.Field, is_failure: bool) -> str {
-    let json_part = if go_nested_option_patch(d, f).is_some()
+    let json_part = if nested_option_patch(d, f).is_some()
         || go_defaulted_non_none_option(d, f).is_some()
         || (bridge_core.find_value(d, f.ty) is .Some(v) && v.kind is .Patch) {
         "json:\"${f.name},omitzero\""
@@ -518,7 +514,7 @@ priv fn go_emit_validate_method(mut out: str, d: bridge_core.Description, plan: 
         let fname = go_host_name(plan, "${v.origin}.${f.name}")
         let fpath = "/${f.name}"
         let body = ""
-        let is_patch = go_nested_option_patch(d, f).is_some()
+        let is_patch = nested_option_patch(d, f).is_some()
             || go_defaulted_non_none_option(d, f).is_some()
             || (bridge_core.find_value(d, f.ty) is .Some(fv) && fv.kind is .Patch)
         let is_ptr = go_field_uses_ptr_presence(d, f)
@@ -1066,7 +1062,7 @@ pub fn go_emit_encode_param(mut out: str, d: bridge_core.Description, plan: GoNa
     let ev = site.err_var
     let sp = site.scratch
     let ret_err = "return ${zero_ret}$ev"
-    if go_nested_option_patch(d, f) is .Some(inner_ty) {
+    if nested_option_patch(d, f) is .Some(inner_ty) {
         let d2 = if depth_base == "1" { "2" } else { "$depth_base+1" }
         let d3 = if depth_base == "1" { "3" } else { "$depth_base+2" }
         out.push("${indent}if $expr.IsUnchanged() {\n${indent}\tif $ev := $w.RawU8(0); $ev != nil { $ret_err }\n")
@@ -1137,7 +1133,7 @@ pub fn go_emit_encode_param(mut out: str, d: bridge_core.Description, plan: GoNa
 priv fn go_emit_field_decode(mut out: str, d: bridge_core.Description, plan: GoNaming,
         settings: GoSettings, current_dir: str, f: bridge_core.Field,
         target: str, zero_ret: str, ind: str) {
-    if go_nested_option_patch(d, f) is .Some(inner_ty) {
+    if nested_option_patch(d, f) is .Some(inner_ty) {
         let inner_go = go_type(d, plan, settings, current_dir, inner_ty)
         out.push("${ind}{\n${ind}\tif err := r.Node(depth+1); err != nil { return ${zero_ret}err }\n")
         out.push("${ind}\t_t0, err := r.ReadTag()\n${ind}\tif err != nil { return ${zero_ret}err }\n")
@@ -1197,7 +1193,9 @@ priv fn go_emit_record_codec(mut out: str, d: bridge_core.Description, plan: GoN
 
 priv fn go_emit_enum_codec(mut out: str, d: bridge_core.Description, plan: GoNaming,
         settings: GoSettings, current_dir: str, v: bridge_core.Value,
-        fn_id: str, qtype: str, is_failure: bool, is_shape: bool) {
+        fn_id: str, qtype: str) {
+    let is_failure = plan.failure_types.contains(v.origin)
+    let is_shape = plan.shape_models.contains(v.origin)
     if bridge_core.is_plain_enum(v) && !is_failure {
         out.push("func encode_${fn_id}(w *bridgeabi.WireOut, val $qtype, depth int, runVal bool) error {\n")
         out.push("\tif err := w.Node(depth); err != nil { return err }\n")
@@ -1267,12 +1265,11 @@ pub fn go_emit_value_codecs(mut out: str, d: bridge_core.Description, plan: GoNa
         if !(v.kind is .Record || v.kind is .Enum) { continue }
         let fn_id = go_codec_ident(v.origin)
         let qtype = go_qualified_type(plan, current_dir, v.origin)
-        let is_failure = plan.failure_types.contains(v.origin)
-        let is_shape = plan.shape_models.contains(v.origin)
         if v.kind is .Record {
+            let is_shape = plan.shape_models.contains(v.origin)
             go_emit_record_codec(mut out, d, plan, settings, current_dir, v, fn_id, qtype, is_shape)
         } else {
-            go_emit_enum_codec(mut out, d, plan, settings, current_dir, v, fn_id, qtype, is_failure, is_shape)
+            go_emit_enum_codec(mut out, d, plan, settings, current_dir, v, fn_id, qtype)
         }
     }
 }
