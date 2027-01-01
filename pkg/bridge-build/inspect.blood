@@ -378,6 +378,7 @@ pub struct ParsedTypeDef {
     pub extra_values: Vec<bridge_core.Value>
     pub custom_types: Vec<str>
     pub sources: Vec<bridge_core.Source>
+    pub sealed: bool = false
 }
 
 priv fn is_primitive_type(name: str) -> bool {
@@ -394,6 +395,8 @@ priv fn normalize_container_base(name: str) -> Option<str> {
         "Option" | "std.Option" => .Some("std.Option")
         "Result" | "std.Result" => .Some("std.Result")
         "Map" | "std.Map" => .Some("std.Map")
+        "BTreeMap" | "std.BTreeMap" => .Some("std.BTreeMap")
+        "OrderedMap" | "std.OrderedMap" => .Some("std.OrderedMap")
         "FieldPatch" | "std.FieldPatch" => .Some("std.FieldPatch")
         _ => .None
     }
@@ -567,9 +570,9 @@ priv fn canonicalize_generic(scope: str, raw_base: str, raw_args: Vec<str>, loca
         "std.Option" => bridge_core.ValueKind.Option
         "std.FieldPatch" => bridge_core.ValueKind.Patch
         "std.Result" => bridge_core.ValueKind.Result
-        "std.Map" => {
+        "std.Map" | "std.BTreeMap" | "std.OrderedMap" => {
             if args.get_cloned(0) != Option.Some("str") {
-                fail parse_type_err(location, "Use Map<str, T> with text keys.")
+                fail parse_type_err(location, "Use $base<str, T> with text keys.")
             }
             bridge_core.ValueKind.Map
         }
@@ -1021,14 +1024,19 @@ priv fn discover_project_api(t: Tools, m: Member, mut config: Config,
     }
     let written = source_facts(t, m, inputs, roots, mut info)?
     let parts: Vec<bridge_core.Fragment> = []
+    let sealed_structs: Vec<str> = []
     if has_markers {
         parts = read_marked_roots(t, m, roots, written)?
         dependency_callbacks(t, m, catalog, mut parts)?
         compiler_docs(t, [r.origin.clone() for r in roots], mut info.sources)?
         service_facts(t, m.path, parts, catalog, mut info)?
+        collect_marked_sealed_structs(t, parts, info, mut sealed_structs)
     }
     if has_exports {
-        discover_toml_exports(t, m, mut config, requested_targets, catalog, mut parts, mut info)?
+        discover_toml_exports(t, m, mut config, requested_targets, catalog, mut parts, mut info, mut sealed_structs)?
+    }
+    if !sealed_structs.is_empty() {
+        validate_sealed_struct_positions(parts, info, sealed_structs)?
     }
     resolve_project_providers(t, config, mut parts, catalog, mut info)?
     let preverified_origins: Vec<str> = [c.origin.clone() for c in info.clients if !c.session_providers.is_empty()]
@@ -1081,7 +1089,8 @@ priv fn is_client_method_origin(config: Config, origin: str) -> bool {
 
 priv fn discover_toml_exports(t: Tools, m: Member, mut config: Config,
         requested_targets: Vec<bridge_core.TargetId>, catalog: Vec<Symbol>,
-        mut parts: Vec<bridge_core.Fragment>, mut info: bridge_core.PackageInfo)
+        mut parts: Vec<bridge_core.Fragment>, mut info: bridge_core.PackageInfo,
+        mut sealed_structs: Vec<str>)
         needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
     let existing: Vec<str> = [p.entry.origin.clone() for p in parts]
     let export_list = config.exports.clone()
@@ -1138,7 +1147,7 @@ priv fn discover_toml_exports(t: Tools, m: Member, mut config: Config,
         copy_generic_docs(generic_doc_map, mut info.sources)
     }
     let allow_opaque = config.has_sessions() || !config.handles.is_empty()
-    walk_custom_types(t, config.plain_enums, allow_opaque, catalog, mut type_queue, mut info)?
+    walk_custom_types(t, config.plain_enums, allow_opaque, catalog, mut type_queue, mut info, mut sealed_structs)?
 }
 
 priv fn resolve_export_symbols(exports: Vec<str>, catalog: Vec<Symbol>)
@@ -1227,8 +1236,25 @@ priv fn resolve_glob_export_entry(
     }
 }
 
+priv fn register_opaque_handle(name: str, shown: str, mut info: bridge_core.PackageInfo) {
+    let doc = extract_shown_doc(shown)
+    push_unique_value(mut info.values, bridge_core.Value {
+        origin: name.clone(),
+        kind: .Handle,
+        plain: false,
+        doc: doc.clone(),
+    })
+    push_unique_str(mut info.public_origins, name)
+    info.handles.push(bridge_core.HandleFacts {
+        origin: name.clone(),
+        role: .Opaque,
+        linear: false,
+        doc,
+    })
+}
+
 priv fn walk_custom_types(t: Tools, plain_enums: Vec<str>, allow_opaque: bool, catalog: Vec<Symbol>,
-        mut queue: Vec<str>, mut info: bridge_core.PackageInfo)
+        mut queue: Vec<str>, mut info: bridge_core.PackageInfo, mut sealed_structs: Vec<str>)
         needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
     let visited: Vec<str> = []
     let i: u64 = 0
@@ -1247,24 +1273,18 @@ priv fn walk_custom_types(t: Tools, plain_enums: Vec<str>, allow_opaque: bool, c
             .Err(err) => {
                 if allow_opaque && !err.diagnostics.is_empty()
                         && err.diagnostics[0].code == "private_field" && !is_struct_linear(shown) {
-                    let doc = extract_shown_doc(shown)
-                    push_unique_value(mut info.values, bridge_core.Value {
-                        origin: name.clone(),
-                        kind: .Handle,
-                        plain: false,
-                        doc: doc.clone(),
-                    })
-                    push_unique_str(mut info.public_origins, name)
-                    info.handles.push(bridge_core.HandleFacts {
-                        origin: name.clone(),
-                        role: .Opaque,
-                        linear: false,
-                        doc,
-                    })
+                    register_opaque_handle(name, shown, mut info)
                     continue
                 }
                 fail err
             }
+        }
+        if parsed.sealed {
+            if allow_opaque && !is_struct_linear(shown) {
+                register_opaque_handle(name, shown, mut info)
+                continue
+            }
+            push_unique_str(mut sealed_structs, name)
         }
         push_unique_value(mut info.values, move parsed.value)
         for ev in move parsed.extra_values { push_unique_value(mut info.values, move ev) }
@@ -1276,6 +1296,135 @@ priv fn walk_custom_types(t: Tools, plain_enums: Vec<str>, allow_opaque: bool, c
         }
     }
     let _ = catalog.len()
+}
+
+priv fn collect_sealed_records_from(t: Tools, values: Vec<bridge_core.Value>,
+        mut checked: Vec<str>, mut sealed_structs: Vec<str>)
+        needs { std.sys.Process, std.sys.Clock } {
+    for v in values {
+        if !(v.kind is .Record) || checked.contains(v.origin) { continue }
+        checked.push(v.origin.clone())
+        if (try show_symbol_text(t, v.origin, false, "missing_type")) is .Ok(shown) {
+            if shown_is_sealed(shown) { push_unique_str(mut sealed_structs, v.origin) }
+        }
+    }
+}
+
+priv fn collect_marked_sealed_structs(t: Tools, parts: Vec<bridge_core.Fragment>,
+        info: bridge_core.PackageInfo, mut sealed_structs: Vec<str>)
+        needs { std.sys.Process, std.sys.Clock } {
+    let checked: Vec<str> = []
+    for part in parts {
+        collect_sealed_records_from(t, part.values, mut checked, mut sealed_structs)
+    }
+    collect_sealed_records_from(t, info.values, mut checked, mut sealed_structs)
+}
+
+priv fn find_value_in_pool(pool: Vec<bridge_core.Value>, origin: str) -> Option<bridge_core.Value> {
+    for v in pool {
+        if v.origin == origin { return .Some(v.clone()) }
+    }
+    .None
+}
+
+priv fn first_sealed_in_type(pool: Vec<bridge_core.Value>, ty: str, sealed_structs: Vec<str>,
+        mut seen: Vec<str>) -> Option<str> {
+    if sealed_structs.contains(ty) { return .Some(ty.clone()) }
+    if seen.contains(ty) { return .None }
+    seen.push(ty.clone())
+    let .Some(v) = find_value_in_pool(pool, ty) else { return .None }
+    match v.kind {
+        .List | .Option | .Patch => {
+            if !v.args.is_empty() { return first_sealed_in_type(pool, v.args[0], sealed_structs, mut seen) }
+        }
+        .Map => {
+            if v.args.len() >= 2 { return first_sealed_in_type(pool, v.args[1], sealed_structs, mut seen) }
+        }
+        .Result => {
+            if v.args.len() >= 2 {
+                if first_sealed_in_type(pool, v.args[0], sealed_structs, mut seen) is .Some(s) { return .Some(s) }
+                return first_sealed_in_type(pool, v.args[1], sealed_structs, mut seen)
+            }
+        }
+        .Record => {
+            for f in v.fields {
+                if first_sealed_in_type(pool, f.ty, sealed_structs, mut seen) is .Some(s) { return .Some(s) }
+            }
+        }
+        .Enum => {
+            for vr in v.variants {
+                for f in vr.fields {
+                    if first_sealed_in_type(pool, f.ty, sealed_structs, mut seen) is .Some(s) { return .Some(s) }
+                }
+            }
+        }
+        .Bytes | .Timestamp | .Duration | .ArrowBatch | .Handle => ()
+    }
+    .None
+}
+
+priv fn sealed_input_problem(location: str, sealed_origin: str) -> bridge_core.Problem {
+    bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: "sealed_struct",
+        location: location.clone(),
+        message: "Exported @sealed struct '$sealed_origin' cannot be constructed across the Bridge boundary in input position.",
+        fix: "Remove @sealed from $sealed_origin, accept an unsealed input struct, or expose $sealed_origin as an opaque handle in a session.",
+    })
+}
+
+priv fn check_sealed_op_positions(pool: Vec<bridge_core.Value>, op: bridge_core.Operation,
+        is_callback: bool, sealed_structs: Vec<str>) fails { bridge_core.Problem } {
+    if is_callback {
+        let seen_res: Vec<str> = []
+        if first_sealed_in_type(pool, op.result, sealed_structs, mut seen_res) is .Some(s) {
+            fail sealed_input_problem(op.origin, s)
+        }
+        for err_ty in op.failures {
+            let seen_err: Vec<str> = []
+            if first_sealed_in_type(pool, err_ty, sealed_structs, mut seen_err) is .Some(s) {
+                fail sealed_input_problem(op.origin, s)
+            }
+        }
+        return
+    }
+    for p in op.params {
+        let seen_p: Vec<str> = []
+        if first_sealed_in_type(pool, p.ty, sealed_structs, mut seen_p) is .Some(s) {
+            fail sealed_input_problem("${op.origin}.${p.name}", s)
+        }
+    }
+    if op.failures.len() > 1 {
+        for err_ty in op.failures {
+            if sealed_structs.contains(err_ty) {
+                fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                    code: "sealed_struct",
+                    location: op.origin.clone(),
+                    message: "Exported @sealed struct '$err_ty' cannot be pattern-matched in a multi-failure catch arm.",
+                    fix: "Remove @sealed from $err_ty or return a single error type (such as an enum) from ${op.origin}.",
+                })
+            }
+        }
+    }
+}
+
+priv fn validate_sealed_struct_positions(parts: Vec<bridge_core.Fragment>,
+        info: bridge_core.PackageInfo, sealed_structs: Vec<str>) fails { bridge_core.Problem } {
+    let pool = info.values.clone()
+    for part in parts {
+        for v in part.values { push_unique_value(mut pool, v.clone()) }
+    }
+    for part in parts {
+        let is_cb = part.entry.kind is .Callback
+        for op in part.entry.operations {
+            check_sealed_op_positions(pool, op, is_cb, sealed_structs)?
+        }
+    }
+    for client in info.clients {
+        check_sealed_op_positions(pool, client.open, false, sealed_structs)?
+        if client.close is .Some(cl) && cl.failures.len() > 1 {
+            check_sealed_op_positions(pool, cl, false, sealed_structs)?
+        }
+    }
 }
 
 priv fn merge_doc_source(mut sources: Vec<bridge_core.Source>, move fact: bridge_core.Source) {

@@ -279,7 +279,7 @@ priv fn scan_declarations(f: OriginalSource, owner: str, roots: Vec<Marker>, at:
         let (attrs, public) = f.prefix(mut i)
         let kind = f.word(i)
         if !is_decl_keyword(kind, service) {
-            check_written_attrs(attrs, ns, false, false)?
+            check_written_attrs(attrs, ns, .Forbidden)?
             i = f.skip(i)
             continue
         }
@@ -298,9 +298,14 @@ priv fn scan_declarations(f: OriginalSource, owner: str, roots: Vec<Marker>, at:
                 fix: "Declare $origin with pub or remove the Bridge derive.",
             })
         }
-        let binding = (is_marked && kind == "service") || (public && kind == "enum")
-        let operation = f.selected && service && marked_origin(roots, ns)
-        check_written_attrs(attrs, origin, binding, operation)?
+        let target: WrittenAttrTarget = if (is_marked && kind == "service") || (public && kind == "enum") {
+            .Binding
+        } else if f.selected && service && marked_origin(roots, ns) {
+            .Operation
+        } else {
+            .Forbidden
+        }
+        check_written_attrs(attrs, origin, target)?
         let leaf = f.word(i - 1)
         let candidate = leaf == "bridge_metadata" || leaf.starts_with("QuickApi_for_")
         if kind == "fn" && !service && !public && !candidate { continue }
@@ -348,7 +353,7 @@ priv fn scan_fields(f: OriginalSource, origin: str, at: u64,
         if f.word(i) == "mut" || f.word(i) == "move" { i += 1 }
         let start = i
         let name = f.read_name(mut i)
-        if !attrs.is_empty() { check_written_attrs(attrs, "$origin.$name", false, false)? }
+        if !attrs.is_empty() { check_written_attrs(attrs, "$origin.$name", .Forbidden)? }
         if !name.is_empty() && f.word(i) == ":" { f.record("$origin.$name", first, start, mut out) }
         if start == i { i = f.skip(i) }
     }
@@ -366,7 +371,7 @@ priv fn scan_variants(f: OriginalSource, origin: str, at: u64,
         let name = f.read_name(mut i)
         if name.is_empty() { i = f.skip(i); continue }
         let key = "$origin.$name"
-        check_written_attrs(attrs, key, false, false)?
+        check_written_attrs(attrs, key, .Forbidden)?
         f.record(key, first, start, mut out)
         if f.word(i) == "{" { i = scan_fields(f, key, i, mut out)? }
         if f.word(i) == "(" { i = scan_positions(f, key, i, mut out) }
@@ -401,7 +406,14 @@ priv fn marked_origin(roots: Vec<Marker>, origin: str) -> bool {
     false
 }
 
-priv fn check_written_attrs(attrs: Vec<WrittenAttr>, origin: str, binding: bool, operation: bool)
+@derive(Copy)
+priv enum WrittenAttrTarget {
+    Forbidden
+    Binding
+    Operation
+}
+
+priv fn check_written_attrs(attrs: Vec<WrittenAttr>, origin: str, target: WrittenAttrTarget)
         fails { bridge_core.Problem } {
     let names: Vec<str> = []
     for attr in attrs {
@@ -425,7 +437,7 @@ priv fn check_written_attrs(attrs: Vec<WrittenAttr>, origin: str, binding: bool,
         names.push(attr.name.clone())
     }
     for attr in attrs {
-        let allowed = if attr.name == "bridge_core.Api" { binding } else { operation }
+        let allowed = if attr.name == "bridge_core.Api" { target is .Binding } else { target is .Operation }
         if !allowed {
             fail bridge_core.Problem.one(bridge_core.Diagnostic {
                 code: "orphan_annotation",
@@ -688,9 +700,20 @@ priv fn client_binding(entry: bridge_core.Declaration, binding: bridge_core.Bind
     }
 }
 
+priv fn sealed_service_problem(origin: str, role: str) -> bridge_core.Problem {
+    bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: "sealed_service",
+        location: origin.clone(),
+        message: "Service '$origin' is @sealed and cannot be implemented by Bridge as a $role.",
+        fix: "Remove @sealed from $origin so Bridge's generated binding package can provide a layer for it.",
+    })
+}
+
 priv fn read_sink(t: Tools, catalog: Vec<Symbol>, sink: str) -> bridge_core.Sink
         needs { std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
     let _ = find_pub_symbol_sig(catalog, sink, "service", "stream_sink")?
+    let full = show_symbol_text(t, sink, false, "stream_sink")?
+    if shown_is_sealed(full) { fail sealed_service_problem(sink, "stream sink") }
     let lines = show_symbol_text(t, sink, true, "stream_sink")?.lines()
     if lines.len() != 2 { fail bad_service_sig("stream_sink", sink) }
     let parsed = parse_service_sig(sink, lines[1].trim(), "stream_sink")?
@@ -709,6 +732,11 @@ priv fn service_facts(t: Tools, member: str, parts: Vec<bridge_core.Fragment>, c
         needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bridge_core.Problem } {
     let seen: Vec<str> = []
     for part in parts {
+        if part.entry.kind is .Callback {
+            let full = show_symbol_text(t, part.entry.origin, false, "sealed_service")?
+            if shown_is_sealed(full) { fail sealed_service_problem(part.entry.origin, "callback") }
+            continue
+        }
         let .Some(binding) = part.entry.client else { continue }
         let client = client_binding(part.entry, binding, catalog)?
         let previous = for found in info.clients {

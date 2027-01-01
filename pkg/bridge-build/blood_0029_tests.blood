@@ -1,0 +1,587 @@
+namespace bridge_build
+
+// ---------------------------------------------------------------------------
+// Blood 0.0.29 feature & compatibility tests:
+// - `Ffi.links` C source & transitive header discovery, staging, fingerprinting
+// - `@sealed` structs (output-only records, rejected direct inputs/multi-fail,
+//   auto-recognized opaque session handles) & `@sealed` callback/sink refusal
+// - `std.BTreeMap<str, T>` and `std.OrderedMap<str, T>` inspect + native round-trip
+// - `std.Log.Sim` standard provider discovery + native build
+// ---------------------------------------------------------------------------
+
+test "blood_0029 c_inputs parse_ffi_c_config handles Ffi.links and legacy blocks" {
+    let links_only = """
+Package {
+    name: "native_c"
+    version: "0.1.0"
+    caps: []
+    ffi: Ffi {
+        links: [
+            Link {
+                c_sources: ["csrc/core.c", "csrc/extra.c"]
+                include_dirs: ["csrc/inc"]
+            },
+            Link {
+                c_sources: ["csrc/platform.c", "csrc/core.c"]
+                include_dirs: ["csrc/inc", "csrc/plat_inc"]
+            }
+        ]
+    }
+}
+"""
+    let cfg = parse_ffi_c_config(links_only, "package.blood")?
+    assert cfg.c_sources == ["csrc/core.c", "csrc/extra.c", "csrc/platform.c"]
+    assert cfg.include_dirs == ["csrc/inc", "csrc/plat_inc"]
+
+    let mixed = """
+Package {
+    name: "mixed_c"
+    ffi: Ffi {
+        common: Link {
+            c_sources: ["legacy.c"]
+            include_dirs: ["legacy_inc"]
+        }
+        links: [
+            Link {
+                c_sources: ["modern.c"]
+                include_dirs: ["modern_inc"]
+            }
+        ]
+    }
+}
+"""
+    let mixed_cfg = parse_ffi_c_config(mixed, "package.blood")?
+    assert mixed_cfg.c_sources == ["legacy.c", "modern.c"]
+    assert mixed_cfg.include_dirs == ["legacy_inc", "modern_inc"]
+}
+
+test "blood_0029 c_inputs stages and fingerprints Ffi.links c_sources and transitive headers" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bridge-0029-c-inputs-")?
+        defer { let _ = try tmp.close() }
+        let root = std.path.join(tmp.path(), "src")
+        let work = std.path.join(tmp.path(), "work")
+        std.sys.Fs.make_dir_all(std.path.join(root, "csrc/inc"))?
+        std.sys.Fs.make_dir_all(work)?
+
+        std.sys.write_text(std.path.join(root, "package.blood"), """
+Package {
+    name: "ffi_links_demo"
+    version: "0.1.0"
+    caps: []
+    ffi: Ffi {
+        links: [
+            Link {
+                c_sources: ["csrc/helper.c"]
+                include_dirs: ["csrc/inc"]
+            }
+        ]
+    }
+}
+""")?
+        std.sys.write_text(std.path.join(root, "csrc/helper.c"), "#include \"helper.h\"\nint helper_one(void) { return HELPER_VAL; }\n")?
+        std.sys.write_text(std.path.join(root, "csrc/inc/helper.h"), "#include \"inner.h\"\n")?
+        std.sys.write_text(std.path.join(root, "csrc/inc/inner.h"), "#define HELPER_VAL 42\n")?
+
+        let discovered = discover_member_c_inputs(root, ".")?
+        assert discovered == ["csrc/helper.c", "csrc/inc/helper.h", "csrc/inc/inner.h"]
+
+        stage_member_c_inputs(root, work, ".")?
+        assert (try std.sys.Fs.exists(std.path.join(work, "csrc/helper.c"))) == .Ok(true)
+        assert (try std.sys.Fs.exists(std.path.join(work, "csrc/inc/helper.h"))) == .Ok(true)
+        assert (try std.sys.Fs.exists(std.path.join(work, "csrc/inc/inner.h"))) == .Ok(true)
+
+        let inputs: Vec<Input> = []
+        gather_member_c_inputs(root, "ffi_links_demo", ".", mut inputs)?
+        assert inputs.len() == 3
+        let paths: Vec<str> = [inp.path.clone() for inp in inputs]
+        assert paths == ["csrc/helper.c", "csrc/inc/helper.h", "csrc/inc/inner.h"]
+    }
+}
+
+test "blood_0029 inspect parse_shown_type preserves @sealed before stripping attributes" {
+    let standalone = """
+namespace demo;
+/// A sealed record.
+@derive(Eq)
+@sealed
+pub struct Token {
+    pub id: u64
+}
+"""
+    let p1 = parse_shown_type("demo.Token", standalone, [])?
+    assert p1.sealed
+    assert p1.value.fields.len() == 1 && p1.value.fields[0].name == "id"
+
+    let inline_attr = "namespace demo;\n@sealed pub struct InlineTok {\n    pub label: str\n}\n"
+    let p2 = parse_shown_type("demo.InlineTok", inline_attr, [])?
+    assert p2.sealed
+
+    let plain = "namespace demo;\n@derive(Eq)\npub struct PlainRec {\n    pub id: u64\n}\n"
+    let p3 = parse_shown_type("demo.PlainRec", plain, [])?
+    assert !p3.sealed
+
+    assert shown_is_sealed("namespace demo;\n@sealed\npub shareable service Hook {\n    fn on_ev() -> ()\n}\n")
+    assert !shown_is_sealed("namespace demo;\n/// @sealed in doc comment\n@sealed_other\npub service Hook {\n    fn on_ev() -> ()\n}\n")
+}
+
+test "blood_0029 inspect rejects @sealed struct in input and multi-failure positions" {
+    provide { std.sys.Host } {
+        // 1. Direct input parameter
+        let tmp1 = std.r#test.TempDir.with_prefix("bridge-0029-sealed-in-")?
+        defer { let _ = try tmp1.close() }
+        let root1 = tmp1.path()
+        std.sys.write_text(std.path.join(root1, "package.blood"), "Package { name: \"sealed_in\", version: \"0.1.0\", caps: [] }\n")?
+        std.sys.write_text(std.path.join(root1, "lib.blood"), """
+namespace sealed_in
+
+@sealed
+pub struct Token {
+    pub id: u64
+}
+
+pub fn accept(tok: Token) -> u64 {
+    tok.id
+}
+""")?
+        std.sys.write_text(std.path.join(root1, "bridge.toml"), "exports = [\"sealed_in.accept\"]\n")?
+        match (try open_project(CliRequest { action: .Preview, project_dir: root1 })) {
+            .Err(p) => {
+                assert p.diagnostics[0].code == "sealed_struct"
+                assert p.diagnostics[0].message.contains("sealed_in.Token")
+            }
+            .Ok(proj) => {
+                proj.close()
+                dbg("expected sealed_struct diagnostic for direct input")
+                assert false
+            }
+        }
+
+        // 2. Nested inside a container input parameter (Vec<Token>)
+        let tmp2 = std.r#test.TempDir.with_prefix("bridge-0029-sealed-vec-")?
+        defer { let _ = try tmp2.close() }
+        let root2 = tmp2.path()
+        std.sys.write_text(std.path.join(root2, "package.blood"), "Package { name: \"sealed_vec\", version: \"0.1.0\", caps: [] }\n")?
+        std.sys.write_text(std.path.join(root2, "lib.blood"), """
+namespace sealed_vec
+
+@sealed
+pub struct Token {
+    pub id: u64
+}
+
+pub fn accept_many(toks: Vec<Token>) -> u64 {
+    toks.len()
+}
+""")?
+        std.sys.write_text(std.path.join(root2, "bridge.toml"), "exports = [\"sealed_vec.accept_many\"]\n")?
+        match (try open_project(CliRequest { action: .Preview, project_dir: root2 })) {
+            .Err(p) => {
+                assert p.diagnostics[0].code == "sealed_struct"
+                assert p.diagnostics[0].message.contains("sealed_vec.Token")
+            }
+            .Ok(proj) => {
+                proj.close()
+                dbg("expected sealed_struct diagnostic for nested container input")
+                assert false
+            }
+        }
+
+        // 3. Multi-failure clause containing a @sealed error struct
+        let tmp3 = std.r#test.TempDir.with_prefix("bridge-0029-sealed-mfail-")?
+        defer { let _ = try tmp3.close() }
+        let root3 = tmp3.path()
+        std.sys.write_text(std.path.join(root3, "package.blood"), "Package { name: \"sealed_mf\", version: \"0.1.0\", caps: [] }\n")?
+        std.sys.write_text(std.path.join(root3, "lib.blood"), """
+namespace sealed_mf
+
+@sealed
+pub struct ErrA { pub code: i64 }
+pub struct ErrB { pub msg: str }
+
+pub fn run(flag: bool) -> i64 fails { ErrA, ErrB } {
+    if flag { fail ErrA { code: 1 } }
+    fail ErrB { msg: "b" }
+}
+""")?
+        std.sys.write_text(std.path.join(root3, "bridge.toml"), "exports = [\"sealed_mf.run\"]\n")?
+        match (try open_project(CliRequest { action: .Preview, project_dir: root3 })) {
+            .Err(p) => {
+                assert p.diagnostics[0].code == "sealed_struct"
+                assert p.diagnostics[0].message.contains("sealed_mf.ErrA")
+            }
+            .Ok(proj) => {
+                proj.close()
+                dbg("expected sealed_struct diagnostic for multi-failure @sealed error")
+                assert false
+            }
+        }
+    }
+}
+
+test "blood_0029 inspect and native compile output-only @sealed struct with pub fields" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bridge-0029-sealed-out-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        std.sys.write_text(std.path.join(root, "package.blood"), "Package { name: \"sealed_out\", version: \"0.1.0\", caps: [] }\n")?
+        std.sys.write_text(std.path.join(root, "lib.blood"), """
+namespace sealed_out
+
+@sealed
+pub struct Receipt {
+    pub id: u64
+    pub label: str
+}
+
+@sealed
+pub struct BadInput {
+    pub code: i64
+}
+
+pub fn make_receipt(id: u64) -> Receipt fails { BadInput } {
+    if id == 0 { fail BadInput { code: 9 } }
+    Receipt { id, label: "ok" }
+}
+""")?
+        std.sys.write_text(std.path.join(root, "bridge.toml"), "exports = [\"sealed_out.make_receipt\"]\n")?
+        let proj = open_project(CliRequest { action: .Generate, project_dir: root })?
+        defer proj.close()
+        let desc = proj.description()
+        let .Some(rec) = bridge_core.find_value(desc, "sealed_out.Receipt") else {
+            dbg("expected sealed_out.Receipt in description")
+            assert false
+            return
+        }
+        assert rec.kind is .Record && rec.fields.len() == 2
+
+        let lib = build_library(proj, desc, .Shared)?
+        assert !lib.bytes.is_empty()
+    }
+}
+
+test "blood_0029 inspect auto-recognizes @sealed struct as opaque handle in sessions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bridge-0029-sealed-sess-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        std.sys.write_text(std.path.join(root, "package.blood"), "Package { name: \"sealed_sess\", version: \"0.1.0\", caps: [] }\n")?
+        std.sys.write_text(std.path.join(root, "lib.blood"), """
+namespace sealed_sess
+
+pub shareable service Store {
+    fn tag() -> u64
+}
+
+pub layer StoreLive: Store {
+    fn tag() -> u64 { 7 }
+}
+
+@sealed
+pub struct Token {
+    pub id: u64
+}
+
+pub fn mint(n: u64) -> Token needs { Store } {
+    Token { id: n + Store.tag() }
+}
+
+pub fn inspect_tok(tok: Token) -> u64 needs { Store } {
+    tok.id + Store.tag()
+}
+""")?
+        std.sys.write_text(std.path.join(root, "bridge.toml"), """
+[clients."sealed_sess.Session"]
+methods = ["sealed_sess.mint", "sealed_sess.inspect_tok"]
+providers = ["sealed_sess.StoreLive"]
+""")?
+        let proj = open_project(CliRequest { action: .Generate, project_dir: root })?
+        defer proj.close()
+        let desc = proj.description()
+        let .Some(tok_val) = bridge_core.find_value(desc, "sealed_sess.Token") else {
+            dbg("expected sealed_sess.Token handle in description")
+            assert false
+            return
+        }
+        assert tok_val.kind is .Handle
+        let has_handle = for h in desc.handles {
+            if h.origin == "sealed_sess.Token" && (h.role is .Opaque) { break true }
+        } else { false }
+        assert has_handle
+
+        let lib = build_library(proj, desc, .Shared)?
+        assert !lib.bytes.is_empty()
+    }
+}
+
+test "blood_0029 inspect rejects @sealed callback and stream-sink services" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bridge-0029-sealed-svc-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        std.sys.write_text(std.path.join(root, "package.blood"), "Package { name: \"sealed_svc\", version: \"0.1.0\", caps: [] }\n")?
+        std.sys.write_text(std.path.join(root, "lib.blood"), """
+namespace sealed_svc
+
+@sealed
+pub service SealedSink {
+    fn emit(item: str) -> ()
+}
+
+@sealed
+pub shareable service SealedCb {
+    fn on_tick(n: u64) -> bool
+}
+""")?
+        let t = tools_for(root, false)
+        let catalog = symbols(t, [])?
+
+        match (try read_sink(t, catalog, "sealed_svc.SealedSink")) {
+            .Err(p) => {
+                assert p.diagnostics[0].code == "sealed_service"
+                assert p.diagnostics[0].location == "sealed_svc.SealedSink"
+                assert p.diagnostics[0].message.contains("stream sink")
+            }
+            .Ok(_) => {
+                dbg("expected sealed_service diagnostic for @sealed sink")
+                assert false
+            }
+        }
+
+        let cb_part = bridge_core.Fragment {
+            versions: bridge_core.versions(),
+            entry: bridge_core.Declaration {
+                origin: "sealed_svc.SealedCb",
+                kind: .Callback,
+                operations: [bridge_core.Operation {
+                    origin: "sealed_svc.SealedCb.on_tick",
+                    params: [bridge_core.Field { name: "n", ty: "u64" }],
+                    result: "bool",
+                }],
+            },
+            values: [],
+        }
+        let info = bridge_core.PackageInfo { name: "sealed_svc", version: "0.1.0" }
+        match (try service_facts(t, ".", [cb_part], catalog, mut info)) {
+            .Err(p) => {
+                assert p.diagnostics[0].code == "sealed_service"
+                assert p.diagnostics[0].location == "sealed_svc.SealedCb"
+                assert p.diagnostics[0].message.contains("callback")
+            }
+            .Ok(_) => {
+                dbg("expected sealed_service diagnostic for @sealed callback")
+                assert false
+            }
+        }
+    }
+}
+
+test "blood_0029 inspect parses std.BTreeMap and std.OrderedMap as ValueKind.Map" {
+    let sig = "pub fn combine(a: std.BTreeMap<str, i64>, b: BTreeMap<str, Option<str>>, c: std.OrderedMap<str, Vec<u64>>) -> OrderedMap<str, str>"
+    let parsed = parse_fn_signature("maps.combine", sig)?
+    let op = parsed.operation
+    assert op.params[0].ty == "std.BTreeMap<str,i64>"
+    assert op.params[1].ty == "std.BTreeMap<str,std.Option<str>>"
+    assert op.params[2].ty == "std.OrderedMap<str,std.Vec<u64>>"
+    assert op.result == "std.OrderedMap<str,str>"
+
+    let map_origins: Vec<str> = [v.origin.clone() for v in parsed.values if v.kind is .Map]
+    assert map_origins.contains("std.BTreeMap<str,i64>")
+    assert map_origins.contains("std.BTreeMap<str,std.Option<str>>")
+    assert map_origins.contains("std.OrderedMap<str,std.Vec<u64>>")
+    assert map_origins.contains("std.OrderedMap<str,str>")
+
+    assert (try parse_fn_signature("maps.bad1", "pub fn bad1(m: std.BTreeMap<i64, str>)")) is .Err(_)
+    assert (try parse_fn_signature("maps.bad2", "pub fn bad2(m: std.OrderedMap<u64, str>)")) is .Err(_)
+}
+
+test "blood_0029 native compiles and round-trips BTreeMap and OrderedMap in canonical sorted order" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bridge-0029-maps-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+
+        std.sys.write_text(std.path.join(root, "package.blood"), "Package { name: \"maps29\", version: \"0.1.0\", caps: [] }\n")?
+        std.sys.write_text(std.path.join(root, "lib.blood"), """
+namespace maps29
+
+pub fn bump_btree(m: std.BTreeMap<str, i64>) -> std.BTreeMap<str, i64> {
+    let out: std.BTreeMap<str, i64> = std.BTreeMap.new()
+    for k in m.keys_cloned() {
+        if m.get_cloned(k) is .Some(v) {
+            out.insert(k.clone(), v + 1)
+        }
+    }
+    out.insert("a", 100)
+    move out
+}
+
+pub fn bump_ordered(m: std.OrderedMap<str, i64>) -> std.OrderedMap<str, i64> {
+    let out: std.OrderedMap<str, i64> = std.OrderedMap.new()
+    out.insert("z", 99)
+    for k in m.keys() {
+        if m.get_cloned(k) is .Some(v) {
+            out.insert(k.clone(), v + 10)
+        }
+    }
+    out.insert("a", 1)
+    move out
+}
+""")?
+        std.sys.write_text(std.path.join(root, "bridge.toml"), """
+exports = ["maps29.bump_btree", "maps29.bump_ordered"]
+""")?
+
+        let proj = open_project(CliRequest { action: .Generate, project_dir: root })?
+        defer proj.close()
+        let desc = proj.description()
+        let code = native_exports(desc, "b29_", "bridge_b29")?
+        assert code.contains("std.BTreeMap<str, i64>")
+        assert code.contains("std.OrderedMap<str, i64>")
+        assert code.contains("std.BTreeMap.new()")
+        assert code.contains("std.OrderedMap.new()")
+
+        let bt_op = find_dispatch_id(desc, "maps29.bump_btree")
+        let om_op = find_dispatch_id(desc, "maps29.bump_ordered")
+        assert bt_op > 0 && om_op > 0
+
+        let lib = build_library(proj, desc, .Shared)?
+        let id = lib.interface.identity
+        let caller = """
+#include <stdint.h>
+#include <string.h>
+#include "bridge.h"
+
+static void put_u32(uint8_t *buf, size_t *off, uint32_t v) {
+    memcpy(buf + *off, &v, 4);
+    *off += 4;
+}
+
+static void put_i64(uint8_t *buf, size_t *off, int64_t v) {
+    memcpy(buf + *off, &v, 8);
+    *off += 8;
+}
+
+static void put_str(uint8_t *buf, size_t *off, const char *s) {
+    uint32_t n = (uint32_t)strlen(s);
+    put_u32(buf, off, n);
+    memcpy(buf + *off, s, n);
+    *off += n;
+}
+
+static uint32_t get_u32(const uint8_t *buf, size_t *off) {
+    uint32_t v = 0;
+    memcpy(&v, buf + *off, 4);
+    *off += 4;
+    return v;
+}
+
+static int64_t get_i64(const uint8_t *buf, size_t *off) {
+    int64_t v = 0;
+    memcpy(&v, buf + *off, 8);
+    *off += 8;
+    return v;
+}
+
+static int expect_entry(const uint8_t *buf, size_t *off, const char *want_k, int64_t want_v) {
+    uint32_t n = get_u32(buf, off);
+    if (n != strlen(want_k)) return 0;
+    if (memcmp(buf + *off, want_k, n) != 0) return 0;
+    *off += n;
+    return get_i64(buf, off) == want_v;
+}
+
+int main(void) {
+    bridge_request_v1 q;
+    bridge_reply_v1 r;
+    memset(&q, 0, sizeof q);
+    q.version = 1;
+    q.selector = 2;
+    q.target = "${id.target}";
+    q.api = "${id.api}";
+    q.implementation = "${id.implementation}";
+    q.build = "${id.build}";
+
+    /* Input map: { "m": 5, "b": 2 } (intentionally unsorted on wire) */
+    uint8_t in_buf[128];
+    size_t in_len = 0;
+    put_u32(in_buf, &in_len, 2);
+    put_str(in_buf, &in_len, "m"); put_i64(in_buf, &in_len, 5);
+    put_str(in_buf, &in_len, "b"); put_i64(in_buf, &in_len, 2);
+
+    uint8_t out_buf[256];
+    q.operation = $bt_op;
+    q.input = in_buf;
+    q.input_size = (uint32_t)in_len;
+    q.destination = out_buf;
+    q.capacity = sizeof out_buf;
+    if (${lib.symbol}(&q, &r) != 1) return 10;
+    size_t off = 0;
+    if (get_u32(out_buf, &off) != 3) return 11;
+    if (!expect_entry(out_buf, &off, "a", 100)) return 12;
+    if (!expect_entry(out_buf, &off, "b", 3)) return 13;
+    if (!expect_entry(out_buf, &off, "m", 6)) return 14;
+    if (off != r.size) return 15;
+
+    /* OrderedMap inserts "z", then "b"/"m", then "a"; wire output MUST be sorted: a, b, m, z */
+    q.operation = $om_op;
+    if (${lib.symbol}(&q, &r) != 1) return 20;
+    off = 0;
+    if (get_u32(out_buf, &off) != 4) return 21;
+    if (!expect_entry(out_buf, &off, "a", 1)) return 22;
+    if (!expect_entry(out_buf, &off, "b", 12)) return 23;
+    if (!expect_entry(out_buf, &off, "m", 15)) return 24;
+    if (!expect_entry(out_buf, &off, "z", 99)) return 25;
+    if (off != r.size) return 26;
+    return 0;
+}
+"""
+        let _ = run_c_caller_for_library(lib, caller)
+    }
+}
+
+test "blood_0029 inspect discovers std.Log.Sim standard provider and builds natively" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bridge-0029-log-sim-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+
+        std.sys.write_text(std.path.join(root, "package.blood"), "Package { name: \"log_sim_demo\", version: \"0.1.0\", caps: [] }\n")?
+        std.sys.write_text(std.path.join(root, "lib.blood"), """
+namespace log_sim_demo
+
+pub fn ping() -> i64 needs { std.Log } {
+    std.Log.info("hello from sim")
+    42
+}
+""")?
+        std.sys.write_text(std.path.join(root, "bridge.toml"), """
+exports = ["log_sim_demo.ping"]
+
+[defaults]
+providers = ["std.Log.Sim"]
+""")?
+
+        let t = tools_for(root, false)
+        let pc = ProviderCatalog {}
+        load_standard_providers(t, mut pc)?
+        let has_sim_sym = for s in pc.standard {
+            if s.name == "std.Log.Sim" { break true }
+        } else { false }
+        let has_sim_cand = for p in pc.candidates {
+            if p.service == "std.Log" && p.layer == "std.Log.Sim" { break true }
+        } else { false }
+        assert has_sim_sym && has_sim_cand
+
+        let proj = open_project(CliRequest { action: .Generate, project_dir: root })?
+        defer proj.close()
+        let desc = proj.description()
+        let has_sim_provider = for p in desc.providers {
+            if p.service == "std.Log" && p.layer == "std.Log.Sim" { break true }
+        } else { false }
+        assert has_sim_provider
+
+        let lib = build_library(proj, desc, .Shared)?
+        assert !lib.bytes.is_empty()
+    }
+}
