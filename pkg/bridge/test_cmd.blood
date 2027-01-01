@@ -457,6 +457,9 @@ priv fn run_test_with_path(req: bridge_build.CliRequest, runner_path_env: str) -
         resolved_per_target.push(resolve_cases_for_plan(authored, plan, cases_path)?)
     }
 
+    let filtered_path = filter_blood_from_path(runner_path_env)
+    defer cleanup_filtered_path(filtered_path)
+
     let cache: Vec<CachedLibrary> = []
     let summaries: Vec<TestTargetSummary> = []
     let passed_targets: u64 = 0
@@ -468,7 +471,7 @@ priv fn run_test_with_path(req: bridge_build.CliRequest, runner_path_env: str) -
             plans[i],
             resolved_per_target[i],
             project,
-            runner_path_env,
+            filtered_path.path_env,
             mut cache,
         )
         match summary.status {
@@ -600,6 +603,29 @@ priv fn dir_has_blood_binary(dir: str) -> bool needs { std.sys.Fs } {
     (try std.sys.Fs.stat(std.path.join(dir, "blood"))) is .Ok(_)
 }
 
+priv struct FilteredPath {
+    path_env: str
+    shim_dirs: Vec<str>
+}
+
+priv fn cleanup_filtered_path(fp: FilteredPath) needs { std.sys.Fs } {
+    for dir in fp.shim_dirs {
+        bridge_build.remove_tree_best_effort(dir)
+    }
+}
+
+priv fn make_private_temp_dir_opt(prefix: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let base = std.sys.temp_dir()
+    for attempt in 0..128 {
+        let (pid, nonce) = std.sys.Fs.temp_seed("$prefix-$attempt")
+        let dir = std.path.join(base, "$prefix-$pid-$nonce-$attempt")
+        if (try std.sys.Fs.create_dir_mode(dir, 0o700)) is .Ok(_) {
+            return .Some(dir)
+        }
+    }
+    .None
+}
+
 priv fn make_filtered_path_dir(dir: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return .None }
     let other_names: Vec<str> = []
@@ -609,31 +635,44 @@ priv fn make_filtered_path_dir(dir: str) -> Option<str> needs { std.sys.Fs, std.
         }
     }
     if other_names.is_empty() { return .None }
-    let base = std.sys.temp_dir()
-    let digest = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(dir)))
-    let (pid, _) = std.sys.Fs.temp_seed("bridge-path-filter")
-    let shim = std.path.join(base, "bridge-noblood-$pid-${digest[..16]}")
-    if !((try std.sys.Fs.exists(shim)) is .Ok(true)) {
-        std.sys.Fs.make_dir_all(shim) catch { std.sys.IoError { .. } => return .None }
-        for name in other_names {
-            let src = std.path.join(dir, name)
-            let dst = std.path.join(shim, name)
-            if !((try std.sys.Fs.exists(dst)) is .Ok(true)) {
-                std.sys.Fs.symlink(src, dst) catch { std.sys.IoError { .. } => return .None }
+    let .Some(shim) = make_private_temp_dir_opt("bridge-noblood") else { return .None }
+    for name in other_names {
+        let src = std.path.join(dir, name)
+        let dst = std.path.join(shim, name)
+        std.sys.Fs.symlink(src, dst) catch {
+            std.sys.IoError { .. } => {
+                bridge_build.remove_tree_best_effort(shim)
+                return .None
             }
         }
     }
     .Some(shim)
 }
 
-priv fn strip_blood_from_path(path_env: str) -> str needs { std.sys.Fs, std.sys.Env } {
+priv fn filter_blood_from_path(path_env: str) -> FilteredPath needs { std.sys.Fs, std.sys.Env } {
     let dirs: Vec<str> = []
+    let shim_dirs: Vec<str> = []
     for dir in path_env.split(":") {
         if dir.is_empty() { continue }
         if !dir_has_blood_binary(dir) {
             dirs.push(dir.clone())
         } else if make_filtered_path_dir(dir) is .Some(shim) {
+            shim_dirs.push(shim.clone())
             dirs.push(shim)
+        }
+    }
+    FilteredPath {
+        path_env: std.text.join(dirs, ":"),
+        shim_dirs,
+    }
+}
+
+priv fn drop_blood_dirs_from_path(path_env: str) -> str needs { std.sys.Fs } {
+    let dirs: Vec<str> = []
+    for dir in path_env.split(":") {
+        if dir.is_empty() { continue }
+        if !dir_has_blood_binary(dir) {
+            dirs.push(dir.clone())
         }
     }
     std.text.join(dirs, ":")
@@ -643,7 +682,7 @@ priv fn consumer_env_for_runner(runner_path_env: str, extra: Vec<str>) -> Vec<st
         needs { std.sys.Fs, std.sys.Env } {
     let env: Vec<str> = [
         "LC_ALL=C",
-        "PATH=${strip_blood_from_path(runner_path_env)}",
+        "PATH=${drop_blood_dirs_from_path(runner_path_env)}",
     ]
     for key in ["HOME", "TMPDIR", "GOCACHE", "GOPATH", "GOMODCACHE"] {
         if std.sys.Env.var_non_empty(key) is .Some(v) {
@@ -797,8 +836,10 @@ priv fn build_containers_metadata_json(desc: bridge_core.Description) -> str {
 }
 
 priv fn encode_resolved_cases_json(
+    desc: bridge_core.Description,
     cases: Vec<ResolvedCase>,
     sigs: Vec<bridge_core.Signature>,
+    names: Map<str, str>,
     returns_result_flags: Vec<bool>,
 ) -> str {
     let items: Vec<str> = []
@@ -806,13 +847,16 @@ priv fn encode_resolved_cases_json(
         let rc = cases[i]
         let fn_name = lookup_host_fn_name(sigs, rc.op.origin)
         let pnames: Vec<str> = [p.name.clone() for p in rc.op.params]
+        let phost: Vec<str> = [names.lookup("${rc.op.origin}.${p.name}") ?? p.name.clone() for p in rc.op.params]
+        let preq: Vec<bool> = [p.fallback is .Required for p in rc.op.params]
         let ptypes: Vec<str> = [p.ty.clone() for p in rc.op.params]
+        let trailing_rec = if bridge_core.trailing_defaulted_record(desc, rc.op).is_some() { "true" } else { "false" }
         let returns_result = if i < returns_result_flags.len() && returns_result_flags[i] { "true" } else { "false" }
         let expect_json = match rc.authored.expect {
             .Ok { value_json } => "{\"kind\":\"ok\",\"value\":$value_json}"
             .Error { err } => "{\"kind\":\"error\",\"variant\":${std.json.encode(err.variant)},\"fields\":${err.fields_json}}"
         }
-        items.push("{\"id\":${std.json.encode(rc.authored.id)},\"origin\":${std.json.encode(rc.op.origin)},\"fn_name\":${std.json.encode(fn_name)},\"param_names\":${std.json.encode(pnames)},\"param_types\":${std.json.encode(ptypes)},\"result_type\":${std.json.encode(rc.op.result)},\"returns_result\":$returns_result,\"args\":${rc.authored.args_json},\"expect\":$expect_json}")
+        items.push("{\"id\":${std.json.encode(rc.authored.id)},\"origin\":${std.json.encode(rc.op.origin)},\"fn_name\":${std.json.encode(fn_name)},\"param_names\":${std.json.encode(pnames)},\"param_host_names\":${std.json.encode(phost)},\"param_required\":${std.json.encode(preq)},\"param_types\":${std.json.encode(ptypes)},\"trailing_defaulted_record\":$trailing_rec,\"result_type\":${std.json.encode(rc.op.result)},\"returns_result\":$returns_result,\"args\":${rc.authored.args_json},\"expect\":$expect_json}")
     }
     "[${std.text.join(items, ",")}]"
 }

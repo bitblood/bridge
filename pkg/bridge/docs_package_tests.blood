@@ -435,15 +435,23 @@ formatter = "none"
     let root = create_docs_pkg_project("bridge-dist-m4", toml) catch { _ => { assert false; return } }
     defer remove_dir_quiet(root)
 
-    // 1. Docs pruning: stale .md file in out_dir is removed on `bridge docs`
+    // 1. Docs pruning: manifest-tracked stale generated page is removed while user-authored .md is preserved
     let docs_out = std.path.join(root, "docs-out")
-    let stale_md = std.path.join(docs_out, "python/stale_old_page.md")
-    std.sys.Fs.make_dir_all(std.path.join(docs_out, "python")) catch { _ => { assert false; return } }
+    let py_docs_dir = std.path.join(docs_out, "python")
+    let stale_md = std.path.join(py_docs_dir, "stale_old_page.md")
+    let user_md = std.path.join(py_docs_dir, "user_notes.md")
+    std.sys.Fs.make_dir_all(py_docs_dir) catch { _ => { assert false; return } }
     std.sys.write_text(stale_md, "# stale\n") catch { _ => { assert false; return } }
+    std.sys.write_text(user_md, "# user notes\n") catch { _ => { assert false; return } }
+    std.sys.write_text(
+        std.path.join(py_docs_dir, DOCS_MANIFEST_NAME),
+        std.json.encode(DocsManifest { pages: ["stale_old_page.md"] }),
+    ) catch { _ => { assert false; return } }
     provide { std.sys.Stdio.Capture } {
         assert run_cli_in(["docs", "-t", "python", "--out", docs_out.clone()], root) == 0
     }
     assert !((try std.sys.Fs.exists(stale_md)) is .Ok(true))
+    assert (try std.sys.Fs.exists(user_md)) is .Ok(true)
 
     // 2. Generate & package only Go with --verify
     let stage_out = std.path.join(root, "dist/m4-stage")
@@ -598,4 +606,68 @@ formatter = "none"
         assert resp.report.complete
         assert resp.stage_dir == std.path.normalize(std.path.join(member_dir, "dist/packages"))
     }
+}
+
+test "docs_package bridge docs preserves user-authored markdown and prunes only stale generated pages" {
+    provide { std.sys.Host } {
+        run_docs_preserves_user_md_test()
+    }
+}
+
+priv fn run_docs_preserves_user_md_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let toml_full = """
+exports = ["doc_calc.add", "doc_calc.make_item"]
+
+[targets.python]
+package = "doc_calc"
+models = "native"
+formatter = "none"
+"""
+    let root = create_docs_pkg_project("bridge-docs-preserve", toml_full) catch { _ => { assert false; return } }
+    defer remove_dir_quiet(root)
+
+    let out_root = std.path.join(root, "my-docs")
+    let py_dir = std.path.join(out_root, "python")
+    let nested_dir = std.path.join(py_dir, "guides")
+    std.sys.Fs.make_dir_all(nested_dir) catch { _ => { assert false; return } }
+    let user_top = std.path.join(py_dir, "README.md")
+    let user_nested = std.path.join(nested_dir, "custom.md")
+    std.sys.write_text(user_top, "# My User Guide\n") catch { _ => { assert false; return } }
+    std.sys.write_text(user_nested, "# Custom Notes\n") catch { _ => { assert false; return } }
+
+    // 1. First run generates index/operations/models/errors and must keep user-authored markdown.
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["docs", "--target", "python", "--out", out_root.clone()], root)
+        assert code == 0
+    }
+    let t1: Option<str> = try std.sys.Fs.read_text(user_top)
+    let t2: Option<str> = try std.sys.Fs.read_text(user_nested)
+    assert t1 == .Some("# My User Guide\n")
+    assert t2 == .Some("# Custom Notes\n")
+    assert (try std.sys.Fs.exists(std.path.join(py_dir, "models.md"))) is .Ok(true)
+    assert (try std.sys.Fs.exists(std.path.join(py_dir, "errors.md"))) is .Ok(true)
+
+    // 2. Second run excludes `make_item` so `models.md` and `errors.md` become stale generated pages.
+    //    User-authored markdown MUST survive, while previously generated stale pages are pruned.
+    let toml_slim = """
+exports = ["doc_calc.add"]
+
+[targets.python]
+package = "doc_calc"
+models = "native"
+formatter = "none"
+"""
+    std.sys.write_text(std.path.join(root, "bridge.toml"), toml_slim) catch { _ => { assert false; return } }
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_in(["docs", "--target", "python", "--out", out_root.clone()], root)
+        assert code == 0
+    }
+    let t3: Option<str> = try std.sys.Fs.read_text(user_top)
+    let t4: Option<str> = try std.sys.Fs.read_text(user_nested)
+    assert t3 == .Some("# My User Guide\n")
+    assert t4 == .Some("# Custom Notes\n")
+    assert (try std.sys.Fs.exists(std.path.join(py_dir, "index.md"))) is .Ok(true)
+    assert (try std.sys.Fs.exists(std.path.join(py_dir, "operations.md"))) is .Ok(true)
+    assert (try std.sys.Fs.exists(std.path.join(py_dir, "models.md"))) is .Ok(false)
+    assert (try std.sys.Fs.exists(std.path.join(py_dir, "errors.md"))) is .Ok(false)
 }

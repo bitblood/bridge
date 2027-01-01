@@ -519,7 +519,9 @@ test "test_cmd strip_blood_from_path preserves sibling tools in blood directory"
         std.sys.write_text(std.path.join(farm, "blood"), "#!/bin/sh\n") catch { _ => { assert false; return } }
         std.sys.write_text(std.path.join(farm, "clang"), "#!/bin/sh\n") catch { _ => { assert false; return } }
 
-        let cleaned = strip_blood_from_path(farm)
+        let filtered = filter_blood_from_path(farm)
+        defer cleanup_filtered_path(filtered)
+        let cleaned = filtered.path_env
         assert !cleaned.is_empty()
         assert find_tool_on_path_in("blood", cleaned).is_none()
         assert find_tool_on_path_in("clang", cleaned).is_some()
@@ -874,4 +876,214 @@ formatter = "none"
             assert t.failed == 0
         }
     }
+}
+
+test "test_cmd cleans up bridge-noblood temp dirs and never reuses predictable planted shim" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bridge-noblood-sec-") catch { _ => { assert false; return } }
+        defer tmp.close_quiet()
+        let farm = std.path.join(tmp.path(), "farm")
+        std.sys.Fs.make_dir_all(farm)?
+        std.sys.write_text(std.path.join(farm, "blood"), "#!/bin/sh\n")?
+        std.sys.write_text(std.path.join(farm, "mytool"), "#!/bin/sh\n")?
+
+        // Plant the old predictable `bridge-noblood-<pid>-<digest>` directory with a decoy binary.
+        let base = std.sys.temp_dir()
+        let digest = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(farm)))
+        let (pid, _) = std.sys.Fs.temp_seed("bridge-path-filter")
+        let planted = std.path.join(base, "bridge-noblood-$pid-${digest[..16]}")
+        std.sys.Fs.make_dir_all(planted)?
+        defer bridge_build.remove_tree_best_effort(planted)
+        std.sys.write_text(std.path.join(planted, "evil_tool"), "#!/bin/sh\n")?
+
+        let filtered = filter_blood_from_path(farm)
+        defer cleanup_filtered_path(filtered)
+        let cleaned = filtered.path_env
+        assert cleaned != planted
+        assert find_tool_on_path_in("evil_tool", cleaned).is_none()
+        assert find_tool_on_path_in("mytool", cleaned).is_some()
+
+        // Verify `run_test_with_path` cleans up any `bridge-noblood-*` dir it creates on error path too.
+        let before = count_noblood_dirs(base)
+        let root = create_test_cmd_project("bridge-test-noblood-clean")?
+        defer remove_dir_quiet(root)
+        std.sys.write_text(std.path.join(root, "cases.json"), SHARED_PASSING_CASES_JSON)?
+        let req = bridge_build.parse_cli(["test", "--target", "python", "--cases", "cases.json"], root)?
+        let _ = try run_test_with_path(req, farm)
+        let after = count_noblood_dirs(base)
+        assert after <= before
+    }
+}
+
+priv fn count_noblood_dirs(base: str) -> u64 needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(base) catch { std.sys.IoError { .. } => return 0 }
+    let count: u64 = 0
+    for e in entries {
+        if e.name.starts_with("bridge-noblood-") { count += 1 }
+    }
+    count
+}
+
+test "test_cmd java fails on wrong error fields, wrong void ok expectation, and wrong ok value" {
+    provide { std.sys.Host } {
+        let root = create_test_cmd_project("bridge-test-java-exp")?
+        defer remove_dir_quiet(root)
+        let old_toml = std.sys.Fs.read_text(std.path.join(root, "bridge.toml"))?
+        std.sys.write_text(
+            std.path.join(root, "bridge.toml"),
+            "$old_toml\n[targets.java]\npackage = \"com.example.calc\"\nformatter = \"none\"\n",
+        )?
+        let req = bridge_build.parse_cli(["test", "--target", "java"], root)?
+        let project = bridge_build.open_project(req)?
+        defer project.close()
+        let plans = prepare_target_plans(req.targets, project)?
+        let .Java { settings } = plans[0].settings else { assert false; return }
+
+        // Unknown field in expect.error.fields MUST NOT evaluate to `true`.
+        let bad_field_json = r#"[
+  { "id": "bad_err_field", "operation": "tcalc.safe_div", "args": { "a": -1, "b": 2 }, "expect": { "error": { "variant": "NegativeInput", "fields": { "nonexistent_field": 999 } } } }
+]"#
+        let authored = parse_authored_cases(bad_field_json, "cases.json")?
+        let cases = resolve_cases_for_plan(authored, plans[0], "cases.json")?
+        let src = render_java_cases(plans[0].selected, settings, cases)?
+        assert !src.contains("BRIDGE_CASE:0:\" + (true)")
+        assert src.contains("BRIDGE_CASE:0:\" + (false)")
+
+        // Real E2E if java + javac are available: wrong expectation MUST fail the case!
+        let path_env = std.sys.Env.var_non_empty("PATH") ?? ""
+        if find_tool_on_path_in("java", path_env).is_some() && find_tool_on_path_in("javac", path_env).is_some() {
+            std.sys.write_text(std.path.join(root, "cases.json"), bad_field_json)?
+            provide { std.sys.Stdio.Capture } {
+                let code = run_cli_in(["test", "--target", "java", "--cases", "cases.json", "--json"], root)
+                assert code != 0
+                let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+                let resp = std.json.decode<TestResponse>(out)?
+                assert resp.failed_targets == 1
+                assert resp.targets[0].cases.len() == 1
+                assert !resp.targets[0].cases[0].passed
+            }
+        }
+    }
+}
+
+test "test_cmd handles default arguments (omitted and passed) across all 5 languages" {
+    provide { std.sys.Host } {
+        run_test_cmd_defaults_regression()
+    }
+}
+
+priv fn run_test_cmd_defaults_regression() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-test-defaults-") catch { _ => { assert false; return } }
+    defer tmp.close_quiet()
+    let root = tmp.path()
+
+    std.sys.write_text(
+        std.path.join(root, "package.blood"),
+        "Package {\n    name: \"def_demo\"\n    version: \"0.1.0\"\n}\n",
+    ) catch { _ => { assert false; return } }
+
+    let src = """
+namespace def_demo
+
+pub fn greet(name: str, prefix: str = "Hello", times: u32 = 1) -> str {
+    let out = ""
+    for i in 0..times {
+        if i > 0 { out.push(" ") }
+        out.push("$$prefix, $$name!")
+    }
+    out
+}
+
+pub fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+"""
+    std.sys.write_text(std.path.join(root, "demo.blood"), src) catch { _ => { assert false; return } }
+
+    let toml = """
+exports = ["def_demo.greet", "def_demo.add"]
+
+[targets.python]
+package = "def_demo"
+models = "native"
+formatter = "none"
+
+[targets.node]
+package = "def-demo"
+models = "native"
+formatter = "none"
+
+[targets.go]
+module = "example.com/def-demo"
+models = "native"
+formatter = "none"
+
+[targets.rust]
+package = "def_demo"
+formatter = "none"
+
+[targets.java]
+package = "com.example.defdemo"
+formatter = "none"
+"""
+    std.sys.write_text(std.path.join(root, "bridge.toml"), toml) catch { _ => { assert false; return } }
+
+    let cases = r#"[
+  { "id": "greet_all_defaults", "operation": "def_demo.greet", "args": { "name": "Ada" }, "expect": { "ok": "Hello, Ada!" } },
+  { "id": "greet_one_override", "operation": "def_demo.greet", "args": { "name": "Ada", "prefix": "Hi" }, "expect": { "ok": "Hi, Ada!" } },
+  { "id": "greet_all_passed", "operation": "def_demo.greet", "args": { "name": "Ada", "prefix": "Yo", "times": 2 }, "expect": { "ok": "Yo, Ada! Yo, Ada!" } },
+  { "id": "other_op", "operation": "def_demo.add", "args": { "a": 2, "b": 3 }, "expect": { "ok": 5 } }
+]"#
+    std.sys.write_text(std.path.join(root, "cases.json"), cases) catch { _ => { assert false; return } }
+
+    // First verify Go, Rust, and Java code generation directly (runs even if a runtime isn't on PATH).
+    let req = bridge_build.parse_cli(["test", "--target", "all", "--cases", "cases.json"], root) catch {
+        _ => { assert false; return }
+    }
+    let project = bridge_build.open_project(req) catch { _ => { assert false; return } }
+    defer project.close()
+    let targets = resolve_targets(req, project) catch { _ => { assert false; return } }
+    let plans = prepare_target_plans(targets, project) catch { _ => { assert false; return } }
+    let authored = parse_authored_cases(cases, "cases.json") catch { _ => { assert false; return } }
+    for plan in plans {
+        let resolved = resolve_cases_for_plan(authored, plan, "cases.json") catch { _ => { assert false; return } }
+        match plan.settings {
+            .Go { settings } => {
+                let go_src = render_go_runner_source(plan.selected, settings, resolved) catch { _ => { assert false; return } }
+                assert go_src.contains("sdk.Greet(\"Ada\", nil, nil)")
+                assert go_src.contains("sdk.Greet(\"Ada\", ptrOf(\"Hi\"), nil)")
+                assert go_src.contains("sdk.Greet(\"Ada\", ptrOf(\"Yo\"), ptrOf(uint32(2)))")
+            }
+            .Rust { settings } => {
+                let rs_src = render_rust_cases(plan.selected, settings, resolved) catch { _ => { assert false; return } }
+                assert rs_src.contains("None, None")
+                assert rs_src.contains("Some(")
+            }
+            .Java { settings } => {
+                let java_src = render_java_cases(plan.selected, settings, resolved) catch { _ => { assert false; return } }
+                assert java_src.contains("greet(\"Ada\")")
+                assert java_src.contains("greet(\"Ada\", \"Hi\")")
+                assert java_src.contains("greet(\"Ada\", \"Yo\", 2L)")
+            }
+            _ => {}
+        }
+    }
+
+    // Run real E2E for every installed host runtime (Python, Node, Go, Rust, Java).
+    let path_env = std.sys.Env.var_non_empty("PATH") ?? ""
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    let full_path = if !home.is_empty() { "$home/.cargo/bin:$path_env" } else { path_env }
+    let resp = run_test_with_path(req, full_path) catch { _ => { assert false; return } }
+    let ran_any: u64 = 0
+    for t in resp.targets {
+        if t.status == "missing" { continue }
+        ran_any += 1
+        if t.status != "passed" {
+            dbg("default-args target ${t.target} failed: ${t.detail}")
+        }
+        assert t.status == "passed"
+        assert t.passed == 4
+        assert t.failed == 0
+    }
+    assert ran_any >= 3
 }

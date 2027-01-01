@@ -376,8 +376,9 @@ test "rust package verifies the renamed staged crate via a separate offline Carg
             assert run_cli_in(["generate"], root) == 0
             assert run_cli_in(["check", "-t", "rust"], root) == 0
         }
-        let path = strip_blood_from_path(std.sys.Env.var_non_empty("PATH") ?? "")
-        let installed = find_tool_on_path_in("cargo", path).is_some()
+        let filtered = filter_blood_from_path(std.sys.Env.var_non_empty("PATH") ?? "")
+        defer cleanup_filtered_path(filtered)
+        let installed = find_tool_on_path_in("cargo", filtered.path_env).is_some()
         provide { std.sys.Stdio.Capture } {
             let code = run_cli_in(["package", "--verify", "--json"], root)
             let out = std.sys.Stdio.Capture.stdout_text() ?? ""
@@ -395,5 +396,53 @@ test "rust package verifies the renamed staged crate via a separate offline Carg
             let inv = bridge_build.verify_staged_package(resp.targets[0].stage_dir)?
             assert bridge_build.package_inventory_digest(inv) == v.inventory_sha256
         }
+    }
+}
+
+test "package_verify make_verify_temp_dir creates private 0700 dirs and run_rust_consumer ignores parent cargo config" {
+    provide { std.sys.Host } {
+        let dir = make_verify_temp_dir("bridge-verify-perm")?
+        defer cleanup_verify_dir(dir)
+        // Verify permissions are strictly 0700 via `stat` (macOS/Linux).
+        let stat_cmd = std.sys.command("python3")
+        stat_cmd.args = ["-c", "import os, stat, sys; print(oct(stat.S_IMODE(os.lstat(sys.argv[1]).st_mode)))", dir.clone()]
+        let st_out = bridge_build.run(stat_cmd)?
+        let mode_str = std.text.from_utf8_lossy(st_out.stdout).trim()
+        assert mode_str == "0o700"
+
+        // Plant a malicious `.cargo/config.toml` in a parent directory of work_dir.
+        let parent = make_verify_temp_dir("bridge-cargo-parent")?
+        defer cleanup_verify_dir(parent)
+        let evil_cargo = std.path.join(parent, ".cargo")
+        std.sys.Fs.make_dir_all(evil_cargo)?
+        std.sys.write_text(
+            std.path.join(evil_cargo, "config.toml"),
+            "[build]\nrustc-wrapper = \"/nonexistent-bridge-evil-wrapper\"\n",
+        )?
+        let child_work = std.path.join(parent, "work")
+        std.sys.Fs.make_dir_all(child_work)?
+
+        // Minimal local Rust crate as sdk_dir.
+        let fake_sdk = std.path.join(parent, "fake-sdk")
+        std.sys.Fs.make_dir_all(std.path.join(fake_sdk, "src"))?
+        std.sys.write_text(
+            std.path.join(fake_sdk, "Cargo.toml"),
+            "[package]\nname = \"fake_sdk\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )?
+        std.sys.write_text(std.path.join(fake_sdk, "src/lib.rs"), "pub fn ping() -> i32 { 42 }\n")?
+
+        let path_env = std.sys.Env.var_non_empty("PATH") ?? ""
+        let home = std.sys.Env.var_non_empty("HOME") ?? ""
+        let search_path = if !home.is_empty() { "$home/.cargo/bin:$path_env" } else { path_env }
+        let .Some(cargo_bin) = find_tool_on_path_in("cargo", search_path) else { return }
+        let paths = RunnerPaths {
+            bin: cargo_bin,
+            path_env: search_path,
+            work_dir: child_work,
+            sdk_dir: fake_sdk,
+        }
+        let out = run_rust_consumer(paths, "fake_sdk", "fn main() { assert_eq!(sdk::ping(), 42); println!(\"SAFE_OK\"); }\n")?
+        assert out.status is .Code { code: 0 }
+        assert std.text.from_utf8_lossy(out.stdout).contains("SAFE_OK")
     }
 }

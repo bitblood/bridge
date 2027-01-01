@@ -151,7 +151,9 @@ priv fn verify_staged_consumer(
 ) -> bridge_build.ConsumerVerification
         needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bridge_core.Problem } {
     let raw_path = std.sys.Env.var_non_empty("PATH") ?? ""
-    let clean_path = strip_blood_from_path(raw_path)
+    let filtered_path = filter_blood_from_path(raw_path)
+    defer cleanup_filtered_path(filtered_path)
+    let clean_path = filtered_path.path_env
     match plan.settings {
         .Python { settings } => verify_staged_python(settings, stage_dir, verified, clean_path)?
         .Node { settings } => verify_staged_node(settings, stage_dir, verified, clean_path, project_dir)?
@@ -195,17 +197,19 @@ priv fn find_staged_artifact_by_suffix(
 priv fn make_verify_temp_dir(prefix: str) -> str
         needs { std.sys.Fs, std.sys.Env } fails { bridge_core.Problem } {
     let base = std.sys.temp_dir()
-    let (pid, nonce) = std.sys.Fs.temp_seed(prefix)
-    let dir = std.path.join(base, "$prefix-$pid-$nonce")
-    std.sys.Fs.make_dir_all(dir) catch {
-        std.sys.IoError { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
-            code: "verify_io",
-            location: dir.clone(),
-            message: "Could not create temporary verification directory.",
-            fix: "Check TMPDIR permissions and available disk space.",
-        })
+    for attempt in 0..128 {
+        let (pid, nonce) = std.sys.Fs.temp_seed("$prefix-$attempt")
+        let dir = std.path.join(base, "$prefix-$pid-$nonce-$attempt")
+        if (try std.sys.Fs.create_dir_mode(dir, 0o700)) is .Ok(_) {
+            return dir
+        }
     }
-    dir
+    fail bridge_core.Problem.one(bridge_core.Diagnostic {
+        code: "verify_io",
+        location: base,
+        message: "Could not create temporary verification directory.",
+        fix: "Check TMPDIR permissions and available disk space.",
+    })
 }
 
 priv fn cleanup_verify_dir(path: str) needs { std.sys.Fs } {
@@ -678,7 +682,7 @@ priv fn verify_staged_go(
         render_go_verify_consumer_test(import_paths),
     )?
 
-    let go_env = consumer_env_for_runner(clean_path, ["CGO_ENABLED=1"])
+    let go_env = consumer_env_for_runner(clean_path, ["CGO_ENABLED=1", "GOWORK=off", "GOENV=off"])
     let abi_out = run_consumer_process(go_bin, ["test", "-v", "./..."], abi_dir, go_env)?
     check_verify_output("go", "CGO identity handshake test", abi_out)?
 
@@ -715,13 +719,22 @@ edition = "2021"
 [dependencies]
 sdk = { package = ${std.json.encode(package_name)}, path = ${std.json.encode(paths.sdk_dir)} }
 """
-    verify_write_text(std.path.join(dir, "Cargo.toml"), manifest)?
+    let manifest_path = std.path.join(dir, "Cargo.toml")
+    verify_write_text(manifest_path, manifest)?
     verify_write_text(std.path.join(dir, "src/main.rs"), source)?
-    // A user Cargo config can select unrelated compiler wrappers and target
-    // directories. The generated consumer has only a local path dependency.
+    // Isolate Cargo home, target dir, and working directory so Cargo cannot
+    // discover `.cargo/config.toml` planted in a shared temp parent (e.g. `/tmp`).
     let cargo_home = std.path.join(paths.work_dir, "cargo-home")
-    let env = consumer_env_for_runner(paths.path_env, ["CARGO_HOME=$cargo_home", "CARGO_NET_OFFLINE=true"])
-    run_consumer_process(paths.bin, ["run", "--offline"], dir, env)?
+    let target_dir = std.path.join(paths.work_dir, "target")
+    verify_make_dir(cargo_home)?
+    let env = consumer_env_for_runner(paths.path_env, [
+        "CARGO_HOME=$cargo_home",
+        "CARGO_TARGET_DIR=$target_dir",
+        "CARGO_NET_OFFLINE=true",
+        "CARGO_BUILD_RUSTC_WRAPPER=",
+        "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER=",
+    ])
+    run_consumer_process(paths.bin, ["run", "--offline", "--manifest-path", manifest_path], "/", env)?
 }
 
 priv fn verify_staged_rust(settings: bridge_langs.RustSettings, stage_dir: str,
