@@ -70,7 +70,80 @@ typedef struct session_job {
     uint32_t status;
     int32_t trap_code;
     session_waiter *waiter;
+    session_minted_list minted;
+#if HAS_ARROW
+    arrow_borrow_frame abf;
+    int abf_active;
+#endif
 } session_job;
+
+static _Thread_local session_job *tls_session_job = NULL;
+
+static void sessions_fork_child_reset(void) {
+    tls_session_job = NULL;
+}
+
+static void session_minted_push(session_minted_list *m, uint64_t cid) {
+    if (!m || !cid) return;
+    if (m->len < 4 && !m->heap_ids) {
+        m->inline_ids[m->len++] = cid;
+        return;
+    }
+    if (m->len >= m->cap) {
+        size_t next_cap = m->cap ? (m->cap * 2) : 8;
+        uint64_t *next = realloc(m->heap_ids, next_cap * sizeof(uint64_t));
+        if (!next) return;
+        if (!m->heap_ids && m->len > 0) {
+            memcpy(next, m->inline_ids, m->len * sizeof(uint64_t));
+        }
+        m->heap_ids = next;
+        m->cap = next_cap;
+    }
+    m->heap_ids[m->len++] = cid;
+}
+
+static void session_minted_free(session_minted_list *m) {
+    if (!m) return;
+    free(m->heap_ids);
+    m->heap_ids = NULL;
+    m->len = 0;
+    m->cap = 0;
+}
+
+static void session_minted_close_all(session_minted_list *m) {
+    if (!m || m->len == 0) {
+        session_minted_free(m);
+        return;
+    }
+    const uint64_t *ids = m->heap_ids ? m->heap_ids : m->inline_ids;
+    for (size_t i = 0; i < m->len; i++) {
+        close_unclaimed_session_child(ids[i]);
+    }
+    session_minted_free(m);
+}
+
+static void session_minted_attach_to_sink(session_minted_list *m, reply_sink_t *sink) {
+    if (!m || m->len == 0) {
+        session_minted_free(m);
+        return;
+    }
+    if (!sink || sink->written != 2 || !sink->overflow) {
+        session_minted_free(m);
+        return;
+    }
+    uint64_t *arr = m->heap_ids;
+    if (!arr) {
+        arr = malloc(m->len * sizeof(uint64_t));
+        if (arr) memcpy(arr, m->inline_ids, m->len * sizeof(uint64_t));
+    }
+    if (arr) {
+        sink->overflow->child_ids = arr;
+        sink->overflow->child_count = m->len;
+    }
+    m->heap_ids = NULL;
+    m->len = 0;
+    m->cap = 0;
+}
 
 typedef struct bridge_session {
     uint64_t session_id;
@@ -96,6 +169,10 @@ typedef struct bridge_session {
     session_job *jobs_head;
     session_job *jobs_tail;
     session_job *in_flight_head;
+#if HAS_ARROW
+    arrow_borrow_frame open_abf;
+    int open_abf_active;
+#endif
 } bridge_session;
 
 static uint64_t session_serial = 0;
@@ -121,6 +198,13 @@ void SESSION_NOTIFY_TRAP(uint64_t session_ptr) {
 void SESSION_READY(uint64_t session_ptr, uint32_t can_fork) {
     bridge_session *s = (bridge_session *)(uintptr_t)session_ptr;
     if (!s) return;
+#if HAS_ARROW
+    if (s->open_abf_active) {
+        arrow_frame_unborrow(&s->open_abf);
+        arrow_frame_finish_reg(&s->open_abf, 0);
+        s->open_abf_active = 0;
+    }
+#endif
     pthread_mutex_lock(&s->lock);
     s->can_fork = can_fork ? 1 : 0;
     if (!s->open_done) {
@@ -179,6 +263,11 @@ uint64_t SESSION_NEXT_JOB_INTO(uint64_t session_ptr, uint32_t flags, uint8_t *bu
                 memcpy(buf + 32u, job->input, (size_t)job->input_len);
             }
         }
+        tls_session_job = job;
+#if HAS_ARROW
+        arrow_frame_push(&job->abf);
+        job->abf_active = 1;
+#endif
         return (uint64_t)(uintptr_t)job;
     }
     if (!is_blocking && s->active_workers > 0u) s->active_workers--;
@@ -210,6 +299,13 @@ void SESSION_FINISH_JOB(uint64_t job_id, uint32_t status) {
     job->if_next = NULL;
     session_waiter *w = job->waiter;
     pthread_mutex_unlock(&s->lock);
+    if (tls_session_job == job) tls_session_job = NULL;
+#if HAS_ARROW
+    if (job->abf_active) {
+        arrow_frame_unborrow(&job->abf);
+        job->abf_active = 0;
+    }
+#endif
     if (!w) return;
     pthread_mutex_lock(&w->lock);
     job->status = status;
@@ -239,6 +335,9 @@ uint64_t SESSION_MINT_CHILD(uint64_t session_ptr, uint32_t client_idx, uint64_t 
     parent->active_children++;
     uint64_t cid = child->id;
     pthread_mutex_unlock(&sched_lock);
+    if (tls_session_job && tls_session_job->session == s) {
+        session_minted_push(&tls_session_job->minted, cid);
+    }
     return cid;
 }
 
@@ -285,9 +384,21 @@ static void *session_thread_main(void *arg) {
     uint32_t st = PROTOCOL_ERROR;
     int32_t trap = 0;
     if (rt_enter() == 0) {
+#if HAS_ARROW
+        arrow_frame_push(&s->open_abf);
+        s->open_abf_active = 1;
+#endif
         st = RUN_SESSION((uint64_t)(uintptr_t)s, s->client_idx, (uintptr_t)&s->open_sink,
                          s->open_input, (uint64_t)s->open_input_size);
         trap = LAST_TRAP();
+        tls_session_job = NULL;
+#if HAS_ARROW
+        if (s->open_abf_active) {
+            arrow_frame_unborrow(&s->open_abf);
+            arrow_frame_finish_reg(&s->open_abf, 1);
+            s->open_abf_active = 0;
+        }
+#endif
         if (trap > 0) rt_detach_after_trap();
         rt_leave();
     }
@@ -369,7 +480,11 @@ static void *session_thread_main(void *arg) {
 
 static uint32_t session_submit_job(bridge_session *s, uint32_t op, uint64_t handle,
                                    uint64_t channel, const uint8_t *in_ptr, uint32_t in_size,
-                                   int32_t *out_trap) {
+                                   int32_t *out_trap, session_minted_list *out_minted
+#if HAS_ARROW
+                                   , arrow_borrow_frame *out_abf
+#endif
+                                   ) {
     if (out_trap) *out_trap = 0;
     if (!s) return CLOSED;
     session_waiter fallback;
@@ -425,6 +540,30 @@ static uint32_t session_submit_job(bridge_session *s, uint32_t op, uint64_t hand
     } else {
         pthread_cond_destroy(&w->cond);
         pthread_mutex_destroy(&w->lock);
+    }
+#if HAS_ARROW
+    if (job.abf_active) {
+        arrow_frame_unborrow(&job.abf);
+        job.abf_active = 0;
+    }
+    if (out_abf) {
+        out_abf->reg_ids = job.abf.reg_ids;
+        out_abf->reg_len = job.abf.reg_len;
+        out_abf->reg_cap = job.abf.reg_cap;
+        job.abf.reg_ids = NULL;
+        job.abf.reg_len = 0;
+        job.abf.reg_cap = 0;
+    } else {
+        arrow_frame_finish_reg(&job.abf, 1);
+    }
+#endif
+    if (out_minted) {
+        *out_minted = job.minted;
+        job.minted.heap_ids = NULL;
+        job.minted.len = 0;
+        job.minted.cap = 0;
+    } else {
+        session_minted_free(&job.minted);
     }
     return out;
 }
@@ -523,7 +662,11 @@ static uint32_t session_close_client_locked(bridge_client *client, const bridge_
 
         reply_sink_t err_sink = { NULL, q->destination, q->capacity, 0, 0 };
         int32_t trap = 0;
-        uint32_t st = s ? session_submit_job(s, 0u, encoded_handle, (uintptr_t)&err_sink, NULL, 0u, &trap) : SUCCESS;
+        uint32_t st = s ? session_submit_job(s, 0u, encoded_handle, (uintptr_t)&err_sink, NULL, 0u, &trap, NULL
+#if HAS_ARROW
+                                             , NULL
+#endif
+                                             ) : SUCCESS;
 
         pthread_mutex_lock(&sched_lock);
         if (st == TRAP && trap > 0) {

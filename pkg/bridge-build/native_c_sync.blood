@@ -143,13 +143,18 @@ static uint32_t handle_close(const bridge_request_v1 *q, bridge_reply_v1 *r) {
     if (caller_cb && !(client->state == CLIENT_CLOSED && client->close_done)) {
         bridge_client *ancestors[4];
         size_t anc_n = 0;
-        for (bridge_callback *cur = caller_cb; cur && anc_n < 4; cur = cur->parent_cb) {
-            if (!cur->client) continue;
-            int dup = 0;
-            for (size_t i = 0; i < anc_n; i++) {
-                if (ancestors[i] == cur->client) { dup = 1; break; }
+        for (bridge_callback *cur = caller_cb; cur && anc_n < 4; ) {
+            if (cur->client) {
+                int dup = 0;
+                for (size_t i = 0; i < anc_n; i++) {
+                    if (ancestors[i] == cur->client) { dup = 1; break; }
+                }
+                if (!dup) ancestors[anc_n++] = cur->client;
             }
-            if (!dup) ancestors[anc_n++] = cur->client;
+            if (!cur->parent_cb_id) break;
+            bridge_callback *p = find_callback_locked(cur->parent_cb_id);
+            if (!p || !p->in_host) break;
+            cur = p;
         }
         if (anc_n > 0 && client_reaches_any_locked(client, ancestors, anc_n)) {
             client->close_waiters--;
@@ -343,6 +348,28 @@ static uint32_t handle_close(const bridge_request_v1 *q, bridge_reply_v1 *r) {
 #endif
 }
 
+#if HAS_SESSIONS
+static void close_unclaimed_session_child(uint64_t child_id) {
+    if (!child_id) return;
+    bridge_request_v1 cq = {
+        .version = BRIDGE_VERSION,
+        .selector = CLOSE,
+        .kind = KIND_CLIENT,
+        .owner = OWNER,
+        .handle = child_id,
+        .target = TARGET,
+        .api = API,
+        .implementation = IMPLEMENTATION,
+        .build = BUILD,
+    };
+    bridge_reply_v1 cr = {0};
+    (void)handle_close(&cq, &cr);
+    if (cr.kind == FRAME && cr.handle) {
+        discard_frame_by_id(cr.handle);
+    }
+}
+#endif
+
 static uint32_t finish_direct_run(reply_sink_t *sink, uint32_t status, int32_t trap,
                                   bridge_reply_v1 *r) {
     if ((status == SUCCESS || status == DECLARED_FAILURE || status == VALIDATION_FAILURE) && !trap && sink->written) {
@@ -389,6 +416,7 @@ static uint32_t handle_sync_call(const bridge_request_v1 *q, bridge_reply_v1 *r,
             rt_leave();
 #if HAS_ARROW
             arrow_frame_unborrow(&abf);
+            arrow_frame_attach_to_sink(&abf, &sink);
 #endif
             uint32_t out_st = finish_direct_run(&sink, status, trap, r);
 #if HAS_ARROW
@@ -418,6 +446,7 @@ static uint32_t handle_sync_call(const bridge_request_v1 *q, bridge_reply_v1 *r,
         rt_leave();
 #if HAS_ARROW
         arrow_frame_unborrow(&abf);
+        arrow_frame_attach_to_sink(&abf, &sink);
 #endif
         uint32_t out_st = finish_direct_run(&sink, status, trap, r);
 #if HAS_ARROW
@@ -454,6 +483,7 @@ static uint32_t handle_sync_call(const bridge_request_v1 *q, bridge_reply_v1 *r,
         fast_release_ordinary();
 #if HAS_ARROW
         arrow_frame_unborrow(&abf);
+        arrow_frame_attach_to_sink(&abf, &sink);
 #endif
         uint32_t out_st = finish_direct_run(&sink, status, trap, r);
 #if HAS_ARROW
@@ -471,7 +501,7 @@ static uint32_t handle_sync_call(const bridge_request_v1 *q, bridge_reply_v1 *r,
     bridge_call local;
     memset(&local, 0, sizeof local);
     local.op = op;
-    local.parent_cb = parent_cb;
+    local.parent_cb_id = parent_cb ? parent_cb->id : 0u;
     local.depth = eff_depth;
     if (op->kind == OP_OPEN) local.client_cb = q->callback;
     else if (op->kind == OP_METHOD) local.call_cb = q->callback;
@@ -510,7 +540,15 @@ static uint32_t handle_sync_call(const bridge_request_v1 *q, bridge_reply_v1 *r,
 
             call_channel_t cch = { { NULL, q->destination, q->capacity, 0, 0 }, 0 };
             int32_t trap = 0;
-            uint32_t st = session_submit_job(sess, op->dispatch, h_arg, (uintptr_t)&cch.sink, q->input, q->input_size, &trap);
+            session_minted_list session_minted = { {0}, NULL, 0, 0 };
+#if HAS_ARROW
+            arrow_borrow_frame abf = { NULL, NULL, 0, 0, NULL, 0, 0 };
+#endif
+            uint32_t st = session_submit_job(sess, op->dispatch, h_arg, (uintptr_t)&cch.sink, q->input, q->input_size, &trap, &session_minted
+#if HAS_ARROW
+                                             , &abf
+#endif
+                                             );
 
             pthread_mutex_lock(&sched_lock);
             if (client->active_calls > 0) client->active_calls--;
@@ -521,9 +559,22 @@ static uint32_t handle_sync_call(const bridge_request_v1 *q, bridge_reply_v1 *r,
             release_slot_and_promote_locked(pool);
             pthread_mutex_unlock(&sched_lock);
             if (st == SUCCESS || st == DECLARED_FAILURE || st == VALIDATION_FAILURE) {
-                return finish_sink(&cch.sink, st, r);
+#if HAS_ARROW
+                arrow_frame_attach_to_sink(&abf, &cch.sink);
+#endif
+                if (st == SUCCESS) session_minted_attach_to_sink(&session_minted, &cch.sink);
+                else session_minted_close_all(&session_minted);
+                uint32_t out_st = finish_sink(&cch.sink, st, r);
+#if HAS_ARROW
+                arrow_frame_finish_reg(&abf, out_st != st);
+#endif
+                return out_st;
             }
             free_sink(&cch.sink);
+            session_minted_close_all(&session_minted);
+#if HAS_ARROW
+            arrow_frame_finish_reg(&abf, 1);
+#endif
             if (st == TRAP && trap > 0) {
                 r->trap_code = (uint32_t)trap;
             }
