@@ -404,11 +404,15 @@ pub unsafe extern "C" fn peer_invoke(q: *const PeerReq, r: *mut PeerRep) -> u32 
                 }
                 // Bucket.open_reader -> handle 30
                 6 => reply_inline(q, r, &30u64.to_le_bytes()),
-                // Bucket.open_writer -> handle 40 or 41
+                // Bucket.open_writer -> handle 40, 41, or 42
                 7 => {
                     let klen = read_u32_le(input) as usize;
                     let key = std::str::from_utf8(&input[4..4 + klen]).unwrap();
-                    let hid: u64 = if key == "good" { 40 } else { 41 };
+                    let hid: u64 = match key {
+                        "good" => 40,
+                        "fail_finish" => 42,
+                        _ => 41,
+                    };
                     reply_inline(q, r, &hid.to_le_bytes())
                 }
                 // Reader.read_into -> chunks "hell", "o!", ""
@@ -433,6 +437,10 @@ pub unsafe extern "C" fn peer_invoke(q: *const PeerReq, r: *mut PeerRep) -> u32 
                 }
                 // Writer.finish
                 13 => {
+                    if q.handle == 42 {
+                        r.size = 0;
+                        return 16; // non-success status so finish() returns Err
+                    }
                     assert_eq!(q.handle, 40);
                     FINISHES.fetch_add(1, SeqCst);
                     let mut out = Vec::new();
@@ -442,7 +450,7 @@ pub unsafe extern "C" fn peer_invoke(q: *const PeerReq, r: *mut PeerRep) -> u32 
                 }
                 // Writer.abort
                 14 => {
-                    assert_eq!(q.handle, 41);
+                    assert!(q.handle == 41 || q.handle == 42);
                     ABORTS.fetch_add(1, SeqCst);
                     reply_inline(q, r, &[])
                 }
@@ -496,10 +504,18 @@ fn main() {
     }
     assert_eq!(ABORTS.load(SeqCst), 1);
 
+    // Writer whose finish() fails -> Drop still triggers best-effort abort() then close
+    {
+        let mut failing = src.open_writer(String::from("fail_finish")).unwrap();
+        failing.write_chunk(b"partial").unwrap();
+        assert!(failing.finish().is_err());
+    }
+    assert_eq!(ABORTS.load(SeqCst), 2);
+
     dst.close().unwrap();
     src.close().unwrap();
     store.close().unwrap();
-    assert_eq!(CLOSES.load(SeqCst), 6);
+    assert_eq!(CLOSES.load(SeqCst), 7);
 }
 "#
 

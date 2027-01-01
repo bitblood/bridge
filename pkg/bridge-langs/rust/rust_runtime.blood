@@ -27,7 +27,7 @@ priv fn rust_render_runtime(abi: bridge_core.Interface, d: bridge_core.Descripti
         source.push(rust_page_rt(needs.has_callbacks))
     }
     if needs.has_streams {
-        source.push(rust_stream_rt(has_clients))
+        source.push(rust_stream_rt(has_clients, needs.has_callbacks))
     }
     if needs.has_arrow {
         source.push(RUST_ARROW_RT)
@@ -355,7 +355,7 @@ priv fn rust_client_rt(has_callbacks: bool) -> str {
         "pub(crate) fn open<E: Wire>(operation: u32, buf: Writer) -> Result<Self, BridgeError<E>>"
     }
     let open_cb_field = if has_callbacks {
-        "            callback: if cb.is_some() { Some(bridge_cb_trampoline) } else { None },\n"
+        "            capacity: cb_depth(),\n            callback: if cb.is_some() { Some(bridge_cb_trampoline) } else { None },\n"
     } else { "" }
     let open_cb_reg = if has_callbacks {
         "            if let Some(f) = cb { register_client_cb(rep.handle, f); }\n"
@@ -365,17 +365,20 @@ priv fn rust_client_rt(has_callbacks: bool) -> str {
     } else {
         "pub(crate) fn invoke<T: Wire, E: Wire>(&self, operation: u32, buf: Writer)"
     }
+    let inv_depth_let = if has_callbacks {
+        "        let depth = cb_depth();\n"
+    } else { "" }
     let inv_cb_field = if has_callbacks {
-        "            callback: if cb.is_some() { Some(bridge_cb_trampoline) } else { None },\n"
+        "            capacity: depth,\n            callback: if cb.is_some() { Some(bridge_cb_trampoline) } else { None },\n"
     } else { "" }
     let inv_cb_reg = if has_callbacks {
-        "        let has_cb = cb.is_some();\n        if let Some(f) = cb { register_call_cb(arep.handle, f); }\n"
+        "        let has_cb = cb.is_some();\n        begin_call_cb(self.handle, arep.handle, cb, depth);\n"
     } else { "" }
     let inv_cb_unreg = if has_callbacks {
-        "        if has_cb { unregister_call_cb(arep.handle); }\n"
+        "        let host_err = finish_call_cb(self.handle, arep.handle, has_cb, if st == ST_HOST_ERROR { Some(rep.handle) } else { None });\n"
     } else { "" }
     let inv_host_err = if has_callbacks {
-        "        if st == ST_HOST_ERROR { return Err(BridgeError::HostError(take_host_error(rep.handle))); }\n"
+        "        if let Some(msg) = host_err { return Err(BridgeError::HostError(msg)); }\n"
     } else { "" }
     let close_unreg = if has_callbacks {
         "        unregister_client_cb(handle);\n"
@@ -417,6 +420,7 @@ priv fn rust_client_rt(has_callbacks: bool) -> str {
     out.push("            other => Err(BridgeError::Status(other)),\n        }\n    }\n\n")
     out.push("    #[allow(dead_code)]\n    $inv_sig\n        -> Result<T, BridgeError<E>>\n    {\n")
     out.push("        if self.handle == 0 { return Err(BridgeError::Status(ST_CLOSED)); }\n")
+    out.push(inv_depth_let)
     out.push("        let admit_req = Request {\n")
     out.push("            operation,\n")
     out.push("            kind: HANDLE_CLIENT, owner: self.owner, handle: self.handle,\n")
@@ -611,11 +615,18 @@ impl Wire for RawBytes {
 }
 "#
 
-priv fn rust_stream_rt(has_clients: bool) -> str {
+priv fn rust_stream_rt(has_clients: bool, has_callbacks: bool) -> str {
     let client_kind = if has_clients { "if self.client_handle != 0 { HANDLE_CLIENT } else { 0 }" } else { "0" }
     let out = RUST_STREAM_RT_HEAD.clone()
     out.push(client_kind)
-    out.push(RUST_STREAM_RT_TAIL)
+    if has_callbacks {
+        out.push(RUST_STREAM_RT_TAIL.replace(
+            "                    ..request(SEL_STREAM_START)\n",
+            "                    capacity: cb_depth(),\n                    ..request(SEL_STREAM_START)\n",
+        ))
+    } else {
+        out.push(RUST_STREAM_RT_TAIL)
+    }
     out
 }
 
@@ -1199,15 +1210,17 @@ impl<T: Wire> Wire for std::collections::BTreeMap<String, T> {
     fn decode_value(input: &mut Reader<'_>) -> Codec<Self> {
         let count = input.tag()? as usize;
         input.budget.count(count, 2)?;
-        let mut map = Self::new();
+        let mut entries: Vec<(String, T)> = Vec::new();
+        entries.try_reserve_exact(count.min(input.remaining.len() / 4))
+            .map_err(|_| "map allocation failed")?;
         for _ in 0..count {
             let key = String::decode(input)?;
-            if map.last_key_value().is_some_and(|(previous, _)| previous >= &key) {
+            if entries.last().is_some_and(|(previous, _)| previous >= &key) {
                 return Err("duplicate or unordered map key");
             }
-            map.insert(key, T::decode(input)?);
+            entries.push((key, T::decode(input)?));
         }
-        Ok(map)
+        Ok(entries.into_iter().collect())
     }
 }
 "#

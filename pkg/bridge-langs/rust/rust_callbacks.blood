@@ -128,8 +128,32 @@ pub(crate) type CallbackFn = std::sync::Arc<dyn Fn(u32, &[u8]) -> CallbackOutcom
 #[derive(Default)]
 struct CallbackRegistry {
     client_cbs: std::collections::HashMap<u64, CallbackFn>,
-    call_cbs: std::collections::HashMap<u64, CallbackFn>,
+    call_cbs: std::collections::HashMap<u64, (CallbackFn, u32)>,
     host_errors: std::collections::HashMap<u64, String>,
+    call_host_errors: std::collections::HashMap<u64, Vec<u64>>,
+    client_host_errors: std::collections::HashMap<u64, Vec<u64>>,
+    client_active_calls: std::collections::HashMap<u64, usize>,
+}
+
+thread_local! {
+    static CB_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[allow(dead_code)]
+fn cb_depth() -> u32 { CB_DEPTH.with(|d| d.get()) }
+
+struct CbDepthGuard(u32);
+
+impl CbDepthGuard {
+    fn enter(depth: u32) -> Self {
+        Self(CB_DEPTH.with(|d| d.replace(depth)))
+    }
+}
+
+impl Drop for CbDepthGuard {
+    fn drop(&mut self) {
+        CB_DEPTH.with(|d| d.set(self.0));
+    }
 }
 
 fn cb_registry() -> &'static std::sync::Mutex<CallbackRegistry> {
@@ -148,6 +172,10 @@ fn register_client_cb(handle: u64, cb: CallbackFn) {
 
 fn unregister_client_cb(handle: u64) {
     let prev = if let Ok(mut reg) = cb_registry().lock() {
+        reg.client_active_calls.remove(&handle);
+        if let Some(toks) = reg.client_host_errors.remove(&handle) {
+            for tok in toks { reg.host_errors.remove(&tok); }
+        }
         reg.client_cbs.remove(&handle)
     } else {
         None
@@ -155,29 +183,40 @@ fn unregister_client_cb(handle: u64) {
     drop(prev);
 }
 
-fn register_call_cb(handle: u64, cb: CallbackFn) {
+fn begin_call_cb(client_handle: u64, call_handle: u64, cb: Option<CallbackFn>, depth: u32) {
     let prev = if let Ok(mut reg) = cb_registry().lock() {
-        reg.call_cbs.insert(handle, cb)
+        *reg.client_active_calls.entry(client_handle).or_insert(0) += 1;
+        cb.and_then(|f| reg.call_cbs.insert(call_handle, (f, depth)))
     } else {
         None
     };
     drop(prev);
 }
 
-fn unregister_call_cb(handle: u64) {
-    let prev = if let Ok(mut reg) = cb_registry().lock() {
-        reg.call_cbs.remove(&handle)
+fn finish_call_cb(client_handle: u64, call_handle: u64, has_cb: bool, err_token: Option<u64>) -> Option<String> {
+    let (removed_cb, err_msg) = if let Ok(mut reg) = cb_registry().lock() {
+        let removed_cb = if has_cb { reg.call_cbs.remove(&call_handle) } else { None };
+        let err_msg = err_token.map(|tok| {
+            reg.host_errors.remove(&tok).unwrap_or_else(|| "host callback failed".to_string())
+        });
+        if let Some(toks) = reg.call_host_errors.remove(&call_handle) {
+            for tok in toks { reg.host_errors.remove(&tok); }
+        }
+        if let Some(count) = reg.client_active_calls.get_mut(&client_handle) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                reg.client_active_calls.remove(&client_handle);
+                if let Some(toks) = reg.client_host_errors.remove(&client_handle) {
+                    for tok in toks { reg.host_errors.remove(&tok); }
+                }
+            }
+        }
+        (removed_cb, err_msg)
     } else {
-        None
+        (None, err_token.map(|_| "host callback failed".to_string()))
     };
-    drop(prev);
-}
-
-fn take_host_error(token: u64) -> String {
-    if let Ok(mut reg) = cb_registry().lock() {
-        if let Some(msg) = reg.host_errors.remove(&token) { return msg; }
-    }
-    "host callback failed".to_string()
+    drop(removed_cb);
+    err_msg
 }
 
 type CbTask = Box<dyn FnOnce() + Send + 'static>;
@@ -245,19 +284,22 @@ unsafe extern "C" fn bridge_cb_trampoline(q: *const Request, _r: *mut Reply) -> 
         } else {
             Vec::new()
         };
-        let handler = {
+        let handler_entry = {
             let Ok(reg) = cb_registry().lock() else { return ST_HOST_ERROR; };
             if is_per_call {
-                reg.call_cbs.get(&owner_id).cloned()
+                reg.call_cbs.get(&owner_id).map(|(f, d)| (f.clone(), d.saturating_add(1)))
             } else {
-                reg.client_cbs.get(&owner_id).cloned()
+                reg.client_cbs.get(&owner_id).map(|f| (f.clone(), 1))
             }
         };
-        let Some(handler) = handler else { return ST_HOST_ERROR; };
+        let Some((handler, nested_depth)) = handler_entry else { return ST_HOST_ERROR; };
         dispatch_cb_task(Box::new(move || {
-            let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(op, &input))) {
-                Ok(o) => o,
-                Err(_) => CallbackOutcome::HostError("callback panicked".to_string()),
+            let outcome = {
+                let _depth_guard = CbDepthGuard::enter(nested_depth);
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(op, &input))) {
+                    Ok(o) => o,
+                    Err(_) => CallbackOutcome::HostError("callback panicked".to_string()),
+                }
             };
             let (out_st, bytes, host_msg) = match outcome {
                 CallbackOutcome::Success(b) => (ST_SUCCESS, b, None),
@@ -279,6 +321,11 @@ unsafe extern "C" fn bridge_cb_trampoline(q: *const Request, _r: *mut Reply) -> 
                     if st == ST_SUCCESS && rep.handle != 0 {
                         if let Some(msg) = host_msg {
                             reg.host_errors.insert(rep.handle, msg);
+                            if is_per_call {
+                                reg.call_host_errors.entry(owner_id).or_default().push(rep.handle);
+                            } else {
+                                reg.client_host_errors.entry(owner_id).or_default().push(rep.handle);
+                            }
                         }
                     }
                 }
