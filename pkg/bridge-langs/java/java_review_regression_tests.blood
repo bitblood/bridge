@@ -1,0 +1,414 @@
+namespace bridge_langs
+
+priv fn java_review_abi() -> bridge_core.Interface {
+    bridge_build.describe_native(bridge_core.LibraryIdentity {
+        target: "darwin-arm64", api: "api1", implementation: "impl1", build: "bld1",
+    }, false)
+}
+
+priv fn java_review_render(d: bridge_core.Description, models: bridge_core.ModelStyle) -> bridge_core.Rendered fails { bridge_core.Problem } {
+    let cfg = bridge_build.TargetConfig {
+        target: .Java,
+        common: bridge_core.CommonSettings {
+            package_name: "com.acme.review",
+            models,
+        },
+    }
+    render_target(.Java, d, cfg, java_review_abi())?
+}
+
+test "java_review #3 callback returning value or error with method params does not shadow _w" {
+    let cb_err = bridge_core.Value {
+        origin: "demo.CbErr",
+        kind: .Record,
+        fields: [bridge_core.Field { name: "msg", ty: "str" }],
+    }
+    let cb = bridge_core.Declaration {
+        origin: "demo.Transformer",
+        kind: .Callback,
+        operations: [bridge_core.Operation {
+            origin: "demo.Transformer.transform",
+            params: [bridge_core.Field { name: "x", ty: "i32" }],
+            result: "str",
+            failures: ["demo.CbErr"],
+            dispatch: 10,
+        }],
+    }
+    let op = bridge_core.Operation {
+        origin: "demo.run",
+        params: [bridge_core.Field { name: "input", ty: "str" }],
+        result: "str",
+        callbacks: ["demo.Transformer"],
+        dispatch: 1,
+    }
+    let d = bridge_core.Description {
+        versions: bridge_core.versions(),
+        package: "demo",
+        version: "0.1.0",
+        entries: [bridge_core.Declaration { origin: "demo", kind: .Function, operations: [op] }],
+        values: [cb_err],
+        callbacks: [cb],
+    }
+    let r = java_review_render(d, .Native)?
+    let facade = java_test_find(r, "src/main/java/com/acme/review/Review.java")
+    assert facade.contains("BridgeWire.Writer _cw = new BridgeWire.Writer();")
+    assert !facade.contains("yield BridgeCallbacks.Outcome.ok(_w.toBytes());")
+    assert !facade.contains("yield BridgeCallbacks.Outcome.declared(_w.toBytes());")
+}
+
+test "java_review #10 methods named wait or Object methods are escaped" {
+    let fn_wait = bridge_core.Operation {
+        origin: "demo.wait",
+        params: [bridge_core.Field { name: "ms", ty: "i64" }],
+        result: "()",
+        dispatch: 1,
+    }
+    let open_op = bridge_core.Operation {
+        origin: "demo.Worker.open",
+        params: [],
+        result: "()",
+        dispatch: 2,
+    }
+    let cli_wait = bridge_core.Operation {
+        origin: "demo.Worker.wait",
+        params: [bridge_core.Field { name: "ms", ty: "i64" }],
+        result: "()",
+        dispatch: 3,
+    }
+    let cli_notify = bridge_core.Operation {
+        origin: "demo.Worker.notify",
+        params: [],
+        result: "()",
+        dispatch: 4,
+    }
+    let d = bridge_core.Description {
+        versions: bridge_core.versions(),
+        package: "demo",
+        version: "0.1.0",
+        entries: [
+            bridge_core.Declaration { origin: "demo", kind: .Function, operations: [fn_wait] },
+            bridge_core.Declaration {
+                origin: "demo.Worker",
+                kind: .Client,
+                client: .Some(bridge_core.Binding { layer: "", open: "demo.Worker.open", close: "" }),
+                operations: [cli_wait, cli_notify],
+            },
+        ],
+        clients: [bridge_core.ClientFacts {
+            origin: "demo.Worker",
+            layer: "",
+            state: "",
+            by_view: false,
+            shareable: false,
+            needs_cleanup: false,
+            open: open_op,
+            close: .None,
+        }],
+    }
+    let r = java_review_render(d, .Native)?
+    let facade = java_test_find(r, "src/main/java/com/acme/review/Review.java")
+    assert facade.contains("public static void wait_(long ms)")
+    let worker = java_test_find(r, "src/main/java/com/acme/review/Worker.java")
+    assert worker.contains("public void wait_(long ms)")
+    assert worker.contains("public void notify_()")
+}
+
+test "java_review #24 and #25 StreamIterator retains client ref and closes safely during start" {
+    let open_op = bridge_core.Operation {
+        origin: "demo.Feed.open",
+        params: [],
+        result: "()",
+        dispatch: 1,
+    }
+    let watch_op = bridge_core.Operation {
+        origin: "demo.Feed.watch",
+        params: [],
+        result: "()",
+        delivery: .Stream { sink: "sink", item: "str", stop: "", demand: 1 },
+        dispatch: 2,
+    }
+    let d = bridge_core.Description {
+        versions: bridge_core.versions(),
+        package: "demo",
+        version: "0.1.0",
+        entries: [
+            bridge_core.Declaration {
+                origin: "demo.Feed",
+                kind: .Client,
+                client: .Some(bridge_core.Binding { layer: "", open: "demo.Feed.open", close: "" }),
+                operations: [watch_op],
+            },
+        ],
+        clients: [bridge_core.ClientFacts {
+            origin: "demo.Feed",
+            layer: "",
+            state: "",
+            by_view: false,
+            shareable: false,
+            needs_cleanup: false,
+            open: open_op,
+            close: .None,
+        }],
+    }
+    let r = java_review_render(d, .Native)?
+    let feed = java_test_find(r, "src/main/java/com/acme/review/Feed.java")
+    assert feed.contains("this._client, this._client.ownerId(), this._client.handleId()")
+    let iter = java_test_find(r, "src/main/java/com/acme/review/StreamIterator.java")
+    assert iter.contains("private final Object clientRef;")
+    assert iter.contains("Reference.reachabilityFence(clientRef)")
+    assert iter.contains("stateLock")
+    assert iter.contains("shouldRelease")
+}
+
+test "java_review #27 doc comments escape backslash-u and comment close" {
+    let rec = bridge_core.Value {
+        origin: "demo.DocRec",
+        kind: .Record,
+        doc: "Path C:\\users\\test and \\u002a/ injected */ end",
+        fields: [bridge_core.Field { name: "x", ty: "i32" }],
+    }
+    let op = bridge_core.Operation {
+        origin: "demo.use_rec",
+        params: [bridge_core.Field { name: "r", ty: "demo.DocRec" }],
+        result: "i32",
+        doc: "See \\u002a/ and \\\\u002a/",
+        dispatch: 1,
+    }
+    let d = bridge_core.Description {
+        versions: bridge_core.versions(),
+        package: "demo",
+        version: "0.1.0",
+        entries: [bridge_core.Declaration { origin: "demo", kind: .Function, operations: [op] }],
+        values: [rec],
+    }
+    let r = java_review_render(d, .Native)?
+    let rec_java = java_test_find(r, "src/main/java/com/acme/review/DocRec.java")
+    assert !rec_java.contains("\\u")
+    assert rec_java.contains("&#92;u")
+    assert !rec_java.contains("injected */")
+    let facade = java_test_find(r, "src/main/java/com/acme/review/Review.java")
+    assert !facade.contains("\\u")
+}
+
+test "java_review #28 handle arguments are fenced with reachabilityFence across calls" {
+    let hval = bridge_core.Value {
+        origin: "demo.Bucket",
+        kind: .Handle,
+    }
+    let hclose = bridge_core.Operation {
+        origin: "demo.Bucket.close",
+        params: [],
+        result: "()",
+        dispatch: 2,
+    }
+    let copy_op = bridge_core.Operation {
+        origin: "demo.Bucket.copy_from",
+        params: [
+            bridge_core.Field { name: "src", ty: "demo.Bucket" },
+            bridge_core.Field { name: "key", ty: "str" },
+        ],
+        result: "()",
+        dispatch: 3,
+    }
+    let open_b = bridge_core.Operation {
+        origin: "demo.open_bucket",
+        params: [],
+        result: "demo.Bucket",
+        dispatch: 1,
+    }
+    let d = bridge_core.Description {
+        versions: bridge_core.versions(),
+        package: "demo",
+        version: "0.1.0",
+        entries: [bridge_core.Declaration { origin: "demo", kind: .Function, operations: [open_b] }],
+        values: [hval],
+        handles: [bridge_core.HandleFacts {
+            origin: "demo.Bucket",
+            role: .Handle,
+            close: .Some(hclose),
+            operations: [copy_op],
+        }],
+    }
+    let r = java_review_render(d, .Native)?
+    let bucket = java_test_find(r, "src/main/java/com/acme/review/Bucket.java")
+    assert bucket.contains("java.lang.ref.Reference.reachabilityFence(src);")
+}
+
+test "java_review #30 writer sets _finished only after finish succeeds" {
+    let hval = bridge_core.Value {
+        origin: "demo.Upload",
+        kind: .Handle,
+    }
+    let write_op = bridge_core.Operation {
+        origin: "demo.Upload.write_chunk",
+        params: [bridge_core.Field { name: "data", ty: "bytes" }],
+        result: "()",
+        dispatch: 1,
+    }
+    let finish_op = bridge_core.Operation {
+        origin: "demo.Upload.finish",
+        params: [],
+        result: "()",
+        dispatch: 2,
+    }
+    let abort_op = bridge_core.Operation {
+        origin: "demo.Upload.abort",
+        params: [],
+        result: "()",
+        dispatch: 3,
+    }
+    let bytes_val = bridge_core.Value { origin: "bytes", kind: .Bytes }
+    let open_u = bridge_core.Operation {
+        origin: "demo.open_upload",
+        params: [],
+        result: "demo.Upload",
+        dispatch: 4,
+    }
+    let d = bridge_core.Description {
+        versions: bridge_core.versions(),
+        package: "demo",
+        version: "0.1.0",
+        entries: [bridge_core.Declaration { origin: "demo", kind: .Function, operations: [open_u] }],
+        values: [hval, bytes_val],
+        handles: [bridge_core.HandleFacts {
+            origin: "demo.Upload",
+            role: .Writer,
+            stream_write: "demo.Upload.write_chunk",
+            stream_finish: "demo.Upload.finish",
+            stream_abort: "demo.Upload.abort",
+            operations: [write_op, finish_op, abort_op],
+        }],
+    }
+    let r = java_review_render(d, .Native)?
+    let upload = java_test_find(r, "src/main/java/com/acme/review/Upload.java")
+    let fin_idx = upload.find("public void finish()") ?? 0
+    assert fin_idx > 0
+    let fin_body = upload[fin_idx..upload.len()]
+    let inv_idx = fin_body.find("this._client.invokeSync(") ?? 0
+    let set_idx = fin_body.find("this._finished = true;") ?? 0
+    assert inv_idx > 0
+    assert set_idx > inv_idx
+}
+
+test "java_review #31 callback leak, reentrant client close, and ArrowCData release" {
+    let cb = bridge_core.Declaration {
+        origin: "demo.OnEvent",
+        kind: .Callback,
+        operations: [bridge_core.Operation {
+            origin: "demo.OnEvent.on_event",
+            params: [],
+            result: "()",
+            dispatch: 10,
+        }],
+    }
+    let open_op = bridge_core.Operation {
+        origin: "demo.Job.open",
+        params: [],
+        result: "()",
+        dispatch: 1,
+    }
+    let fire_op = bridge_core.Operation {
+        origin: "demo.Job.fire",
+        params: [],
+        result: "()",
+        dispatch: 2,
+    }
+    let arrow_val = bridge_core.Value { origin: "arrow", kind: .ArrowBatch }
+    let arrow_op = bridge_core.Operation {
+        origin: "demo.make_batch",
+        params: [],
+        result: "arrow",
+        dispatch: 3,
+    }
+    let d = bridge_core.Description {
+        versions: bridge_core.versions(),
+        package: "demo",
+        version: "0.1.0",
+        entries: [
+            bridge_core.Declaration { origin: "demo", kind: .Function, operations: [arrow_op] },
+            bridge_core.Declaration {
+                origin: "demo.Job",
+                kind: .Client,
+                client: .Some(bridge_core.Binding { layer: "", open: "demo.Job.open", close: "", callbacks: ["demo.OnEvent"] }),
+                operations: [fire_op],
+            },
+        ],
+        values: [arrow_val],
+        clients: [bridge_core.ClientFacts {
+            origin: "demo.Job",
+            layer: "",
+            state: "",
+            by_view: false,
+            shareable: false,
+            needs_cleanup: false,
+            open: open_op,
+            close: .None,
+        }],
+        callbacks: [cb],
+    }
+    let r = java_review_render(d, .Native)?
+    let cbs = java_test_find(r, "src/main/java/com/acme/review/BridgeCallbacks.java")
+    assert cbs.contains("beginCallScope")
+    assert cbs.contains("endCallScope")
+    let bc = java_test_find(r, "src/main/java/com/acme/review/BridgeClient.java")
+    assert bc.contains("catch (ReentrantException e)")
+    let cdata = java_test_find(r, "src/main/java/com/acme/review/ArrowCData.java")
+    assert cdata.contains("releaseStruct")
+    assert cdata.contains("56L")
+    assert cdata.contains("64L")
+}
+
+test "java_review #33 wire rejects lone surrogates and uses allocation-free compareUtf8" {
+    let d = java_test_desc()
+    let r = java_review_render(d, .Native)?
+    let wire = java_test_find(r, "src/main/java/com/acme/review/BridgeWire.java")
+    assert wire.contains("checkValidUnicode")
+    assert wire.contains("Character.isSurrogate")
+    assert !wire.contains("Arrays.compareUnsigned(\n            a.getBytes(StandardCharsets.UTF_8)")
+}
+
+test "java_review lows: interrupted paged call, lazy native init, f32 min, temp dir cleanup, single-slab alloc" {
+    let rec = bridge_core.Value {
+        origin: "demo.Score",
+        kind: .Record,
+        fields: [bridge_core.Field { name: "val", ty: "f32" }],
+    }
+    let op = bridge_core.Operation {
+        origin: "demo.submit",
+        params: [bridge_core.Field { name: "s", ty: "demo.Score" }],
+        result: "()",
+        dispatch: 1,
+    }
+    let d = bridge_core.Description {
+        versions: bridge_core.versions(),
+        package: "demo",
+        version: "0.1.0",
+        entries: [bridge_core.Declaration { origin: "demo", kind: .Function, operations: [op] }],
+        values: [rec],
+        sources: [bridge_core.Source {
+            origin: "demo.Score",
+            shape: true,
+            validation: [bridge_core.Validation {
+                field: "val",
+                rule: "min",
+                arguments: ["0.7"],
+            }],
+        }],
+    }
+    let r = java_review_render(d, .Validated)?
+    let score = java_test_find(r, "src/main/java/com/acme/review/Score.java")
+    assert score.contains("Float.isNaN(this.val) || this.val < 0.7f")
+
+    let native = java_test_find(r, "src/main/java/com/acme/review/BridgeNative.java")
+    // Lazy init instead of static field initializer
+    assert native.contains("private static MethodHandle ensureHandle()")
+    assert !native.contains("private static final MethodHandle INVOKE = loadAndVerify();")
+    // Temp dir deleteOnExit registered before target file
+    let dir_del = native.find("dir.toFile().deleteOnExit();") ?? 0
+    let tgt_del = native.find("target.toFile().deleteOnExit();") ?? 0
+    assert dir_del > 0 && tgt_del > dir_del
+    // Single-slab allocation
+    assert native.contains("MemorySegment slab = arena.allocate(head + INLINE_CAPACITY + input.length, 8);")
+    // Interrupted admitted call throws CancelledException without SEL_COMPLETE
+    assert native.contains("throw new CancelledException(\"Operation cancelled\");")
+}

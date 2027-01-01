@@ -122,11 +122,15 @@ priv fn java_render_native(settings: JavaSettings, abi: bridge_core.Interface,
 
     out.push(JAVA_NATIVE_BODY)
     if needs.has_callbacks {
+        out.push("    private static void beginCbScope() { BridgeCallbacks.beginCallScope(); }\n")
+        out.push("    private static void endCbScope() { BridgeCallbacks.endCallScope(); }\n")
         out.push("    private static RuntimeException hostErrorFromReply(MemorySegment rep) {\n")
         out.push("        return new HostCallbackException(BridgeCallbacks.takeHostError(rep.get(ValueLayout.JAVA_LONG, REP_HANDLE)));\n")
         out.push("    }\n")
         out.push(JAVA_NATIVE_CALLBACK_EXT)
     } else {
+        out.push("    private static void beginCbScope() {}\n")
+        out.push("    private static void endCbScope() {}\n")
         out.push("    private static RuntimeException hostErrorFromReply(MemorySegment rep) {\n")
         out.push("        return new HostCallbackException(\"Host callback failed\");\n")
         out.push("    }\n")
@@ -143,19 +147,38 @@ priv fn java_render_native(settings: JavaSettings, abi: bridge_core.Interface,
 
 priv const JAVA_NATIVE_BODY: str = r#"    private static final Arena GLOBAL = Arena.global();
     private static final AtomicLong LAST_OWNER = new AtomicLong(0L);
-    private static final String RUNTIME_TARGET = detectPlatform();
-    private static final MemorySegment TARGET_SEG = GLOBAL.allocateFrom(RUNTIME_TARGET);
     private static final MemorySegment API_SEG = GLOBAL.allocateFrom(EXPECTED_API);
     private static final MemorySegment IMPL_SEG = GLOBAL.allocateFrom(EXPECTED_IMPL);
     private static final MemorySegment BUILD_SEG = GLOBAL.allocateFrom(EXPECTED_BUILD);
-    private static final MethodHandle INVOKE = loadAndVerify();
+    private static final Object INIT_LOCK = new Object();
+    private static volatile String runtimeTarget;
+    private static volatile MemorySegment targetSeg;
+    private static volatile MethodHandle invokeHandle;
 
     private BridgeNative() {}
 
-    static void ensureLoaded() {
-        if (INVOKE == null) {
-            throw new WrongLibraryException("native library not loaded");
+    private static MethodHandle ensureHandle() {
+        MethodHandle mh = invokeHandle;
+        if (mh != null) {
+            return mh;
         }
+        synchronized (INIT_LOCK) {
+            mh = invokeHandle;
+            if (mh != null) {
+                return mh;
+            }
+            String platform = detectPlatform();
+            MemorySegment tSeg = GLOBAL.allocateFrom(platform);
+            runtimeTarget = platform;
+            targetSeg = tSeg;
+            mh = loadAndVerify(platform);
+            invokeHandle = mh;
+            return mh;
+        }
+    }
+
+    static void ensureLoaded() {
+        ensureHandle();
     }
 
     static long lastOwner() {
@@ -188,15 +211,15 @@ priv const JAVA_NATIVE_BODY: str = r#"    private static final Arena GLOBAL = Ar
         return platform.startsWith("darwin-") ? "libbridge.dylib" : "libbridge.so";
     }
 
-    private static Path extractLibrary() {
-        String libName = libraryFilename(RUNTIME_TARGET);
-        String resource = "/META-INF/native/" + RUNTIME_TARGET + "/" + libName;
+    private static Path extractLibrary(String platform) {
+        String libName = libraryFilename(platform);
+        String resource = "/META-INF/native/" + platform + "/" + libName;
         byte[] bytes;
         try (InputStream in = BridgeNative.class.getResourceAsStream(resource)) {
             if (in == null) {
                 throw new WrongLibraryException(
-                    "Missing native library resource '" + resource + "' for platform " + RUNTIME_TARGET
-                        + ". Regenerate or bundle a JAR built on " + RUNTIME_TARGET + ".");
+                    "Missing native library resource '" + resource + "' for platform " + platform
+                        + ". Regenerate or bundle a JAR built on " + platform + ".");
             }
             bytes = in.readAllBytes();
         } catch (IOException e) {
@@ -206,23 +229,23 @@ priv const JAVA_NATIVE_BODY: str = r#"    private static final Arena GLOBAL = Ar
             Path dir = Files.createTempDirectory("blood-bridge-native-");
             Path target = dir.resolve(libName);
             Files.write(target, bytes);
-            target.toFile().deleteOnExit();
             dir.toFile().deleteOnExit();
+            target.toFile().deleteOnExit();
             return target;
         } catch (IOException e) {
             throw new WrongLibraryException("Failed to extract native library to private temp dir", e);
         }
     }
 
-    private static MethodHandle loadAndVerify() {
-        Path libPath = extractLibrary();
+    private static MethodHandle loadAndVerify(String platform) {
+        Path libPath = extractLibrary(platform);
         SymbolLookup lookup = SymbolLookup.libraryLookup(libPath, GLOBAL);
         MemorySegment sym = lookup.find(SYMBOL).orElseThrow(() ->
             new WrongLibraryException("Missing Bridge ABI symbol '" + SYMBOL + "' in " + libPath));
         MethodHandle mh = Linker.nativeLinker().downcallHandle(
             sym,
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
-        verifyIdentity(mh);
+        verifyIdentity(mh, platform);
         return mh;
     }
 
@@ -237,7 +260,7 @@ priv const JAVA_NATIVE_BODY: str = r#"    private static final Arena GLOBAL = Ar
         req.set(ValueLayout.JAVA_INT, REQ_INPUT_SIZE, 0);
         req.set(ValueLayout.JAVA_INT, REQ_CAPACITY, 0);
         req.set(ValueLayout.ADDRESS, REQ_DESTINATION, MemorySegment.NULL);
-        req.set(ValueLayout.ADDRESS, REQ_TARGET, TARGET_SEG);
+        req.set(ValueLayout.ADDRESS, REQ_TARGET, targetSeg);
         req.set(ValueLayout.ADDRESS, REQ_API, API_SEG);
         req.set(ValueLayout.ADDRESS, REQ_IMPL, IMPL_SEG);
         req.set(ValueLayout.ADDRESS, REQ_BUILD, BUILD_SEG);
@@ -264,7 +287,7 @@ priv const JAVA_NATIVE_BODY: str = r#"    private static final Arena GLOBAL = Ar
         }
     }
 
-    private static void verifyIdentity(MethodHandle mh) {
+    private static void verifyIdentity(MethodHandle mh, String platform) {
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment req = arena.allocate(REQ_SIZE, 8);
             MemorySegment rep = arena.allocate(REP_SIZE, 8);
@@ -280,7 +303,7 @@ priv const JAVA_NATIVE_BODY: str = r#"    private static final Arena GLOBAL = Ar
             String actualApi = readCString(rep.get(ValueLayout.ADDRESS, REP_API));
             String actualImpl = readCString(rep.get(ValueLayout.ADDRESS, REP_IMPL));
             String actualBuild = readCString(rep.get(ValueLayout.ADDRESS, REP_BUILD));
-            if (!RUNTIME_TARGET.equals(actualTarget)
+            if (!platform.equals(actualTarget)
                     || !EXPECTED_API.equals(actualApi)
                     || !EXPECTED_IMPL.equals(actualImpl)
                     || !EXPECTED_BUILD.equals(actualBuild)) {
@@ -289,17 +312,17 @@ priv const JAVA_NATIVE_BODY: str = r#"    private static final Arena GLOBAL = Ar
         }
     }
 
-    private static void discardFrame(Arena arena, long owner, long handle) {
+    private static void discardFrame(MethodHandle mh, Arena arena, long owner, long handle) {
         MemorySegment req = arena.allocate(REQ_SIZE, 8);
         MemorySegment rep = arena.allocate(REP_SIZE, 8);
         fillBaseRequest(req, SEL_DISCARD);
         req.set(ValueLayout.JAVA_INT, REQ_KIND, HANDLE_FRAME);
         req.set(ValueLayout.JAVA_LONG, REQ_OWNER, owner);
         req.set(ValueLayout.JAVA_LONG, REQ_HANDLE, handle);
-        callRaw(INVOKE, req, rep);
+        callRaw(mh, req, rep);
     }
 
-    private static byte[] readReplyBytes(Arena arena, MemorySegment rep, MemorySegment inlineBuf) {
+    private static byte[] readReplyBytes(MethodHandle mh, Arena arena, MemorySegment rep, MemorySegment inlineBuf) {
         int repVer = rep.get(ValueLayout.JAVA_INT, REP_VERSION);
         int kind = rep.get(ValueLayout.JAVA_INT, REP_KIND);
         long owner = rep.get(ValueLayout.JAVA_LONG, REP_OWNER);
@@ -310,11 +333,11 @@ priv const JAVA_NATIVE_BODY: str = r#"    private static final Arena GLOBAL = Ar
             throw new ProtocolException("Unexpected native reply handle kind " + kind);
         }
         if (repVer != ABI_VERSION) {
-            if (hasFrame) discardFrame(arena, owner, handle);
+            if (hasFrame) discardFrame(mh, arena, owner, handle);
             throw new ProtocolException("Incompatible reply ABI version " + repVer);
         }
         if (size < 0 || size > MAX_FRAME_BYTES) {
-            if (hasFrame) discardFrame(arena, owner, handle);
+            if (hasFrame) discardFrame(mh, arena, owner, handle);
             throw new ProtocolException("Invalid native reply size " + size);
         }
         if (!hasFrame) {
@@ -338,7 +361,7 @@ priv const JAVA_NATIVE_BODY: str = r#"    private static final Arena GLOBAL = Ar
             takeReq.set(ValueLayout.JAVA_LONG, REQ_HANDLE, handle);
             takeReq.set(ValueLayout.JAVA_INT, REQ_CAPACITY, size);
             takeReq.set(ValueLayout.ADDRESS, REQ_DESTINATION, dest);
-            int st = callRaw(INVOKE, takeReq, takeRep);
+            int st = callRaw(mh, takeReq, takeRep);
             if (st != ST_SUCCESS) {
                 throw mapStatus(st, takeRep.get(ValueLayout.JAVA_INT, REP_TRAP_CODE));
             }
@@ -354,7 +377,7 @@ priv const JAVA_NATIVE_BODY: str = r#"    private static final Arena GLOBAL = Ar
             return out;
         } finally {
             if (!consumed) {
-                discardFrame(arena, owner, handle);
+                discardFrame(mh, arena, owner, handle);
             }
         }
     }
@@ -364,13 +387,16 @@ priv const JAVA_NATIVE_BODY: str = r#"    private static final Arena GLOBAL = Ar
         if (input.length > MAX_FRAME_BYTES) {
             throw new TooLargeException("Encoded request exceeds frame limit");
         }
+        MethodHandle mh = ensureHandle();
         try (Arena arena = Arena.ofConfined()) {
-            MemorySegment req = arena.allocate(REQ_SIZE, 8);
-            MemorySegment rep = arena.allocate(REP_SIZE, 8);
-            MemorySegment inlineBuf = arena.allocate(INLINE_CAPACITY, 1);
+            long head = REQ_SIZE + REP_SIZE;
+            MemorySegment slab = arena.allocate(head + INLINE_CAPACITY + input.length, 8);
+            MemorySegment req = slab.asSlice(0L, REQ_SIZE);
+            MemorySegment rep = slab.asSlice(REQ_SIZE, REP_SIZE);
+            MemorySegment inlineBuf = slab.asSlice(head, INLINE_CAPACITY);
             MemorySegment inSeg = MemorySegment.NULL;
             if (input.length > 0) {
-                inSeg = arena.allocate(input.length, 1);
+                inSeg = slab.asSlice(head + INLINE_CAPACITY, input.length);
                 MemorySegment.copy(input, 0, inSeg, ValueLayout.JAVA_BYTE, 0L, input.length);
             }
             fillBaseRequest(req, quick ? SEL_QUICK : SEL_DISPATCH);
@@ -380,9 +406,9 @@ priv const JAVA_NATIVE_BODY: str = r#"    private static final Arena GLOBAL = Ar
             req.set(ValueLayout.JAVA_INT, REQ_CAPACITY, INLINE_CAPACITY);
             req.set(ValueLayout.ADDRESS, REQ_DESTINATION, inlineBuf);
 
-            int status = callRaw(INVOKE, req, rep);
+            int status = callRaw(mh, req, rep);
             int trapCode = rep.get(ValueLayout.JAVA_INT, REP_TRAP_CODE);
-            byte[] payload = readReplyBytes(arena, rep, inlineBuf);
+            byte[] payload = readReplyBytes(mh, arena, rep, inlineBuf);
             if (status == ST_SUCCESS) {
                 return payload;
             }
@@ -407,6 +433,7 @@ priv const JAVA_NATIVE_BODY: str = r#"    private static final Arena GLOBAL = Ar
         if (input.length > MAX_FRAME_BYTES) {
             throw new TooLargeException("Encoded open request exceeds frame limit");
         }
+        MethodHandle mh = ensureHandle();
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment admitReq = arena.allocate(REQ_SIZE, 8);
             MemorySegment admitRep = arena.allocate(REP_SIZE, 8);
@@ -421,7 +448,7 @@ priv const JAVA_NATIVE_BODY: str = r#"    private static final Arena GLOBAL = Ar
             admitReq.set(ValueLayout.JAVA_INT, REQ_INPUT_SIZE, input.length);
             admitReq.set(ValueLayout.ADDRESS, REQ_CALLBACK, callbackPtr == null ? MemorySegment.NULL : callbackPtr);
 
-            int ast = callRaw(INVOKE, admitReq, admitRep);
+            int ast = callRaw(mh, admitReq, admitRep);
             if (ast != ST_ADMITTED && ast != ST_QUEUED) {
                 throw mapStatus(ast, admitRep.get(ValueLayout.JAVA_INT, REP_TRAP_CODE));
             }
@@ -445,31 +472,39 @@ priv const JAVA_NATIVE_BODY: str = r#"    private static final Arena GLOBAL = Ar
             compReq.set(ValueLayout.JAVA_INT, REQ_CAPACITY, INLINE_CAPACITY);
             compReq.set(ValueLayout.ADDRESS, REQ_DESTINATION, inlineBuf);
 
-            int st = callRaw(INVOKE, compReq, compRep);
-            if (st == ST_SUCCESS) {
-                if (compRep.get(ValueLayout.JAVA_INT, REP_VERSION) != ABI_VERSION
-                        || compRep.get(ValueLayout.JAVA_INT, REP_KIND) != HANDLE_CLIENT) {
-                    throw new ProtocolException("Unexpected client handle reply");
+            beginCbScope();
+            try {
+                int st = callRaw(mh, compReq, compRep);
+                if (st == ST_SUCCESS) {
+                    if (compRep.get(ValueLayout.JAVA_INT, REP_VERSION) != ABI_VERSION
+                            || compRep.get(ValueLayout.JAVA_INT, REP_KIND) != HANDLE_CLIENT) {
+                        throw new ProtocolException("Unexpected client handle reply");
+                    }
+                    long owner = compRep.get(ValueLayout.JAVA_LONG, REP_OWNER);
+                    long handle = compRep.get(ValueLayout.JAVA_LONG, REP_HANDLE);
+                    if (owner == 0L || handle == 0L) {
+                        throw new ProtocolException("Zero client handle returned");
+                    }
+                    return new long[]{owner, handle};
                 }
-                long owner = compRep.get(ValueLayout.JAVA_LONG, REP_OWNER);
-                long handle = compRep.get(ValueLayout.JAVA_LONG, REP_HANDLE);
-                if (owner == 0L || handle == 0L) {
-                    throw new ProtocolException("Zero client handle returned");
+                int trapCode = compRep.get(ValueLayout.JAVA_INT, REP_TRAP_CODE);
+                if (st == ST_HOST_ERROR) {
+                    throw hostErrorFromReply(compRep);
                 }
-                return new long[]{owner, handle};
+                byte[] payload = readReplyBytes(mh, arena, compRep, inlineBuf);
+                if (st == ST_DECLARED_FAILURE && declaredDecoder != null) {
+                    BridgeWire.Reader r = new BridgeWire.Reader(payload);
+                    RuntimeException ex = declaredDecoder.apply(r);
+                    r.ensureEof();
+                    throw ex;
+                }
+                if (st == ST_VALIDATION_FAILURE) {
+                    throw decodeValidationException(payload);
+                }
+                throw mapStatus(st, trapCode);
+            } finally {
+                endCbScope();
             }
-            int trapCode = compRep.get(ValueLayout.JAVA_INT, REP_TRAP_CODE);
-            byte[] payload = readReplyBytes(arena, compRep, inlineBuf);
-            if (st == ST_DECLARED_FAILURE && declaredDecoder != null) {
-                BridgeWire.Reader r = new BridgeWire.Reader(payload);
-                RuntimeException ex = declaredDecoder.apply(r);
-                r.ensureEof();
-                throw ex;
-            }
-            if (st == ST_VALIDATION_FAILURE) {
-                throw decodeValidationException(payload);
-            }
-            throw mapStatus(st, trapCode);
         }
     }
 
@@ -478,13 +513,16 @@ priv const JAVA_NATIVE_BODY: str = r#"    private static final Arena GLOBAL = Ar
         if (input.length > MAX_FRAME_BYTES) {
             throw new TooLargeException("Encoded request exceeds frame limit");
         }
+        MethodHandle mh = ensureHandle();
         try (Arena arena = Arena.ofConfined()) {
-            MemorySegment req = arena.allocate(REQ_SIZE, 8);
-            MemorySegment rep = arena.allocate(REP_SIZE, 8);
-            MemorySegment inlineBuf = arena.allocate(INLINE_CAPACITY, 1);
+            long head = REQ_SIZE + REP_SIZE;
+            MemorySegment slab = arena.allocate(head + INLINE_CAPACITY + input.length, 8);
+            MemorySegment req = slab.asSlice(0L, REQ_SIZE);
+            MemorySegment rep = slab.asSlice(REQ_SIZE, REP_SIZE);
+            MemorySegment inlineBuf = slab.asSlice(head, INLINE_CAPACITY);
             MemorySegment inSeg = MemorySegment.NULL;
             if (input.length > 0) {
-                inSeg = arena.allocate(input.length, 1);
+                inSeg = slab.asSlice(head + INLINE_CAPACITY, input.length);
                 MemorySegment.copy(input, 0, inSeg, ValueLayout.JAVA_BYTE, 0L, input.length);
             }
             fillBaseRequest(req, SEL_DISPATCH);
@@ -497,9 +535,9 @@ priv const JAVA_NATIVE_BODY: str = r#"    private static final Arena GLOBAL = Ar
             req.set(ValueLayout.JAVA_INT, REQ_CAPACITY, INLINE_CAPACITY);
             req.set(ValueLayout.ADDRESS, REQ_DESTINATION, inlineBuf);
 
-            int status = callRaw(INVOKE, req, rep);
+            int status = callRaw(mh, req, rep);
             int trapCode = rep.get(ValueLayout.JAVA_INT, REP_TRAP_CODE);
-            byte[] payload = readReplyBytes(arena, rep, inlineBuf);
+            byte[] payload = readReplyBytes(mh, arena, rep, inlineBuf);
             if (status == ST_SUCCESS) return payload;
             if (status == ST_DECLARED_FAILURE && declaredDecoder != null) {
                 BridgeWire.Reader r = new BridgeWire.Reader(payload);
@@ -517,6 +555,10 @@ priv const JAVA_NATIVE_BODY: str = r#"    private static final Arena GLOBAL = Ar
         if (input.length > MAX_FRAME_BYTES) {
             throw new TooLargeException("Encoded request exceeds frame limit");
         }
+        if (Thread.currentThread().isInterrupted()) {
+            throw new CancelledException("Operation cancelled");
+        }
+        MethodHandle mh = ensureHandle();
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment admitReq = arena.allocate(REQ_SIZE, 8);
             MemorySegment admitRep = arena.allocate(REP_SIZE, 8);
@@ -534,7 +576,7 @@ priv const JAVA_NATIVE_BODY: str = r#"    private static final Arena GLOBAL = Ar
             admitReq.set(ValueLayout.JAVA_INT, REQ_INPUT_SIZE, input.length);
             admitReq.set(ValueLayout.ADDRESS, REQ_CALLBACK, callbackPtr == null ? MemorySegment.NULL : callbackPtr);
 
-            int ast = callRaw(INVOKE, admitReq, admitRep);
+            int ast = callRaw(mh, admitReq, admitRep);
             if (ast != ST_ADMITTED && ast != ST_QUEUED) {
                 throw mapStatus(ast, admitRep.get(ValueLayout.JAVA_INT, REP_TRAP_CODE));
             }
@@ -550,7 +592,8 @@ priv const JAVA_NATIVE_BODY: str = r#"    private static final Arena GLOBAL = Ar
                 cancelReq.set(ValueLayout.JAVA_INT, REQ_KIND, HANDLE_CALL);
                 cancelReq.set(ValueLayout.JAVA_LONG, REQ_OWNER, callOwner);
                 cancelReq.set(ValueLayout.JAVA_LONG, REQ_HANDLE, callHandle);
-                callRaw(INVOKE, cancelReq, cancelRep);
+                callRaw(mh, cancelReq, cancelRep);
+                throw new CancelledException("Operation cancelled");
             }
 
             MemorySegment inlineBuf = arena.allocate(INLINE_CAPACITY, 1);
@@ -563,30 +606,38 @@ priv const JAVA_NATIVE_BODY: str = r#"    private static final Arena GLOBAL = Ar
             compReq.set(ValueLayout.JAVA_INT, REQ_CAPACITY, INLINE_CAPACITY);
             compReq.set(ValueLayout.ADDRESS, REQ_DESTINATION, inlineBuf);
 
-            int status = callRaw(INVOKE, compReq, compRep);
-            int trapCode = compRep.get(ValueLayout.JAVA_INT, REP_TRAP_CODE);
-            if (status == ST_HOST_ERROR) {
-                throw hostErrorFromReply(compRep);
+            beginCbScope();
+            try {
+                int status = callRaw(mh, compReq, compRep);
+                int trapCode = compRep.get(ValueLayout.JAVA_INT, REP_TRAP_CODE);
+                if (status == ST_HOST_ERROR) {
+                    throw hostErrorFromReply(compRep);
+                }
+                byte[] payload = readReplyBytes(mh, arena, compRep, inlineBuf);
+                if (status == ST_SUCCESS) return payload;
+                if (status == ST_DECLARED_FAILURE && declaredDecoder != null) {
+                    BridgeWire.Reader r = new BridgeWire.Reader(payload);
+                    RuntimeException ex = declaredDecoder.apply(r);
+                    r.ensureEof();
+                    throw ex;
+                }
+                if (status == ST_VALIDATION_FAILURE) throw decodeValidationException(payload);
+                throw mapStatus(status, trapCode);
+            } finally {
+                endCbScope();
             }
-            byte[] payload = readReplyBytes(arena, compRep, inlineBuf);
-            if (status == ST_SUCCESS) return payload;
-            if (status == ST_DECLARED_FAILURE && declaredDecoder != null) {
-                BridgeWire.Reader r = new BridgeWire.Reader(payload);
-                RuntimeException ex = declaredDecoder.apply(r);
-                r.ensureEof();
-                throw ex;
-            }
-            if (status == ST_VALIDATION_FAILURE) throw decodeValidationException(payload);
-            throw mapStatus(status, trapCode);
         }
     }
 
     static void closeClientRaw(long owner, long handle,
             Function<BridgeWire.Reader, RuntimeException> declaredDecoder, boolean suppressErrors) {
+        MethodHandle mh = ensureHandle();
         try (Arena arena = Arena.ofConfined()) {
-            MemorySegment req = arena.allocate(REQ_SIZE, 8);
-            MemorySegment rep = arena.allocate(REP_SIZE, 8);
-            MemorySegment inlineBuf = arena.allocate(INLINE_CAPACITY, 1);
+            long head = REQ_SIZE + REP_SIZE;
+            MemorySegment slab = arena.allocate(head + INLINE_CAPACITY, 8);
+            MemorySegment req = slab.asSlice(0L, REQ_SIZE);
+            MemorySegment rep = slab.asSlice(REQ_SIZE, REP_SIZE);
+            MemorySegment inlineBuf = slab.asSlice(head, INLINE_CAPACITY);
             fillBaseRequest(req, SEL_CLOSE);
             req.set(ValueLayout.JAVA_INT, REQ_KIND, HANDLE_CLIENT);
             req.set(ValueLayout.JAVA_LONG, REQ_OWNER, owner);
@@ -594,9 +645,9 @@ priv const JAVA_NATIVE_BODY: str = r#"    private static final Arena GLOBAL = Ar
             req.set(ValueLayout.JAVA_INT, REQ_CAPACITY, INLINE_CAPACITY);
             req.set(ValueLayout.ADDRESS, REQ_DESTINATION, inlineBuf);
 
-            int status = callRaw(INVOKE, req, rep);
+            int status = callRaw(mh, req, rep);
             int trapCode = rep.get(ValueLayout.JAVA_INT, REP_TRAP_CODE);
-            byte[] payload = readReplyBytes(arena, rep, inlineBuf);
+            byte[] payload = readReplyBytes(mh, arena, rep, inlineBuf);
             if (status == ST_SUCCESS || status == ST_CLOSED || suppressErrors) return;
             if (status == ST_DECLARED_FAILURE && declaredDecoder != null) {
                 BridgeWire.Reader r = new BridgeWire.Reader(payload);
@@ -651,6 +702,7 @@ priv const JAVA_NATIVE_BODY: str = r#"    private static final Arena GLOBAL = Ar
 
 priv const JAVA_NATIVE_CALLBACK_EXT: str = r#"
     static long completeCallback(long owner, long handle, int statusCode, byte[] payload) {
+        MethodHandle mh = ensureHandle();
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment req = arena.allocate(REQ_SIZE, 8);
             MemorySegment rep = arena.allocate(REP_SIZE, 8);
@@ -666,7 +718,7 @@ priv const JAVA_NATIVE_CALLBACK_EXT: str = r#"
             req.set(ValueLayout.JAVA_LONG, REQ_HANDLE, handle);
             req.set(ValueLayout.ADDRESS, REQ_INPUT, inSeg);
             req.set(ValueLayout.JAVA_INT, REQ_INPUT_SIZE, payload == null ? 0 : payload.length);
-            int st = callRaw(INVOKE, req, rep);
+            int st = callRaw(mh, req, rep);
             return st == ST_SUCCESS ? rep.get(ValueLayout.JAVA_LONG, REP_HANDLE) : 0L;
         }
     }
@@ -686,6 +738,7 @@ priv const JAVA_NATIVE_CALLBACK_EXT: str = r#"
         if (input.length > MAX_FRAME_BYTES) {
             throw new TooLargeException("Encoded request exceeds frame limit");
         }
+        MethodHandle mh = ensureHandle();
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment admitReq = arena.allocate(REQ_SIZE, 8);
             MemorySegment admitRep = arena.allocate(REP_SIZE, 8);
@@ -704,7 +757,7 @@ priv const JAVA_NATIVE_CALLBACK_EXT: str = r#"
             admitReq.set(ValueLayout.ADDRESS, REQ_CALLBACK,
                 handler != null ? BridgeCallbacks.TRAMPOLINE : MemorySegment.NULL);
 
-            int ast = callRaw(INVOKE, admitReq, admitRep);
+            int ast = callRaw(mh, admitReq, admitRep);
             if (ast != ST_ADMITTED && ast != ST_QUEUED) {
                 throw mapStatus(ast, admitRep.get(ValueLayout.JAVA_INT, REP_TRAP_CODE));
             }
@@ -716,6 +769,7 @@ priv const JAVA_NATIVE_CALLBACK_EXT: str = r#"
             if (handler != null) {
                 BridgeCallbacks.registerCall(callHandle, handler);
             }
+            beginCbScope();
             try {
                 MemorySegment inlineBuf = arena.allocate(INLINE_CAPACITY, 1);
                 MemorySegment compReq = arena.allocate(REQ_SIZE, 8);
@@ -727,13 +781,13 @@ priv const JAVA_NATIVE_CALLBACK_EXT: str = r#"
                 compReq.set(ValueLayout.JAVA_INT, REQ_CAPACITY, INLINE_CAPACITY);
                 compReq.set(ValueLayout.ADDRESS, REQ_DESTINATION, inlineBuf);
 
-                int status = callRaw(INVOKE, compReq, compRep);
+                int status = callRaw(mh, compReq, compRep);
                 int trapCode = compRep.get(ValueLayout.JAVA_INT, REP_TRAP_CODE);
                 if (status == ST_HOST_ERROR) {
                     long errTok = compRep.get(ValueLayout.JAVA_LONG, REP_HANDLE);
                     throw new HostCallbackException(BridgeCallbacks.takeHostError(errTok));
                 }
-                byte[] payload = readReplyBytes(arena, compRep, inlineBuf);
+                byte[] payload = readReplyBytes(mh, arena, compRep, inlineBuf);
                 if (status == ST_SUCCESS) return payload;
                 if (status == ST_DECLARED_FAILURE && declaredDecoder != null) {
                     BridgeWire.Reader r = new BridgeWire.Reader(payload);
@@ -744,6 +798,7 @@ priv const JAVA_NATIVE_CALLBACK_EXT: str = r#"
                 if (status == ST_VALIDATION_FAILURE) throw decodeValidationException(payload);
                 throw mapStatus(status, trapCode);
             } finally {
+                endCbScope();
                 if (handler != null) {
                     BridgeCallbacks.unregisterCall(callHandle);
                 }
@@ -758,6 +813,7 @@ priv const JAVA_NATIVE_STREAM_EXT: str = r#"
         if (input.length > MAX_FRAME_BYTES) {
             throw new TooLargeException("Encoded stream request exceeds frame limit");
         }
+        MethodHandle mh = ensureHandle();
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment req = arena.allocate(REQ_SIZE, 8);
             MemorySegment rep = arena.allocate(REP_SIZE, 8);
@@ -773,7 +829,7 @@ priv const JAVA_NATIVE_STREAM_EXT: str = r#"
             req.set(ValueLayout.JAVA_LONG, REQ_HANDLE, clientHandle);
             req.set(ValueLayout.ADDRESS, REQ_INPUT, inSeg);
             req.set(ValueLayout.JAVA_INT, REQ_INPUT_SIZE, input.length);
-            int st = callRaw(INVOKE, req, rep);
+            int st = callRaw(mh, req, rep);
             if (st != ST_SUCCESS) {
                 throw mapStatus(st, rep.get(ValueLayout.JAVA_INT, REP_TRAP_CODE));
             }
@@ -791,6 +847,7 @@ priv const JAVA_NATIVE_STREAM_EXT: str = r#"
     static byte[] demandStreamItem(long so, long sh, int selDemand,
             int handleStream, int stItem, int stEnd,
             Function<BridgeWire.Reader, RuntimeException> declaredDecoder, Runnable onDone) {
+        MethodHandle mh = ensureHandle();
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment req = arena.allocate(REQ_SIZE, 8);
             MemorySegment rep = arena.allocate(REP_SIZE, 8);
@@ -798,43 +855,49 @@ priv const JAVA_NATIVE_STREAM_EXT: str = r#"
             req.set(ValueLayout.JAVA_INT, REQ_KIND, handleStream);
             req.set(ValueLayout.JAVA_LONG, REQ_OWNER, so);
             req.set(ValueLayout.JAVA_LONG, REQ_HANDLE, sh);
-            int st = callRaw(INVOKE, req, rep);
-            if (st == stEnd) {
-                return null;
-            }
-            if (st == ST_HOST_ERROR) {
-                onDone.run();
-                throw hostErrorFromReply(rep);
-            }
-            int trapCode = rep.get(ValueLayout.JAVA_INT, REP_TRAP_CODE);
-            if (st == stItem && rep.get(ValueLayout.JAVA_INT, REP_KIND) != HANDLE_FRAME) {
-                onDone.run();
-                throw new ProtocolException("Missing frame handle for stream item");
-            }
-            byte[] payload;
+            beginCbScope();
             try {
-                payload = readReplyBytes(arena, rep, MemorySegment.NULL);
-            } catch (RuntimeException ex) {
+                int st = callRaw(mh, req, rep);
+                if (st == stEnd) {
+                    return null;
+                }
+                if (st == ST_HOST_ERROR) {
+                    onDone.run();
+                    throw hostErrorFromReply(rep);
+                }
+                int trapCode = rep.get(ValueLayout.JAVA_INT, REP_TRAP_CODE);
+                if (st == stItem && rep.get(ValueLayout.JAVA_INT, REP_KIND) != HANDLE_FRAME) {
+                    onDone.run();
+                    throw new ProtocolException("Missing frame handle for stream item");
+                }
+                byte[] payload;
+                try {
+                    payload = readReplyBytes(mh, arena, rep, MemorySegment.NULL);
+                } catch (RuntimeException ex) {
+                    onDone.run();
+                    throw ex;
+                }
+                if (st == stItem) {
+                    return payload;
+                }
                 onDone.run();
-                throw ex;
+                if (st == ST_DECLARED_FAILURE && declaredDecoder != null) {
+                    BridgeWire.Reader r = new BridgeWire.Reader(payload);
+                    RuntimeException ex = declaredDecoder.apply(r);
+                    r.ensureEof();
+                    throw ex;
+                }
+                if (st == ST_VALIDATION_FAILURE) throw decodeValidationException(payload);
+                throw mapStatus(st, trapCode);
+            } finally {
+                endCbScope();
             }
-            if (st == stItem) {
-                return payload;
-            }
-            onDone.run();
-            if (st == ST_DECLARED_FAILURE && declaredDecoder != null) {
-                BridgeWire.Reader r = new BridgeWire.Reader(payload);
-                RuntimeException ex = declaredDecoder.apply(r);
-                r.ensureEof();
-                throw ex;
-            }
-            if (st == ST_VALIDATION_FAILURE) throw decodeValidationException(payload);
-            throw mapStatus(st, trapCode);
         }
     }
 
     static void commitStreamItem(long so, long sh, int selCommit, int handleStream, int stEnd,
             Function<BridgeWire.Reader, RuntimeException> declaredDecoder, Runnable onDone) {
+        MethodHandle mh = ensureHandle();
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment req = arena.allocate(REQ_SIZE, 8);
             MemorySegment rep = arena.allocate(REP_SIZE, 8);
@@ -842,34 +905,40 @@ priv const JAVA_NATIVE_STREAM_EXT: str = r#"
             req.set(ValueLayout.JAVA_INT, REQ_KIND, handleStream);
             req.set(ValueLayout.JAVA_LONG, REQ_OWNER, so);
             req.set(ValueLayout.JAVA_LONG, REQ_HANDLE, sh);
-            int st = callRaw(INVOKE, req, rep);
-            if (st == ST_SUCCESS) return;
-            if (st == ST_HOST_ERROR) {
-                onDone.run();
-                throw hostErrorFromReply(rep);
-            }
-            int trapCode = rep.get(ValueLayout.JAVA_INT, REP_TRAP_CODE);
-            byte[] payload;
+            beginCbScope();
             try {
-                payload = readReplyBytes(arena, rep, MemorySegment.NULL);
-            } catch (RuntimeException ex) {
+                int st = callRaw(mh, req, rep);
+                if (st == ST_SUCCESS) return;
+                if (st == ST_HOST_ERROR) {
+                    onDone.run();
+                    throw hostErrorFromReply(rep);
+                }
+                int trapCode = rep.get(ValueLayout.JAVA_INT, REP_TRAP_CODE);
+                byte[] payload;
+                try {
+                    payload = readReplyBytes(mh, arena, rep, MemorySegment.NULL);
+                } catch (RuntimeException ex) {
+                    onDone.run();
+                    throw ex;
+                }
                 onDone.run();
-                throw ex;
+                if (st == stEnd) return;
+                if (st == ST_DECLARED_FAILURE && declaredDecoder != null) {
+                    BridgeWire.Reader r = new BridgeWire.Reader(payload);
+                    RuntimeException ex = declaredDecoder.apply(r);
+                    r.ensureEof();
+                    throw ex;
+                }
+                if (st == ST_VALIDATION_FAILURE) throw decodeValidationException(payload);
+                throw mapStatus(st, trapCode);
+            } finally {
+                endCbScope();
             }
-            onDone.run();
-            if (st == stEnd) return;
-            if (st == ST_DECLARED_FAILURE && declaredDecoder != null) {
-                BridgeWire.Reader r = new BridgeWire.Reader(payload);
-                RuntimeException ex = declaredDecoder.apply(r);
-                r.ensureEof();
-                throw ex;
-            }
-            if (st == ST_VALIDATION_FAILURE) throw decodeValidationException(payload);
-            throw mapStatus(st, trapCode);
         }
     }
 
     static void stopAndReleaseStream(long so, long sh, int selStop, int selRelease, int handleStream) {
+        MethodHandle mh = ensureHandle();
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment stopReq = arena.allocate(REQ_SIZE, 8);
             MemorySegment rep = arena.allocate(REP_SIZE, 8);
@@ -877,14 +946,14 @@ priv const JAVA_NATIVE_STREAM_EXT: str = r#"
             stopReq.set(ValueLayout.JAVA_INT, REQ_KIND, handleStream);
             stopReq.set(ValueLayout.JAVA_LONG, REQ_OWNER, so);
             stopReq.set(ValueLayout.JAVA_LONG, REQ_HANDLE, sh);
-            callRaw(INVOKE, stopReq, rep);
+            callRaw(mh, stopReq, rep);
 
             MemorySegment relReq = arena.allocate(REQ_SIZE, 8);
             fillBaseRequest(relReq, selRelease);
             relReq.set(ValueLayout.JAVA_INT, REQ_KIND, handleStream);
             relReq.set(ValueLayout.JAVA_LONG, REQ_OWNER, so);
             relReq.set(ValueLayout.JAVA_LONG, REQ_HANDLE, sh);
-            callRaw(INVOKE, relReq, rep);
+            callRaw(mh, relReq, rep);
         }
     }
 "#
@@ -892,6 +961,7 @@ priv const JAVA_NATIVE_STREAM_EXT: str = r#"
 priv const JAVA_NATIVE_ARROW_EXT: str = r#"
     static void takeArrow(long owner, long handle, MemorySegment schemaOut, MemorySegment arrayOut,
             int selTake, int handleKind) {
+        MethodHandle mh = ensureHandle();
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment req = arena.allocate(REQ_SIZE, 8);
             MemorySegment rep = arena.allocate(REP_SIZE, 8);
@@ -901,7 +971,7 @@ priv const JAVA_NATIVE_ARROW_EXT: str = r#"
             req.set(ValueLayout.JAVA_LONG, REQ_HANDLE, handle);
             req.set(ValueLayout.ADDRESS, REQ_INPUT, schemaOut);
             req.set(ValueLayout.ADDRESS, REQ_DESTINATION, arrayOut);
-            int st = callRaw(INVOKE, req, rep);
+            int st = callRaw(mh, req, rep);
             if (st != ST_SUCCESS) {
                 throw mapStatus(st, rep.get(ValueLayout.JAVA_INT, REP_TRAP_CODE));
             }
@@ -909,6 +979,7 @@ priv const JAVA_NATIVE_ARROW_EXT: str = r#"
     }
 
     static void releaseArrow(long owner, long handle, int selRelease, int handleKind, boolean suppressErrors) {
+        MethodHandle mh = ensureHandle();
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment req = arena.allocate(REQ_SIZE, 8);
             MemorySegment rep = arena.allocate(REP_SIZE, 8);
@@ -916,7 +987,7 @@ priv const JAVA_NATIVE_ARROW_EXT: str = r#"
             req.set(ValueLayout.JAVA_INT, REQ_KIND, handleKind);
             req.set(ValueLayout.JAVA_LONG, REQ_OWNER, owner);
             req.set(ValueLayout.JAVA_LONG, REQ_HANDLE, handle);
-            int st = callRaw(INVOKE, req, rep);
+            int st = callRaw(mh, req, rep);
             if (st != ST_SUCCESS && !suppressErrors) {
                 throw mapStatus(st, rep.get(ValueLayout.JAVA_INT, REP_TRAP_CODE));
             }

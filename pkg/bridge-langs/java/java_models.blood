@@ -75,11 +75,66 @@ priv fn java_doc_comment(doc: str, indent: str) -> str {
     if trimmed.is_empty() { return "" }
     let out = "$indent/**\n"
     for line in trimmed.lines() {
-        let safe = line.replace("*/", "* /")
+        let safe = line.replace("\\u", "&#92;u").replace("*/", "* /")
         out.push("$indent * $safe\n")
     }
     out.push("$indent */\n")
     out
+}
+
+priv fn java_type_may_hold_handle(d: bridge_core.Description, ty: str, depth: u32) -> bool {
+    if depth > 16 { return true }
+    match ty {
+        "()" | "bool" | "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64"
+        | "f32" | "f64" | "str" => false
+        _ => {
+            let .Some(v) = bridge_core.find_value(d, ty) else { return false }
+            match v.kind {
+                .Handle | .ArrowBatch => true
+                .Bytes | .Timestamp | .Duration => false
+                .List | .Option | .Patch =>
+                    !v.args.is_empty() && java_type_may_hold_handle(d, v.args[0], depth + 1)
+                .Map =>
+                    v.args.len() >= 2 && java_type_may_hold_handle(d, v.args[1], depth + 1)
+                .Result =>
+                    (v.args.len() >= 1 && java_type_may_hold_handle(d, v.args[0], depth + 1))
+                        || (v.args.len() >= 2 && java_type_may_hold_handle(d, v.args[1], depth + 1))
+                .Record => {
+                    for f in v.fields {
+                        if java_type_may_hold_handle(d, f.ty, depth + 1) { return true }
+                    }
+                    false
+                }
+                .Enum => {
+                    for vr in v.variants {
+                        for f in vr.fields {
+                            if java_type_may_hold_handle(d, f.ty, depth + 1) { return true }
+                        }
+                    }
+                    false
+                }
+            }
+        }
+    }
+}
+
+priv fn java_fenced_params(d: bridge_core.Description, vis: Vec<bridge_core.Field>, argc: u64) -> Vec<str> {
+    let fenced: Vec<str> = []
+    for i in 0..argc {
+        if java_type_may_hold_handle(d, vis[i].ty, 0) {
+            fenced.push(java_camel_ident(vis[i].name))
+        }
+    }
+    fenced
+}
+
+priv fn java_emit_fence_finally(mut out: str, fenced: Vec<str>) {
+    if fenced.is_empty() { return }
+    out.push("        } finally {\n")
+    for p in fenced {
+        out.push("            java.lang.ref.Reference.reachabilityFence($p);\n")
+    }
+    out.push("        }\n")
 }
 
 priv fn java_has_kind(d: bridge_core.Description, target: bridge_core.ValueKind) -> bool {
@@ -531,6 +586,8 @@ priv fn java_emit_facade_op(mut out: str, d: bridge_core.Description, plan: Java
     let has_cb = !op.callbacks.is_empty()
     for argc in req_count..=vis.len() {
         java_emit_method_header(mut out, d, plan, settings, op, "public static", mname, vis, argc)
+        let fenced = java_fenced_params(d, vis, argc)
+        if !fenced.is_empty() { out.push("        try {\n") }
         java_emit_wire_params(mut out, d, plan, settings, vis, argc)
         let quick_lit = if is_quick { "true" } else { "false" }
         let err_dec = java_failure_decoder_lambda(d, plan, op.failures)
@@ -541,6 +598,7 @@ priv fn java_emit_facade_op(mut out: str, d: bridge_core.Description, plan: Java
             out.push("        byte[] _reply = BridgeNative.invoke(${op.dispatch}, $quick_lit, _w.toBytes(), $err_dec);\n")
         }
         java_emit_reply_return(mut out, d, plan, settings, op.result)
+        java_emit_fence_finally(mut out, fenced)
         out.push("    }\n\n")
     }
 }

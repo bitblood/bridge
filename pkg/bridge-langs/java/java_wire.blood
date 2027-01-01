@@ -147,8 +147,23 @@ priv const JAVA_WIRE_BODY: str = r#"    private BridgeWire() {}
             writeI64(Double.doubleToRawLongBits(v), depth);
         }
 
+        private static void checkValidUnicode(String s) {
+            int len = s.length();
+            for (int i = 0; i < len; i++) {
+                char c = s.charAt(i);
+                if (Character.isSurrogate(c)) {
+                    if (Character.isHighSurrogate(c) && i + 1 < len && Character.isLowSurrogate(s.charAt(i + 1))) {
+                        i++;
+                    } else {
+                        throw new ArgumentException("String contains lone UTF-16 surrogate at index " + i);
+                    }
+                }
+            }
+        }
+
         void writeStr(String s, int depth) {
             if (s == null) throw new ArgumentException("String argument must not be null");
+            checkValidUnicode(s);
             node(depth);
             byte[] utf8 = s.getBytes(StandardCharsets.UTF_8);
             writeRawU32(utf8.length);
@@ -313,6 +328,11 @@ priv const JAVA_WIRE_BODY: str = r#"    private BridgeWire() {}
                 throw new ProtocolException("Invalid string byte length: " + len);
             }
             need(len);
+            String fast = new String(buf, pos, len, StandardCharsets.UTF_8);
+            if (fast.indexOf(0xFFFD) < 0) {
+                pos += len;
+                return fast;
+            }
             try {
                 String s = StandardCharsets.UTF_8.newDecoder()
                     .onMalformedInput(CodingErrorAction.REPORT)
@@ -365,10 +385,18 @@ priv const JAVA_WIRE_BODY: str = r#"    private BridgeWire() {}
     }
 
     static int compareUtf8(String a, String b) {
-        return Arrays.compareUnsigned(
-            a.getBytes(StandardCharsets.UTF_8),
-            b.getBytes(StandardCharsets.UTF_8)
-        );
+        int n = Math.min(a.length(), b.length());
+        for (int i = 0; i < n; i++) {
+            char x = a.charAt(i);
+            char y = b.charAt(i);
+            if (x != y) {
+                boolean xs = Character.isSurrogate(x);
+                boolean ys = Character.isSurrogate(y);
+                if (xs != ys) return xs ? 1 : -1;
+                return x - y;
+            }
+        }
+        return a.length() - b.length();
     }
 }
 "#
@@ -386,41 +414,46 @@ priv fn java_codec_method_suffix(d: bridge_core.Description, origin: str) -> str
 
 priv fn java_emit_encode_stmt(mut out: str, d: bridge_core.Description, plan: JavaNaming,
         settings: JavaSettings, ty: str, expr: str, depth: u32, indent: str) {
+    java_emit_encode_stmt_to(mut out, d, plan, settings, "_w", ty, expr, depth, indent)
+}
+
+priv fn java_emit_encode_stmt_to(mut out: str, d: bridge_core.Description, plan: JavaNaming,
+        settings: JavaSettings, wvar: str, ty: str, expr: str, depth: u32, indent: str) {
     match ty {
         "()" => ()
-        "bool" => out.push("${indent}_w.writeBool($expr, $depth);\n")
-        "i8" => out.push("${indent}_w.writeI8($expr, $depth);\n")
-        "u8" => out.push("${indent}_w.writeU8($expr, $depth);\n")
-        "i16" => out.push("${indent}_w.writeI16($expr, $depth);\n")
-        "u16" => out.push("${indent}_w.writeU16($expr, $depth);\n")
-        "i32" => out.push("${indent}_w.writeI32($expr, $depth);\n")
-        "u32" => out.push("${indent}_w.writeU32($expr, $depth);\n")
-        "i64" => out.push("${indent}_w.writeI64($expr, $depth);\n")
+        "bool" => out.push("${indent}$wvar.writeBool($expr, $depth);\n")
+        "i8" => out.push("${indent}$wvar.writeI8($expr, $depth);\n")
+        "u8" => out.push("${indent}$wvar.writeU8($expr, $depth);\n")
+        "i16" => out.push("${indent}$wvar.writeI16($expr, $depth);\n")
+        "u16" => out.push("${indent}$wvar.writeU16($expr, $depth);\n")
+        "i32" => out.push("${indent}$wvar.writeI32($expr, $depth);\n")
+        "u32" => out.push("${indent}$wvar.writeU32($expr, $depth);\n")
+        "i64" => out.push("${indent}$wvar.writeI64($expr, $depth);\n")
         "u64" => if settings.types == "exact" {
-            out.push("${indent}_w.writeU64Exact($expr, $depth);\n")
+            out.push("${indent}$wvar.writeU64Exact($expr, $depth);\n")
         } else {
-            out.push("${indent}_w.writeU64($expr, $depth);\n")
+            out.push("${indent}$wvar.writeU64($expr, $depth);\n")
         }
-        "f32" => out.push("${indent}_w.writeF32($expr, $depth);\n")
-        "f64" => out.push("${indent}_w.writeF64($expr, $depth);\n")
-        "str" => out.push("${indent}_w.writeStr($expr, $depth);\n")
+        "f32" => out.push("${indent}$wvar.writeF32($expr, $depth);\n")
+        "f64" => out.push("${indent}$wvar.writeF64($expr, $depth);\n")
+        "str" => out.push("${indent}$wvar.writeStr($expr, $depth);\n")
         _ => {
             let .Some(v) = bridge_core.find_value(d, ty) else { return }
             match v.kind {
-                .Bytes => out.push("${indent}_w.writeBytes($expr, $depth);\n")
+                .Bytes => out.push("${indent}$wvar.writeBytes($expr, $depth);\n")
                 .Timestamp => if settings.types == "exact" {
-                    out.push("${indent}_w.writeI64($expr, $depth);\n")
+                    out.push("${indent}$wvar.writeI64($expr, $depth);\n")
                 } else {
-                    out.push("${indent}_w.writeTimestamp($expr, $depth);\n")
+                    out.push("${indent}$wvar.writeTimestamp($expr, $depth);\n")
                 }
                 .Duration => if settings.types == "exact" {
-                    out.push("${indent}_w.writeI64($expr, $depth);\n")
+                    out.push("${indent}$wvar.writeI64($expr, $depth);\n")
                 } else {
-                    out.push("${indent}_w.writeDuration($expr, $depth);\n")
+                    out.push("${indent}$wvar.writeDuration($expr, $depth);\n")
                 }
                 _ => {
                     let suf = java_codec_method_suffix(d, ty)
-                    out.push("${indent}BridgeCodec.encode_$suf(_w, $expr, $depth);\n")
+                    out.push("${indent}BridgeCodec.encode_$suf($wvar, $expr, $depth);\n")
                 }
             }
         }
