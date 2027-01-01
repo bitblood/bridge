@@ -170,27 +170,30 @@ function _makeAbortError() {
   return err;
 }
 
-function _hasLoneSurrogate(s) {
-  for (let i = 0; i < s.length; i++) {
-    const code = s.charCodeAt(i);
-    if (code >= 0xd800 && code <= 0xdbff) {
-      if (i + 1 >= s.length) return true;
-      const next = s.charCodeAt(i + 1);
-      if (next < 0xdc00 || next > 0xdfff) return true;
-      i++;
-    } else if (code >= 0xdc00 && code <= 0xdfff) {
-      return true;
-    }
-  }
-  return false;
-}
-
 function _compareUtf8Bytes(a, b) {
   const n = Math.min(a.length, b.length);
   for (let i = 0; i < n; i++) {
     if (a[i] !== b[i]) return a[i] - b[i];
   }
   return a.length - b.length;
+}
+
+const _HIGH_UNIT = /[\ud800-\uffff]/;
+
+function _sortedKeys(val) {
+  const keys = Object.keys(val);
+  let simple = true;
+  for (let i = 0; i < keys.length; i++) {
+    if (_HIGH_UNIT.test(keys[i])) {
+      simple = false;
+      if (!keys[i].isWellFormed()) throw new ArgumentError("Map key contains lone surrogate");
+    }
+  }
+  // Below U+D800 the UTF-16 code unit order matches UTF-8 byte order.
+  if (simple) return keys.sort();
+  return keys.map((k) => ({ k, b: _textEncoder.encode(k) }))
+    .sort((a, b) => _compareUtf8Bytes(a.b, b.b))
+    .map((e) => e.k);
 }
 
 function _setOwnProp(obj, key, value) {
@@ -519,13 +522,19 @@ class _WireOut {
         return;
       }
     }
-    if (_hasLoneSurrogate(v)) throw new ArgumentError("String contains lone UTF-16 surrogate");
-    const bytes = _textEncoder.encode(v);
-    this.#grow(4 + bytes.length);
-    this.#view.setUint32(this.#len, bytes.length, true);
-    this.#len += 4;
-    this.#buf.set(bytes, this.#len);
-    this.#len += bytes.length;
+    if (!v.isWellFormed()) throw new ArgumentError("String contains lone UTF-16 surrogate");
+    this.#grow(4 + slen);
+    const head = this.#len;
+    const at = head + 4;
+    const r = _textEncoder.encodeInto(v, this.#buf.subarray(at));
+    this.#len = at + r.written;
+    if (r.read < slen) {
+      const rest = _textEncoder.encode(v.slice(r.read));
+      this.#grow(rest.length);
+      this.#buf.set(rest, this.#len);
+      this.#len += rest.length;
+    }
+    this.#view.setUint32(head, this.#len - at, true);
   }
 
   writeBytes(v, depth) {
@@ -1131,12 +1140,9 @@ priv fn node_emit_js_encoder_body(mut out: str, d: bridge_core.Description, plan
             out.push("  const _proto = Object.getPrototypeOf(val);\n")
             out.push("  if (_proto !== Object.prototype && _proto !== null) throw new ArgumentError(\"Expected plain object map\");\n")
             out.push("  _bw.enter(val);\n  try {\n    _bw.node(depth);\n")
-            out.push("    const encoded = Object.keys(val).map((k) => {\n")
-            out.push("      if (_hasLoneSurrogate(k)) throw new ArgumentError(\"Map key contains lone surrogate\");\n")
-            out.push("      return { k, b: _textEncoder.encode(k) };\n    });\n")
-            out.push("    encoded.sort((a, b) => _compareUtf8Bytes(a.b, b.b));\n    _bw.rawU32(encoded.length);\n")
-            out.push("    for (const item of encoded) {\n      _bw.writeStr(item.k, depth + 1);\n")
-            out.push("      ${node_js_encode_call(d, settings, v.args[1], NodeEncSite { expr: "val[item.k]", depth: "depth + 1", run_val: "runVal" })};\n")
+            out.push("    const encoded = _sortedKeys(val);\n    _bw.rawU32(encoded.length);\n")
+            out.push("    for (const k of encoded) {\n      _bw.writeStr(k, depth + 1);\n")
+            out.push("      ${node_js_encode_call(d, settings, v.args[1], NodeEncSite { expr: "val[k]", depth: "depth + 1", run_val: "runVal" })};\n")
             out.push("    }\n  } finally { _bw.leave(val); }\n")
         }
         .Option => {
@@ -1236,10 +1242,11 @@ priv fn node_emit_js_decoder_body(mut out: str, d: bridge_core.Description, plan
             out.push("  for (let i = 0; i < count; i++) {\n    items.push(${node_js_decode_call(d, settings, v.args[0], "depth + 1")});\n  }\n  return items;\n")
         }
         .Map => {
-            out.push("  _br.node(depth);\n  const count = _br.rawU32();\n  const obj = {};\n  const seen = new Set();\n")
+            let val_dec = node_js_decode_call(d, settings, v.args[1], "depth + 1")
+            out.push("  _br.node(depth);\n  const count = _br.rawU32();\n  const obj = {};\n")
             out.push("  for (let i = 0; i < count; i++) {\n    const k = _br.readStr(depth + 1);\n")
-            out.push("    if (seen.has(k)) throw new ProtocolError(\"Duplicate map key in native reply\");\n    seen.add(k);\n")
-            out.push("    _setOwnProp(obj, k, ${node_js_decode_call(d, settings, v.args[1], "depth + 1")});\n  }\n  return obj;\n")
+            out.push("    if (k in obj) {\n      if (Object.hasOwn(obj, k)) throw new ProtocolError(\"Duplicate map key in native reply\");\n")
+            out.push("      _setOwnProp(obj, k, $val_dec);\n    } else {\n      obj[k] = $val_dec;\n    }\n  }\n  return obj;\n")
         }
         .Option => {
             let inner = v.args[0]

@@ -781,3 +781,266 @@ assert h_supplied == b"\x03\x00\x00\x00abc\x01\x28\x00\x00\x00", h_supplied
 "#, "bridge-py-defaulted-")
     }
 }
+
+test "python escape_py_docstring handles trailing triple quotes and backslashes" {
+    let cases: Vec<str> = [
+        "",
+        "\"",
+        "\"\"",
+        "\"\"\"",
+        "\"\"\"\"",
+        "\"\"\"\"\"",
+        "\"\"\"\"\"\"",
+        "\\",
+        "\\\"",
+        "\\\"\"\"",
+        "hello \"\"\"",
+        "a \"\"\" b \"\"\"",
+        "ends with two quotes \"\"",
+    ]
+    let py_checks = "import ast\n"
+    for c in cases {
+        let esc = escape_py_docstring(c)
+        let lit = "\"\"\"${esc}\"\"\""
+        py_checks.push("assert ast.literal_eval(${std.json.encode(lit)}) == ${std.json.encode(c)}, (${std.json.encode(c)}, ${std.json.encode(lit)})\n")
+    }
+    provide { std.sys.Host } {
+        py_test_run_script([], py_checks, "bridge-py-docstring-")
+    }
+}
+
+test "python runtime audit fixes for shutdown close, signal reentrancy, sigterm close, arrow cancel, kbi, and fork accel" {
+    let arrow_only = bridge_core.Description {
+        versions: pack_test_versions(["arrow"]),
+        package: "arrowonly",
+        version: "0.1.0",
+        entries: [
+            bridge_core.Declaration {
+                origin: "arrowonly.make",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "arrowonly.make",
+                    params: [],
+                    result: "bridge_core.ArrowBatch",
+                    dispatch: 1,
+                }],
+            },
+        ],
+        values: [
+            bridge_core.Value { origin: "bridge_core.ArrowBatch", kind: .ArrowBatch },
+        ],
+    }
+    let arrow_cfg = bridge_build.TargetConfig {
+        target: .Python,
+        common: bridge_core.CommonSettings { package_name: "arrowonly", arrow: true },
+    }
+    let arrow_rendered = render_target(.Python, arrow_only, arrow_cfg, pack_test_abi(true)) catch {
+        _ => { assert false; return }
+    }
+
+    let full_desc = bridge_core.Description {
+        versions: pack_test_versions(["clients", "callbacks", "arrow"]),
+        package: "auditpkg",
+        version: "0.1.0",
+        entries: [
+            bridge_core.Declaration {
+                origin: "auditpkg.echo",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "auditpkg.echo",
+                    params: [bridge_core.Field { name: "x", ty: "i32" }],
+                    result: "i32",
+                    dispatch: 1,
+                }],
+            },
+            bridge_core.Declaration {
+                origin: "auditpkg.Worker",
+                kind: .Client,
+                client: .Some(bridge_core.Binding { open: "auditpkg.Worker.open", layer: "", close: "" }),
+                operations: [
+                    bridge_core.Operation {
+                        origin: "auditpkg.Worker.run",
+                        params: [],
+                        result: "bridge_core.ArrowBatch",
+                        callbacks: ["auditpkg.StepCb"],
+                        dispatch: 3,
+                    },
+                ],
+            },
+        ],
+        clients: [bridge_core.ClientFacts {
+            origin: "auditpkg.Worker",
+            layer: "",
+            state: "",
+            by_view: false,
+            shareable: true,
+            needs_cleanup: false,
+            open: bridge_core.Operation {
+                origin: "auditpkg.Worker.open",
+                params: [],
+                result: "()",
+                dispatch: 2,
+            },
+        }],
+        callbacks: [bridge_core.Declaration {
+            origin: "auditpkg.StepCb",
+            kind: .Callback,
+            operations: [bridge_core.Operation {
+                origin: "auditpkg.StepCb.step",
+                params: [],
+                result: "()",
+                dispatch: 4,
+            }],
+        }],
+        values: [
+            bridge_core.Value { origin: "bridge_core.ArrowBatch", kind: .ArrowBatch },
+        ],
+    }
+    let full_cfg = bridge_build.TargetConfig {
+        target: .Python,
+        common: bridge_core.CommonSettings { package_name: "auditpkg", arrow: true },
+    }
+    let full_rendered = render_target(.Python, full_desc, full_cfg, pack_test_abi(true)) catch {
+        _ => { assert false; return }
+    }
+    let rt_py = find_rendered_text(full_rendered, "auditpkg/_runtime.py")
+    assert !rt_py.contains("_admit_lock.acquire()\n        try:")
+
+    let all_files = arrow_rendered.files.clone()
+    for f in full_rendered.files { all_files.push(f.clone()) }
+
+    provide { std.sys.Host } {
+        py_test_run_script(all_files, r#"
+import ctypes, struct, threading, types
+import arrowonly._runtime as art
+import auditpkg._runtime as rt
+
+# 1. (#13) _close_sync runs inline during sys.is_finalizing() without waiting on dead daemon threads
+closed_handles = []
+class FakeAccel:
+    def __init__(self):
+        self.forked_calls = 0
+    def on_fork(self):
+        self.forked_calls += 1
+    def close_client(self, ow, h, cb_id):
+        closed_handles.append(h)
+        return (rt._ST_SUCCESS, None, 0)
+    def owner(self):
+        return 7
+
+orig_sys = rt.sys
+orig_accel = rt._accel
+orig_accel_mod = rt._accel_mod
+orig_run_daemon = rt._run_daemon
+fake_acc = FakeAccel()
+try:
+    rt._accel = fake_acc
+    rt._accel_mod = fake_acc
+    rt.sys = types.SimpleNamespace(is_finalizing=lambda: True)
+    rt._run_daemon = lambda *a, **kw: None  # simulate dead daemon worker at shutdown
+    rt._close_sync(7, 42, None)
+    assert closed_handles == [42], closed_handles
+finally:
+    rt.sys = orig_sys
+    rt._accel = orig_accel
+    rt._accel_mod = orig_accel_mod
+    rt._run_daemon = orig_run_daemon
+
+# 2. (#14) Re-entrant inline buffer in ctypes fallback when signal handler calls SDK mid-call
+orig_ensure = rt._ensure_loaded
+orig_accel2 = rt._accel
+try:
+    rt._accel = None
+    depth = [0]
+    def fake_invoke(req_ptr, rep_ptr):
+        req = req_ptr._obj
+        rep = rep_ptr._obj
+        val = struct.unpack("<i", ctypes.string_at(req.input, req.input_size))[0]
+        raw = struct.pack("<i", val + 1)
+        ctypes.memmove(req.destination, raw, 4)
+        rep.kind = 0
+        rep.handle = 0
+        rep.size = 4
+        rep.owner = 9
+        if depth[0] == 0:
+            depth[0] = 1
+            # Simulate a signal handler making a nested SDK call before outer reads out_buf
+            inner = rt._invoke_raw(rt._SEL_DISPATCH, 1, struct.pack("<i", 999), lambda b: struct.unpack("<i", b)[0], None)
+            assert inner == 1000, inner
+        return rt._ST_SUCCESS
+    rt._ensure_loaded = lambda: fake_invoke
+    outer = rt._invoke_raw(rt._SEL_DISPATCH, 1, struct.pack("<i", 10), lambda b: struct.unpack("<i", b)[0], None)
+    assert outer == 11, f"expected 11, got {outer}"
+finally:
+    rt._ensure_loaded = orig_ensure
+    rt._accel = orig_accel2
+
+# 3. (#15) Closing a client while main thread holds _admit_lock / _cb_lock / _worker_lock does not hang
+closed_handles.clear()
+orig_accel3 = rt._accel
+try:
+    rt._accel = fake_acc
+    with rt._admit_lock:
+        with rt._cb_lock:
+            with rt._worker_lock:
+                rt._close_sync(7, 99, None)
+    assert closed_handles == [99], closed_handles
+finally:
+    rt._accel = orig_accel3
+
+# 4. (#18) Cancelled Arrow calls release their ArrowBatch in standalone & client runtimes (accel + ctypes)
+released_standalone = []
+orig_a_rel = art._arrow_release_raw
+orig_a_acc = art._accel
+try:
+    art._arrow_release_raw = lambda ow, h: released_standalone.append((ow, h))
+    st_box = [False]
+    class AccComplete:
+        def owner(self): return 11
+        def complete_call(self, ow, cid, is_open):
+            st_box[0] = True  # caller cancels while native complete_call is in flight
+            return (art._ST_SUCCESS, 0, 11, 0, struct.pack("<Q", 555), 0)
+    art._accel = AccComplete()
+    art._complete_worker(11, 1, True, lambda b: art._WireReader(b).read_arrow_batch(1), None, st_box, threading.Lock(), lambda v, e: None)
+    assert released_standalone == [(11, 555)], released_standalone
+finally:
+    art._arrow_release_raw = orig_a_rel
+    art._accel = orig_a_acc
+
+released_client = []
+orig_c_rel = rt._arrow_release_raw
+orig_c_acc = rt._accel
+try:
+    rt._loaded_owner = 0
+    rt._arrow_release_raw = lambda ow, h: released_client.append((ow, h))
+    st_box2 = [False]
+    class ClientAccComplete:
+        def owner(self): return 12
+        def complete_call(self, ow, cid, is_open):
+            st_box2[0] = True  # caller cancels while native complete_call is in flight
+            return (rt._ST_SUCCESS, 0, 12, 0, struct.pack("<Q", 777), 0)
+    rt._accel = ClientAccComplete()
+    rt._complete_worker(12, 2, 100, False, True, 0, frozenset(), lambda b: rt._WireReader(b).read_arrow_batch(1), None, st_box2, threading.Lock(), lambda v, e: None)
+    assert released_client == [(12, 777)], released_client
+finally:
+    rt._arrow_release_raw = orig_c_rel
+    rt._accel = orig_c_acc
+
+# 5. (Speedup) _on_fork_child keeps _accel enabled and resets _loaded_owner
+orig_accel4 = rt._accel
+orig_accel_mod4 = rt._accel_mod
+try:
+    rt._accel = fake_acc
+    rt._accel_mod = fake_acc
+    rt._loaded_owner = 123
+    before_calls = fake_acc.forked_calls
+    rt._on_fork_child()
+    assert fake_acc.forked_calls == before_calls + 1
+    assert rt._accel is fake_acc, "forked child should keep C accelerator enabled"
+    assert rt._loaded_owner == 0
+finally:
+    rt._accel = orig_accel4
+    rt._accel_mod = orig_accel_mod4
+"#, "bridge-py-audit-fixes-")
+    }
+}

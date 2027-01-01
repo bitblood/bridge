@@ -197,39 +197,83 @@ priv fn java_failure_field_conds(d: bridge_core.Description, plan: bridge_langs.
     if fields_val is .Object { keys, values } {
         for i in 0..keys.len() {
             let k = keys[i]
+            let matched = false
             for f in fields {
-                if f.name != k { continue }
                 let acc = bridge_langs.java_host_name(plan, "$owner.${f.name}")
-                let lit = java_case_literal(d, plan, exact, values[i], f.ty)?
+                if f.name != k && acc != k { continue }
+                matched = true
+                let lit_res = try java_case_literal(d, plan, exact, values[i], f.ty)
+                let .Ok(lit) = lit_res else { return "false" }
                 if bridge_core.find_value(d, f.ty) is .Some(fv) && fv.kind is .Bytes {
                     conds.push("java.util.Arrays.equals(_e.$acc(), $lit)")
                 } else {
                     conds.push("java.util.Objects.equals(_e.$acc(), $lit)")
                 }
+                break
             }
+            if !matched { return "false" }
         }
     }
     if conds.is_empty() { "true" } else { std.text.join(conds, " && ") }
 }
 
 priv fn java_failure_check(d: bridge_core.Description, plan: bridge_langs.JavaNaming, exact: bool,
-        failures: Vec<str>, err: AuthoredExpectError) -> (str, str) fails { bridge_core.Problem } {
+        failures: Vec<str>, err: AuthoredExpectError) -> Option<(str, str)> fails { bridge_core.Problem } {
     for f_origin in failures {
         let .Some(v) = bridge_core.find_value(d, f_origin) else { continue }
         if v.kind is .Record && (err.variant.is_empty() || err.variant == bridge_core.last_segment(v.origin)) {
             let cls = bridge_langs.java_host_type(plan, v.origin)
             let cond = java_failure_field_conds(d, plan, exact, v.origin, v.fields, err.fields_json)?
-            return (cls, cond)
+            return .Some((cls, cond))
         }
         for vr in v.variants {
             if vr.name != err.variant { continue }
             let vorig = "${v.origin}.${vr.name}"
             let vcls = plan.error_variants.lookup(vorig) ?? bridge_langs.java_host_type(plan, v.origin)
             let cond = java_failure_field_conds(d, plan, exact, vorig, vr.fields, err.fields_json)?
-            return (vcls, cond)
+            return .Some((vcls, cond))
         }
     }
-    fail java_case_error("Unknown expected error variant '${err.variant}'.")
+    .None
+}
+
+priv fn java_default_fallback_literal(d: bridge_core.Description, plan: bridge_langs.JavaNaming, exact: bool,
+        p: bridge_core.Field) -> str fails { bridge_core.Problem } {
+    match p.fallback {
+        .Literal { kind, value } => {
+            if kind == "none" { return "java.util.Optional.empty()" }
+            if kind == "str" { return bridge_langs.java_string_literal(value) }
+            let parsed = java_case_json(value)?
+            java_case_literal(d, plan, exact, parsed, p.ty)?
+        }
+        _ => fail java_case_error("Java positional overload requires argument '${p.name}' when a later defaulted argument is supplied.")
+    }
+}
+
+priv fn java_case_call_args(d: bridge_core.Description, plan: bridge_langs.JavaNaming, exact: bool,
+        params: Vec<bridge_core.Field>, obj: view std.json.Value) -> Vec<str> fails { bridge_core.Problem } {
+    let req_count = params.len()
+    while req_count > 0 && !(params[req_count - 1].fallback is .Required) {
+        req_count -= 1
+    }
+    let argc = req_count
+    for i in req_count..params.len() {
+        if obj.get_view(params[i].name).is_some() {
+            argc = i + 1
+        }
+    }
+    let args: Vec<str> = []
+    for i in 0..argc {
+        let p = params[i]
+        if obj.get_view(p.name) is .Some(val) {
+            args.push(java_case_literal(d, plan, exact, val, p.ty)?)
+        } else if !(p.fallback is .Required) {
+            args.push(java_default_fallback_literal(d, plan, exact, p)?)
+        } else {
+            fail java_case_error("Missing argument '${p.name}'.")
+        }
+    }
+    args
 }
 
 priv fn render_java_cases(d: bridge_core.Description, settings: bridge_langs.JavaSettings,
@@ -242,18 +286,18 @@ priv fn render_java_cases(d: bridge_core.Description, settings: bridge_langs.Jav
     for i in 0..cases.len() {
         let c = cases[i]
         let obj = java_case_json(c.authored.args_json)?
-        let args: Vec<str> = []
-        for p in c.op.params {
-            let .Some(val) = obj.get_view(p.name) else { fail java_case_error("Missing argument '${p.name}'.") }
-            args.push(java_case_literal(d, plan, exact, val, p.ty)?)
-        }
+        let args = java_case_call_args(d, plan, exact, c.op.params, obj)?
         let mname = bridge_langs.java_host_name(plan, c.op.origin)
         let call = "${plan.facade_class}.$mname(${std.text.join(args, ", ")})"
         out.push("        {\n            try {\n")
         if c.op.result == "()" {
             out.push("                $call;\n")
             match c.authored.expect {
-                .Ok { .. } => out.push("                System.out.println(\"BRIDGE_CASE:$i:true:null\");\n")
+                .Ok { value_json } => {
+                    let exp_val = java_case_json(value_json)?
+                    let ok_lit = if exp_val.is_null() { "true" } else { "false" }
+                    out.push("                System.out.println(\"BRIDGE_CASE:$i:$ok_lit:null\");\n")
+                }
                 .Error { .. } => out.push("                System.out.println(\"BRIDGE_CASE:$i:false:Ok(null)\");\n")
             }
         } else {
@@ -261,11 +305,13 @@ priv fn render_java_cases(d: bridge_core.Description, settings: bridge_langs.Jav
             match c.authored.expect {
                 .Ok { value_json } => {
                     let exp_val = java_case_json(value_json)?
-                    let exp_lit = java_case_literal(d, plan, exact, exp_val, c.op.result)?
-                    let eq = if bridge_core.find_value(d, c.op.result) is .Some(rv) && rv.kind is .Bytes {
-                        "java.util.Arrays.equals(_got, $exp_lit)"
-                    } else {
-                        "java.util.Objects.equals(_got, $exp_lit)"
+                    let eq = match try java_case_literal(d, plan, exact, exp_val, c.op.result) {
+                        .Ok(exp_lit) => if bridge_core.find_value(d, c.op.result) is .Some(rv) && rv.kind is .Bytes {
+                            "java.util.Arrays.equals(_got, $exp_lit)"
+                        } else {
+                            "java.util.Objects.equals(_got, $exp_lit)"
+                        }
+                        .Err(_) => "false"
                     }
                     out.push("                System.out.println(\"BRIDGE_CASE:$i:\" + ($eq) + \":\" + String.valueOf(_got).replace(\"\\r\", \"\\\\r\").replace(\"\\n\", \"\\\\n\"));\n")
                 }
@@ -281,9 +327,10 @@ priv fn render_java_cases(d: bridge_core.Description, settings: bridge_langs.Jav
                 out.push("            }\n")
             }
             .Error { err } => {
-                let (vcls, cond) = java_failure_check(d, plan, exact, c.op.failures, err)?
-                out.push("            } catch ($vcls _e) {\n")
-                out.push("                System.out.println(\"BRIDGE_CASE:$i:\" + ($cond) + \":\" + _e);\n")
+                if java_failure_check(d, plan, exact, c.op.failures, err)? is .Some((vcls, cond)) {
+                    out.push("            } catch ($vcls _e) {\n")
+                    out.push("                System.out.println(\"BRIDGE_CASE:$i:\" + ($cond) + \":\" + _e);\n")
+                }
                 out.push("            } catch (Throwable _t) {\n")
                 out.push("                System.out.println(\"BRIDGE_CASE:$i:false:Err(\" + _t + \")\");\n")
                 out.push("            }\n")

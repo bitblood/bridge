@@ -1,0 +1,265 @@
+namespace bridge_langs
+
+// ---------------------------------------------------------------------------
+// Regression tests for Go backend audit fixes (#20, #21, #23, #26, #28, #29,
+// and non-callback cgo noescape/nocallback speedup)
+// ---------------------------------------------------------------------------
+
+priv fn go_audit_abi_with_invoke(invoke: str, has_arrow: bool) -> bridge_core.Interface {
+    let base = sample_abi(has_arrow)
+    let decls = base.declarations.replace(base.invoke, invoke)
+    bridge_core.Interface {
+        invoke: invoke.clone(),
+        declarations: decls,
+        ..base
+    }
+}
+
+priv fn go_audit_scalar_desc() -> bridge_core.Description {
+    bridge_core.Description {
+        versions: base_versions([]),
+        package: "fast_calc",
+        version: "0.1.0",
+        entries: [
+            bridge_core.Declaration {
+                origin: "fast_calc.add",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "fast_calc.add",
+                    params: [
+                        bridge_core.Field { name: "a", ty: "i64" },
+                        bridge_core.Field { name: "b", ty: "i64" },
+                    ],
+                    result: "i64",
+                    dispatch: 1,
+                }],
+            },
+        ],
+    }
+}
+
+priv fn go_audit_async_only_desc() -> bridge_core.Description {
+    bridge_core.Description {
+        versions: base_versions([]),
+        package: "async_only",
+        version: "0.1.0",
+        entries: [
+            bridge_core.Declaration {
+                origin: "async_only.wait_op",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "async_only.wait_op",
+                    params: [bridge_core.Field { name: "ms", ty: "u32" }],
+                    result: "u32",
+                    dispatch: 1,
+                    uses_tasks: true,
+                }],
+            },
+        ],
+    }
+}
+
+test "go_audit: #20 CallInto routes in-callback plain calls through CallAdmittedInto" {
+    let d = sample_client_description()
+    let cfg = bridge_build.TargetConfig {
+        target: .Go,
+        module_path: "example.com/cb_plain",
+    }
+    let rendered = render_target(.Go, d, cfg, sample_abi(false)) catch { _ => { assert false; return } }
+    let abi_go = find_rendered_text(rendered, "internal/bridgeabi/abi.go")
+    assert abi_go.contains("if (!quick && ctx != nil) || InCallback(ctx) {")
+}
+
+test "go_audit: #21 client-level callbacks inherit nested call depth and ancestors" {
+    let d = sample_client_description()
+    let cfg = bridge_build.TargetConfig {
+        target: .Go,
+        module_path: "example.com/nested_cb",
+    }
+    let rendered = render_target(.Go, d, cfg, sample_abi(false)) catch { _ => { assert false; return } }
+    let rt_go = find_rendered_text(rendered, "internal/bridgeabi/runtime.go")
+    assert rt_go.contains("nestedCalls       = make(map[uint64]*callbackContextInfo)")
+    assert rt_go.contains("func trackNested(info *callbackContextInfo, clientID uint64) func()")
+    assert rt_go.contains("if pos := nestedCalls[currentGoroutineID()]; pos != nil {")
+}
+
+test "go_audit: #23 reader ReadChunk drains buffered Read bytes and recovers late cancelled chunks" {
+    let d = go_handles_session_desc()
+    let cfg = bridge_build.TargetConfig {
+        target: .Go,
+        module_path: "example.com/reader_fix",
+    }
+    let rendered = render_target(.Go, d, cfg, sample_abi(false)) catch { _ => { assert false; return } }
+    let root_go = find_rendered_text(rendered, "kv.go")
+    let rt_go = find_rendered_text(rendered, "internal/bridgeabi/runtime.go")
+
+    // Mixing Read and ReadChunk: ReadChunk checks and drains h.buf before calling native.
+    assert root_go.contains("pending chan struct{}")
+    assert root_go.contains("if h.off < len(h.buf) {")
+    // Retrying a cancelled ReadChunk: late chunk is buffered via CallAdmittedIntoWithLate.
+    assert root_go.contains("bridgeabi.CallAdmittedIntoWithLate(")
+    assert rt_go.contains("func CallAdmittedIntoWithLate(")
+}
+
+test "go_audit: #26 waiting calls park on bounded Go lanes instead of holding OS threads" {
+    let d_cb = sample_client_description()
+    let cfg_cb = bridge_build.TargetConfig {
+        target: .Go,
+        module_path: "example.com/lanes_cb",
+    }
+    let r_cb = render_target(.Go, d_cb, cfg_cb, sample_abi(false)) catch { _ => { assert false; return } }
+    let rt_cb = find_rendered_text(r_cb, "internal/bridgeabi/runtime.go")
+    let abi_cb = find_rendered_text(r_cb, "internal/bridgeabi/abi.go")
+
+    assert rt_cb.contains("ordinaryLane = make(chan struct{}, maxOrdinaryLanes)")
+    assert rt_cb.contains("nestedLane   = make(chan struct{}, maxNestedLanes)")
+    assert rt_cb.contains("func acquireLane(ctx context.Context, depth uint32) (chan struct{}, error)")
+    assert rt_cb.contains("lane, err := acquireLane(ctx, depth)")
+    assert abi_cb.contains("lane, err := acquireLane(nil, 0)")
+
+    // Async-only module (no clients, no callbacks) also imports sync/atomic and passes go vet.
+    provide { std.sys.Host } {
+        let d_async = go_audit_async_only_desc()
+        let cfg_async = bridge_build.TargetConfig {
+            target: .Go,
+            module_path: "example.com/lanes_async",
+        }
+        let r_async = render_target(.Go, d_async, cfg_async, sample_abi(false)) catch { _ => { assert false; return } }
+        let rt_async = find_rendered_text(r_async, "internal/bridgeabi/runtime.go")
+        assert rt_async.contains("\"sync/atomic\"")
+        assert rt_async.contains("func acquireLane(")
+        go_vet_rendered_module(r_async)
+    }
+}
+
+test "go_audit: #28 managed handles wait for in-flight calls before closing" {
+    let d = go_handles_session_desc()
+    let cfg = bridge_build.TargetConfig {
+        target: .Go,
+        module_path: "example.com/handle_close",
+    }
+    let rendered = render_target(.Go, d, cfg, sample_abi(false)) catch { _ => { assert false; return } }
+    let root_go = find_rendered_text(rendered, "kv.go")
+
+    assert root_go.contains("wg      sync.WaitGroup")
+    assert root_go.contains("h.wg.Add(1)")
+    assert root_go.contains("h.wg.Wait()")
+    provide { std.sys.Host } {
+        go_vet_rendered_module(rendered)
+    }
+}
+
+test "go_audit: #29 unique callback export symbol per SDK and go mod vendor native archive preservation" {
+    let d = sample_client_description()
+    let cfg_a = bridge_build.TargetConfig {
+        target: .Go,
+        module_path: "example.com/sdk_a",
+    }
+    let cfg_b = bridge_build.TargetConfig {
+        target: .Go,
+        module_path: "example.com/sdk_b",
+    }
+    let r_a = render_target(.Go, d, cfg_a, go_audit_abi_with_invoke("bridge_sdk_a_v1_invoke", false)) catch {
+        _ => { assert false; return }
+    }
+    let r_b = render_target(.Go, d, cfg_b, go_audit_abi_with_invoke("bridge_sdk_b_v1_invoke", false)) catch {
+        _ => { assert false; return }
+    }
+    let cb_a = find_rendered_text(r_a, "internal/bridgeabi/callback_export.go")
+    let cb_b = find_rendered_text(r_b, "internal/bridgeabi/callback_export.go")
+    let abi_a = find_rendered_text(r_a, "internal/bridgeabi/abi.go")
+    let abi_b = find_rendered_text(r_b, "internal/bridgeabi/abi.go")
+
+    assert cb_a.contains("//export bridgeGoCallbackDispatch_bridge_sdk_a_v1_invoke")
+    assert cb_b.contains("//export bridgeGoCallbackDispatch_bridge_sdk_b_v1_invoke")
+    assert abi_a.contains("extern uint32_t bridgeGoCallbackDispatch_bridge_sdk_a_v1_invoke(")
+    assert abi_b.contains("extern uint32_t bridgeGoCallbackDispatch_bridge_sdk_b_v1_invoke(")
+    assert !cb_a.contains("bridgeGoCallbackDispatch_bridge_sdk_b_v1_invoke")
+
+    // Vendor shim files ensure `go mod vendor` retains internal/bridgeabi/native/<platform>/libbridge.a.
+    let vendor_native = find_rendered_text(r_a, "internal/bridgeabi/vendor_native.go")
+    assert vendor_native.contains("_ \"example.com/sdk_a/internal/bridgeabi/native/darwin-arm64\"")
+    assert vendor_native.contains("_ \"example.com/sdk_a/internal/bridgeabi/native/linux-arm64\"")
+    assert vendor_native.contains("_ \"example.com/sdk_a/internal/bridgeabi/native/linux-x86_64\"")
+    assert find_rendered_text(r_a, "internal/bridgeabi/native/darwin-arm64/vendor.go").contains("package native")
+    assert find_rendered_text(r_a, "internal/bridgeabi/native/linux-arm64/vendor.go").contains("package native")
+    assert find_rendered_text(r_a, "internal/bridgeabi/native/linux-x86_64/vendor.go").contains("package native")
+
+    provide { std.sys.Host } {
+        go_vet_rendered_module(r_a)
+        go_verify_mod_vendor_preserves_archive(r_a, "example.com/sdk_a")
+    }
+}
+
+priv fn go_verify_mod_vendor_preserves_archive(rendered: bridge_core.Rendered, mod_path: str)
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    assert bridge_build.tool_available("go")
+    let .Ok(tmp) = try std.r#test.TempDir.with_prefix("bridge-go-vendor-") else { assert false; return }
+    defer tmp.close_quiet()
+    let root = tmp.path()
+    let sdk_dir = std.path.join(root, "sdk")
+    let app_dir = std.path.join(root, "app")
+    assert (try std.sys.Fs.make_dir_all(sdk_dir)) is .Ok(_)
+    assert (try std.sys.Fs.make_dir_all(app_dir)) is .Ok(_)
+    for f in rendered.files {
+        let dest = std.path.join(sdk_dir, f.path)
+        if (try std.path.parent(dest)) is .Ok(parent) {
+            assert (try std.sys.Fs.make_dir_all(parent)) is .Ok(_)
+        }
+        assert (try std.sys.Fs.write(dest, f.bytes)) is .Ok(_)
+    }
+    let archive_rel = "internal/bridgeabi/native/darwin-arm64/libbridge.a"
+    assert (try std.sys.Fs.write(std.path.join(sdk_dir, archive_rel), std.bytes.of_str("!<arch>\nMOCK"))) is .Ok(_)
+    let app_mod = "module example.com/app\n\ngo 1.26\n\nrequire $mod_path v0.0.0\n\nreplace $mod_path => ../sdk\n"
+    let app_main = "package main\n\nimport _ \"$mod_path\"\n\nfunc main() {}\n"
+    assert (try std.sys.Fs.write(std.path.join(app_dir, "go.mod"), std.bytes.of_str(app_mod))) is .Ok(_)
+    assert (try std.sys.Fs.write(std.path.join(app_dir, "main.go"), std.bytes.of_str(app_main))) is .Ok(_)
+    let res = try bridge_build.run_tool("go", ["mod", "vendor"], app_dir, ["GOPROXY=off", "CGO_ENABLED=1"])
+    match res {
+        .Ok(out) => {
+            let ok = out.status is .Code { code } && code == 0
+            if !ok {
+                dbg("go mod vendor failed:\n${std.text.from_utf8_lossy(out.stderr)}")
+            }
+            assert ok
+        }
+        .Err(e) => {
+            dbg("go mod vendor invocation error: ${e.diagnostics[0].message}")
+            assert false
+        }
+    }
+    let vendored_archive = std.path.join(app_dir, "vendor/$mod_path/$archive_rel")
+    assert (try std.sys.Fs.stat(vendored_archive)).is_ok()
+}
+
+test "go_audit: speedup emits #cgo noescape and nocallback only for non-callback SDKs" {
+    let d_scalar = go_audit_scalar_desc()
+    let cfg_scalar = bridge_build.TargetConfig {
+        target: .Go,
+        module_path: "example.com/fast_calc",
+    }
+    let r_scalar = render_target(.Go, d_scalar, cfg_scalar, sample_abi(false)) catch {
+        _ => { assert false; return }
+    }
+    let abi_scalar = find_rendered_text(r_scalar, "internal/bridgeabi/abi.go")
+    assert abi_scalar.contains("#cgo noescape bridge_call_op_inline")
+    assert abi_scalar.contains("#cgo nocallback bridge_call_op_inline")
+    assert abi_scalar.contains("#cgo noescape bridge_verify_identity")
+    assert abi_scalar.contains("#cgo nocallback bridge_verify_identity")
+
+    // Callback SDK must NOT emit #cgo nocallback on callback-capable C helpers.
+    let d_cb = sample_client_description()
+    let cfg_cb = bridge_build.TargetConfig {
+        target: .Go,
+        module_path: "example.com/cb_no_nocallback",
+    }
+    let r_cb = render_target(.Go, d_cb, cfg_cb, sample_abi(false)) catch {
+        _ => { assert false; return }
+    }
+    let abi_cb = find_rendered_text(r_cb, "internal/bridgeabi/abi.go")
+    assert !abi_cb.contains("#cgo nocallback")
+
+    provide { std.sys.Host } {
+        go_vet_rendered_module(r_scalar)
+    }
+}

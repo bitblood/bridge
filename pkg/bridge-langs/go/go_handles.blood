@@ -131,9 +131,9 @@ priv fn go_emit_managed_handle_struct(mut out: str, d: bridge_core.Description, 
     go_push_doc(mut out, "", doc_of(d, h.origin, h.doc), [])
     out.push("type $type_name struct {\n")
     match h.role {
-        .Reader => out.push("\tmu      sync.Mutex\n\thandle  bridgeabi.ClientHandle\n\tclosed  bool\n\tcleanup runtime.Cleanup\n\tbuf     []byte\n\toff     int\n")
-        .Writer => out.push("\tmu       sync.Mutex\n\thandle   bridgeabi.ClientHandle\n\tclosed   bool\n\tfinished bool\n\tcleanup  runtime.Cleanup\n")
-        .Handle | .Opaque => out.push("\tmu      sync.Mutex\n\thandle  bridgeabi.ClientHandle\n\tclosed  bool\n\tcleanup runtime.Cleanup\n")
+        .Reader => out.push("\tmu      sync.Mutex\n\twg      sync.WaitGroup\n\thandle  bridgeabi.ClientHandle\n\tclosed  bool\n\tcleanup runtime.Cleanup\n\tbuf     []byte\n\toff     int\n\tpending chan struct{}\n")
+        .Writer => out.push("\tmu       sync.Mutex\n\twg       sync.WaitGroup\n\thandle   bridgeabi.ClientHandle\n\tclosed   bool\n\tfinished bool\n\tcleanup  runtime.Cleanup\n")
+        .Handle | .Opaque => out.push("\tmu      sync.Mutex\n\twg      sync.WaitGroup\n\thandle  bridgeabi.ClientHandle\n\tclosed  bool\n\tcleanup runtime.Cleanup\n")
     }
     out.push("}\n\n")
     out.push("func new${type_name}FromHandle(id uint64) *$type_name {\n")
@@ -171,16 +171,17 @@ priv fn go_emit_handle_close(mut out: str, d: bridge_core.Description,
     out.push("\tif h == nil {\n\t\treturn nil\n\t}\n")
     out.push("\tif ctx != nil {\n\t\tif err := ctx.Err(); err != nil {\n\t\t\treturn err\n\t\t}\n\t}\n")
     out.push("\th.mu.Lock()\n\tif h.closed {\n\t\th.mu.Unlock()\n\t\treturn nil\n\t}\n")
-    if abort_op.is_some() {
-        out.push("\tshouldAbort := !h.finished\n")
-    }
     out.push("\tch := h.handle\n\th.closed = true\n")
+    out.push("\th.cleanup.Stop()\n\th.mu.Unlock()\n\tdefer runtime.KeepAlive(h)\n\th.wg.Wait()\n")
     if h.role is .Reader {
-        out.push("\th.buf = nil\n\th.off = 0\n")
+        out.push("\th.mu.Lock()\n\th.buf = nil\n\th.off = 0\n\th.mu.Unlock()\n")
     } else if h.role is .Writer {
-        out.push("\th.finished = true\n")
+        if abort_op.is_some() {
+            out.push("\th.mu.Lock()\n\tshouldAbort := !h.finished\n\th.finished = true\n\th.mu.Unlock()\n")
+        } else {
+            out.push("\th.mu.Lock()\n\th.finished = true\n\th.mu.Unlock()\n")
+        }
     }
-    out.push("\th.cleanup.Stop()\n\th.mu.Unlock()\n\tdefer runtime.KeepAlive(h)\n")
     if abort_op is .Some(ao) {
         out.push("\tif shouldAbort {\n\t\tvar _abortBuf [4096]byte\n")
         out.push("\t\tif (ctx == nil || ctx.Done() == nil) && !bridgeabi.InCallback(ctx) {\n")
@@ -238,7 +239,7 @@ priv fn go_emit_handle_method(mut out: str, d: bridge_core.Description, plan: Go
     if !is_unit { out.push("\tvar ${vars.zero_var} $ret_go\n") }
     out.push("\tif $recv_var == nil {\n\t\treturn ${zero_ret}bridgeabi.ErrClosed\n\t}\n")
     out.push("\t$recv_var.mu.Lock()\n\tif $recv_var.closed {\n\t\t$recv_var.mu.Unlock()\n\t\treturn ${zero_ret}bridgeabi.ErrClosed\n\t}\n")
-    out.push("\t$ch_var := $recv_var.handle\n\t$recv_var.mu.Unlock()\n\tdefer runtime.KeepAlive($recv_var)\n")
+    out.push("\t$ch_var := $recv_var.handle\n\t$recv_var.wg.Add(1)\n\t$recv_var.mu.Unlock()\n\tdefer $recv_var.wg.Done()\n\tdefer runtime.KeepAlive($recv_var)\n")
     go_emit_wire_out_params(mut out, d, plan, settings, pkg.dir, op, zero_ret, vars)
     go_emit_handle_call_dispatch(mut out, ch_var, op, "${vars.w_var}.Bytes()", vars)
     if settings.arrow {
@@ -266,11 +267,41 @@ priv fn go_emit_reader_methods(mut out: str, d: bridge_core.Description, plan: G
     out.push("// ReadChunk reads the next chunk of bytes from the native stream. An empty slice indicates EOF.\n")
     out.push("func (h *$type_name) ReadChunk(ctx context.Context) ([]byte, error) {\n")
     out.push("\tif h == nil {\n\t\treturn nil, bridgeabi.ErrClosed\n\t}\n")
-    out.push("\th.mu.Lock()\n\tif h.closed {\n\t\th.mu.Unlock()\n\t\treturn nil, bridgeabi.ErrClosed\n\t}\n")
-    out.push("\t_ch := h.handle\n\th.mu.Unlock()\n\tdefer runtime.KeepAlive(h)\n")
-    let alloc = go_new_local_alloc(["ctx", "h", "_ch"])
+    out.push("\tif ctx != nil {\n\t\tif err := ctx.Err(); err != nil {\n\t\t\treturn nil, err\n\t\t}\n\t}\n")
+    out.push("\tvar _ch bridgeabi.ClientHandle\n\tvar _pending chan struct{}\n")
+    out.push("\tfor {\n\t\th.mu.Lock()\n\t\tif h.closed {\n\t\t\th.mu.Unlock()\n\t\t\treturn nil, bridgeabi.ErrClosed\n\t\t}\n")
+    out.push("\t\tif h.pending != nil {\n\t\t\t_wait := h.pending\n\t\t\th.mu.Unlock()\n\t\t\tif ctx != nil && ctx.Done() != nil {\n\t\t\t\tselect {\n\t\t\t\tcase <-_wait:\n\t\t\t\tcase <-ctx.Done():\n\t\t\t\t\treturn nil, ctx.Err()\n\t\t\t\t}\n\t\t\t} else {\n\t\t\t\t<-_wait\n\t\t\t}\n\t\t\tcontinue\n\t\t}\n")
+    out.push("\t\tif h.off < len(h.buf) {\n\t\t\t_out := h.buf[h.off:]\n\t\t\th.buf = nil\n\t\t\th.off = 0\n\t\t\th.mu.Unlock()\n\t\t\treturn _out, nil\n\t\t}\n")
+    out.push("\t\t_ch = h.handle\n\t\th.wg.Add(1)\n\t\tif ctx != nil && ctx.Done() != nil {\n\t\t\t_pending = make(chan struct{})\n\t\t\th.pending = _pending\n\t\t}\n\t\th.mu.Unlock()\n\t\tbreak\n\t}\n")
+    out.push("\tdefer runtime.KeepAlive(h)\n")
+    let alloc = go_new_local_alloc(["ctx", "h", "_ch", "_pending", "_wait", "_out"])
     let vars = go_alloc_op_vars(mut alloc)
-    go_emit_handle_call_dispatch(mut out, "_ch", read_op, "nil", vars)
+    out.push("\tvar ${vars.buf_var} [4096]byte\n")
+    out.push("\tvar ${vars.status_var} uint32\n\tvar ${vars.reply_var} []byte\n\tvar ${vars.err_var} error\n")
+    out.push("\tif _pending != nil {\n")
+    out.push("\t\t_onLate := func(_lateSt uint32, _lateReply []byte) {\n")
+    out.push("\t\t\tdefer h.wg.Done()\n")
+    out.push("\t\t\tif _lateSt == bridgeabi.StatusSuccess {\n")
+    out.push("\t\t\t\t_lr := bridgeabi.WireInFrom(_lateReply)\n")
+    out.push("\t\t\t\tif _lc, _lerr := _lr.ReadBytes(1); _lerr == nil && _lr.CheckEnd() == nil && len(_lc) > 0 {\n")
+    out.push("\t\t\t\t\th.mu.Lock()\n\t\t\t\t\tif !h.closed {\n\t\t\t\t\t\tif h.off < len(h.buf) {\n\t\t\t\t\t\t\th.buf = append(h.buf[h.off:], _lc...)\n\t\t\t\t\t\t} else {\n\t\t\t\t\t\t\th.buf = _lc\n\t\t\t\t\t\t}\n\t\t\t\t\t\th.off = 0\n\t\t\t\t\t}\n\t\t\t\t\th.mu.Unlock()\n")
+    out.push("\t\t\t\t}\n\t\t\t}\n")
+    out.push("\t\t\th.mu.Lock()\n\t\t\tif h.pending == _pending {\n\t\t\t\th.pending = nil\n\t\t\t}\n\t\t\th.mu.Unlock()\n\t\t\tclose(_pending)\n")
+    out.push("\t\t}\n")
+    out.push("\t\tvar _abandoned bool\n")
+    out.push("\t\t${vars.status_var}, ${vars.reply_var}, _abandoned, ${vars.err_var} = bridgeabi.CallAdmittedIntoWithLate(ctx, _ch, ${std.json.encode(read_op.origin)}, ${read_op.dispatch}, nil, nil, ${vars.buf_var}[:], _onLate)\n")
+    out.push("\t\tif !_abandoned {\n\t\t\th.mu.Lock()\n\t\t\tif h.pending == _pending {\n\t\t\t\th.pending = nil\n\t\t\t}\n\t\t\th.mu.Unlock()\n\t\t\tclose(_pending)\n\t\t\th.wg.Done()\n\t\t}\n")
+    out.push("\t} else {\n\t\tdefer h.wg.Done()\n")
+    if !read_op.uses_tasks && !read_op.host_error {
+        out.push("\t\tif !bridgeabi.InCallback(ctx) {\n")
+        out.push("\t\t\t${vars.status_var}, ${vars.reply_var}, ${vars.err_var} = bridgeabi.CallClientDirectInto(_ch, ${std.json.encode(read_op.origin)}, ${read_op.dispatch}, nil, ${vars.buf_var}[:])\n")
+        out.push("\t\t} else {\n")
+        out.push("\t\t\t${vars.status_var}, ${vars.reply_var}, ${vars.err_var} = bridgeabi.CallAdmittedInto(ctx, _ch, ${std.json.encode(read_op.origin)}, ${read_op.dispatch}, nil, nil, ${vars.buf_var}[:])\n")
+        out.push("\t\t}\n")
+    } else {
+        out.push("\t\t${vars.status_var}, ${vars.reply_var}, ${vars.err_var} = bridgeabi.CallAdmittedInto(ctx, _ch, ${std.json.encode(read_op.origin)}, ${read_op.dispatch}, nil, nil, ${vars.buf_var}[:])\n")
+    }
+    out.push("\t}\n")
     out.push("\tif ${vars.err_var} != nil { return nil, ${vars.err_var} }\n")
     out.push("\tswitch ${vars.status_var} {\n\tcase bridgeabi.StatusSuccess:\n")
     out.push("\t\t${vars.r_var} := bridgeabi.WireInFrom(${vars.reply_var})\n")
@@ -309,7 +340,7 @@ priv fn go_emit_writer_methods(mut out: str, d: bridge_core.Description, plan: G
         out.push("func (h *$type_name) WriteChunk(ctx context.Context, data []byte) error {\n")
         out.push("\tif h == nil {\n\t\treturn bridgeabi.ErrClosed\n\t}\n")
         out.push("\th.mu.Lock()\n\tif h.closed {\n\t\th.mu.Unlock()\n\t\treturn bridgeabi.ErrClosed\n\t}\n")
-        out.push("\t_ch := h.handle\n\th.mu.Unlock()\n\tdefer runtime.KeepAlive(h)\n")
+        out.push("\t_ch := h.handle\n\th.wg.Add(1)\n\th.mu.Unlock()\n\tdefer h.wg.Done()\n\tdefer runtime.KeepAlive(h)\n")
         let alloc = go_new_local_alloc(["ctx", "data", "h", "_ch"])
         let vars = go_alloc_op_vars(mut alloc)
         out.push("\tvar ${vars.w_var} bridgeabi.WireOut\n\t${vars.w_var}.Init()\n")

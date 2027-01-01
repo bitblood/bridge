@@ -26,20 +26,29 @@ priv fn java_render_bridge_client(settings: JavaSettings, has_callbacks: bool) -
     if has_callbacks {
         out.push(JAVA_BRIDGE_CLIENT_CB_EXT)
     }
-    out.push("    void close(Function<BridgeWire.Reader, RuntimeException> errDec) {\n")
-    out.push("        long h = handle.getAndSet(0L);\n")
-    out.push("        cleanable.clean();\n")
-    out.push("        if (h != 0L) {\n")
+    out.push("    synchronized void close(Function<BridgeWire.Reader, RuntimeException> errDec) {\n")
+    out.push("        long h = handle.get();\n")
+    out.push("        if (h == 0L) {\n")
+    out.push("            return;\n")
+    out.push("        }\n")
+    out.push("        try {\n")
+    out.push("            BridgeNative.closeClientRaw(owner, h, errDec, false);\n")
+    out.push("        } catch (ReentrantException e) {\n")
+    out.push("            throw e;\n")
+    out.push("        } catch (RuntimeException e) {\n")
+    out.push("            handle.set(0L);\n")
+    out.push("            cleanable.clean();\n")
     if has_callbacks {
-        out.push("            try {\n")
-        out.push("                BridgeNative.closeClientRaw(owner, h, errDec, false);\n")
-        out.push("            } finally {\n")
-        out.push("                BridgeCallbacks.unregisterClient(h);\n")
-        out.push("            }\n")
-    } else {
-        out.push("            BridgeNative.closeClientRaw(owner, h, errDec, false);\n")
+        out.push("            BridgeCallbacks.unregisterClient(h);\n")
     }
-    out.push("        }\n    }\n}\n")
+    out.push("            throw e;\n")
+    out.push("        }\n")
+    out.push("        handle.set(0L);\n")
+    out.push("        cleanable.clean();\n")
+    if has_callbacks {
+        out.push("        BridgeCallbacks.unregisterClient(h);\n")
+    }
+    out.push("    }\n}\n")
     out
 }
 
@@ -152,15 +161,14 @@ priv fn java_cb_param_sig_suffix(plan: JavaNaming, cb_origins: Vec<str>, existin
 
 priv fn java_emit_method_overloads(mut out: str, d: bridge_core.Description, plan: JavaNaming,
         settings: JavaSettings, op: bridge_core.Operation, mname: str,
-        invoke_mode: str, prefix_stmt: str) {
+        invoke_mode: str, after_invoke_stmt: str) {
     let vis = bridge_core.visible_params(op)
     let req_count = java_required_param_count(vis)
     let has_cb = !op.callbacks.is_empty()
     for argc in req_count..=vis.len() {
         java_emit_method_header(mut out, d, plan, settings, op, "public", mname, vis, argc)
-        if !prefix_stmt.is_empty() {
-            out.push("        $prefix_stmt\n")
-        }
+        let fenced = java_fenced_params(d, vis, argc)
+        if !fenced.is_empty() { out.push("        try {\n") }
         java_emit_wire_params(mut out, d, plan, settings, vis, argc)
         let err_dec = java_failure_decoder_lambda(d, plan, op.failures)
         if has_cb {
@@ -171,7 +179,11 @@ priv fn java_emit_method_overloads(mut out: str, d: bridge_core.Description, pla
         } else {
             out.push("        byte[] _reply = this._client.invokeSync(${op.dispatch}, _w.toBytes(), $err_dec);\n")
         }
+        if !after_invoke_stmt.is_empty() {
+            out.push("        $after_invoke_stmt\n")
+        }
         java_emit_reply_return(mut out, d, plan, settings, op.result)
+        java_emit_fence_finally(mut out, fenced)
         out.push("    }\n\n")
     }
 }
@@ -187,6 +199,8 @@ priv fn java_emit_client_open_overloads(mut out: str, d: bridge_core.Description
         let base_params = java_sig_param_list(d, plan, settings, vis, argc)
         let params_s = if has_cb { java_cb_param_sig_suffix(plan, client_cbs, base_params) } else { base_params }
         out.push("    public static $cls $factory($params_s) {\n")
+        let fenced = java_fenced_params(d, vis, argc)
+        if !fenced.is_empty() { out.push("        try {\n") }
         java_emit_wire_params(mut out, d, plan, settings, vis, argc)
         if has_cb {
             java_emit_cb_handler_var(mut out, d, plan, settings, client_cbs, false, "        ")
@@ -195,6 +209,7 @@ priv fn java_emit_client_open_overloads(mut out: str, d: bridge_core.Description
             out.push("        BridgeClient _c = BridgeClient.open(${open_op.dispatch}, _w.toBytes(), java.lang.foreign.MemorySegment.NULL, $err_dec);\n")
         }
         out.push("        return new $cls(_c);\n")
+        java_emit_fence_finally(mut out, fenced)
         out.push("    }\n\n")
     }
 }
@@ -264,7 +279,15 @@ priv fn java_emit_stream_method(mut out: str, d: bridge_core.Description, plan: 
     let item_dec = java_decode_expr(d, plan, settings, item_ty, "_sr", 1)
     let batched = if demand > 1 { "true" } else { "false" }
     let mods = if is_static { "public static" } else { "public" }
-    let owner_expr = if is_static { "0L, 0L" } else { "this._client.ownerId(), this._client.handleId()" }
+    let fenced = java_fenced_params(d, vis, vis.len())
+    let ref_expr = if is_static {
+        if fenced.is_empty() { "null" } else { "new Object[]{${std.text.join(fenced, ", ")}}" }
+    } else if fenced.is_empty() {
+        "this._client"
+    } else {
+        "new Object[]{this._client, ${std.text.join(fenced, ", ")}}"
+    }
+    let owner_expr = if is_static { "$ref_expr, 0L, 0L" } else { "$ref_expr, this._client.ownerId(), this._client.handleId()" }
     out.push(java_doc_comment(doc_of(d, op.origin, op.doc), "    "))
     out.push("    $mods StreamIterator<$boxed_item> $mname($params_s) {\n")
     java_emit_wire_params(mut out, d, plan, settings, vis, vis.len())

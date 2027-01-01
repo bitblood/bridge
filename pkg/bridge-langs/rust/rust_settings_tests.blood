@@ -52,3 +52,105 @@ test "rust rejects recursive inline layouts and reserved names while allowing ve
     let rendered = render_target_plan(plan, sample_abi(false))?
     assert find_rendered_text(rendered, "src/lib.rs").contains("pub child: Vec<User>")
 }
+
+test "rust detects Duration and Timestamp collisions when std time types are used" {
+    let d = bridge_core.Description {
+        package: "tyduration",
+        version: "1.0.0",
+        versions: bridge_core.versions(),
+        entries: [bridge_core.Declaration {
+            kind: .Function,
+            origin: "tyduration.f",
+            operations: [bridge_core.Operation {
+                origin: "tyduration.f",
+                params: [
+                    bridge_core.Field { name: "d", ty: "tyduration.Duration" },
+                    bridge_core.Field { name: "wait", ty: "std.time.Duration" },
+                ],
+                result: "tyduration.Duration",
+                dispatch: 1,
+            }],
+        }],
+        values: [
+            bridge_core.Value {
+                origin: "tyduration.Duration",
+                kind: .Record,
+                fields: [bridge_core.Field { name: "hours", ty: "i64" }],
+            },
+            bridge_core.Value {
+                origin: "std.time.Duration",
+                kind: .Duration,
+            },
+        ],
+    }
+    let cfg = bridge_build.TargetConfig { target: .Rust }
+    let .Err(collision) = try rust_prepare(d, cfg) else { assert false; return }
+    assert collision.diagnostics[0].code == "name_collision"
+
+    // Renaming the user struct resolves the collision cleanly
+    cfg.common.renames = [bridge_core.Rename { origin: "tyduration.Duration", name: "UserDuration" }]
+    let plan = prepare_target_plan(.Rust, d, cfg)?
+    let rendered = render_target_plan(plan, sample_abi(false))?
+    let lib = find_rendered_text(rendered, "src/lib.rs")
+    assert lib.contains("pub struct UserDuration")
+    assert lib.contains("Duration")
+
+    // Without std.time.Duration in the API, a struct named Duration is still allowed
+    let d_plain = bridge_core.Description {
+        package: "tyduration",
+        version: "1.0.0",
+        versions: bridge_core.versions(),
+        entries: [bridge_core.Declaration {
+            kind: .Function,
+            origin: "tyduration.g",
+            operations: [bridge_core.Operation {
+                origin: "tyduration.g",
+                params: [bridge_core.Field { name: "d", ty: "tyduration.Duration" }],
+                result: "tyduration.Duration",
+                dispatch: 1,
+            }],
+        }],
+        values: [
+            bridge_core.Value {
+                origin: "tyduration.Duration",
+                kind: .Record,
+                fields: [bridge_core.Field { name: "hours", ty: "i64" }],
+            },
+        ],
+    }
+    let cfg_plain = bridge_build.TargetConfig { target: .Rust }
+    let _ = rust_prepare(d_plain, cfg_plain)?
+
+    // Same check for Timestamp when std.time.Instant (.Timestamp) is used
+    let d_ts = bridge_core.Description {
+        package: "tyduration",
+        version: "1.0.0",
+        versions: bridge_core.versions(),
+        entries: [bridge_core.Declaration {
+            kind: .Function,
+            origin: "tyduration.h",
+            operations: [bridge_core.Operation {
+                origin: "tyduration.h",
+                params: [
+                    bridge_core.Field { name: "t", ty: "tyduration.Timestamp" },
+                    bridge_core.Field { name: "at", ty: "std.time.Instant" },
+                ],
+                result: "()",
+                dispatch: 1,
+            }],
+        }],
+        values: [
+            bridge_core.Value {
+                origin: "tyduration.Timestamp",
+                kind: .Record,
+                fields: [bridge_core.Field { name: "label", ty: "str" }],
+            },
+            bridge_core.Value {
+                origin: "std.time.Instant",
+                kind: .Timestamp,
+            },
+        ],
+    }
+    let .Err(ts_collision) = try rust_prepare(d_ts, cfg_plain) else { assert false; return }
+    assert ts_collision.diagnostics[0].code == "name_collision"
+}

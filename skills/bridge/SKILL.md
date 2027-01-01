@@ -22,12 +22,12 @@ Generated SDKs land in `./.bridge-out/<target>` with ready-to-install native art
 
 ## Look it up, do not guess
 
-- **Full documentation:** check `bridge --version` and read the matching README (`https://raw.githubusercontent.com/bitblood/bridge/main/README.md`, or replace `main` with the installed tag such as `v0.2.2`).
+- **Full documentation:** check `bridge --version` and read the matching README (`https://raw.githubusercontent.com/bitblood/bridge/main/README.md`, or replace `main` with the installed tag such as `v0.2.3`).
 - **Inspect without compiling:** run `bridge preview`, `bridge preview --explain <pkg.fn>`, `bridge targets`, and `bridge doctor`.
 - **Blood symbols:** run `blood map --sig '<pkg>.*'` before writing `bridge.toml` so exported paths, receiver types, and provider layer names are exact.
 - **Permissions and `bridge_core`:** plain Blood libraries need **no** dependency on Bridge. Add `bridge_core` (zero capabilities) only when you need `bridge_core.ArrowBatch`, `@bridge_core.Api(...)` source attributes, host callbacks, or cursor pagination:
   ```sh
-  blood pkg add github:bitblood/bridge@v0.2.2 --name bridge_core --path pkg/bridge-core
+  blood pkg add github:bitblood/bridge@v0.2.3 --name bridge_core --path pkg/bridge-core
   ```
 
 ## Configure `bridge.toml`

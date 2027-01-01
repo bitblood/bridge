@@ -1,0 +1,968 @@
+namespace bridge_build
+
+// ---------------------------------------------------------------------------
+// Regression tests for shared C runtime audit issues:
+// #1  Cancelled calls that open a session child handle close the late handle
+// #4  ADMITted call outliving its parent callback does not UAF parent_cb
+// #8  Passing an ArrowBatch to a session method succeeds
+// #9  DISCARDing a reply frame that carries an ArrowBatch releases it
+// #12 Forked child does not hang after parent stream or 32 in-flight calls
+// #16 Process exit with live ArrowBatch does not invoke foreign release cb
+// #20 Cancel arriving as a callback starts does not drop cancel / leak slot
+// ---------------------------------------------------------------------------
+
+test "audit C runtime structural invariants for fork, parent_cb_id, and arrow teardown" {
+    let d = test_sample_description(true)
+    add_arrow_entry(mut d)
+    let id = native_fingerprints(d, [], test_sample_compiler(), .Shared, test_sample_target())
+    let abi = describe_native(id, true)
+    let src = invoke_source(d, abi, "b0123456789abcdef0123456789abcd")
+    assert !src.contains("__attribute__((destructor))")
+    assert !src.contains("arrow_cleanup_all")
+    assert src.contains("uint64_t parent_cb_id;")
+    assert !src.contains("bridge_callback *parent_cb;")
+    assert src.contains("pthread_atfork(rt_fork_prepare, rt_fork_parent, rt_fork_child)")
+}
+
+// ---------------------------------------------------------------------------
+// Issues #8, #9, #16: Arrow in sessions, DISCARD release, safe exit teardown
+// ---------------------------------------------------------------------------
+
+priv fn audit_arrow_session_c_helper() -> str {
+    r#"#include <stdint.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <stdatomic.h>
+
+struct ArrowSchema {
+    const char *format;
+    const char *name;
+    const char *metadata;
+    int64_t flags;
+    int64_t n_children;
+    struct ArrowSchema **children;
+    struct ArrowSchema *dictionary;
+    void (*release)(struct ArrowSchema *);
+    void *private_data;
+};
+
+struct ArrowArray {
+    int64_t length;
+    int64_t null_count;
+    int64_t offset;
+    int64_t n_buffers;
+    int64_t n_children;
+    const void **buffers;
+    struct ArrowArray **children;
+    struct ArrowArray *dictionary;
+    void (*release)(struct ArrowArray *);
+    void *private_data;
+};
+
+static _Atomic uint64_t audit_rel_count = 0;
+static _Atomic int audit_exit_guard = 0;
+
+static void audit_rel_schema(struct ArrowSchema *s) {
+    if (atomic_load(&audit_exit_guard)) abort();
+    atomic_fetch_add(&audit_rel_count, 1);
+    s->release = NULL;
+}
+
+static void audit_rel_array(struct ArrowArray *a) {
+    if (atomic_load(&audit_exit_guard)) abort();
+    atomic_fetch_add(&audit_rel_count, 1);
+    a->release = NULL;
+}
+
+uint64_t audit_arrow_schema(void) {
+    struct ArrowSchema *s = calloc(1, sizeof *s);
+    s->format = "l";
+    s->release = audit_rel_schema;
+    return (uint64_t)(uintptr_t)s;
+}
+
+uint64_t audit_arrow_array(void) {
+    struct ArrowArray *a = calloc(1, sizeof *a);
+    a->length = 7;
+    a->release = audit_rel_array;
+    return (uint64_t)(uintptr_t)a;
+}
+
+uint64_t audit_arrow_releases(void) {
+    return atomic_load(&audit_rel_count);
+}
+
+uint64_t audit_arrow_arm_exit_guard(void) {
+    atomic_store(&audit_exit_guard, 1);
+    return 1;
+}
+"#
+}
+
+priv fn audit_arrow_session_blood() -> str {
+    r#"namespace audit_arrow_sess
+
+extern service AuditArrowC {
+    fn new_schema() -> u64 = "audit_arrow_schema"
+    fn new_array() -> u64 = "audit_arrow_array"
+    fn releases() -> u64 = "audit_arrow_releases"
+    fn arm_exit_guard() -> u64 = "audit_arrow_arm_exit_guard"
+}
+
+pub shareable service Store {
+    fn ping() -> u64
+}
+
+pub layer MemStore: Store {
+    fn ping() -> u64 { 1 }
+}
+
+pub struct LabeledBatch {
+    pub label: str
+    pub batch: bridge_core.ArrowBatch
+}
+
+pub fn make_batch(label: str) -> LabeledBatch needs { Store, AuditArrowC } {
+    let _ = Store.ping()
+    LabeledBatch {
+        label: label.clone(),
+        batch: bridge_core.ArrowBatch.from_ptrs(AuditArrowC.new_schema(), AuditArrowC.new_array()),
+    }
+}
+
+pub fn peek_batch(b: bridge_core.ArrowBatch) -> u64 needs { Store } {
+    let _ = Store.ping()
+    if b.schema_ptr != 0 && b.array_ptr != 0 { 42 } else { 0 }
+}
+
+pub fn release_count() -> u64 needs { AuditArrowC } {
+    AuditArrowC.releases()
+}
+
+pub fn arm_exit_guard() -> u64 needs { AuditArrowC } {
+    AuditArrowC.arm_exit_guard()
+}
+"#
+}
+
+priv fn c_audit_arrow_caller(
+    built: BuiltLibrary,
+    open_op: u32,
+    make_op: u32,
+    peek_op: u32,
+    rel_op: u32,
+    guard_op: u32,
+) -> str {
+    let id = built.interface.identity
+    let sym = built.symbol
+    """
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "bridge.h"
+
+enum { SEL_DISPATCH = 2, SEL_TAKE = 5, SEL_DISCARD = 6, SEL_OPEN = 7, SEL_CLOSE = 11, SEL_ARROW_RELEASE = 24 };
+enum { ST_SUCCESS = 1 };
+enum { KIND_CLIENT = 1, KIND_FRAME = 5, KIND_ARROW_BATCH = 7 };
+
+static bridge_request_v1 make_req(uint32_t sel) {
+    bridge_request_v1 q;
+    memset(&q, 0, sizeof q);
+    q.version = 1;
+    q.selector = sel;
+    q.target = "${id.target}";
+    q.api = "${id.api}";
+    q.implementation = "${id.implementation}";
+    q.build = "${id.build}";
+    return q;
+}
+
+static uint64_t query_u64(uint32_t op) {
+    uint64_t out = 0;
+    bridge_reply_v1 r;
+    bridge_request_v1 q = make_req(SEL_DISPATCH);
+    q.operation = op;
+    q.destination = (uint8_t *)&out;
+    q.capacity = sizeof out;
+    if ($sym(&q, &r) != ST_SUCCESS) return 99999;
+    return out;
+}
+
+int main(void) {
+    bridge_reply_v1 r;
+    bridge_request_v1 q = make_req(SEL_OPEN);
+    q.operation = ${open_op}u;
+    if ($sym(&q, &r) != ST_SUCCESS || r.kind != KIND_CLIENT) return 10;
+    uint64_t owner = r.owner;
+    uint64_t sess = r.handle;
+
+    /* #9: Overflow reply frame carrying an ArrowBatch -> DISCARD must release it immediately. */
+    uint8_t in_lbl[16];
+    uint32_t slen = 5;
+    memcpy(in_lbl, &slen, 4);
+    memcpy(in_lbl + 4, "hello", 5);
+    uint8_t tiny[4];
+    q = make_req(SEL_DISPATCH);
+    q.operation = ${make_op}u;
+    q.kind = KIND_CLIENT; q.owner = owner; q.handle = sess;
+    q.input = in_lbl; q.input_size = 9;
+    q.destination = tiny; q.capacity = sizeof tiny;
+    if ($sym(&q, &r) != ST_SUCCESS || r.kind != KIND_FRAME) return 11;
+    if (query_u64(${rel_op}u) != 0) return 12;
+
+    q = make_req(SEL_DISCARD);
+    q.kind = KIND_FRAME; q.owner = owner; q.handle = r.handle;
+    if ($sym(&q, &r) != ST_SUCCESS) return 13;
+    if (query_u64(${rel_op}u) != 2) {
+        fprintf(stderr, "DISCARD leaked ArrowBatch: releases=%llu\\n", (unsigned long long)query_u64(${rel_op}u));
+        return 14;
+    }
+
+    /* #8: Passing an ArrowBatch to a session method must succeed. */
+    uint8_t reply_buf[64];
+    q = make_req(SEL_DISPATCH);
+    q.operation = ${make_op}u;
+    q.kind = KIND_CLIENT; q.owner = owner; q.handle = sess;
+    q.input = in_lbl; q.input_size = 9;
+    q.destination = reply_buf; q.capacity = sizeof reply_buf;
+    if ($sym(&q, &r) != ST_SUCCESS || r.kind != 0 || r.size < 17) return 15;
+    uint64_t batch_id = 0;
+    memcpy(&batch_id, reply_buf + 9, 8);
+    if (batch_id == 0) return 16;
+
+    uint64_t peek_out = 0;
+    q = make_req(SEL_DISPATCH);
+    q.operation = ${peek_op}u;
+    q.kind = KIND_CLIENT; q.owner = owner; q.handle = sess;
+    q.input = (const uint8_t *)&batch_id; q.input_size = 8;
+    q.destination = (uint8_t *)&peek_out; q.capacity = sizeof peek_out;
+    uint32_t pst = $sym(&q, &r);
+    if (pst != ST_SUCCESS || peek_out != 42) {
+        fprintf(stderr, "session peek_batch failed: st=%u out=%llu\\n", pst, (unsigned long long)peek_out);
+        return 17;
+    }
+
+    /* #16: Keep batch_id alive across process exit with exit guard armed; destructor must NOT abort. */
+    if (query_u64(${guard_op}u) != 1) return 18;
+
+    q = make_req(SEL_CLOSE);
+    q.kind = KIND_CLIENT; q.owner = owner; q.handle = sess;
+    if ($sym(&q, &r) != ST_SUCCESS) return 19;
+
+    printf("audit_arrow_session_ok\\n");
+    return 0;
+}
+"""
+}
+
+test "audit issues #8 #9 #16: session ArrowBatch borrow, DISCARD release, and safe exit" {
+    provide { std.sys.Host } {
+        run_audit_arrow_session_test()
+    }
+}
+
+priv fn run_audit_arrow_session_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-audit-arrow-") catch { _ => { assert false; return } }
+    defer { let _ = try tmp.close() }
+    let root = tmp.path()
+
+    let ws = "Workspace { members: [\"pkg/bridge-core\", \"pkg/audit-arrow-sess\"] }\n"
+    assert (try std.sys.write_text(std.path.join(root, "workspace.blood"), ws)) is .Ok(_)
+    assert (try copy_bridge_core_sources(std.path.join(root, "pkg/bridge-core"))) is .Ok(_)
+    let dir = std.path.join(root, "pkg/audit-arrow-sess")
+    assert (try std.sys.Fs.make_dir_all(dir)) is .Ok(_)
+    let pkg_blood = """
+Package {
+    name: "audit_arrow_sess"
+    deps: [Dep { name: "bridge_core" }]
+    ffi: Ffi {
+        symbols: ["audit_arrow_schema", "audit_arrow_array", "audit_arrow_releases", "audit_arrow_arm_exit_guard"]
+        common: Link { c_sources: ["helper.c"] }
+    }
+}
+"""
+    let toml = """
+exports = ["audit_arrow_sess.release_count", "audit_arrow_sess.arm_exit_guard"]
+
+[clients.Store]
+providers = ["audit_arrow_sess.MemStore"]
+methods = ["audit_arrow_sess.make_batch", "audit_arrow_sess.peek_batch"]
+"""
+    assert (try std.sys.write_text(std.path.join(dir, "package.blood"), pkg_blood)) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(dir, "helper.c"), audit_arrow_session_c_helper())) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(dir, "demo.blood"), audit_arrow_session_blood())) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(dir, "bridge.toml"), toml)) is .Ok(_)
+
+    let proj = open_project(CliRequest {
+        action: .Generate,
+        project_dir: root,
+        package: .Some("audit_arrow_sess"),
+    }) catch {
+        e => { dbg("open_project audit_arrow_sess failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    defer proj.close()
+
+    let desc = proj.description()
+    let open_op = desc.clients[0].open.dispatch
+    let make_op = find_dispatch_id(desc, "audit_arrow_sess.make_batch")
+    let peek_op = find_dispatch_id(desc, "audit_arrow_sess.peek_batch")
+    let rel_op = find_dispatch_id(desc, "audit_arrow_sess.release_count")
+    let guard_op = find_dispatch_id(desc, "audit_arrow_sess.arm_exit_guard")
+    assert open_op > 0 && make_op > 0 && peek_op > 0 && rel_op > 0 && guard_op > 0
+
+    let built = build_library(proj, desc, .Shared) catch {
+        e => { dbg("build_library audit_arrow_sess failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let out = run_c_caller_for_library(built,
+        c_audit_arrow_caller(built, open_op, make_op, peek_op, rel_op, guard_op))
+    assert out.contains("audit_arrow_session_ok")
+}
+
+// ---------------------------------------------------------------------------
+// Issues #4, #12, #20: parent_cb UAF, cancel-on-cb-start race, fork safety
+// ---------------------------------------------------------------------------
+
+priv fn audit_cb_fork_blood() -> str {
+    r#"namespace audit_cb_fork
+
+pub struct State {
+    pub tag: i64
+}
+
+pub fn open_state(tag: i64) -> State {
+    State { tag }
+}
+
+pub fn close_state(move s: State) {
+    let _ = s.tag
+}
+
+@derive(bridge_core.Api)
+@bridge_core.Api(callback: true)
+pub service StepCb {
+    fn on_step(x: i64) -> i64 fails { bridge_core.HostError }
+}
+
+pub service ItemSink {
+    fn emit(item: i64) -> () fails { bridge_core.StreamStopped }
+}
+
+@derive(bridge_core.Api)
+@bridge_core.Api(open: "audit_cb_fork.open_state", layer: "audit_cb_fork.ClientLayer", close: "audit_cb_fork.close_state", callbacks: "audit_cb_fork.StepCb")
+pub service Worker {
+    fn apply(x: i64) -> i64 fails { bridge_core.HostError }
+    fn ping() -> i64
+    @bridge_core.Stream(sink: "audit_cb_fork.ItemSink")
+    fn stream_items(count: i64) -> () fails { bridge_core.StreamStopped }
+}
+
+pub layer ClientLayer(state: view State): Worker needs { StepCb, ItemSink } {
+    fn apply(x: i64) -> i64 fails { bridge_core.HostError } {
+        let r = StepCb.on_step(state.tag + x)?
+        r
+    }
+
+    fn ping() -> i64 {
+        state.tag
+    }
+
+    fn stream_items(count: i64) -> () fails { bridge_core.StreamStopped } {
+        let i: i64 = 0
+        while i < count {
+            ItemSink.emit(state.tag + i)?
+            i += 1
+        }
+    }
+}
+"#
+}
+
+priv fn c_audit_cb_fork_header(built: BuiltLibrary, open_op: u32, apply_op: u32, ping_op: u32, stream_op: u32) -> str {
+    let id = built.interface.identity
+    let sym = built.symbol
+    """
+#define _POSIX_C_SOURCE 200809L
+#include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+#include "bridge.h"
+
+enum {
+    SEL_DISPATCH = 2, SEL_TAKE = 5, SEL_OPEN = 7, SEL_ADMIT = 8, SEL_COMPLETE = 9,
+    SEL_CANCEL = 10, SEL_CLOSE = 11, SEL_CALLBACK = 12, SEL_CALLBACK_COMPLETE = 13,
+    SEL_CALLBACK_CANCEL = 14, SEL_STREAM_START = 16, SEL_STREAM_DEMAND = 17,
+    SEL_STREAM_COMMIT = 19, SEL_STREAM_RELEASE = 22
+};
+enum { ST_SUCCESS = 1, ST_CANCELLED = 5, ST_ADMITTED = 19, ST_PENDING = 20, ST_STREAM_ITEM = 21, ST_STREAM_END = 22 };
+enum { KIND_CLIENT = 1, KIND_CALL = 2, KIND_STREAM = 3, KIND_CALLBACK = 4, KIND_FRAME = 5 };
+
+#define OPEN_OP ${open_op}u
+#define APPLY_OP ${apply_op}u
+#define PING_OP ${ping_op}u
+#define STREAM_OP ${stream_op}u
+
+static bridge_request_v1 make_req(uint32_t sel) {
+    bridge_request_v1 q;
+    memset(&q, 0, sizeof q);
+    q.version = 1;
+    q.selector = sel;
+    q.target = "${id.target}";
+    q.api = "${id.api}";
+    q.implementation = "${id.implementation}";
+    q.build = "${id.build}";
+    return q;
+}
+
+static uint32_t call_inv(bridge_request_v1 q, bridge_reply_v1 *r) {
+    return $sym(&q, r);
+}
+"""
+}
+
+priv fn c_audit_cb_fork_body() -> str {
+    r#"
+static uint64_t g_owner = 0;
+static uint64_t g_uaf_b = 0, g_uaf_c = 0, g_uaf_call = 0;
+static int g_uaf_phase = 0;
+
+static uint32_t uaf_cb(const bridge_request_v1 *cq, bridge_reply_v1 *cr) {
+    (void)cr;
+    if (cq->selector == SEL_CALLBACK_CANCEL) return ST_SUCCESS;
+    bridge_reply_v1 r;
+    int64_t arg = 5;
+    if (g_uaf_phase == 0) {
+        g_uaf_phase = 1;
+        bridge_request_v1 q = make_req(SEL_ADMIT);
+        q.operation = APPLY_OP; q.kind = KIND_CLIENT; q.owner = g_owner; q.handle = g_uaf_b;
+        q.input = (const uint8_t *)&arg; q.input_size = sizeof arg;
+        if (call_inv(q, &r) == ST_ADMITTED) g_uaf_call = r.handle;
+    } else if (g_uaf_phase == 1) {
+        g_uaf_phase = 2;
+        bridge_request_v1 q = make_req(SEL_CLOSE);
+        q.kind = KIND_CLIENT; q.owner = g_owner; q.handle = g_uaf_c;
+        (void)call_inv(q, &r);
+    }
+    int64_t val = 7;
+    bridge_request_v1 q = make_req(SEL_CALLBACK_COMPLETE);
+    q.operation = ST_SUCCESS; q.kind = KIND_CALLBACK; q.owner = g_owner; q.handle = cq->handle;
+    q.input = (const uint8_t *)&val; q.input_size = sizeof val;
+    (void)call_inv(q, &r);
+    return ST_PENDING;
+}
+
+/* #20: Deterministic cancel-on-callback-start race.
+   Inside fn(CALLBACK), we trigger CANCEL BEFORE registering cb->handle in our map.
+   The first CALLBACK_CANCEL arrives while registered_cb == 0 and is dropped (simulating host race).
+   Then fn registers cb->handle and returns PENDING. CB_INVOKE must re-fire CALLBACK_CANCEL! */
+static pthread_mutex_t race_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t race_cv = PTHREAD_COND_INITIALIZER;
+static uint64_t race_call_id = 0;
+static uint64_t race_registered_cb = 0;
+static int race_cancel_started = 0;
+static int race_cancel_done = 0;
+static int race_saw_post_pending_cancel = 0;
+
+static void *race_cancel_thread(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&race_mu);
+    while (!race_cancel_started) pthread_cond_wait(&race_cv, &race_mu);
+    uint64_t cid = race_call_id;
+    pthread_mutex_unlock(&race_mu);
+
+    bridge_request_v1 q = make_req(SEL_CANCEL);
+    q.kind = KIND_CALL; q.owner = g_owner; q.handle = cid;
+    bridge_reply_v1 r;
+    (void)call_inv(q, &r);
+
+    pthread_mutex_lock(&race_mu);
+    race_cancel_done = 1;
+    pthread_cond_broadcast(&race_cv);
+    pthread_mutex_unlock(&race_mu);
+    return NULL;
+}
+
+static uint32_t race_cb(const bridge_request_v1 *cq, bridge_reply_v1 *cr) {
+    (void)cr;
+    if (cq->selector == SEL_CALLBACK_CANCEL) {
+        pthread_mutex_lock(&race_mu);
+        uint64_t reg = race_registered_cb;
+        if (reg == cq->handle) race_saw_post_pending_cancel = 1;
+        pthread_mutex_unlock(&race_mu);
+        if (reg == cq->handle) {
+            bridge_reply_v1 r;
+            bridge_request_v1 q = make_req(SEL_CALLBACK_COMPLETE);
+            q.operation = ST_CANCELLED; q.kind = KIND_CALLBACK; q.owner = g_owner; q.handle = cq->handle;
+            (void)call_inv(q, &r);
+        }
+        return ST_SUCCESS;
+    }
+    /* Trigger CANCEL while race_registered_cb is still 0 (first CALLBACK_CANCEL is missed). */
+    pthread_mutex_lock(&race_mu);
+    race_cancel_started = 1;
+    pthread_cond_broadcast(&race_cv);
+    while (!race_cancel_done) pthread_cond_wait(&race_cv, &race_mu);
+    race_registered_cb = cq->handle;
+    pthread_mutex_unlock(&race_mu);
+    return ST_PENDING;
+}
+
+/* #12: Fork with 32 calls in flight. */
+static pthread_mutex_t hold_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t hold_cv = PTHREAD_COND_INITIALIZER;
+static int hold_entered = 0;
+static int hold_release = 0;
+
+static uint32_t hold_cb(const bridge_request_v1 *cq, bridge_reply_v1 *cr) {
+    (void)cr;
+    if (cq->selector == SEL_CALLBACK_CANCEL) return ST_SUCCESS;
+    pthread_mutex_lock(&hold_mu);
+    hold_entered++;
+    pthread_cond_broadcast(&hold_cv);
+    while (!hold_release) pthread_cond_wait(&hold_cv, &hold_mu);
+    pthread_mutex_unlock(&hold_mu);
+    int64_t v = 1;
+    bridge_reply_v1 r;
+    bridge_request_v1 q = make_req(SEL_CALLBACK_COMPLETE);
+    q.operation = ST_SUCCESS; q.kind = KIND_CALLBACK; q.owner = g_owner; q.handle = cq->handle;
+    q.input = (const uint8_t *)&v; q.input_size = sizeof v;
+    (void)call_inv(q, &r);
+    return ST_PENDING;
+}
+
+static uint64_t open_worker(int64_t tag, bridge_callback_v1 cb) {
+    bridge_reply_v1 r;
+    bridge_request_v1 q = make_req(SEL_OPEN);
+    q.operation = OPEN_OP; q.input = (const uint8_t *)&tag; q.input_size = sizeof tag; q.callback = cb;
+    if (call_inv(q, &r) != ST_SUCCESS) return 0;
+    g_owner = r.owner;
+    return r.handle;
+}
+
+static void *hold_worker_thread(void *arg) {
+    uint64_t client = (uint64_t)(uintptr_t)arg;
+    int64_t x = 1, out = 0;
+    bridge_reply_v1 r;
+    bridge_request_v1 q = make_req(SEL_DISPATCH);
+    q.operation = APPLY_OP; q.kind = KIND_CLIENT; q.owner = g_owner; q.handle = client;
+    q.input = (const uint8_t *)&x; q.input_size = sizeof x;
+    q.destination = (uint8_t *)&out; q.capacity = sizeof out;
+    (void)call_inv(q, &r);
+    return NULL;
+}
+
+static int run_stream_once(uint64_t client, int64_t count) {
+    bridge_reply_v1 r;
+    bridge_request_v1 q = make_req(SEL_STREAM_START);
+    q.operation = STREAM_OP; q.kind = KIND_CLIENT; q.owner = g_owner; q.handle = client;
+    q.input = (const uint8_t *)&count; q.input_size = sizeof count;
+    if (call_inv(q, &r) != ST_SUCCESS) return -1;
+    uint64_t stream = r.handle;
+    for (int64_t i = 0; i < count; i++) {
+        q = make_req(SEL_STREAM_DEMAND);
+        q.kind = KIND_STREAM; q.owner = g_owner; q.handle = stream;
+        if (call_inv(q, &r) != ST_STREAM_ITEM) return -2;
+        int64_t val = 0;
+        q = make_req(SEL_TAKE);
+        q.kind = KIND_FRAME; q.owner = g_owner; q.handle = r.handle;
+        q.destination = (uint8_t *)&val; q.capacity = sizeof val;
+        if (call_inv(q, &r) != ST_SUCCESS) return -3;
+        q = make_req(SEL_STREAM_COMMIT);
+        q.kind = KIND_STREAM; q.owner = g_owner; q.handle = stream;
+        if (call_inv(q, &r) != ST_SUCCESS) return -4;
+    }
+    q = make_req(SEL_STREAM_DEMAND);
+    q.kind = KIND_STREAM; q.owner = g_owner; q.handle = stream;
+    if (call_inv(q, &r) != ST_STREAM_END) return -5;
+    q = make_req(SEL_STREAM_RELEASE);
+    q.kind = KIND_STREAM; q.owner = g_owner; q.handle = stream;
+    if (call_inv(q, &r) != ST_SUCCESS) return -6;
+    return 0;
+}
+
+static int wait_child_timeout(pid_t pid, int timeout_ms) {
+    for (int i = 0; i < timeout_ms / 20; i++) {
+        int st = 0;
+        pid_t w = waitpid(pid, &st, WNOHANG);
+        if (w == pid) return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : 1;
+        struct timespec ts = { 0, 20000000L };
+        nanosleep(&ts, NULL);
+    }
+    kill(pid, SIGKILL);
+    waitpid(pid, NULL, 0);
+    return 2;
+}
+
+int main(void) {
+    alarm(15);
+    /* 1. #4: parent_cb UAF scenario */
+    uint64_t a = open_worker(1, uaf_cb);
+    g_uaf_b = open_worker(2, uaf_cb);
+    g_uaf_c = open_worker(3, uaf_cb);
+    if (!a || !g_uaf_b || !g_uaf_c) return 10;
+    int64_t in = 3, out = 0;
+    bridge_reply_v1 r;
+    bridge_request_v1 q = make_req(SEL_DISPATCH);
+    q.operation = APPLY_OP; q.kind = KIND_CLIENT; q.owner = g_owner; q.handle = a;
+    q.input = (const uint8_t *)&in; q.input_size = sizeof in;
+    q.destination = (uint8_t *)&out; q.capacity = sizeof out;
+    if (call_inv(q, &r) != ST_SUCCESS || g_uaf_call == 0) return 11;
+    q = make_req(SEL_COMPLETE);
+    q.kind = KIND_CALL; q.owner = g_owner; q.handle = g_uaf_call;
+    q.destination = (uint8_t *)&out; q.capacity = sizeof out;
+    if (call_inv(q, &r) != ST_SUCCESS || g_uaf_phase != 2) return 12;
+    q = make_req(SEL_CLOSE); q.kind = KIND_CLIENT; q.owner = g_owner; q.handle = a; (void)call_inv(q, &r);
+    q = make_req(SEL_CLOSE); q.kind = KIND_CLIENT; q.owner = g_owner; q.handle = g_uaf_b; (void)call_inv(q, &r);
+
+    /* 2. #20: cancel arriving during callback start must re-fire after PENDING */
+    uint64_t rc = open_worker(10, race_cb);
+    if (!rc) return 20;
+    q = make_req(SEL_ADMIT);
+    q.operation = APPLY_OP; q.kind = KIND_CLIENT; q.owner = g_owner; q.handle = rc;
+    q.input = (const uint8_t *)&in; q.input_size = sizeof in;
+    if (call_inv(q, &r) != ST_ADMITTED) return 21;
+    race_call_id = r.handle;
+    pthread_t cth;
+    if (pthread_create(&cth, NULL, race_cancel_thread, NULL) != 0) return 22;
+    q = make_req(SEL_COMPLETE);
+    q.kind = KIND_CALL; q.owner = g_owner; q.handle = race_call_id;
+    q.destination = (uint8_t *)&out; q.capacity = sizeof out;
+    uint32_t rst = call_inv(q, &r);
+    pthread_join(cth, NULL);
+    if (rst != ST_CANCELLED || !race_saw_post_pending_cancel) return 23;
+    q = make_req(SEL_CLOSE); q.kind = KIND_CLIENT; q.owner = g_owner; q.handle = rc; (void)call_inv(q, &r);
+
+    /* 3. #12a: fork after parent stream */
+    uint64_t sc = open_worker(20, uaf_cb);
+    if (!sc || run_stream_once(sc, 2) != 0) return 30;
+    q = make_req(SEL_CLOSE); q.kind = KIND_CLIENT; q.owner = g_owner; q.handle = sc; (void)call_inv(q, &r);
+    pid_t p1 = fork();
+    if (p1 == 0) {
+        alarm(5);
+        uint64_t cc = open_worker(21, uaf_cb);
+        int ok = (cc != 0 && run_stream_once(cc, 2) == 0);
+        _exit(ok ? 0 : 1);
+    }
+    if (wait_child_timeout(p1, 4000) != 0) {
+        fprintf(stderr, "fork-after-stream child hung or failed\\n");
+        return 31;
+    }
+
+    /* 4. #12b: fork with 32 calls in flight */
+    uint64_t hc = open_worker(30, hold_cb);
+    if (!hc) return 40;
+    pthread_t hth[32];
+    for (int i = 0; i < 32; i++) {
+        if (pthread_create(&hth[i], NULL, hold_worker_thread, (void *)(uintptr_t)hc) != 0) return 41;
+    }
+    pthread_mutex_lock(&hold_mu);
+    while (hold_entered < 32) pthread_cond_wait(&hold_cv, &hold_mu);
+    pthread_mutex_unlock(&hold_mu);
+
+    pid_t p2 = fork();
+    if (p2 == 0) {
+        alarm(5);
+        uint64_t cc = open_worker(31, uaf_cb);
+        int64_t pout = 0;
+        bridge_reply_v1 pr;
+        bridge_request_v1 pq = make_req(SEL_DISPATCH);
+        pq.operation = PING_OP; pq.kind = KIND_CLIENT; pq.owner = g_owner; pq.handle = cc;
+        pq.destination = (uint8_t *)&pout; pq.capacity = sizeof pout;
+        int ok = (cc != 0 && call_inv(pq, &pr) == ST_SUCCESS && pout == 31);
+        _exit(ok ? 0 : 1);
+    }
+    int r2 = wait_child_timeout(p2, 4000);
+    pthread_mutex_lock(&hold_mu);
+    hold_release = 1;
+    pthread_cond_broadcast(&hold_cv);
+    pthread_mutex_unlock(&hold_mu);
+    for (int i = 0; i < 32; i++) pthread_join(hth[i], NULL);
+    q = make_req(SEL_CLOSE); q.kind = KIND_CLIENT; q.owner = g_owner; q.handle = hc; (void)call_inv(q, &r);
+    if (r2 != 0) {
+        fprintf(stderr, "fork-with-32-inflight child hung or failed\\n");
+        return 42;
+    }
+
+    printf("audit_cb_fork_ok\\n");
+    return 0;
+}
+"#
+}
+
+test "audit issues #4 #12 #20: parent_cb UAF, cancel-on-cb-start race, and fork safety" {
+    provide { std.sys.Host } {
+        run_audit_cb_fork_test()
+    }
+}
+
+priv fn run_audit_cb_fork_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-audit-cbfork-") catch { _ => { assert false; return } }
+    defer { let _ = try tmp.close() }
+    let root = tmp.path()
+
+    let ws = "Workspace { members: [\"pkg/bridge-core\", \"pkg/audit-cb-fork\"] }\n"
+    assert (try std.sys.write_text(std.path.join(root, "workspace.blood"), ws)) is .Ok(_)
+    assert (try copy_bridge_core_sources(std.path.join(root, "pkg/bridge-core"))) is .Ok(_)
+    let dir = std.path.join(root, "pkg/audit-cb-fork")
+    assert (try std.sys.Fs.make_dir_all(dir)) is .Ok(_)
+    let pkg_blood = "Package {\n    name: \"audit_cb_fork\"\n    deps: [Dep { name: \"bridge_core\" }]\n}\n"
+    assert (try std.sys.write_text(std.path.join(dir, "package.blood"), pkg_blood)) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(dir, "demo.blood"), audit_cb_fork_blood())) is .Ok(_)
+
+    let proj = open_project(CliRequest {
+        action: .Generate,
+        project_dir: root,
+        package: .Some("audit_cb_fork"),
+    }) catch {
+        e => { dbg("open_project audit_cb_fork failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    defer proj.close()
+
+    let desc = proj.description()
+    let open_op = desc.clients[0].open.dispatch
+    let apply_op = find_dispatch_id(desc, "audit_cb_fork.Worker.apply")
+    let ping_op = find_dispatch_id(desc, "audit_cb_fork.Worker.ping")
+    let stream_op = find_dispatch_id(desc, "audit_cb_fork.Worker.stream_items")
+    assert open_op > 0 && apply_op > 0 && ping_op > 0 && stream_op > 0
+
+    let built = build_library(proj, desc, .Shared) catch {
+        e => { dbg("build_library audit_cb_fork failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let src = "${c_audit_cb_fork_header(built, open_op, apply_op, ping_op, stream_op)}${c_audit_cb_fork_body()}"
+    let out = run_c_caller_for_library(built, src)
+    assert out.contains("audit_cb_fork_ok")
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1: Cancelled call that opens a session child handle closes the child
+// ---------------------------------------------------------------------------
+
+priv fn audit_cancel_child_c_helper() -> str {
+    r#"#include <stdint.h>
+#include <stdatomic.h>
+
+static _Atomic uint64_t g_child_closes = 0;
+
+uint64_t audit_note_child_close(void) {
+    return atomic_fetch_add(&g_child_closes, 1) + 1;
+}
+
+uint64_t audit_get_child_closes(void) {
+    return atomic_load(&g_child_closes);
+}
+"#
+}
+
+priv fn audit_cancel_child_blood() -> str {
+    r#"namespace audit_cancel_child
+
+shareable extern service ChildTrackerC {
+    fn note_close() -> u64 = "audit_note_child_close"
+    fn get_closes() -> u64 = "audit_get_child_closes"
+}
+
+pub linear struct Item {
+    pub id: u64
+}
+
+pub shareable service Repo {
+    fn make_item(id: u64) -> Item
+}
+
+pub layer MemRepo: Repo {
+    fn make_item(id: u64) -> Item {
+        Item { id }
+    }
+}
+
+pub fn open_slow_item(id: u64) -> Item needs { Repo, std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(150))
+    Repo.make_item(id)
+}
+
+pub fn Item.read_id(it: Item) -> u64 {
+    it.id
+}
+
+pub fn Item.close(move it: Item) needs { ChildTrackerC } {
+    let Item { id } = move it
+    let _ = id
+    let _ = ChildTrackerC.note_close()
+}
+
+pub fn child_close_count() -> u64 needs { ChildTrackerC } {
+    ChildTrackerC.get_closes()
+}
+"#
+}
+
+priv fn c_audit_cancel_child_caller(built: BuiltLibrary, open_op: u32, open_item_op: u32, count_op: u32) -> str {
+    let id = built.interface.identity
+    let sym = built.symbol
+    """
+#define _POSIX_C_SOURCE 200809L
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include "bridge.h"
+
+enum { SEL_DISPATCH = 2, SEL_OPEN = 7, SEL_ADMIT = 8, SEL_COMPLETE = 9, SEL_CANCEL = 10, SEL_CLOSE = 11 };
+enum { ST_SUCCESS = 1, ST_CANCELLED = 5, ST_ADMITTED = 19 };
+enum { KIND_CLIENT = 1, KIND_CALL = 2 };
+
+static bridge_request_v1 make_req(uint32_t sel) {
+    bridge_request_v1 q;
+    memset(&q, 0, sizeof q);
+    q.version = 1;
+    q.selector = sel;
+    q.target = "${id.target}";
+    q.api = "${id.api}";
+    q.implementation = "${id.implementation}";
+    q.build = "${id.build}";
+    return q;
+}
+
+typedef struct {
+    uint64_t owner;
+    uint64_t call_id;
+    uint32_t status;
+} comp_ctx_t;
+
+static void *comp_thread(void *arg) {
+    comp_ctx_t *ctx = (comp_ctx_t *)arg;
+    uint64_t out = 0;
+    bridge_reply_v1 r;
+    bridge_request_v1 q = make_req(SEL_COMPLETE);
+    q.kind = KIND_CALL; q.owner = ctx->owner; q.handle = ctx->call_id;
+    q.destination = (uint8_t *)&out; q.capacity = sizeof out;
+    ctx->status = $sym(&q, &r);
+    return NULL;
+}
+
+static uint64_t get_closes(void) {
+    uint64_t out = 0;
+    bridge_reply_v1 r;
+    bridge_request_v1 q = make_req(SEL_DISPATCH);
+    q.operation = ${count_op}u;
+    q.destination = (uint8_t *)&out; q.capacity = sizeof out;
+    if ($sym(&q, &r) != ST_SUCCESS) return 99999;
+    return out;
+}
+
+int main(void) {
+    bridge_reply_v1 r;
+    bridge_request_v1 q = make_req(SEL_OPEN);
+    q.operation = ${open_op}u;
+    if ($sym(&q, &r) != ST_SUCCESS || r.kind != KIND_CLIENT) return 10;
+    uint64_t owner = r.owner;
+    uint64_t sess = r.handle;
+
+    uint64_t id_arg = 7;
+    q = make_req(SEL_ADMIT);
+    q.operation = ${open_item_op}u;
+    q.kind = KIND_CLIENT; q.owner = owner; q.handle = sess;
+    q.input = (const uint8_t *)&id_arg; q.input_size = sizeof id_arg;
+    if ($sym(&q, &r) != ST_ADMITTED) return 11;
+    uint64_t cid = r.handle;
+
+    comp_ctx_t ctx = { owner, cid, 0 };
+    pthread_t th;
+    if (pthread_create(&th, NULL, comp_thread, &ctx) != 0) return 12;
+    struct timespec ts = { 0, 40000000L };
+    nanosleep(&ts, NULL); /* 40ms: open_slow_item is sleeping inside session worker */
+
+    q = make_req(SEL_CANCEL);
+    q.kind = KIND_CALL; q.owner = owner; q.handle = cid;
+    if ($sym(&q, &r) != ST_SUCCESS) return 13;
+
+    pthread_join(th, NULL);
+    if (ctx.status != ST_CANCELLED) return 14;
+
+    /* Late-arriving child handle MUST have been closed immediately! */
+    if (get_closes() != 1) {
+        fprintf(stderr, "cancelled session child leaked: closes=%llu\\n", (unsigned long long)get_closes());
+        return 15;
+    }
+
+    q = make_req(SEL_CLOSE);
+    q.kind = KIND_CLIENT; q.owner = owner; q.handle = sess;
+    if ($sym(&q, &r) != ST_SUCCESS) return 16;
+
+    printf("audit_cancel_child_ok\\n");
+    return 0;
+}
+"""
+}
+
+test "audit issue #1: cancelled session call immediately closes late-arriving child handle" {
+    provide { std.sys.Host } {
+        run_audit_cancel_child_test()
+    }
+}
+
+priv fn run_audit_cancel_child_test() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-audit-child-") catch { _ => { assert false; return } }
+    defer { let _ = try tmp.close() }
+    let root = tmp.path()
+
+    let ws = "Workspace { members: [\"pkg/bridge-core\", \"pkg/audit-cancel-child\"] }\n"
+    assert (try std.sys.write_text(std.path.join(root, "workspace.blood"), ws)) is .Ok(_)
+    assert (try copy_bridge_core_sources(std.path.join(root, "pkg/bridge-core"))) is .Ok(_)
+    let dir = std.path.join(root, "pkg/audit-cancel-child")
+    assert (try std.sys.Fs.make_dir_all(dir)) is .Ok(_)
+    let pkg_blood = """
+Package {
+    name: "audit_cancel_child"
+    caps: [.Clock]
+    deps: [Dep { name: "bridge_core" }]
+    ffi: Ffi {
+        symbols: ["audit_note_child_close", "audit_get_child_closes"]
+        common: Link { c_sources: ["helper.c"] }
+    }
+}
+"""
+    let toml = """
+exports = ["audit_cancel_child.child_close_count"]
+
+[clients.Repo]
+providers = ["audit_cancel_child.MemRepo", "audit_cancel_child.ChildTrackerC"]
+methods = ["audit_cancel_child.open_slow_item"]
+
+[handles."audit_cancel_child.Item"]
+name = "Item"
+close = "audit_cancel_child.Item.close"
+"""
+    assert (try std.sys.write_text(std.path.join(dir, "package.blood"), pkg_blood)) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(dir, "helper.c"), audit_cancel_child_c_helper())) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(dir, "demo.blood"), audit_cancel_child_blood())) is .Ok(_)
+    assert (try std.sys.write_text(std.path.join(dir, "bridge.toml"), toml)) is .Ok(_)
+
+    let proj = open_project(CliRequest {
+        action: .Generate,
+        project_dir: root,
+        package: .Some("audit_cancel_child"),
+    }) catch {
+        e => { dbg("open_project audit_cancel_child failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    defer proj.close()
+
+    let desc = proj.description()
+    let open_op = desc.clients[0].open.dispatch
+    let open_item_op = find_dispatch_id(desc, "audit_cancel_child.open_slow_item")
+    let count_op = find_dispatch_id(desc, "audit_cancel_child.child_close_count")
+    assert open_op > 0 && open_item_op > 0 && count_op > 0
+
+    let built = build_library(proj, desc, .Shared) catch {
+        e => { dbg("build_library audit_cancel_child failed: ${e.diagnostics[0].message}"); assert false; return }
+    }
+    let out = run_c_caller_for_library(built, c_audit_cancel_child_caller(built, open_op, open_item_op, count_op))
+    assert out.contains("audit_cancel_child_ok")
+}

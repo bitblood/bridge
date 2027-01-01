@@ -96,6 +96,7 @@ function _invokeAsyncDirect(operation, payload, signal) {
 "#
 
 priv const NODE_JS_CALLBACK_RUNTIME: str = r#"const _cbContext = new _AsyncLocalStorage();
+const _callCtx = new Map();
 const _activeCallbacks = new Map();
 const _hostErrors = new Map();
 const _callHostTokens = new Map();
@@ -132,10 +133,16 @@ function _restoreHostError(token) {
 }
 
 function _makeCallbackBridge(fixedClientHandle, dispatchTable, streamTokenSet = null) {
-  return (isCancel, cbId, opDispatch, scopeId, isPerCall, argsBytes, cbDepth) => {
+  return (isCancel, cbId, opDispatch, scopeId, isPerCall, argsBytes, cbDepth, parentCallId) => {
     if (isCancel) {
       const ac = _activeCallbacks.get(cbId);
-      if (ac) ac.abort();
+      if (ac) {
+        _activeCallbacks.delete(cbId);
+        ac.abort();
+      }
+      try {
+        _loader.get().completeCallback(cbId, 5, null);
+      } catch {}
       return;
     }
     const addon = _loader.get();
@@ -146,7 +153,7 @@ function _makeCallbackBridge(fixedClientHandle, dispatchTable, streamTokenSet = 
     }
     const ac = new AbortController();
     _activeCallbacks.set(cbId, ac);
-    const parentCtx = _cbContext.getStore();
+    const parentCtx = (parentCallId ? _callCtx.get(parentCallId) : undefined) ?? _cbContext.getStore();
     const clientHandle = fixedClientHandle !== 0n ? fixedClientHandle : scopeId;
     const ancestors = new Set(parentCtx ? parentCtx.ancestors : []);
     if (clientHandle !== 0n) ancestors.add(clientHandle);
@@ -157,15 +164,19 @@ function _makeCallbackBridge(fixedClientHandle, dispatchTable, streamTokenSet = 
       try {
         decodedArgs = entry.decodeArgs(argsBytes);
       } catch {
-        _activeCallbacks.delete(cbId);
-        addon.completeCallback(cbId, 11, null);
+        if (_activeCallbacks.delete(cbId)) {
+          addon.completeCallback(cbId, 11, null);
+        }
         return;
       }
       try {
         const result = await entry.fn(...decodedArgs, { signal: ac.signal });
+        if (!_activeCallbacks.has(cbId)) return;
         const outBytes = entry.encodeResult(result);
+        if (!_activeCallbacks.delete(cbId)) return;
         addon.completeCallback(cbId, 1, outBytes);
       } catch (err) {
+        if (!_activeCallbacks.delete(cbId)) return;
         try {
           const failBytes = entry.tryEncodeFailure(err);
           if (failBytes !== null) {
@@ -242,6 +253,7 @@ priv const NODE_JS_PAGE_ITERABLE_HEAD: str = r#"function _createPageIterable(
       heldClient = null;
       let exhausted = false;
       let reachedEnd = false;
+      let fetchInFlight = false;
       let prevCursor = undefined;
       let buffer = [];
       let bufIdx = 0;
@@ -259,6 +271,7 @@ priv const NODE_JS_PAGE_ITERABLE_HEAD: str = r#"function _createPageIterable(
             finish();
             throw _makeAbortError();
           }
+          if (fetchInFlight) throw new ReentrancyError("Overlapping page read is not allowed");
           if (bufIdx < buffer.length) {
             const item = buffer[bufIdx++];
             if (bufIdx >= buffer.length) { buffer = []; bufIdx = 0; }
@@ -270,13 +283,17 @@ priv const NODE_JS_PAGE_ITERABLE_HEAD: str = r#"function _createPageIterable(
             throw new ClosedError();
           }
           const payload = buildPayload(prevCursor, limit);
+          fetchInFlight = true;
           let reply;
           try {
             reply = await _invokeAdmitted(dispatch, payload, clientHandle, false, cbFn, signal);
           } catch (err) {
             finish();
             throw err;
+          } finally {
+            fetchInFlight = false;
           }
+          if (exhausted) return { value: undefined, done: true };
           if (reply.status === 1) {
             let page;
             try { page = decodePage(reply.bytes); } catch (err) { finish(); throw err; }
@@ -331,19 +348,37 @@ priv const NODE_JS_PAGE_ITERABLE_TAIL: str = r#"          throw _statusToError(r
 
 "#
 
-priv const NODE_JS_STREAM_HEAD: str = r#"const _streamFinalizer = new FinalizationRegistry((handle) => {
-  try {
-    _loader.get().streamRelease(handle);
-  } catch {
-    // Best-effort abandonment cleanup.
+priv const NODE_JS_STREAM_HEAD: str = r#"const _streamFinalizer = new FinalizationRegistry((state) => {
+  if (state.signal && state.onAbort) {
+    state.signal.removeEventListener("abort", state.onAbort);
+    state.signal = null;
+    state.onAbort = null;
+  }
+  const h = state.handle;
+  if (h !== 0n) {
+    state.handle = 0n;
+    try {
+      _loader.get().streamRelease(h);
+    } catch {
+      // Best-effort abandonment cleanup.
+    }
   }
 });
+
+function _makeStreamAbortListener(state) {
+  return () => {
+    const h = state.handle;
+    if (h !== 0n) {
+      try { _loader.get().streamStop(h, 5); } catch {}
+    }
+  };
+}
 
 function _createStreamIterator(
   clientRef, clientHandle, dispatch, payload, decodeItem, decodeFail, cbFn, signal, isResultMode, streamTokens = null, batched = false, isClosed = null
 ) {
   let keepClient = clientRef;
-  let streamHandle = 0n;
+  const streamState = { handle: 0n, signal: null, onAbort: null };
   let started = false;
   let exhausted = false;
   let disposed = false;
@@ -354,7 +389,11 @@ function _createStreamIterator(
   const finToken = {};
 
   const detachSignal = () => {
-    if (signal) signal.removeEventListener("abort", onAbort);
+    if (streamState.signal && streamState.onAbort) {
+      streamState.signal.removeEventListener("abort", streamState.onAbort);
+      streamState.signal = null;
+      streamState.onAbort = null;
+    }
   };
   const purgeStreamTokens = (keepToken) => {
     if (streamTokens === null || streamTokens.size === 0) return;
@@ -365,16 +404,11 @@ function _createStreamIterator(
   };
   const releaseNative = () => {
     keepClient = null;
-    if (streamHandle !== 0n) {
-      const h = streamHandle;
-      streamHandle = 0n;
+    if (streamState.handle !== 0n) {
+      const h = streamState.handle;
+      streamState.handle = 0n;
       _streamFinalizer.unregister(finToken);
       try { _loader.get().streamRelease(h); } catch {}
-    }
-  };
-  const onAbort = () => {
-    if (streamHandle !== 0n) {
-      try { _loader.get().streamStop(streamHandle, 5); } catch {}
     }
   };
   const _closeArrowValues = (val) => {
@@ -404,8 +438,8 @@ function _createStreamIterator(
     batchIdx = 0;
     detachSignal();
     purgeStreamTokens(0n);
-    if (streamHandle !== 0n) {
-      const h = streamHandle;
+    if (streamState.handle !== 0n) {
+      const h = streamState.handle;
       try { _loader.get().streamStop(h, 5); } catch {}
       releaseNative();
     } else {
@@ -425,8 +459,8 @@ function _createStreamIterator(
     batchIdx = 0;
     detachSignal();
     purgeStreamTokens(0n);
-    if (streamHandle !== 0n) {
-      const h = streamHandle;
+    if (streamState.handle !== 0n) {
+      const h = streamState.handle;
       try { _loader.get().streamStop(h, 0); } catch {}
       releaseNative();
     } else {
@@ -473,9 +507,12 @@ priv const NODE_JS_STREAM_MID: str = r#"      if (signal && signal.aborted) {
           exhausted = true;
           throw _statusToError(st ? st.status : 11);
         }
-        streamHandle = st.streamHandle;
-        _streamFinalizer.register(iterator, streamHandle, finToken);
+        streamState.handle = st.streamHandle;
+        _streamFinalizer.register(iterator, streamState, finToken);
         if (signal) {
+          const onAbort = _makeStreamAbortListener(streamState);
+          streamState.signal = signal;
+          streamState.onAbort = onAbort;
           signal.addEventListener("abort", onAbort, { once: true });
           if (signal.aborted) onAbort();
         }
@@ -489,7 +526,7 @@ priv const NODE_JS_STREAM_MID: str = r#"      if (signal && signal.aborted) {
             resolve({ status, bytes, trapCode, handleOrToken });
           });
           try {
-            addon.streamDemand(streamHandle, depth, reqId);
+            addon.streamDemand(streamState.handle, depth, reqId);
           } catch (err) {
             _pendingAsync.delete(reqId);
             reject(err);
@@ -513,15 +550,15 @@ priv const NODE_JS_STREAM_BODY: str = r#"        if (reply.status === 21 && repl
         } catch (err) {
           exhausted = true;
           detachSignal();
-          if (streamHandle !== 0n) { try { addon.streamStop(streamHandle, 5); } catch {} }
+          if (streamState.handle !== 0n) { try { addon.streamStop(streamState.handle, 5); } catch {} }
           releaseNative();
           throw err;
         }
-        if (streamHandle === 0n || disposed) {
+        if (streamState.handle === 0n || disposed) {
           _closeArrowValues(item);
           return { value: undefined, done: true };
         }
-        const commitSt = addon.streamCommit(streamHandle);
+        const commitSt = addon.streamCommit(streamState.handle);
         if (commitSt === 1) {
           if (signal && signal.aborted) {
             _closeArrowValues(item);
@@ -594,6 +631,9 @@ priv fn node_emit_js_admitted_dispatch(mut out: str, needs: bridge_core.RuntimeN
     out.push("    const cleanup = () => {\n      if (signal) signal.removeEventListener(\"abort\", onAbort);\n    };\n")
     out.push("    if (signal) signal.addEventListener(\"abort\", onAbort, { once: true });\n")
     out.push("    _pendingAsync.set(reqId, (status, bytes, trapCode, handleOrToken) => {\n")
+    if needs.has_callbacks {
+        out.push("      _callCtx.delete(callId);\n")
+    }
     out.push("      cleanup();\n      if (settled) {\n")
     if needs.has_clients {
         out.push("        if (isOpen && status === 1 && handleOrToken !== 0n) {\n")
@@ -626,6 +666,7 @@ priv fn node_emit_js_admitted_dispatch(mut out: str, needs: bridge_core.RuntimeN
     out.push("      if (!settled) {\n        settled = true;\n        reject(_statusToError(submitted ? submitted.status : 11));\n      }\n      return;\n    }\n")
     out.push("    callId = submitted.callId;\n")
     if needs.has_callbacks {
+        out.push("    if (ctx) _callCtx.set(callId, ctx);\n")
         out.push("    if (clientHandle !== 0n) _clientInFlight.set(clientHandle, (_clientInFlight.get(clientHandle) || 0) + 1);\n")
     }
     out.push("    if (signal && signal.aborted) onAbort();\n  });\n}\n\n")

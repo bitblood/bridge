@@ -183,6 +183,9 @@ priv const FRAME_STORAGE: str = r#"
 #if HAS_ARROW
 static void arrow_release_id_internal(uint64_t id);
 #endif
+#if HAS_SESSIONS
+static void close_unclaimed_session_child(uint64_t child_id);
+#endif
 
 typedef struct frame {
     struct frame *next;
@@ -191,6 +194,10 @@ typedef struct frame {
 #if HAS_ARROW
     uint64_t *arrow_ids;
     size_t arrow_count;
+#endif
+#if HAS_SESSIONS
+    uint64_t *child_ids;
+    size_t child_count;
 #endif
     uint8_t bytes[];
 } frame;
@@ -208,7 +215,20 @@ static void free_frame(frame *f, int release_arrows) {
         f->arrow_ids = NULL;
         f->arrow_count = 0;
     }
-#else
+#endif
+#if HAS_SESSIONS
+    if (f->child_ids) {
+        if (release_arrows) {
+            for (size_t i = 0; i < f->child_count; i++) {
+                close_unclaimed_session_child(f->child_ids[i]);
+            }
+        }
+        free(f->child_ids);
+        f->child_ids = NULL;
+        f->child_count = 0;
+    }
+#endif
+#if !HAS_ARROW && !HAS_SESSIONS
     (void)release_arrows;
 #endif
     free(f);
@@ -256,6 +276,10 @@ static uint32_t publish(uint64_t channel, const uint8_t *bytes, size_t size, int
 #if HAS_ARROW
     f->arrow_ids = NULL;
     f->arrow_count = 0;
+#endif
+#if HAS_SESSIONS
+    f->child_ids = NULL;
+    f->child_count = 0;
 #endif
     if (text) {
         uint32_t length = (uint32_t)size;
@@ -531,6 +555,15 @@ static void arrow_frame_unborrow(arrow_borrow_frame *f) {
     f->borrow_cap = 0;
 }
 
+static void arrow_frame_attach_to_sink(arrow_borrow_frame *f, reply_sink_t *sink) {
+    if (!f || !sink || sink->written != 2 || !sink->overflow || f->reg_len == 0) return;
+    sink->overflow->arrow_ids = f->reg_ids;
+    sink->overflow->arrow_count = f->reg_len;
+    f->reg_ids = NULL;
+    f->reg_len = 0;
+    f->reg_cap = 0;
+}
+
 static void arrow_frame_finish_reg(arrow_borrow_frame *f, int drop_registered) {
     if (drop_registered) {
         for (size_t i = 0; i < f->reg_len; i++) {
@@ -541,21 +574,6 @@ static void arrow_frame_finish_reg(arrow_borrow_frame *f, int drop_registered) {
     f->reg_ids = NULL;
     f->reg_len = 0;
     f->reg_cap = 0;
-}
-
-__attribute__((destructor))
-static void arrow_cleanup_all(void) {
-    pthread_mutex_lock(&arrow_lock);
-    for (size_t i = 0; i < BUCKETS; i++) {
-        arrow_batch_entry *cur = arrow_batches[i];
-        arrow_batches[i] = NULL;
-        while (cur) {
-            arrow_batch_entry *next = cur->next;
-            release_arrow_entry(cur);
-            cur = next;
-        }
-    }
-    pthread_mutex_unlock(&arrow_lock);
 }
 
 uint64_t ARROW_REGISTER(uint64_t schema_ptr, uint64_t array_ptr) {
@@ -690,6 +708,20 @@ static uint32_t handle_arrow_release(const bridge_request_v1 *q) {
     release_arrow_entry(e);
     return SUCCESS;
 }
+
+static void rt_arrow_fork_prepare(void) {
+    pthread_mutex_lock(&arrow_lock);
+}
+
+static void rt_arrow_fork_parent(void) {
+    pthread_mutex_unlock(&arrow_lock);
+}
+
+static void rt_arrow_fork_child(void) {
+    pthread_mutex_init(&arrow_lock, NULL);
+    tls_arrow_frame = NULL;
+    memset(arrow_batches, 0, sizeof arrow_batches);
+}
 "#
 
 // ---------------------------------------------------------------------------
@@ -774,7 +806,7 @@ struct bridge_callback {
     bridge_client *client;
     uint64_t call_id;
     uint64_t client_id;
-    bridge_callback *parent_cb;
+    uint64_t parent_cb_id;
     uint32_t op_dispatch;
     uint32_t depth;
     int is_per_call;
@@ -832,7 +864,7 @@ struct bridge_call {
     uint64_t id;
     const op_info_t *op;
     bridge_client *client;
-    bridge_callback *parent_cb;
+    uint64_t parent_cb_id;
     bridge_callback_v1 client_cb;
     bridge_callback_v1 call_cb;
     bridge_callback *active_cbs_head;
@@ -1002,6 +1034,7 @@ uint32_t INVOKE(const bridge_request_v1 *q, bridge_reply_v1 *r) {
     *r = (bridge_reply_v1){ .version = BRIDGE_VERSION, .target = TARGET, .api = API,
                             .implementation = IMPLEMENTATION, .build = BUILD };
     if (!q) return PROTOCOL_ERROR;
+    rt_ensure_fork_handler();
     if (q->version != BRIDGE_VERSION || !same(q->target, TARGET) || !same(q->api, API) ||
         !same(q->implementation, IMPLEMENTATION) || !same(q->build, BUILD))
         return WRONG_LIBRARY;

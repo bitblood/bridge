@@ -143,13 +143,24 @@ def main():
             exp_str = f"error({exp['variant']})" if not ef else f"error({exp['variant']} {fmt_val(ef)})"
         try:
             call_args = []
-            for pname, pty in zip(case["param_names"], case["param_types"]):
-                call_args.append(convert_value(case["args"][pname], pty, mod, records, containers))
+            call_kwargs = {}
+            p_hosts = case.get("param_host_names") or case["param_names"]
+            p_reqs = case.get("param_required") or [True] * len(case["param_names"])
+            seen_optional = False
+            for pname, phost, pty, is_req in zip(case["param_names"], p_hosts, case["param_types"], p_reqs):
+                if is_req and not seen_optional:
+                    call_args.append(convert_value(case["args"][pname], pty, mod, records, containers))
+                else:
+                    seen_optional = True
+                    if pname in case["args"]:
+                        call_kwargs[phost] = convert_value(case["args"][pname], pty, mod, records, containers)
+                    elif is_req:
+                        raise KeyError(pname)
         except Exception as arg_exc:
             results.append({"id": case["id"], "operation": case["origin"], "passed": False, "expected": exp_str, "actual": f"error(InvalidArgument)", "detail": f"Invalid argument: {arg_exc}"})
             continue
         try:
-            raw_res = fn(*call_args)
+            raw_res = fn(*call_args, **call_kwargs)
             norm = normalize_actual(raw_res)
             act_str = f"ok({fmt_val(norm)})"
             if exp["kind"] == "ok" and values_equal(exp["value"], norm):
@@ -238,7 +249,7 @@ priv fn run_python_cases(
     }
 
     let py_plan = bridge_langs.py_plan_names(desc, settings)?
-    let spec_json = "{\"module\":${std.json.encode(settings.module_name)},\"records\":${build_records_metadata_json(desc, sigs, py_plan.names)},\"containers\":${build_containers_metadata_json(desc)},\"error_variants\":${build_error_variant_map_json(desc, py_plan.error_variants, py_plan.names)},\"error_fields\":${build_error_fields_metadata_json(desc, py_plan.names)},\"cases\":${encode_resolved_cases_json(cases, sigs, [])}}"
+    let spec_json = "{\"module\":${std.json.encode(settings.module_name)},\"records\":${build_records_metadata_json(desc, sigs, py_plan.names)},\"containers\":${build_containers_metadata_json(desc)},\"error_variants\":${build_error_variant_map_json(desc, py_plan.error_variants, py_plan.names)},\"error_fields\":${build_error_fields_metadata_json(desc, py_plan.names)},\"cases\":${encode_resolved_cases_json(desc, cases, sigs, py_plan.names, [])}}"
     let spec_path = std.path.join(paths.work_dir, "test-py-cases.json")
     let script_path = std.path.join(paths.work_dir, "test-py-runner.py")
     std.sys.write_text(spec_path, spec_json) catch {
@@ -477,9 +488,39 @@ async function main() {
 
     let callArgs;
     try {
-      callArgs = c.param_names.map((pname, i) =>
-        convertValue(c.args[pname], c.param_types[i], records, containers),
-      );
+      callArgs = [];
+      const opts = {};
+      let hasOpts = false;
+      const pHosts = c.param_host_names || c.param_names;
+      const pReqs = c.param_required || c.param_names.map(() => true);
+      const trailingRec = Boolean(c.trailing_defaulted_record);
+      const regularCount = trailingRec ? c.param_names.length - 1 : c.param_names.length;
+      for (let i = 0; i < regularCount; i += 1) {
+        const pname = c.param_names[i];
+        const phost = pHosts[i] || toCamel(pname);
+        const pty = c.param_types[i];
+        if (pReqs[i]) {
+          callArgs.push(convertValue(c.args[pname], pty, records, containers));
+        } else if (Object.prototype.hasOwnProperty.call(c.args, pname)) {
+          const rawVal = c.args[pname];
+          const converted = rawVal === null && pty in containers && containers[pty].kind === "option"
+            ? null
+            : convertValue(rawVal, pty, records, containers);
+          opts[phost] = converted;
+          hasOpts = true;
+        }
+      }
+      if (trailingRec && c.param_names.length > 0) {
+        const lastIdx = c.param_names.length - 1;
+        const lastName = c.param_names[lastIdx];
+        if (Object.prototype.hasOwnProperty.call(c.args, lastName)) {
+          Object.assign(opts, convertValue(c.args[lastName], c.param_types[lastIdx], records, containers));
+          hasOpts = true;
+        }
+      }
+      if (hasOpts) {
+        callArgs.push(opts);
+      }
     } catch (argErr) {
       results.push({
         id: c.id,
@@ -569,7 +610,7 @@ priv fn run_node_cases(
         settings.errors == "result" && bridge_langs.node_op_error_union(desc, node_plan, settings, rc.op) != "never"
         for rc in cases
     ]
-    let spec_json = "{\"sdk_entry\":${std.json.encode(sdk_entry)},\"errors_style\":${std.json.encode(settings.errors)},\"records\":${build_records_metadata_json(desc, sigs, node_plan.names)},\"containers\":${build_containers_metadata_json(desc)},\"error_variants\":${build_error_variant_map_json(desc, node_plan.error_variants, node_plan.names)},\"error_fields\":${build_error_fields_metadata_json(desc, node_plan.names)},\"cases\":${encode_resolved_cases_json(cases, sigs, returns_result_flags)}}"
+    let spec_json = "{\"sdk_entry\":${std.json.encode(sdk_entry)},\"errors_style\":${std.json.encode(settings.errors)},\"records\":${build_records_metadata_json(desc, sigs, node_plan.names)},\"containers\":${build_containers_metadata_json(desc)},\"error_variants\":${build_error_variant_map_json(desc, node_plan.error_variants, node_plan.names)},\"error_fields\":${build_error_fields_metadata_json(desc, node_plan.names)},\"cases\":${encode_resolved_cases_json(desc, cases, sigs, node_plan.names, returns_result_flags)}}"
     let spec_path = std.path.join(paths.work_dir, "test-node-cases.json")
     let script_path = std.path.join(paths.work_dir, "test-node-runner.mjs")
     std.sys.write_text(spec_path, spec_json) catch {
@@ -726,7 +767,7 @@ priv fn go_record_literal(
             let field_origin = "${v.origin}.${f.name}"
             let go_field = go_plan.names.lookup(field_origin)
                 ?? bridge_langs.to_go_exported(f.name, settings.initialisms)
-            match go_literal_for_value(fv, f.ty, desc, settings, go_plan, mut used_dirs) {
+            match go_param_or_field_literal(.Some(fv), f, desc, settings, go_plan, mut used_dirs) {
                 .Ok(s) => fields.push("$go_field: $s")
                 .Err(e) => return .Err(e)
             }
@@ -840,6 +881,44 @@ priv fn go_elem_type_name(
     }
 }
 
+priv fn go_param_or_field_literal(
+    val_opt: Option<view std.json.Value>,
+    f: bridge_core.Field,
+    desc: bridge_core.Description,
+    settings: bridge_langs.GoSettings,
+    go_plan: bridge_langs.GoNaming,
+    mut used_dirs: Vec<str>,
+) -> Result<str, str> {
+    if f.fallback is .Required {
+        let .Some(av) = val_opt else { return .Err("missing required argument '${f.name}'") }
+        return go_literal_for_value(av, f.ty, desc, settings, go_plan, mut used_dirs)
+    }
+    let change_inner: Option<str> = if bridge_langs.go_nested_option_patch(desc, f) is .Some(t) {
+        .Some(t)
+    } else {
+        bridge_langs.go_defaulted_non_none_option(desc, f)
+    }
+    if change_inner is .Some(inner_ty) {
+        let abi_alias = go_register_import_dir("internal/bridgeabi", mut used_dirs)
+        let inner_name = go_elem_type_name(inner_ty, desc, go_plan, mut used_dirs)
+        let .Some(av) = val_opt else { return .Ok("$abi_alias.Change[$inner_name]{}") }
+        if av.is_null() { return .Ok("$abi_alias.Clear[$inner_name]()") }
+        return match go_literal_for_value(av, inner_ty, desc, settings, go_plan, mut used_dirs) {
+            .Ok(lit) => .Ok("$abi_alias.Set($lit)")
+            .Err(e) => .Err(e)
+        }
+    }
+    if bridge_langs.go_field_uses_ptr_presence(desc, f) {
+        let .Some(av) = val_opt else { return .Ok("nil") }
+        return match go_literal_for_value(av, f.ty, desc, settings, go_plan, mut used_dirs) {
+            .Ok(lit) => .Ok("ptrOf($lit)")
+            .Err(e) => .Err(e)
+        }
+    }
+    let .Some(av) = val_opt else { return .Ok("nil") }
+    go_literal_for_value(av, f.ty, desc, settings, go_plan, mut used_dirs)
+}
+
 priv fn render_go_runner_source(
     desc: bridge_core.Description,
     settings: bridge_langs.GoSettings,
@@ -868,13 +947,11 @@ priv fn render_go_runner_source(
         let arg_err = ""
         let case_dirs: Vec<str> = []
         for p in rc.op.params {
-            if args_val.get_view(p.name) is .Some(av) {
-                match go_literal_for_value(av, p.ty, desc, settings, go_plan, mut case_dirs) {
-                    .Ok(lit) => call_args.push(lit)
-                    .Err(msg) => {
-                        arg_err = msg
-                        break
-                    }
+            match go_param_or_field_literal(args_val.get_view(p.name), p, desc, settings, go_plan, mut case_dirs) {
+                .Ok(lit) => call_args.push(lit)
+                .Err(msg) => {
+                    arg_err = msg
+                    break
                 }
             }
         }
@@ -1195,7 +1272,7 @@ priv fn run_go_cases(
             message: "Could not write Go test runner.", fix: "Check disk space.",
         })
     }
-    let env = consumer_env_for_runner(paths.path_env, ["CGO_ENABLED=1"])
+    let env = consumer_env_for_runner(paths.path_env, ["CGO_ENABLED=1", "GOWORK=off", "GOENV=off"])
     let exec = run_consumer_process(paths.bin, ["run", "./_bridge_test_runner"], paths.sdk_dir, env)?
     parse_runner_results("go", exec)?
 }

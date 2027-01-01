@@ -129,3 +129,104 @@ test "rust validation omits unused issues vector when all rules are redundant in
     assert !src.contains("let mut issues")
     assert src.contains("Ok(())")
 }
+
+test "rust unique_items uses HashSet for hashable elements and preserves linear check for floats" {
+    let src = rust_validate_test_render(
+        [
+            bridge_core.Field { name: "tags", ty: "list<str>" },
+            bridge_core.Field { name: "opt_ids", ty: "opt<list<i64>>" },
+            bridge_core.Field { name: "scores", ty: "list<f64>" },
+        ],
+        [
+            bridge_core.Value { origin: "list<str>", kind: .List, args: ["str"] },
+            bridge_core.Value { origin: "list<i64>", kind: .List, args: ["i64"] },
+            bridge_core.Value { origin: "opt<list<i64>>", kind: .Option, args: ["list<i64>"] },
+            bridge_core.Value { origin: "list<f64>", kind: .List, args: ["f64"] },
+        ],
+        [
+            bridge_core.Source {
+                origin: "bounds.Item.tags",
+                validation: [bridge_core.Validation { field: "tags", rule: "unique_items", arguments: [] }],
+            },
+            bridge_core.Source {
+                origin: "bounds.Item.opt_ids",
+                validation: [bridge_core.Validation { field: "opt_ids", rule: "unique_items", arguments: [] }],
+            },
+            bridge_core.Source {
+                origin: "bounds.Item.scores",
+                validation: [bridge_core.Validation { field: "scores", rule: "unique_items", arguments: [] }],
+            },
+        ],
+    )?
+    assert src.contains("std::collections::HashSet::with_capacity(self.tags.len())")
+    assert src.contains("std::collections::HashSet::with_capacity(__v.len())")
+    assert src.contains("self.scores[__i + 1..].contains(&self.scores[__i])")
+    provide { std.sys.Host } {
+        if !bridge_build.tool_available("rustc") { return }
+        let tmp = std.r#test.TempDir.with_prefix("bridge-rust-unique-")?
+        defer tmp.close_quiet()
+        let d = bridge_core.Description {
+            package: "bounds",
+            version: "1.0.0",
+            versions: bridge_core.versions(),
+            entries: [bridge_core.Declaration {
+                kind: .Function,
+                origin: "bounds.check",
+                operations: [bridge_core.Operation {
+                    origin: "bounds.check",
+                    params: [bridge_core.Field { name: "item", ty: "bounds.Item" }],
+                    result: "()",
+                    dispatch: 1,
+                }],
+            }],
+            values: [
+                bridge_core.Value {
+                    origin: "bounds.Item",
+                    kind: .Record,
+                    fields: [
+                        bridge_core.Field { name: "tags", ty: "list<str>" },
+                        bridge_core.Field { name: "opt_ids", ty: "opt<list<i64>>" },
+                        bridge_core.Field { name: "scores", ty: "list<f64>" },
+                    ],
+                },
+                bridge_core.Value { origin: "list<str>", kind: .List, args: ["str"] },
+                bridge_core.Value { origin: "list<i64>", kind: .List, args: ["i64"] },
+                bridge_core.Value { origin: "opt<list<i64>>", kind: .Option, args: ["list<i64>"] },
+                bridge_core.Value { origin: "list<f64>", kind: .List, args: ["f64"] },
+            ],
+            sources: [
+                bridge_core.Source {
+                    origin: "bounds.Item.tags",
+                    validation: [bridge_core.Validation { field: "tags", rule: "unique_items", arguments: [] }],
+                },
+                bridge_core.Source {
+                    origin: "bounds.Item.opt_ids",
+                    validation: [bridge_core.Validation { field: "opt_ids", rule: "unique_items", arguments: [] }],
+                },
+                bridge_core.Source {
+                    origin: "bounds.Item.scores",
+                    validation: [bridge_core.Validation { field: "scores", rule: "unique_items", arguments: [] }],
+                },
+            ],
+        }
+        let cfg = bridge_build.TargetConfig {
+            target: .Rust,
+            common: bridge_core.CommonSettings { models: .Validated, formatter: .None },
+        }
+        let rendered = render_target(.Rust, d, cfg, sample_abi(false))?
+        let src_dir = std.path.join(tmp.path(), "src")
+        std.sys.Fs.make_dir_all(src_dir)?
+        std.sys.write_text(std.path.join(src_dir, "lib.rs"), find_rendered_text(rendered, "src/lib.rs"))?
+        std.sys.write_text(std.path.join(src_dir, "runtime.rs"), find_rendered_text(rendered, "src/runtime.rs"))?
+        let check = bridge_build.run_tool(
+            "rustc",
+            ["--crate-type", "lib", "--crate-name", "bounds_sdk", "--edition=2021", "-Dwarnings", "src/lib.rs", "-o", "libbounds_sdk.rlib"],
+            tmp.path(),
+            [],
+        )?
+        if !(check.status is .Code { code } && code == 0) {
+            dbg(std.text.from_utf8_lossy(check.stderr))
+            assert false
+        }
+    }
+}

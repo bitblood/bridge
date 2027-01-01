@@ -230,7 +230,29 @@ priv fn rust_emit_str_rule(mut out: str, fv: RustFieldVal,
     }
 }
 
-priv fn rust_emit_list_rule(mut out: str, fv: RustFieldVal, rule: bridge_core.PlannedRule) {
+priv fn rust_ty_is_hash_eq(d: bridge_core.Description, ty: str) -> bool {
+    match ty {
+        "()" | "bool" | "str" | "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" => return true
+        "f32" | "f64" => return false
+        _ => ()
+    }
+    let .Some(v) = bridge_core.find_value(d, ty) else { return false }
+    match v.kind {
+        .Bytes | .Timestamp | .Duration => true
+        .Handle => !rust_is_managed_handle(d, ty)
+        .List | .Option => !v.args.is_empty() && rust_ty_is_hash_eq(d, v.args[0])
+        .Map => v.args.len() >= 2 && rust_ty_is_hash_eq(d, v.args[1])
+        .Result => v.args.len() >= 2 && rust_ty_is_hash_eq(d, v.args[0]) && rust_ty_is_hash_eq(d, v.args[1])
+        _ => false
+    }
+}
+
+priv fn rust_list_elem_is_hash_eq(d: bridge_core.Description, list_ty: str) -> bool {
+    let .Some(v) = bridge_core.find_value(d, list_ty) else { return false }
+    (v.kind is .List) && !v.args.is_empty() && rust_ty_is_hash_eq(d, v.args[0])
+}
+
+priv fn rust_emit_list_rule(mut out: str, d: bridge_core.Description, fv: RustFieldVal, rule: bridge_core.PlannedRule) {
     let arg0 = rule.arguments.get_cloned(0) ?? ""
     let indent = fv.indent
     let val = fv.val
@@ -247,12 +269,24 @@ priv fn rust_emit_list_rule(mut out: str, fv: RustFieldVal, rule: bridge_core.Pl
             out.push("$indent}\n")
         }
         "unique_items" => {
-            out.push("${indent}for __i in 0..$val.len() {\n")
-            out.push("${indent}    if $val[__i + 1..].contains(&$val[__i]) {\n")
-            rust_push_issue(mut out, "$indent        ", RustIssueSpec { field, code: "unique_items", msg: "items must be unique" })
-            out.push("${indent}        break;\n")
-            out.push("${indent}    }\n")
-            out.push("$indent}\n")
+            if rust_list_elem_is_hash_eq(d, fv.leaf_ty) {
+                out.push("$indent{\n")
+                out.push("$indent    let mut __seen = std::collections::HashSet::with_capacity($val.len());\n")
+                out.push("$indent    for __item in $val.iter() {\n")
+                out.push("$indent        if !__seen.insert(__item) {\n")
+                rust_push_issue(mut out, "$indent            ", RustIssueSpec { field, code: "unique_items", msg: "items must be unique" })
+                out.push("$indent            break;\n")
+                out.push("$indent        }\n")
+                out.push("$indent    }\n")
+                out.push("$indent}\n")
+            } else {
+                out.push("${indent}for __i in 0..$val.len() {\n")
+                out.push("${indent}    if $val[__i + 1..].contains(&$val[__i]) {\n")
+                rust_push_issue(mut out, "$indent        ", RustIssueSpec { field, code: "unique_items", msg: "items must be unique" })
+                out.push("${indent}        break;\n")
+                out.push("${indent}    }\n")
+                out.push("$indent}\n")
+            }
         }
         _ => ()
     }
@@ -348,7 +382,7 @@ priv fn rust_emit_model_validate(mut src: str, d: bridge_core.Description, names
                 } else if fvp.leaf_ty == "str" {
                     rust_emit_str_rule(mut fbody, fv, rule, mut uses_fmt)
                 } else {
-                    rust_emit_list_rule(mut fbody, fv, rule)
+                    rust_emit_list_rule(mut fbody, d, fv, rule)
                 }
             }
             if !fbody.is_empty() {

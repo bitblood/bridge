@@ -74,28 +74,49 @@ priv fn resolve_docs_root(req: bridge_build.CliRequest, project: bridge_build.Pr
     std.path.normalize(std.path.join(project.config_root(), "docs/bridge"))
 }
 
-priv fn prune_stale_doc_pages(out_dir: str, rel_dir: str, kept: Set<str>)
+priv const DOCS_MANIFEST_NAME: str = ".bridge-docs-manifest.json"
+
+@derive(std.Json, std.Eq)
+priv struct DocsManifest {
+    version: u32 = 1
+    pages: Vec<str>
+}
+
+priv fn is_safe_manifest_rel_path(rel: str) -> bool {
+    if rel.is_empty() || std.path.is_abs(rel) || rel.starts_with("/") || !rel.ends_with(".md") {
+        return false
+    }
+    for seg in rel.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return false
+        }
+    }
+    true
+}
+
+priv fn load_previous_docs_manifest(out_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let manifest_path = std.path.join(out_dir, DOCS_MANIFEST_NAME)
+    let raw: Option<str> = try std.sys.Fs.read_text(manifest_path)
+    let .Some(text) = raw else { return [] }
+    let parsed: Option<DocsManifest> = try std.json.decode<DocsManifest>(text)
+    let .Some(manifest) = parsed else { return [] }
+    manifest.pages
+}
+
+priv fn prune_stale_tracked_pages(out_dir: str, prev_pages: Vec<str>, kept: Set<str>)
         needs { std.sys.Fs } fails { bridge_core.Problem } {
-    let full_dir = if rel_dir.is_empty() { out_dir.clone() } else { std.path.join(out_dir, rel_dir) }
-    let entries = std.sys.Fs.list(full_dir) catch { std.sys.IoError { .. } => return }
-    for entry in entries {
-        let rel = if rel_dir.is_empty() { entry.name.clone() } else { "$rel_dir/${entry.name}" }
+    for rel in prev_pages {
+        if kept.contains(rel) || !is_safe_manifest_rel_path(rel) { continue }
         let full = std.path.join(out_dir, rel)
-        match entry.kind {
-            .Dir => prune_stale_doc_pages(out_dir, rel, kept)?
-            .File => {
-                if entry.name.ends_with(".md") && !kept.contains(rel) {
-                    std.sys.Fs.remove(full) catch {
-                        std.sys.IoError { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
-                            code: "output_io",
-                            location: full,
-                            message: "Could not remove stale documentation page '$rel'.",
-                            fix: "Check permissions for --out and retry.",
-                        })
-                    }
-                }
-            }
-            _ => {}
+        let .Ok(st) = try std.sys.Fs.lstat(full) else { continue }
+        if !(st.kind is .File) { continue }
+        std.sys.Fs.remove(full) catch {
+            std.sys.IoError { .. } => fail bridge_core.Problem.one(bridge_core.Diagnostic {
+                code: "output_io",
+                location: full,
+                message: "Could not remove stale documentation page '$rel'.",
+                fix: "Check permissions for --out and retry.",
+            })
         }
     }
 }
@@ -106,8 +127,10 @@ priv fn docs_one_target(
 ) -> DocsTargetSummary needs { std.sys.Fs } fails { bridge_core.Problem } {
     let docs = bridge_langs.generate_reference_docs(plan)?
     let out_dir = std.path.normalize(std.path.join(docs_root, plan.info.default_subdir))
+    let prev_pages = load_previous_docs_manifest(out_dir)
     let pages: Vec<DocsPageSummary> = []
     let kept = Set.new<str>()
+    let kept_list: Vec<str> = []
     let total_bytes: u64 = 0
 
     for page in docs.pages {
@@ -115,6 +138,7 @@ priv fn docs_one_target(
         let dest = std.path.join(out_dir, page.path)
         write_atomic_file(dest, bytes.view_of())?
         kept.insert(page.path.clone())
+        kept_list.push(page.path.clone())
         total_bytes += bytes.len()
         pages.push(DocsPageSummary {
             path: page.path.clone(),
@@ -122,7 +146,10 @@ priv fn docs_one_target(
             bytes: bytes.len(),
         })
     }
-    prune_stale_doc_pages(out_dir, "", kept)?
+    kept_list.sort()
+    let manifest_bytes = std.bytes.of_str(std.json.encode(DocsManifest { pages: kept_list }))
+    write_atomic_file(std.path.join(out_dir, DOCS_MANIFEST_NAME), manifest_bytes.view_of())?
+    prune_stale_tracked_pages(out_dir, prev_pages, kept)?
     pages.sort_by { a, b => std.text.cmp(a.path, b.path) }
 
     DocsTargetSummary {

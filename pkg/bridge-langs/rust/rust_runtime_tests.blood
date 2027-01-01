@@ -63,6 +63,25 @@ fn main() {
     let mut depth = Writer::new();
     depth.budget.depth = MAX_DEPTH;
     assert!(1i8.encode(&mut depth).is_err());
+
+    // BTreeMap roundtrip, duplicate/unordered key rejection, and oversized count rejection
+    let mut map = std::collections::BTreeMap::new();
+    map.insert(String::from("a"), 1i64);
+    map.insert(String::from("b"), 2i64);
+    map.insert(String::from("c"), 3i64);
+    let mut map_out = Writer::new();
+    map.encode(&mut map_out).unwrap();
+    assert_eq!(decode::<std::collections::BTreeMap<String, i64>>(&map_out.bytes).unwrap(), map);
+    let mut dup_bytes = Vec::new();
+    dup_bytes.extend_from_slice(&2u32.to_le_bytes());
+    dup_bytes.extend_from_slice(&1u32.to_le_bytes());
+    dup_bytes.push(b'a');
+    dup_bytes.extend_from_slice(&1i64.to_le_bytes());
+    dup_bytes.extend_from_slice(&1u32.to_le_bytes());
+    dup_bytes.push(b'a');
+    dup_bytes.extend_from_slice(&2i64.to_le_bytes());
+    assert!(decode::<std::collections::BTreeMap<String, i64>>(&dup_bytes).is_err());
+    assert!(decode::<std::collections::BTreeMap<String, i64>>(&u32::MAX.to_le_bytes()).is_err());
 }
 "#
 
@@ -161,6 +180,231 @@ test "rust NativeClient preserves Closed error after close_now and keeps close i
         let src = rust_render_runtime(abi, d, bridge_core.RuntimeNeeds { has_clients: true })
         src.push("\n#[export_name = ${std.json.encode(abi.invoke)}]\n")
         src.push(RUST_CLOSED_CLIENT_PEER)
+        std.sys.write_text(std.path.join(tmp.path(), "peer.rs"), src)?
+        let rustc = bridge_build.run_tool("rustc", ["--edition=2021", "-Dwarnings", "peer.rs"], tmp.path(), [])?
+        if !(rustc.status is .Code { code } && code == 0) {
+            dbg(std.text.from_utf8_lossy(rustc.stderr))
+            assert false
+            return
+        }
+        let peer = bridge_build.run_tool(std.path.join(tmp.path(), "peer"), [], tmp.path(), [])?
+        if !(peer.status is .Code { code } && code == 0) {
+            dbg(std.text.from_utf8_lossy(peer.stderr))
+            assert false
+        }
+    }
+}
+
+priv const RUST_CALLBACK_DEPTH_AND_ERRORS_PEER: str = r#"
+unsafe extern "C" fn peer(request: *const Request, reply: *mut Reply) -> u32 {
+    let q = &*request;
+    let r = &mut *reply;
+    r.version = VERSION;
+    match q.selector {
+        SEL_ADMIT if q.kind == 0 => {
+            if q.operation == 100 {
+                ADMIT_CAP_OPEN_NESTED.store(q.capacity, SeqCst);
+            }
+            if let Some(cb) = q.callback {
+                let _ = CLIENT_CB.set(cb);
+            }
+            r.kind = HANDLE_CALL;
+            r.owner = 7;
+            r.handle = q.operation as u64;
+            ST_ADMITTED
+        }
+        SEL_ADMIT if q.kind == HANDLE_CLIENT => {
+            match q.operation {
+                1 => ADMIT_CAP_OP1.store(q.capacity, SeqCst),
+                2 => ADMIT_CAP_OP2.store(q.capacity, SeqCst),
+                3 => ADMIT_CAP_OP3_NESTED2.store(q.capacity, SeqCst),
+                _ => {}
+            }
+            r.kind = HANDLE_CALL;
+            r.owner = 7;
+            r.handle = 1000 + q.operation as u64;
+            ST_ADMITTED
+        }
+        SEL_COMPLETE if q.kind == HANDLE_CALL => {
+            match q.handle {
+                10 => {
+                    r.kind = HANDLE_CLIENT;
+                    r.owner = 7;
+                    r.handle = 42;
+                    ST_SUCCESS
+                }
+                100 => {
+                    r.kind = HANDLE_CLIENT;
+                    r.owner = 7;
+                    r.handle = 43;
+                    ST_SUCCESS
+                }
+                1001 => {
+                    // op 1: fire client callback op=1 (which calls op 2 and open 100)
+                    let cb_fn = *CLIENT_CB.get().unwrap();
+                    let (cst, _) = fire_cb(cb_fn, 1, 42, false);
+                    assert_eq!(cst, ST_SUCCESS);
+                    r.size = 0;
+                    ST_SUCCESS
+                }
+                1002 => {
+                    // op 2 (nested inside callback): fire per-call callback if present
+                    let cb_fn = *CLIENT_CB.get().unwrap();
+                    let (cst, _) = fire_cb(cb_fn, 2, 1002, true);
+                    assert_eq!(cst, ST_SUCCESS);
+                    r.size = 0;
+                    ST_SUCCESS
+                }
+                1003 => {
+                    r.size = 0;
+                    ST_SUCCESS
+                }
+                1004 => {
+                    // op 4: fire client callback 20 times that returns HostError, handle all 20
+                    let cb_fn = *CLIENT_CB.get().unwrap();
+                    for _ in 0..20 {
+                        let (cst, tok) = fire_cb(cb_fn, 4, 42, false);
+                        assert_eq!(cst, ST_HOST_ERROR);
+                        assert!(tok != 0);
+                    }
+                    r.size = 0;
+                    ST_SUCCESS
+                }
+                1005 => {
+                    // op 5: fire client callback that returns HostError and propagate it
+                    let cb_fn = *CLIENT_CB.get().unwrap();
+                    let (cst, tok) = fire_cb(cb_fn, 5, 42, false);
+                    assert_eq!(cst, ST_HOST_ERROR);
+                    r.handle = tok;
+                    ST_HOST_ERROR
+                }
+                _ => ST_TRAP,
+            }
+        }
+        SEL_CALLBACK_COMPLETE => {
+            let tok = if q.operation == ST_HOST_ERROR {
+                let t = ERR_SERIAL.fetch_add(1, SeqCst) + 1;
+                r.handle = t;
+                t
+            } else {
+                0
+            };
+            let (mu, cv) = cb_wait();
+            mu.lock().unwrap().insert(q.handle, (q.operation, tok));
+            cv.notify_all();
+            ST_SUCCESS
+        }
+        SEL_CLOSE => ST_SUCCESS,
+        _ => ST_TRAP,
+    }
+}
+
+use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
+
+static ADMIT_CAP_OP1: AtomicU32 = AtomicU32::new(99);
+static ADMIT_CAP_OP2: AtomicU32 = AtomicU32::new(99);
+static ADMIT_CAP_OPEN_NESTED: AtomicU32 = AtomicU32::new(99);
+static ADMIT_CAP_OP3_NESTED2: AtomicU32 = AtomicU32::new(99);
+static CB_SERIAL: AtomicU64 = AtomicU64::new(0);
+static ERR_SERIAL: AtomicU64 = AtomicU64::new(0);
+
+static CB_WAIT: std::sync::OnceLock<(Mutex<std::collections::HashMap<u64, (u32, u64)>>, Condvar)> =
+    std::sync::OnceLock::new();
+
+fn cb_wait() -> &'static (Mutex<std::collections::HashMap<u64, (u32, u64)>>, Condvar) {
+    CB_WAIT.get_or_init(|| (Mutex::new(std::collections::HashMap::new()), Condvar::new()))
+}
+
+fn fire_cb(cb_fn: unsafe extern "C" fn(*const Request, *mut Reply) -> u32, op: u32, owner_id: u64, is_per_call: bool) -> (u32, u64) {
+    let cb_id = CB_SERIAL.fetch_add(1, SeqCst) + 1;
+    let cb_req = Request {
+        operation: op,
+        kind: HANDLE_CALLBACK,
+        owner: 7,
+        handle: cb_id,
+        capacity: if is_per_call { 1 } else { 0 },
+        destination: owner_id as usize as *mut u8,
+        ..request(SEL_CALLBACK)
+    };
+    let mut cb_rep = Reply {
+        version: 0, kind: 0, size: 0, trap_code: 0, owner: 0, handle: 0,
+        target: ptr::null(), api: ptr::null(), implementation: ptr::null(), build: ptr::null(),
+    };
+    let st = unsafe { cb_fn(&cb_req, &mut cb_rep) };
+    assert_eq!(st, ST_PENDING);
+    let (mu, cv) = cb_wait();
+    let mut guard = mu.lock().unwrap();
+    loop {
+        if let Some(res) = guard.remove(&cb_id) {
+            return res;
+        }
+        guard = cv.wait(guard).unwrap();
+    }
+}
+
+static CLIENT_CB: std::sync::OnceLock<unsafe extern "C" fn(*const Request, *mut Reply) -> u32> =
+    std::sync::OnceLock::new();
+
+fn main() {
+    let client_cell: Arc<std::sync::OnceLock<Arc<NativeClient>>> = Arc::new(std::sync::OnceLock::new());
+    let cell_cb = client_cell.clone();
+    let cb: CallbackFn = Arc::new(move |op: u32, _input: &[u8]| -> CallbackOutcome {
+        match op {
+            1 => {
+                // Nested open + nested invoke with per-call callback
+                let nested_client = NativeClient::open::<std::convert::Infallible>(100, Writer::new(), None).unwrap();
+                drop(nested_client);
+                let c = cell_cb.get().unwrap().clone();
+                let c2 = c.clone();
+                let per_call: CallbackFn = Arc::new(move |cop: u32, _| -> CallbackOutcome {
+                    assert_eq!(cop, 2);
+                    let _ = c2.invoke::<(), std::convert::Infallible>(3, Writer::new(), None);
+                    CallbackOutcome::Success(Vec::new())
+                });
+                c.invoke::<(), std::convert::Infallible>(2, Writer::new(), Some(per_call)).unwrap();
+                CallbackOutcome::Success(Vec::new())
+            }
+            4 => CallbackOutcome::HostError("handled-by-blood".to_string()),
+            5 => CallbackOutcome::HostError("propagated-error".to_string()),
+            _ => CallbackOutcome::HostError("unexpected".to_string()),
+        }
+    });
+    let client = Arc::new(NativeClient::open::<std::convert::Infallible>(10, Writer::new(), Some(cb)).unwrap());
+    let _ = client_cell.set(client.clone());
+
+    // 1. Callback depth forwarding: top-level=0, nested open=1, nested invoke=1, 2nd-level per-call=2
+    client.invoke::<(), std::convert::Infallible>(1, Writer::new(), None).unwrap();
+    assert_eq!(ADMIT_CAP_OP1.load(SeqCst), 0);
+    assert_eq!(ADMIT_CAP_OPEN_NESTED.load(SeqCst), 1);
+    assert_eq!(ADMIT_CAP_OP2.load(SeqCst), 1);
+    assert_eq!(ADMIT_CAP_OP3_NESTED2.load(SeqCst), 2);
+
+    // 2. Host errors handled by Blood must be freed after invoke returns
+    client.invoke::<(), std::convert::Infallible>(4, Writer::new(), None).unwrap();
+    assert!(cb_registry().lock().unwrap().host_errors.is_empty());
+
+    // 3. Propagated host error returns exact message and leaves host_errors empty
+    let err = client.invoke::<(), std::convert::Infallible>(5, Writer::new(), None).unwrap_err();
+    assert_eq!(err, BridgeError::HostError("propagated-error".to_string()));
+    assert!(cb_registry().lock().unwrap().host_errors.is_empty());
+}
+"#
+
+test "rust callback runtime forwards callback depth and frees handled host errors" {
+    provide { std.sys.Host } {
+        if !bridge_build.tool_available("rustc") {
+            dbg("rustc unavailable, callback runtime peer not built")
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("bridge-rust-cb-rt-")?
+        defer tmp.close_quiet()
+        let abi = docs_test_abi(false)
+        let d = bridge_core.Description { versions: bridge_core.versions(), package: "calc", version: "0.1.0", entries: [] }
+        let src = rust_render_runtime(abi, d, bridge_core.RuntimeNeeds { has_clients: true, has_callbacks: true })
+        assert src.contains("entries.into_iter().collect()") || src.contains("items.into_iter().collect()")
+        src.push("\n#[export_name = ${std.json.encode(abi.invoke)}]\n")
+        src.push(RUST_CALLBACK_DEPTH_AND_ERRORS_PEER)
         std.sys.write_text(std.path.join(tmp.path(), "peer.rs"), src)?
         let rustc = bridge_build.run_tool("rustc", ["--edition=2021", "-Dwarnings", "peer.rs"], tmp.path(), [])?
         if !(rustc.status is .Code { code } && code == 0) {
