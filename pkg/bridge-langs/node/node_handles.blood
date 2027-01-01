@@ -295,11 +295,22 @@ priv fn node_emit_js_handle_method(
     let wrap_val = has_result_wrapper && settings.models == "zod" && node_op_uses_shape(d, plan, op)
     node_emit_js_encode_params_checked(mut out, d, plan, settings, op, vars, wrap_val, "    ")
     out.push("    if (this._closed) throw new ClosedError();\n")
-    out.push("    const ${vars.reply} = await _invokeAdmitted(${op.dispatch}, ${vars.payload}, this._handle, false, null, ${vars.signal});\n")
-    if marks_finished {
-        out.push("    this._finished = true;\n")
+    if h.role is .Writer {
+        out.push("    return this._enqueueWrite(async () => {\n")
+        out.push("      if (this._closed) throw new ClosedError();\n")
+        out.push("      const ${vars.reply} = await _invokeAdmitted(${op.dispatch}, ${vars.payload}, this._handle, false, null, ${vars.signal});\n")
+        if marks_finished {
+            out.push("      this._finished = true;\n")
+        }
+        node_emit_js_reply_dispatch(mut out, d, settings, op, has_result_wrapper, needs.has_callbacks, vars, "      ")
+        out.push("    });\n")
+    } else {
+        out.push("    const ${vars.reply} = await _invokeAdmitted(${op.dispatch}, ${vars.payload}, this._handle, false, null, ${vars.signal});\n")
+        if marks_finished {
+            out.push("    this._finished = true;\n")
+        }
+        node_emit_js_reply_dispatch(mut out, d, settings, op, has_result_wrapper, needs.has_callbacks, vars, "    ")
     }
-    node_emit_js_reply_dispatch(mut out, d, settings, op, has_result_wrapper, needs.has_callbacks, vars, "    ")
     out.push("  }\n\n")
 }
 
@@ -476,12 +487,16 @@ priv fn node_emit_js_handle_close(
     let close_has_result = settings.errors == "result" && !close_failures.is_empty()
 
     out.push("  async close() {\n")
+    if h.role is .Writer {
+        out.push("    await this._writeQueue;\n")
+    }
     node_emit_js_close_method_body(mut out, d, settings, close_failures, close_has_result, "_")
     out.push("  }\n\n")
 
     out.push("  async [Symbol.asyncDispose]() {\n")
     if (h.role is .Writer) && find_handle_op(h, h.stream_abort) is .Some(aop) {
         let abort_m = node_host_name(plan, aop.origin)
+        out.push("    await this._writeQueue;\n")
         out.push("    if (!this._closed && !this._finished) {\n")
         out.push("      await this.$abort_m().catch(() => {});\n")
         out.push("    }\n")
@@ -511,10 +526,18 @@ priv fn node_emit_js_managed_handle(
     out.push("    this._closed = false;\n")
     if h.role is .Writer {
         out.push("    this._finished = false;\n")
+        out.push("    this._writeQueue = Promise.resolve();\n")
     }
     out.push("    this._finToken = {};\n")
     out.push("    _clientFinalizer.register(this, this._handle, this._finToken);\n")
     out.push("  }\n\n")
+    if h.role is .Writer {
+        out.push("  _enqueueWrite(fn) {\n")
+        out.push("    const next = this._writeQueue.then(fn, fn);\n")
+        out.push("    this._writeQueue = next.catch(() => {});\n")
+        out.push("    return next;\n")
+        out.push("  }\n\n")
+    }
 
     for op in h.operations {
         node_emit_js_handle_method(mut out, d, plan, settings, needs, h, op)

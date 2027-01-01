@@ -372,7 +372,7 @@ test "Node async runtime handles null signal, sync-throw cleanup, checked typeda
     assert js.contains("submitted = addon.admitCall(")
     assert js.contains("st = addon.dispatchAsync(")
     assert js.contains("addon.closeClient(handle, explicitCbId, keepAlive, reqId);")
-    assert js.contains("addon.streamDemand(streamHandle, depth, reqId);")
+    assert js.contains("addon.streamDemand(streamState.handle, depth, reqId);")
     assert js.contains("} catch (err) {\n      _pendingAsync.delete(reqId);")
     assert js.contains("} catch (err) {\n            _pendingAsync.delete(reqId);\n            reject(err);")
 
@@ -400,7 +400,7 @@ test "Node async runtime handles null signal, sync-throw cleanup, checked typeda
     assert c_src.contains("if (!heap_u16) return -2;")
     assert c_src.contains("int ls = js_string_has_lone_surrogate(env, val);\n        if (ls == -2) return -2;")
     assert c_src.contains("napi_value argv[5] = {NULL, NULL, NULL, NULL, NULL};")
-    assert c_src.contains("napi_value argv[7] = {NULL, NULL, NULL, NULL, NULL, NULL, NULL};")
+    assert c_src.contains("napi_value argv[8] = {NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};")
     assert c_src.contains("if (napi_create_typedarray(env, napi_uint8_array, n, ab, 0, &ta) != napi_ok)")
     assert c_src.contains("if (napi_create_typedarray(env, napi_uint8_array, rep_len, ab, 0, &out_bytes) != napi_ok)")
     assert c_src.contains("#define LIMIT_ORDINARY_AUTO 0\n")
@@ -502,6 +502,35 @@ assert.deepEqual(await echoMap({ a: 1, b: 2 }), { a: 1, b: 2 });
 const nullProto = Object.create(null);
 nullProto.k = 9;
 assert.deepEqual(await echoMap(nullProto), { k: 9 });
+
+// Speedup codec checks: 1 MB text, multi-byte UTF-8, lone surrogate rejection, special/unicode map keys.
+{
+  const big = "a".repeat(1024 * 1024);
+  assert.equal((await procFn(big)).length, 5 + big.length);
+  const uni = "é日🚀".repeat(1000);
+  assert.equal(await procFn(uni), "proc:" + uni);
+  await assert.rejects(() => procFn("bad\ud800surrogate"), (err) => err instanceof ArgumentError);
+
+  const tricky = {};
+  Object.defineProperty(tricky, "__proto__", { value: 1, enumerable: true, writable: true, configurable: true });
+  tricky.toString = 2;
+  tricky.constructor = 3;
+  tricky["\ud7ff"] = 4;
+  tricky["\ue000"] = 5;
+  tricky["🚀"] = 6;
+  const echoed = await echoMap(tricky);
+  assert.equal(Object.getPrototypeOf(echoed), Object.prototype);
+  assert.equal(Object.hasOwn(echoed, "__proto__"), true);
+  assert.equal(echoed["__proto__"], 1);
+  assert.equal(echoed.toString, 2);
+  assert.equal(echoed.constructor, 3);
+  assert.equal(echoed["\ud7ff"], 4);
+  assert.equal(echoed["\ue000"], 5);
+  assert.equal(echoed["🚀"], 6);
+
+  const badMap = { ["bad\ud800"]: 1 };
+  await assert.rejects(() => echoMap(badMap), (err) => err instanceof ArgumentError);
+}
 
 // F9: corrupt addon.node throws WrongLibraryError with "Failed to load native addon" and preserves cause.
 {
@@ -658,4 +687,428 @@ test "node defaulted function, sync companion, quick op, and handle method emit 
     assert js.contains("_bw.rawU8(0);")
     assert js.contains("_bw.rawU8(1);")
     assert js.contains("async format(text, options = undefined)")
+}
+
+test "node runtime emits fixes for #20, #21, #32 and codec/addon speedups" {
+    let d = bridge_core.Description {
+        versions: node_pack_test_versions(["clients", "callbacks", "pages", "streams"]),
+        package: "audit_pkg",
+        version: "0.1.0",
+        entries: [
+            bridge_core.Declaration {
+                origin: "audit_pkg.echo_map",
+                kind: .Function,
+                operations: [bridge_core.Operation {
+                    origin: "audit_pkg.echo_map",
+                    params: [bridge_core.Field { name: "m", ty: "Map<str, i64>" }],
+                    result: "Map<str, i64>",
+                    dispatch: 1,
+                }],
+            },
+            bridge_core.Declaration {
+                origin: "audit_pkg.Worker",
+                kind: .Client,
+                client: .Some(bridge_core.Binding {
+                    open: "audit_pkg.Worker.open",
+                    layer: "audit_pkg.WorkerLayer",
+                    close: "",
+                    callbacks: [],
+                }),
+                operations: [
+                    bridge_core.Operation {
+                        origin: "audit_pkg.Worker.invoke",
+                        params: [bridge_core.Field { name: "msg", ty: "str" }],
+                        result: "str",
+                        callbacks: ["audit_pkg.OnStep"],
+                        dispatch: 3,
+                    },
+                    bridge_core.Operation {
+                        origin: "audit_pkg.Worker.list_items",
+                        params: [
+                            bridge_core.Field { name: "after", ty: "Option<u64>" },
+                            bridge_core.Field { name: "limit", ty: "u32" },
+                        ],
+                        result: "audit_pkg.ItemPage",
+                        delivery: .Page {
+                            item: "str",
+                            after: "after",
+                            limit: "limit",
+                            size: 2,
+                        },
+                        dispatch: 4,
+                    },
+                    bridge_core.Operation {
+                        origin: "audit_pkg.Worker.watch",
+                        params: [],
+                        result: "()",
+                        delivery: .Stream { sink: "audit_pkg.Sink", item: "str", stop: "", demand: 1 },
+                        dispatch: 5,
+                    },
+                ],
+            },
+            bridge_core.Declaration {
+                origin: "audit_pkg.OnStep",
+                kind: .Callback,
+                operations: [bridge_core.Operation {
+                    origin: "audit_pkg.OnStep.on_step",
+                    params: [bridge_core.Field { name: "msg", ty: "str" }],
+                    result: "str",
+                    dispatch: 1,
+                }],
+            },
+        ],
+        clients: [bridge_core.ClientFacts {
+            origin: "audit_pkg.Worker",
+            layer: "audit_pkg.WorkerLayer",
+            state: "audit_pkg.WorkerState",
+            by_view: false,
+            shareable: true,
+            needs_cleanup: true,
+            open: bridge_core.Operation {
+                origin: "audit_pkg.Worker.open",
+                params: [],
+                result: "()",
+                dispatch: 2,
+            },
+        }],
+        values: [
+            bridge_core.Value {
+                origin: "Map<str, i64>",
+                kind: .Map,
+                args: ["str", "i64"],
+            },
+            bridge_core.Value {
+                origin: "Option<u64>",
+                kind: .Option,
+                args: ["u64"],
+            },
+            bridge_core.Value {
+                origin: "List<str>",
+                kind: .List,
+                args: ["str"],
+            },
+            bridge_core.Value {
+                origin: "audit_pkg.ItemPage",
+                kind: .Record,
+                fields: [
+                    bridge_core.Field { name: "items", ty: "List<str>" },
+                    bridge_core.Field { name: "next", ty: "Option<u64>" },
+                ],
+            },
+        ],
+    }
+
+    let rendered = render_target(.Node, d, bridge_build.TargetConfig { target: .Node }, sample_abi(false)) catch { _ => { assert false; return } }
+    let js = find_rendered_text(rendered, "dist/index.js")
+
+    // #20: aborted callback immediately completes with ST_CANCELLED (5).
+    assert js.contains("completeCallback(cbId, 5, null)")
+
+    // #21: nested callbacks propagate ancestor context via parentCallId + _callCtx.
+    assert js.contains("const _callCtx = new Map();")
+    assert js.contains("_callCtx.get(parentCallId)")
+    assert js.contains("_callCtx.set(callId, ctx)")
+    assert js.contains("_callCtx.delete(callId)")
+
+    // #32a: page iterator rejects overlapping next() calls with ReentrancyError.
+    assert js.contains("Overlapping page read is not allowed")
+
+    // #32b: stream abort listener does not retain iterator via closure.
+    assert js.contains("function _makeStreamAbortListener(state)")
+
+    // Speedup 1: writeStr uses isWellFormed() + encodeInto().
+    assert js.contains("!v.isWellFormed()")
+    assert js.contains("_textEncoder.encodeInto(v,")
+
+    // Speedup 2: map encode uses _sortedKeys, map decode avoids Set allocation.
+    assert js.contains("function _sortedKeys(val)")
+    assert js.contains("_sortedKeys(val);")
+    assert js.contains("Object.hasOwn(obj, k)")
+    assert !js.contains("const seen = new Set();")
+
+    // Speedup 3 & #21 addon.c checks.
+    let cfg = bridge_build.TargetConfig { target: .Node }
+    let (_, settings) = node_prepare(d, cfg) catch { _ => { assert false; return } }
+    let addon_c = node_render_addon_c_for(d, sample_abi(false), settings)
+    assert addon_c.contains("uint64_t parent_call_id;")
+    assert addon_c.contains("tls_call_id")
+    assert addon_c.contains("pthread_mutex_unlock(&g_lock);\n    pthread_cond_signal(&pool->cv);")
+    assert !addon_c.contains("pthread_cond_signal(&pool->cv);\n    pthread_mutex_unlock(&g_lock);")
+}
+
+priv const NODE_AUDIT_E2E_SOURCE: str = r#"
+namespace audit_e2e
+
+pub struct Entry {
+    pub seq: u64
+    pub label: str
+}
+
+pub struct EntryPage {
+    pub items: Vec<Entry>
+    pub next: Option<u64>
+}
+
+pub struct WorkerState {
+    pub label: str
+}
+
+pub fn open_worker(label: str) -> WorkerState {
+    WorkerState { label: label.clone() }
+}
+
+pub fn close_worker(move state: WorkerState) {
+    let _ = state
+}
+
+@derive(bridge_core.Api)
+@bridge_core.Api(callback: true)
+pub service Step {
+    fn on_step(msg: str) -> str fails { bridge_core.HostError }
+}
+
+pub service ItemSink {
+    fn emit(item: Entry) -> () fails { bridge_core.StreamStopped }
+}
+
+@derive(bridge_core.Api)
+@bridge_core.Api(
+    open: "audit_e2e.open_worker",
+    layer: "audit_e2e.WorkerLayer",
+    close: "audit_e2e.close_worker"
+)
+pub service Worker {
+    fn tag() -> str
+
+    @bridge_core.Call(callbacks: "audit_e2e.Step")
+    fn invoke(msg: str) -> str fails { bridge_core.HostError }
+
+    @bridge_core.Pages(after: "cursor", limit: "limit", size: 2)
+    fn list_entries(prefix: str, cursor: Option<u64>, limit: u32) -> EntryPage
+
+    @bridge_core.Stream(sink: "audit_e2e.ItemSink")
+    fn watch(prefix: str, count: u32) -> () fails { bridge_core.StreamStopped }
+}
+
+pub layer WorkerLayer(state: view WorkerState): Worker needs { Step, ItemSink } {
+    fn tag() -> str {
+        state.label.clone()
+    }
+
+    fn invoke(msg: str) -> str fails { bridge_core.HostError } {
+        Step.on_step(msg)?
+    }
+
+    fn list_entries(prefix: str, cursor: Option<u64>, limit: u32) -> EntryPage {
+        let _ = limit
+        match cursor {
+            .None => EntryPage {
+                items: [
+                    Entry { seq: 1, label: "$prefix:1" },
+                    Entry { seq: 2, label: "$prefix:2" },
+                ],
+                next: .Some(2),
+            }
+            .Some(c) => {
+                if c == 2 {
+                    EntryPage {
+                        items: [
+                            Entry { seq: 3, label: "$prefix:3" },
+                            Entry { seq: 4, label: "$prefix:4" },
+                        ],
+                        next: .None,
+                    }
+                } else {
+                    EntryPage { items: [], next: .None }
+                }
+            }
+        }
+    }
+
+    fn watch(prefix: str, count: u32) -> () fails { bridge_core.StreamStopped } {
+        for i in 0..count.to_u64() {
+            let seq = i + 1
+            ItemSink.emit(Entry { seq, label: "$prefix:$seq" })?
+        }
+    }
+}
+"#
+
+priv const NODE_AUDIT_E2E_TOML: str = r#"
+[targets.node]
+package = "audit-e2e"
+models = "native"
+errors = "throw"
+formatter = "none"
+"#
+
+priv const NODE_AUDIT_E2E_SCRIPT: str = r#"
+import assert from "node:assert/strict";
+import { Worker, ReentrancyError } from "./dist/index.js";
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const gc = async () => {
+  for (let i = 0; i < 5; i++) {
+    globalThis.gc();
+    await sleep(20);
+  }
+};
+
+// #20: 32 aborted calls whose callbacks never settle must not lock up the worker pool.
+{
+  const w = await Worker.open("w20");
+  const ps = [];
+  const acs = [];
+  for (let i = 0; i < 32; i++) {
+    const ac = new AbortController();
+    acs.push(ac);
+    ps.push(
+      w.invoke("m" + i, {
+        onStep: () => new Promise(() => {}),
+        signal: ac.signal,
+      }).then(() => "ok", (e) => e.name)
+    );
+  }
+  await sleep(100);
+  for (const ac of acs) ac.abort();
+  const res = await Promise.all(ps);
+  assert.deepEqual([...new Set(res)], ["AbortError"]);
+  const tagRes = await Promise.race([
+    w.tag(),
+    sleep(3000).then(() => "HUNG"),
+  ]);
+  assert.equal(tagRes, "w20");
+  const closeRes = await Promise.race([
+    w.close().then(() => "closed"),
+    sleep(3000).then(() => "HUNG"),
+  ]);
+  assert.equal(closeRes, "closed");
+}
+
+// #21: nested callback closing ancestor client must reject with ReentrancyError instead of hanging.
+{
+  const a = await Worker.open("a");
+  const b = await Worker.open("b");
+  let sawAncestorErr = null;
+  await a.invoke("outer", {
+    onStep: async (m) => {
+      await b.invoke("inner", {
+        onStep: async (n) => {
+          try {
+            await Promise.race([
+              a.close(),
+              sleep(3000).then(() => { throw new Error("HUNG"); }),
+            ]);
+          } catch (err) {
+            sawAncestorErr = err;
+          }
+          return n;
+        },
+      });
+      return m;
+    },
+  });
+  assert.ok(sawAncestorErr instanceof ReentrancyError, `Expected ReentrancyError, got ${sawAncestorErr}`);
+  await b.close();
+  await a.close();
+}
+
+// #32a: overlapping next() on a page iterator rejects overlap with ReentrancyError and keeps remaining pages.
+{
+  const w = await Worker.open("w32a");
+  const it = w.listEntries("p")[Symbol.asyncIterator]();
+  const [r1, r2] = await Promise.allSettled([it.next(), it.next()]);
+  assert.equal(r1.status, "fulfilled");
+  assert.equal(r1.value.value.label, "p:1");
+  assert.equal(r2.status, "rejected");
+  assert.ok(r2.reason instanceof ReentrancyError);
+  const rest = [];
+  for (;;) {
+    const r = await it.next();
+    if (r.done) break;
+    rest.push(r.value.label);
+  }
+  assert.deepEqual(rest, ["p:2", "p:3", "p:4"]);
+  await w.close();
+}
+
+// #32b: abandoned streams with a shared long-lived AbortSignal must release slots on GC.
+{
+  const w = await Worker.open("w32b");
+  const longLived = new AbortController();
+  async function peekOne() {
+    const it = w.watch("s", 100, { signal: longLived.signal })[Symbol.asyncIterator]();
+    const r = await it.next();
+    return r.value.label;
+  }
+  for (let i = 0; i < 16; i++) {
+    assert.equal(await peekOne(), "s:1");
+    if (i % 4 === 3) await gc();
+  }
+  await gc();
+  await w.close();
+}
+
+console.log("NODE_AUDIT_E2E_OK");
+"#
+
+test "Node audit E2E: #20 aborted callbacks, #21 nested close, #32 page and stream iterators" {
+    provide { std.sys.Host } {
+        run_node_audit_e2e_test()
+    }
+}
+
+priv fn copy_bridge_core_for_node_test(dst_dir: str)
+        needs { std.sys.Fs } fails { std.sys.IoError } {
+    let src_dir = "pkg/bridge-core"
+    let entries = std.sys.Fs.list(src_dir)?
+    std.sys.Fs.make_dir_all(dst_dir)?
+    for entry in entries {
+        if !(entry.kind is .File) { continue }
+        if !entry.name.ends_with(".blood") || entry.name.ends_with("_tests.blood") { continue }
+        let bytes = std.sys.Fs.read(std.path.join(src_dir, entry.name))?
+        std.sys.Fs.write(std.path.join(dst_dir, entry.name), bytes)?
+    }
+}
+
+priv fn run_node_audit_e2e_test()
+        needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("bridge-node-audit-e2e-") catch { _ => { assert false; return } }
+    defer tmp.close_quiet()
+    let root = tmp.path()
+
+    copy_bridge_core_for_node_test(std.path.join(root, "pkg/bridge-core")) catch { e => { dbg("${e.path}"); assert false; return } }
+    let ws_blood = "Workspace {\n    members: [\"pkg/bridge-core\", \"pkg/audit-e2e\"]\n}\n"
+    std.sys.write_text(std.path.join(root, "workspace.blood"), ws_blood) catch { _ => { assert false; return } }
+    let pkg_dir = std.path.join(root, "pkg/audit-e2e")
+    std.sys.Fs.make_dir_all(pkg_dir) catch { _ => { assert false; return } }
+    let pkg_blood = "Package {\n    name: \"audit_e2e\"\n    deps: [Dep { name: \"bridge_core\" }]\n}\n"
+    std.sys.write_text(std.path.join(pkg_dir, "package.blood"), pkg_blood) catch { _ => { assert false; return } }
+    std.sys.write_text(std.path.join(pkg_dir, "audit_e2e.blood"), NODE_AUDIT_E2E_SOURCE) catch { _ => { assert false; return } }
+    std.sys.write_text(std.path.join(pkg_dir, "bridge.toml"), NODE_AUDIT_E2E_TOML) catch { _ => { assert false; return } }
+
+    let req = bridge_build.CliRequest { action: .Generate, project_dir: pkg_dir.clone() }
+    let project = bridge_build.open_project(req) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    defer project.close()
+
+    let info = target_info(.Node)
+    let config = project.config().target_config(.Node)
+    let full = project.description()
+    let sel = validate_target(.Node, full, config) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    let selected = bridge_core.select(full, sel) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    let built = bridge_build.build_library(project, selected, info.library_kind) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    let gen = pack_target(.Node, project, full, config, built) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    let out_dir = std.path.join(root, "bridge-out/node")
+    let published = bridge_build.publish_output(out_dir, move gen) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+
+    let script_path = std.path.join(published.root, "verify_audit.mjs")
+    std.sys.write_text(script_path, NODE_AUDIT_E2E_SCRIPT) catch { _ => { assert false; return } }
+    let out = bridge_build.run_tool("node", ["--expose-gc", script_path], published.root, []) catch { e => { dbg("${e.diagnostics[0].message}"); assert false; return } }
+    let ok = out.status is .Code { code } && code == 0
+    if !ok {
+        dbg(std.text.from_utf8_lossy(out.stdout))
+        dbg(std.text.from_utf8_lossy(out.stderr))
+    }
+    assert ok
+    assert std.text.from_utf8_lossy(out.stdout).contains("NODE_AUDIT_E2E_OK")
 }
