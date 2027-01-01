@@ -4,7 +4,7 @@
 
 Turn any Blood library into native, typed Python, Node.js/TypeScript, Go, Rust, or Java 22+ packages. Declare what to export in one `bridge.toml` file and run `bridge generate` — no FFI boilerplate and no edits to your Blood code.
 
-> **Pre-alpha notice:** Blood (`0.0.28`) is pre-alpha software. Do not use Blood's crypto or TLS packages in production.
+> **Pre-alpha notice:** Blood (`0.0.29`) is pre-alpha software. Do not use Blood's crypto or TLS packages in production.
 
 ## Contents
 
@@ -26,7 +26,7 @@ Install the prebuilt binary (Linux x86_64/arm64 and macOS 15+ Apple Silicon):
 curl -fsSL https://github.com/bitblood/bridge/releases/latest/download/install.sh | sh
 ```
 
-You need **Blood (`0.0.28`)** and **Clang 16+** on the machine that builds SDKs, plus whichever target runtime you want to test (Python 3, Node.js, Go, Rust 1.77+, or JDK 22+). People who install your generated SDKs do **not** need Blood.
+You need **Blood (`0.0.29`)** and **Clang 16+** on the machine that builds SDKs, plus whichever target runtime you want to test (Python 3, Node.js, Go, Rust 1.77+, or JDK 22+). People who install your generated SDKs do **not** need Blood.
 
 Check that your tools are ready:
 
